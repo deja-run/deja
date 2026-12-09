@@ -14,6 +14,18 @@ final class XcuiActions {
     private static let fnvOffsetBasis: UInt64 = 0xcbf2_9ce4_8422_2325
     private static let fnvPrime: UInt64 = 0x0100_0000_01b3
 
+    // DEJA-98: how long `inputText` waits for keyboard focus before typing, and how long it waits
+    // again after re-tapping the field it last tapped.
+    private static let typeFocusWait: TimeInterval = 3.0
+    private static let typeRefocusWait: TimeInterval = 1.5
+    private static let textInputTypes: Set<XCUIElement.ElementType> = [
+        .textField, .secureTextField, .textView, .searchField,
+    ]
+
+    // The last plain single tap, so `inputText` can re-tap a text field that did not take focus.
+    // Every request runs on the main queue behind the agent's execution slot, so no lock is needed.
+    private var lastSingleTap: (appId: String, point: CGPoint)?
+
     private struct CapturedNode {
         let index: Int
         let parentIndex: Int?
@@ -686,8 +698,13 @@ final class XcuiActions {
     }
 
     private func executeAction(appId: String, action: ValidatedAction) -> Bool? {
+        let previousTap = lastSingleTap
+        lastSingleTap = nil
         switch action {
         case .tap(let x, let y, let count, let durationMs):
+            if count == 1 && durationMs <= 0 {
+                lastSingleTap = (appId: appId, point: CGPoint(x: x, y: y))
+            }
             let app = XCUIApplication(bundleIdentifier: appId)
             let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
             let target = origin.withOffset(CGVector(dx: x, dy: y))
@@ -721,7 +738,13 @@ final class XcuiActions {
             return nil
 
         case .type(let text, let settleKeyboard):
-            return performType(appId: appId, text: text, settleKeyboard: settleKeyboard)
+            let refocusPoint = previousTap?.appId == appId ? previousTap?.point : nil
+            return performType(
+                appId: appId,
+                text: text,
+                settleKeyboard: settleKeyboard,
+                refocusPoint: refocusPoint
+            )
 
         case .key(let key, let mapped, let count):
             if key.lowercased() == "home" {
@@ -738,7 +761,12 @@ final class XcuiActions {
         }
     }
 
-    private func performType(appId: String, text: String, settleKeyboard: Bool) -> Bool {
+    private func performType(
+        appId: String,
+        text: String,
+        settleKeyboard: Bool,
+        refocusPoint: CGPoint?
+    ) -> Bool {
         let app = XCUIApplication(bundleIdentifier: appId)
 
         // Pre-type focus settle: single-pass snapshot inspection avoids separate app.keyboards IPCs
@@ -746,25 +774,48 @@ final class XcuiActions {
         var hadSoftwareKeyboard = false
         var keyboardVisibleInSnapshot = false
         var checkedOutOfProcessKeyboard = false
-        let focusDeadline = Date().addingTimeInterval(1.5)
-        while Date() < focusDeadline {
-            if let snap = try? app.snapshot() {
-                let info = inspectSnapshotFocusAndKeyboard(snap)
-                if info.keyboardHeight > 0 {
-                    hadSoftwareKeyboard = true
-                    keyboardVisibleInSnapshot = true
-                    break
-                }
-                if info.hasFocus {
-                    // Check once for out-of-process software keyboard (e.g. InputUI on simulator).
-                    checkedOutOfProcessKeyboard = true
-                    if app.keyboards.firstMatch.exists {
+        var focused = false
+        var lastSnapshot: XCUIElementSnapshot?
+
+        func waitForFocus(_ seconds: TimeInterval) {
+            let focusDeadline = Date().addingTimeInterval(seconds)
+            while Date() < focusDeadline {
+                if let snap = try? app.snapshot() {
+                    lastSnapshot = snap
+                    let info = inspectSnapshotFocusAndKeyboard(snap)
+                    if info.keyboardHeight > 0 {
                         hadSoftwareKeyboard = true
+                        keyboardVisibleInSnapshot = true
+                        focused = true
+                        return
                     }
-                    break
+                    if info.hasFocus {
+                        // Check once for out-of-process software keyboard (e.g. InputUI on simulator).
+                        checkedOutOfProcessKeyboard = true
+                        if app.keyboards.firstMatch.exists {
+                            hadSoftwareKeyboard = true
+                        }
+                        focused = true
+                        return
+                    }
                 }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.03))
             }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+        }
+
+        waitForFocus(Self.typeFocusWait)
+
+        // DEJA-98: a tap can land on a text field without giving it keyboard focus. Tap that field
+        // once more, but only when the last tap point is still inside a text input, so a tap that
+        // hit a button is never repeated.
+        if !focused,
+           let refocusPoint,
+           let snap = lastSnapshot,
+           snapshotHasTextInput(snap, containing: refocusPoint)
+        {
+            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            origin.withOffset(CGVector(dx: refocusPoint.x, dy: refocusPoint.y)).tap()
+            waitForFocus(Self.typeRefocusWait)
         }
 
         if !hadSoftwareKeyboard && !checkedOutOfProcessKeyboard && app.keyboards.firstMatch.exists {
@@ -1157,6 +1208,25 @@ final class XcuiActions {
                 hasher: &hasher,
                 nextRetainedOrdinal: &nextRetainedOrdinal
             )
+        }
+    }
+
+    private func snapshotHasTextInput(
+        _ snapshot: XCUIElementSnapshot,
+        containing point: CGPoint,
+        depth: Int = 0
+    ) -> Bool {
+        if Self.textInputTypes.contains(snapshot.elementType)
+            && snapshot.isEnabled
+            && sanitizeRect(snapshot.frame).contains(point)
+        {
+            return true
+        }
+        if depth >= Self.maxHierarchyDepth {
+            return false
+        }
+        return snapshot.children.contains {
+            snapshotHasTextInput($0, containing: point, depth: depth + 1)
         }
     }
 
