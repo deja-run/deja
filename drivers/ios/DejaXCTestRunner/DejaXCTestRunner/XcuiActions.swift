@@ -23,10 +23,17 @@ final class XcuiActions {
     ]
 
     // A text input as it was under a tap point, so a retry can check that the same field is still there.
-    private struct TextInputHit: Equatable {
+    private struct TextInputHit {
         let elementType: XCUIElement.ElementType
         let identifier: String
         let frame: CGRect
+
+        // The same field: same type and nonempty identifier, wherever the layout moved it; a field
+        // without an identifier must also keep its frame.
+        func isSameField(as other: TextInputHit) -> Bool {
+            guard elementType == other.elementType, identifier == other.identifier else { return false }
+            return !identifier.isEmpty || frame == other.frame
+        }
     }
 
     // The last plain single tap that landed on a text input, so `inputText` can re-tap the field if
@@ -718,7 +725,11 @@ final class XcuiActions {
                 let point = CGPoint(x: x, y: y)
                 // Record only a tap whose target is a text input before the tap, so a tap on a
                 // button that opens a form is never replayed onto a field it never hit.
-                if let snap = try? app.snapshot(), let field = textInputHit(snap, containing: point) {
+                // Never snapshot a backgrounded app: that can stall XCTest's AX IPC for >30 s.
+                if app.state == .runningForeground,
+                   let snap = try? app.snapshot(),
+                   let field = textInputHit(snap, containing: point)
+                {
                     lastSingleTap = (appId: appId, point: point, field: field)
                 }
             }
@@ -829,7 +840,8 @@ final class XcuiActions {
         if !focused,
            let refocus,
            let snap = lastSnapshot,
-           textInputHit(snap, containing: refocus.point) == refocus.field
+           let current = textInputHit(snap, containing: refocus.point),
+           current.isSameField(as: refocus.field)
         {
             let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
             origin.withOffset(CGVector(dx: refocus.point.x, dy: refocus.point.y)).tap()
