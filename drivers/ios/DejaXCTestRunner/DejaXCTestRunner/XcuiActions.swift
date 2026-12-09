@@ -27,12 +27,16 @@ final class XcuiActions {
         let elementType: XCUIElement.ElementType
         let identifier: String
         let frame: CGRect
+        // Whether no other text input of this type in the same snapshot shares the identifier.
+        let identifierIsUnique: Bool
 
-        // The same field: same type and nonempty identifier, wherever the layout moved it; a field
-        // without an identifier must also keep its frame.
+        // The same field: same type and identifier in the same place; or, after the layout moved
+        // it, a nonempty identifier that was unique both when tapped and now, so a reused row
+        // identifier never redirects the retry into another row.
         func isSameField(as other: TextInputHit) -> Bool {
             guard elementType == other.elementType, identifier == other.identifier else { return false }
-            return !identifier.isEmpty || frame == other.frame
+            if frame == other.frame { return true }
+            return !identifier.isEmpty && identifierIsUnique && other.identifierIsUnique
         }
     }
 
@@ -1241,31 +1245,55 @@ final class XcuiActions {
         }
     }
 
-    private func textInputHit(
+    private func textInputHit(_ root: XCUIElementSnapshot, containing point: CGPoint) -> TextInputHit? {
+        guard let found = findTextInput(root, containing: point) else { return nil }
+        let sameId = found.identifier.isEmpty
+            ? 0
+            : countTextInputs(root, type: found.elementType, identifier: found.identifier)
+        return TextInputHit(
+            elementType: found.elementType,
+            identifier: found.identifier,
+            frame: sanitizeRect(found.frame).integral,
+            identifierIsUnique: sameId == 1
+        )
+    }
+
+    private func findTextInput(
         _ snapshot: XCUIElementSnapshot,
         containing point: CGPoint,
         depth: Int = 0
-    ) -> TextInputHit? {
-        let frame = sanitizeRect(snapshot.frame)
+    ) -> XCUIElementSnapshot? {
         if Self.textInputTypes.contains(snapshot.elementType)
             && snapshot.isEnabled
-            && frame.contains(point)
+            && sanitizeRect(snapshot.frame).contains(point)
         {
-            return TextInputHit(
-                elementType: snapshot.elementType,
-                identifier: snapshot.identifier,
-                frame: frame.integral
-            )
+            return snapshot
         }
         if depth >= Self.maxHierarchyDepth {
             return nil
         }
         for child in snapshot.children {
-            if let hit = textInputHit(child, containing: point, depth: depth + 1) {
+            if let hit = findTextInput(child, containing: point, depth: depth + 1) {
                 return hit
             }
         }
         return nil
+    }
+
+    private func countTextInputs(
+        _ snapshot: XCUIElementSnapshot,
+        type: XCUIElement.ElementType,
+        identifier: String,
+        depth: Int = 0
+    ) -> Int {
+        var count = (snapshot.elementType == type && snapshot.identifier == identifier) ? 1 : 0
+        if depth >= Self.maxHierarchyDepth {
+            return count
+        }
+        for child in snapshot.children {
+            count += countTextInputs(child, type: type, identifier: identifier, depth: depth + 1)
+        }
+        return count
     }
 
     private func inspectSnapshotFocusAndKeyboard(
