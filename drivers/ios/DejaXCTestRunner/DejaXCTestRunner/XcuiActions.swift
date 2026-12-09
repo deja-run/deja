@@ -22,9 +22,18 @@ final class XcuiActions {
         .textField, .secureTextField, .textView, .searchField,
     ]
 
-    // The last plain single tap, so `inputText` can re-tap a text field that did not take focus.
-    // Every request runs on the main queue behind the agent's execution slot, so no lock is needed.
-    private var lastSingleTap: (appId: String, point: CGPoint)?
+    // A text input as it was under a tap point, so a retry can check that the same field is still there.
+    private struct TextInputHit: Equatable {
+        let elementType: XCUIElement.ElementType
+        let identifier: String
+        let frame: CGRect
+    }
+
+    // The last plain single tap that landed on a text input, so `inputText` can re-tap the field if
+    // it did not take focus. Cleared by any other action and by `/warmup`, which follows every
+    // launch. Every request runs on the main queue behind the agent's execution slot, so no lock is
+    // needed.
+    private var lastSingleTap: (appId: String, point: CGPoint, field: TextInputHit)?
 
     private struct CapturedNode {
         let index: Int
@@ -573,6 +582,8 @@ final class XcuiActions {
         let timeoutMs = max(0, min(60_000, intValue(json["timeoutMs"]) ?? 10_000))
         let includeSystemUi = boolValue(json["includeSystemUi"]) ?? false
         let returnHierarchy = boolValue(json["returnHierarchy"]) ?? false
+        // A warmup follows every launch: a tap from before it must never be replayed (DEJA-98).
+        lastSingleTap = nil
 
         let started = Date()
         let deadline = started.addingTimeInterval(Double(timeoutMs) / 1000.0)
@@ -702,10 +713,15 @@ final class XcuiActions {
         lastSingleTap = nil
         switch action {
         case .tap(let x, let y, let count, let durationMs):
-            if count == 1 && durationMs <= 0 {
-                lastSingleTap = (appId: appId, point: CGPoint(x: x, y: y))
-            }
             let app = XCUIApplication(bundleIdentifier: appId)
+            if count == 1 && durationMs <= 0 {
+                let point = CGPoint(x: x, y: y)
+                // Record only a tap whose target is a text input before the tap, so a tap on a
+                // button that opens a form is never replayed onto a field it never hit.
+                if let snap = try? app.snapshot(), let field = textInputHit(snap, containing: point) {
+                    lastSingleTap = (appId: appId, point: point, field: field)
+                }
+            }
             let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
             let target = origin.withOffset(CGVector(dx: x, dy: y))
             if durationMs > 0 {
@@ -738,12 +754,14 @@ final class XcuiActions {
             return nil
 
         case .type(let text, let settleKeyboard):
-            let refocusPoint = previousTap?.appId == appId ? previousTap?.point : nil
+            let refocus = previousTap.flatMap { tap in
+                tap.appId == appId ? (point: tap.point, field: tap.field) : nil
+            }
             return performType(
                 appId: appId,
                 text: text,
                 settleKeyboard: settleKeyboard,
-                refocusPoint: refocusPoint
+                refocus: refocus
             )
 
         case .key(let key, let mapped, let count):
@@ -765,7 +783,7 @@ final class XcuiActions {
         appId: String,
         text: String,
         settleKeyboard: Bool,
-        refocusPoint: CGPoint?
+        refocus: (point: CGPoint, field: TextInputHit)?
     ) -> Bool {
         let app = XCUIApplication(bundleIdentifier: appId)
 
@@ -806,15 +824,15 @@ final class XcuiActions {
         waitForFocus(Self.typeFocusWait)
 
         // DEJA-98: a tap can land on a text field without giving it keyboard focus. Tap that field
-        // once more, but only when the last tap point is still inside a text input, so a tap that
-        // hit a button is never repeated.
+        // once more, but only when the same text input the tap hit is still under the tap point,
+        // so a tap that hit anything else is never repeated.
         if !focused,
-           let refocusPoint,
+           let refocus,
            let snap = lastSnapshot,
-           snapshotHasTextInput(snap, containing: refocusPoint)
+           textInputHit(snap, containing: refocus.point) == refocus.field
         {
             let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            origin.withOffset(CGVector(dx: refocusPoint.x, dy: refocusPoint.y)).tap()
+            origin.withOffset(CGVector(dx: refocus.point.x, dy: refocus.point.y)).tap()
             waitForFocus(Self.typeRefocusWait)
         }
 
@@ -1211,23 +1229,31 @@ final class XcuiActions {
         }
     }
 
-    private func snapshotHasTextInput(
+    private func textInputHit(
         _ snapshot: XCUIElementSnapshot,
         containing point: CGPoint,
         depth: Int = 0
-    ) -> Bool {
+    ) -> TextInputHit? {
+        let frame = sanitizeRect(snapshot.frame)
         if Self.textInputTypes.contains(snapshot.elementType)
             && snapshot.isEnabled
-            && sanitizeRect(snapshot.frame).contains(point)
+            && frame.contains(point)
         {
-            return true
+            return TextInputHit(
+                elementType: snapshot.elementType,
+                identifier: snapshot.identifier,
+                frame: frame.integral
+            )
         }
         if depth >= Self.maxHierarchyDepth {
-            return false
+            return nil
         }
-        return snapshot.children.contains {
-            snapshotHasTextInput($0, containing: point, depth: depth + 1)
+        for child in snapshot.children {
+            if let hit = textInputHit(child, containing: point, depth: depth + 1) {
+                return hit
+            }
         }
+        return nil
     }
 
     private func inspectSnapshotFocusAndKeyboard(
