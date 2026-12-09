@@ -2786,77 +2786,93 @@ impl FlowExecutor {
             )?;
 
             let require_hittable = driver.platform() == "web";
-            let wait = self
-                .wait_selector_with_options(
-                    driver,
-                    &app_id,
-                    selector.clone(),
-                    false,
-                    require_hittable,
-                    self.config.default_step_timeout,
-                    self.config.action_fail_fast_settle_polls,
-                    // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
-                    self.config.action_fail_fast_min_wait,
-                    state,
-                    cancel,
-                )
-                .await
-                .map_err(|err| {
-                    self.driver_err_to_failed_step(step_index, command, label.clone(), err)
-                })?;
-            settled_early = wait.settled_early;
+            // DEJA-98: a target that is gone, or no longer hittable, on the settled screen is
+            // looked up again instead of being tapped at stale coordinates. The second lookup's
+            // match is tapped without another settle, as before the settle existed.
+            let mut settle_pending = true;
+            let node = loop {
+                let wait = self
+                    .wait_selector_with_options(
+                        driver,
+                        &app_id,
+                        selector.clone(),
+                        false,
+                        require_hittable,
+                        self.config.default_step_timeout,
+                        self.config.action_fail_fast_settle_polls,
+                        // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
+                        self.config.action_fail_fast_min_wait,
+                        state,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| {
+                        self.driver_err_to_failed_step(step_index, command, label.clone(), err)
+                    })?;
+                settled_early = wait.settled_early;
 
-            let Some(found) = wait.matched_node else {
-                if selector.optional {
-                    debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
-                    return Ok((false, 0));
-                }
-                let occluded = require_hittable
-                    && wait.hierarchy.as_ref().is_some_and(|h| {
-                        CompiledSelector::compile(&selector)
-                            .ok()
-                            .and_then(|c| c.match_one(&h.nodes))
-                            .is_some_and(|n| !n.hittable)
-                    });
-                let detail_msg = if occluded {
-                    format!(
-                        "element is occluded / not hittable for {}: {}",
-                        selector.describe(),
-                        wait.visible_context.format_summary()
-                    )
-                } else {
-                    format!(
-                        "element not found for {}: {}",
-                        selector.describe(),
-                        wait.visible_context.format_summary()
-                    )
+                let Some(found) = wait.matched_node else {
+                    if selector.optional {
+                        debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
+                        return Ok((false, 0));
+                    }
+                    let occluded = require_hittable
+                        && wait.hierarchy.as_ref().is_some_and(|h| {
+                            CompiledSelector::compile(&selector)
+                                .ok()
+                                .and_then(|c| c.match_one(&h.nodes))
+                                .is_some_and(|n| !n.hittable)
+                        });
+                    let detail_msg = if occluded {
+                        format!(
+                            "element is occluded / not hittable for {}: {}",
+                            selector.describe(),
+                            wait.visible_context.format_summary()
+                        )
+                    } else {
+                        format!(
+                            "element not found for {}: {}",
+                            selector.describe(),
+                            wait.visible_context.format_summary()
+                        )
+                    };
+                    return Err(Box::new(FailedStepContext {
+                        step_index,
+                        command: command.to_string(),
+                        label,
+                        kind: StepFailureKind::SelectorNotFound,
+                        message: self.scrub(&detail_msg),
+                        failed_app_id: None,
+                        visible_context: Some(wait.visible_context),
+                        crash_signal: None,
+                    }));
                 };
-                return Err(Box::new(FailedStepContext {
-                    step_index,
-                    command: command.to_string(),
-                    label,
-                    kind: StepFailureKind::SelectorNotFound,
-                    message: self.scrub(&detail_msg),
-                    failed_app_id: None,
-                    visible_context: Some(wait.visible_context),
-                    crash_signal: None,
-                }));
-            };
 
-            let node = self
-                .settle_tap_target(
-                    driver,
-                    &app_id,
-                    &selector,
-                    found,
-                    require_hittable,
-                    state,
-                    cancel,
-                )
-                .await
-                .map_err(|err| {
-                    self.driver_err_to_failed_step(step_index, command, label.clone(), err)
-                })?;
+                if !settle_pending {
+                    break found;
+                }
+                settle_pending = false;
+                match self
+                    .settle_tap_target(
+                        driver,
+                        &app_id,
+                        &selector,
+                        found,
+                        require_hittable,
+                        state,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| {
+                        self.driver_err_to_failed_step(step_index, command, label.clone(), err)
+                    })? {
+                    Some(settled) => break settled,
+                    None => debug!(
+                        command,
+                        "tap target left the settled screen; looking it up again"
+                    ),
+                }
+            };
 
             if let Some(rel_point) = selector.point {
                 let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
@@ -3638,12 +3654,17 @@ impl FlowExecutor {
             })
     }
 
-    /// Pre-tap settle (DEJA-98): waits up to `tap_settle_timeout` for two consecutive identical
-    /// non-truncated hierarchy hashes, then returns the target as it appears on the settled
-    /// screen. The hierarchy the selector wait just observed seeds the tracker, so a screen that
-    /// is already static costs one extra hierarchy fetch. When the screen never settles in time,
-    /// or the target is gone from the latest capture, the last seen match is returned so the tap
-    /// behaves as it did before this wait existed.
+    /// Pre-tap settle (DEJA-98): waits up to `tap_settle_timeout` until two consecutive
+    /// non-truncated hierarchy captures have the same hash and put the target's tap point in the
+    /// same place, then returns the target as it appears on the settled screen. The capture the
+    /// selector wait just made seeds the comparison, so a screen that is already static costs one
+    /// extra hierarchy fetch. Captures follow the same `knownHash` rules as the selector wait.
+    ///
+    /// Returns `None` when the latest complete capture no longer has the target (or, when
+    /// `require_hittable`, no longer has it hittable): the caller looks it up again rather than
+    /// tapping stale coordinates. When the budget runs out, or an observation fails, the last
+    /// seen match is returned and tapped as before. A capture already in flight at the deadline
+    /// is allowed to finish, so the iOS runner is never interrupted mid-request.
     #[allow(clippy::too_many_arguments)]
     async fn settle_tap_target<D: PlatformDriver + ?Sized>(
         &self,
@@ -3654,43 +3675,46 @@ impl FlowExecutor {
         require_hittable: bool,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
-    ) -> Result<UiNode, DriverError> {
+    ) -> Result<Option<UiNode>, DriverError> {
         let timeout = self.config.tap_settle_timeout;
         if timeout.is_zero()
             || !driver
                 .capabilities()
                 .supports(DriverCapability::AccessibilityTree)
         {
-            return Ok(found);
+            return Ok(Some(found));
         }
         let Ok(compiled) = CompiledSelector::compile(selector) else {
-            return Ok(found);
+            return Ok(Some(found));
         };
+        // Same cache eligibility as `selector::wait_local`: selectors that read unhashed fields,
+        // or that can match disabled nodes, need full captures every time.
+        let allow_known_hash = !self.config.include_system_ui
+            && !selector.uses_unhashed_fields()
+            && selector.requires_enabled_everywhere();
         let deadline = Instant::now() + timeout;
         let mut schedule = PollSchedule::default();
         let mut settle = SettleTracker::new(2);
+        let mut previous_point = None;
         if state.last_hierarchy_is_fresh
             && let Some(h) = state.last_hierarchy.as_ref().filter(|h| !h.truncated)
         {
             settle.observe_hash(h.hierarchy_hash_u64());
+            previous_point = Some(found.tap_point());
         }
         let mut target = found;
 
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
+        while Instant::now() < deadline {
             let fetched = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
-                timed = tokio::time::timeout(
-                    remaining,
-                    self.fetch_fresh_hierarchy(driver, app_id, state, cancel),
-                ) => match timed {
-                    Ok(res) => res,
-                    Err(_) => break,
-                },
+                res = self.fetch_fresh_hierarchy_with_cache(
+                    driver,
+                    app_id,
+                    allow_known_hash,
+                    state,
+                    cancel,
+                ) => res,
             };
             let h = match fetched {
                 Ok(h) => h,
@@ -3703,21 +3727,37 @@ impl FlowExecutor {
                     | DriverError::SessionClosed(_)),
                 ) => return Err(err),
                 Err(err) => {
-                    debug!(app_id, error = %err, "tap settle observation failed; tapping anyway");
+                    debug!(
+                        app_id,
+                        error = %self.scrub(&err.to_string()),
+                        "tap settle observation failed; tapping anyway"
+                    );
                     break;
                 }
             };
-            if let Some(node) = compiled
+            let matched = compiled
                 .match_one(&h.nodes)
                 .filter(|n| !require_hittable || n.hittable)
-            {
-                target = node.clone();
-            }
+                .cloned();
             if h.truncated {
                 settle.reset();
-            } else if settle.observe_hash(h.hierarchy_hash_u64()).is_settled() {
-                debug!(app_id, "tap target settled");
-                break;
+                previous_point = None;
+                if let Some(node) = matched {
+                    target = node;
+                }
+            } else {
+                let Some(node) = matched else {
+                    return Ok(None);
+                };
+                let point = node.tap_point();
+                let hash_settled = settle.observe_hash(h.hierarchy_hash_u64()).is_settled();
+                let point_settled = previous_point == Some(point);
+                previous_point = Some(point);
+                target = node;
+                if hash_settled && point_settled {
+                    debug!(app_id, "tap target settled");
+                    break;
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let Some(delay) = schedule.next_delay(remaining) else {
@@ -3729,7 +3769,7 @@ impl FlowExecutor {
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        Ok(target)
+        Ok(Some(target))
     }
 
     async fn wait_for_hierarchy_settle<D: PlatformDriver + ?Sized>(

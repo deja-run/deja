@@ -5191,3 +5191,162 @@ async fn deja98_tap_settle_failure_does_not_fail_the_tap() {
     assert!(out.passed, "{:#?}", out.failed_step);
     assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
 }
+
+fn deja98_web_button(hittable: bool) -> UiHierarchy {
+    let mut btn = node(
+        0,
+        None,
+        "pay_btn",
+        "Pay now",
+        UiRect::new(100.0, 200.0, 180.0, 48.0),
+    );
+    btn.source = "web".to_string();
+    btn.hittable = hittable;
+    hierarchy_of(vec![btn])
+}
+
+#[tokio::test]
+async fn deja98_web_target_occluded_during_settle_is_not_tapped_at_stale_point() {
+    // Codex R1 F1: a target hittable at lookup but covered by a modal while the screen settles
+    // must not get the stale tap. It is looked up again: `optional` skips it, otherwise the
+    // step fails as an occluded selector.
+    let ws = TempDir::new("deja98-web-occluded");
+    let caps = DriverCapabilities::with([
+        DriverCapability::AccessibilityTree,
+        DriverCapability::CompoundAct,
+    ]);
+    for (yaml, optional) in [
+        (
+            "appId: http://127.0.0.1:4174\n---\n- tapOn:\n    id: pay_btn\n    optional: true\n",
+            true,
+        ),
+        (
+            "appId: http://127.0.0.1:4174\n---\n- tapOn:\n    id: pay_btn\n",
+            false,
+        ),
+    ] {
+        let driver = MockDriver::with_caps("web", caps.clone());
+        driver.push_hierarchy(deja98_web_button(true));
+        driver.set_screen(deja98_web_button(false));
+        let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+        cfg.default_step_timeout = Duration::from_millis(200);
+        let out = FlowExecutor::new(cfg)
+            .execute_yaml(&driver, yaml, &CancellationToken::new())
+            .await;
+        assert_eq!(out.passed, optional, "{:#?}", out.failed_step);
+        assert!(
+            deja98_taps(&driver).is_empty(),
+            "no tap onto the covering modal"
+        );
+        if !optional {
+            assert_eq!(
+                out.failure.as_ref().map(|f| f.category),
+                Some(FailureCategory::Selector)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn deja98_settle_skips_known_hash_for_selectors_that_can_match_disabled_nodes() {
+    // Codex R1 F2: the settle must follow the selector wait's cache rules. A selector that can
+    // match disabled nodes needs full captures, so no settle capture may send `knownHash`.
+    let ws = TempDir::new("deja98-known-hash");
+    let driver = MockDriver::full();
+    let mut field = node(
+        0,
+        None,
+        "today.answer",
+        "Answer",
+        UiRect::new(0.0, 200.0, 390.0, 40.0),
+    );
+    field.enabled = false;
+    driver.set_screen(hierarchy_of(vec![field]));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n    enabled: false\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let known: Vec<_> = driver
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            DriverEvent::Hierarchy { known_hash } => known_hash,
+            _ => None,
+        })
+        .collect();
+    assert!(known.is_empty(), "settle sent knownHash: {known:?}");
+}
+
+#[tokio::test]
+async fn deja98_settle_waits_for_tap_point_not_only_hash() {
+    // Codex R1 F3: `visible_frame` is not hashed, so a clipping animation can move the tap point
+    // while the hash stays the same. The tap must wait until the point itself is stable.
+    let ws = TempDir::new("deja98-visible-frame");
+    let with_visible = |y: f64| {
+        let mut n = node(
+            0,
+            None,
+            "today.answer",
+            "Answer",
+            UiRect::new(0.0, 200.0, 390.0, 400.0),
+        );
+        n.visible_frame = Some(UiRect::new(0.0, y, 390.0, 40.0));
+        hierarchy_of(vec![n])
+    };
+    let driver = MockDriver::full();
+    driver.push_hierarchy(with_visible(500.0));
+    driver.push_hierarchy(with_visible(400.0));
+    driver.set_screen(with_visible(300.0));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+#[tokio::test]
+async fn deja98_settle_lets_an_in_flight_capture_finish_at_the_deadline() {
+    // Codex R1 F4: dropping an in-flight iOS hierarchy request marks the runner dirty and
+    // forces a recycle. A capture still running at the settle deadline must complete.
+    let ws = TempDir::new("deja98-in-flight");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.set_screen(screen);
+    {
+        let mut st = driver.state.lock().unwrap();
+        st.hierarchy_delays.push_back(Duration::ZERO);
+        st.hierarchy_delays.push_back(Duration::from_millis(200));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(50);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let events = driver.events();
+    let tap_at = events
+        .iter()
+        .position(|e| matches!(e, DriverEvent::Tap(..)))
+        .expect("tap dispatched");
+    let captures_before_tap = events[..tap_at]
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::Hierarchy { .. }))
+        .count();
+    assert_eq!(
+        captures_before_tap, 2,
+        "the delayed settle capture completed: {events:?}"
+    );
+}
