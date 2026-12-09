@@ -5446,3 +5446,42 @@ async fn deja98_settle_compares_the_dispatched_relative_point() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn deja98_late_target_keeps_its_full_settle() {
+    // Codex R3 F1: the settle budget starts at the first match, so a target that appears late in
+    // the lookup still settles instead of being tapped on its first, still-moving frame.
+    let ws = TempDir::new("deja98-late-settle");
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    let empty = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let driver = MockDriver::full();
+    for _ in 0..6 {
+        driver.push_hierarchy(empty.clone());
+    }
+    driver.push_hierarchy(at(600.0));
+    driver.push_hierarchy(at(400.0));
+    driver.set_screen(at(300.0));
+    {
+        let mut st = driver.state.lock().unwrap();
+        for _ in 0..6 {
+            st.hierarchy_delays.push_back(Duration::from_millis(60));
+        }
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(300);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}

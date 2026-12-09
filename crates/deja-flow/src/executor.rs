@@ -2802,10 +2802,18 @@ impl FlowExecutor {
             let require_hittable = driver.platform() == "web";
             // DEJA-98: a target that is gone, or no longer hittable, on the settled screen is
             // looked up again instead of being tapped at stale coordinates, and the reacquired
-            // target settles again within the same deadline. A third lookup taps its match as is.
-            let settle_deadline = Instant::now() + self.config.tap_settle_timeout;
+            // target settles again within the same deadline. The deadline starts at the first
+            // match, so a late target keeps its full settle; lookups after a miss only wait for
+            // what is left of it. A third lookup taps its match as is.
+            let mut settle_deadline: Option<Instant> = None;
             let mut lookups = 0;
             let node = loop {
+                let lookup_timeout = match settle_deadline {
+                    None => self.config.default_step_timeout,
+                    Some(deadline) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(self.config.default_step_timeout),
+                };
                 let wait = self
                     .wait_selector_with_options(
                         driver,
@@ -2813,7 +2821,7 @@ impl FlowExecutor {
                         selector.clone(),
                         false,
                         require_hittable,
-                        self.config.default_step_timeout,
+                        lookup_timeout,
                         self.config.action_fail_fast_settle_polls,
                         // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
                         self.config.action_fail_fast_min_wait,
@@ -2863,6 +2871,8 @@ impl FlowExecutor {
                     }));
                 };
 
+                let deadline = *settle_deadline
+                    .get_or_insert_with(|| Instant::now() + self.config.tap_settle_timeout);
                 lookups += 1;
                 if lookups > 2 {
                     break found;
@@ -2874,7 +2884,7 @@ impl FlowExecutor {
                         &selector,
                         found,
                         require_hittable,
-                        settle_deadline,
+                        deadline,
                         state,
                         cancel,
                     )
