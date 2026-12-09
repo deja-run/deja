@@ -5083,3 +5083,111 @@ async fn regression_deja66_r3_f1_screenshot_dir_override_strictly_confines_attem
     );
     assert!(attempt_dir.join("nested/ok_shot.png").exists());
 }
+
+fn deja98_field(frame: UiRect, extra: Option<UiNode>) -> UiHierarchy {
+    let mut nodes = vec![node(0, None, "today.answer", "Answer", frame)];
+    nodes.extend(extra);
+    hierarchy_of(nodes)
+}
+
+fn deja98_taps(driver: &MockDriver) -> Vec<(f64, f64)> {
+    driver
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            DriverEvent::Tap(x, y) => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deja98_tap_waits_for_settle_and_taps_settled_frame() {
+    // DEJA-98: right after `launchApp` the target can be found mid-transition. Maestro waits
+    // for the screen to settle before tapping; tapping the first-seen frame let a text field
+    // miss keyboard focus (Blankaday reveal). The tap must land on the settled frame.
+    let ws = TempDir::new("deja98-settle");
+    let moving = deja98_field(UiRect::new(0.0, 900.0, 390.0, 40.0), None);
+    let settled = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    let yaml = "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n";
+
+    let driver = MockDriver::full();
+    driver.push_hierarchy(moving.clone());
+    driver.set_screen(settled.clone());
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+
+    // With the settle turned off the same sequence taps the mid-transition frame, which is
+    // what the fix changes.
+    let driver = MockDriver::full();
+    driver.push_hierarchy(moving);
+    driver.set_screen(settled);
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::ZERO;
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 920.0)]);
+}
+
+#[tokio::test]
+async fn deja98_tap_on_never_settling_screen_still_taps_within_bound() {
+    // A screen that never settles (e.g. a running animation) must not fail or stall the tap:
+    // after `tap_settle_timeout` it taps the last seen frame, as before the settle existed.
+    let ws = TempDir::new("deja98-never-settles");
+    let driver = MockDriver::full();
+    for i in 0..400 {
+        let ticker = node(
+            1,
+            None,
+            "ticker",
+            &format!("tick {i}"),
+            UiRect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        driver.push_hierarchy(deja98_field(
+            UiRect::new(0.0, 200.0, 390.0, 40.0),
+            Some(ticker),
+        ));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "settle must stay bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja98_tap_settle_failure_does_not_fail_the_tap() {
+    // A failed observation during the settle only ends it early; the tap still runs.
+    let ws = TempDir::new("deja98-settle-error");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.push_hierarchy_err("observation blip");
+    driver.set_screen(screen);
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+}

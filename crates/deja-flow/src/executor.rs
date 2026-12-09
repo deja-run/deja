@@ -33,7 +33,7 @@ use crate::classifier::{
 };
 use crate::driver::{
     ActAction, ActPayload, DriverError, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
-    SwipeParams, UiHierarchy, UiPoint, UiSize, WaitSelectorRequest, is_valid_hex_hash,
+    SwipeParams, UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorRequest, is_valid_hex_hash,
 };
 use crate::parser::{
     AppTargetStep, AssertNotVisibleStep, AssertVisibleStep, Condition, EraseTextStep,
@@ -77,6 +77,14 @@ pub const DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS: usize = 3;
 /// enter the accessibility tree long after the screen already looks static. Callers that prefer
 /// early failure on a static screen set a finite value (`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS`).
 pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::MAX;
+
+/// Default bound on the pre-tap settle wait for selector taps (DEJA-98). Once a tap target is
+/// found, the executor waits until two consecutive non-truncated hierarchy hashes match (or this
+/// timeout passes) and taps the target's frame from the settled screen, like Maestro's
+/// settle-before-tap. A tap dispatched mid-transition (right after `launchApp`, or while a
+/// dialog animates in) can land without effect, e.g. a text field that never gains keyboard
+/// focus. A screen that never settles still gets its tap at the last seen position.
+pub const DEFAULT_TAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
@@ -281,6 +289,9 @@ pub struct FlowExecutionConfig {
     /// The step timeout always ends the wait first when it is shorter. Defaults to the full step
     /// timeout; see [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
     pub action_fail_fast_min_wait: Duration,
+    /// Upper bound on the pre-tap settle wait for selector taps (see
+    /// [`DEFAULT_TAP_SETTLE_TIMEOUT`]). `Duration::ZERO` taps as soon as the target is found.
+    pub tap_settle_timeout: Duration,
     pub include_system_ui: bool,
     pub redactor: Redactor,
     pub provider_redactor: ProviderKeyRedactor,
@@ -316,6 +327,7 @@ impl FlowExecutionConfig {
             flow_timeout: None,
             action_fail_fast_settle_polls: Some(DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS),
             action_fail_fast_min_wait: DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
+            tap_settle_timeout: DEFAULT_TAP_SETTLE_TIMEOUT,
             include_system_ui: false,
             redactor: create_redactor(&ws_str, None, &[]),
             provider_redactor: provider_key_redactor(std::iter::empty::<(&str, &str)>()),
@@ -2794,7 +2806,7 @@ impl FlowExecutor {
                 })?;
             settled_early = wait.settled_early;
 
-            let Some(node) = wait.matched_node else {
+            let Some(found) = wait.matched_node else {
                 if selector.optional {
                     debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
                     return Ok((false, 0));
@@ -2830,6 +2842,21 @@ impl FlowExecutor {
                     crash_signal: None,
                 }));
             };
+
+            let node = self
+                .settle_tap_target(
+                    driver,
+                    &app_id,
+                    &selector,
+                    found,
+                    require_hittable,
+                    state,
+                    cancel,
+                )
+                .await
+                .map_err(|err| {
+                    self.driver_err_to_failed_step(step_index, command, label.clone(), err)
+                })?;
 
             if let Some(rel_point) = selector.point {
                 let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
@@ -3609,6 +3636,100 @@ impl FlowExecutor {
             .map_err(|err| {
                 self.driver_err_to_failed_step(step_index, "waitForAnimationToEnd", label, err)
             })
+    }
+
+    /// Pre-tap settle (DEJA-98): waits up to `tap_settle_timeout` for two consecutive identical
+    /// non-truncated hierarchy hashes, then returns the target as it appears on the settled
+    /// screen. The hierarchy the selector wait just observed seeds the tracker, so a screen that
+    /// is already static costs one extra hierarchy fetch. When the screen never settles in time,
+    /// or the target is gone from the latest capture, the last seen match is returned so the tap
+    /// behaves as it did before this wait existed.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_tap_target<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        selector: &Selector,
+        found: UiNode,
+        require_hittable: bool,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<UiNode, DriverError> {
+        let timeout = self.config.tap_settle_timeout;
+        if timeout.is_zero()
+            || !driver
+                .capabilities()
+                .supports(DriverCapability::AccessibilityTree)
+        {
+            return Ok(found);
+        }
+        let Ok(compiled) = CompiledSelector::compile(selector) else {
+            return Ok(found);
+        };
+        let deadline = Instant::now() + timeout;
+        let mut schedule = PollSchedule::default();
+        let mut settle = SettleTracker::new(2);
+        if state.last_hierarchy_is_fresh
+            && let Some(h) = state.last_hierarchy.as_ref().filter(|h| !h.truncated)
+        {
+            settle.observe_hash(h.hierarchy_hash_u64());
+        }
+        let mut target = found;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let fetched = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                timed = tokio::time::timeout(
+                    remaining,
+                    self.fetch_fresh_hierarchy(driver, app_id, state, cancel),
+                ) => match timed {
+                    Ok(res) => res,
+                    Err(_) => break,
+                },
+            };
+            let h = match fetched {
+                Ok(h) => h,
+                // Cancellation, a crash or a closed session end the step as they would anywhere
+                // else (a crash keeps its `app_crash` classification). Any other observation
+                // error only ends the settle early: the tap still runs as it did before.
+                Err(
+                    err @ (DriverError::Cancelled
+                    | DriverError::AppCrashed(_)
+                    | DriverError::SessionClosed(_)),
+                ) => return Err(err),
+                Err(err) => {
+                    debug!(app_id, error = %err, "tap settle observation failed; tapping anyway");
+                    break;
+                }
+            };
+            if let Some(node) = compiled
+                .match_one(&h.nodes)
+                .filter(|n| !require_hittable || n.hittable)
+            {
+                target = node.clone();
+            }
+            if h.truncated {
+                settle.reset();
+            } else if settle.observe_hash(h.hierarchy_hash_u64()).is_settled() {
+                debug!(app_id, "tap target settled");
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(delay) = schedule.next_delay(remaining) else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        Ok(target)
     }
 
     async fn wait_for_hierarchy_settle<D: PlatformDriver + ?Sized>(
@@ -5968,6 +6089,8 @@ mod scrub_tests {
         let mut cfg = FlowExecutionConfig::new(std::env::temp_dir());
         cfg.app_id_override = Some("dev.deja.app".to_string());
         cfg.capture_final_visible_context = true;
+        // This test counts hierarchy calls around the final capture; no pre-tap settle fetch.
+        cfg.tap_settle_timeout = std::time::Duration::ZERO;
         let exec = FlowExecutor::new(cfg);
 
         // `tapOn` succeeds on call #1 and invalidates `last_hierarchy_is_fresh`;
