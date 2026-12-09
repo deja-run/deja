@@ -86,6 +86,20 @@ pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::MAX;
 /// focus. A screen that never settles still gets its tap at the last seen position.
 pub const DEFAULT_TAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a hierarchy capture already in flight at the tap settle deadline may still run.
+const TAP_SETTLE_CAPTURE_GRACE: Duration = Duration::from_secs(2);
+
+/// The point a selector tap dispatches to: the selector's relative `point` inside the target's
+/// full frame when given, otherwise the target's visible center.
+fn tap_dispatch_point(selector: &Selector, node: &UiNode) -> UiPoint {
+    if let Some(rel_point) = selector.point {
+        let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
+        UiPoint::new(node.frame.x + offset.x, node.frame.y + offset.y)
+    } else {
+        node.tap_point()
+    }
+}
+
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
 pub enum FlowExecutionError {
@@ -2787,9 +2801,10 @@ impl FlowExecutor {
 
             let require_hittable = driver.platform() == "web";
             // DEJA-98: a target that is gone, or no longer hittable, on the settled screen is
-            // looked up again instead of being tapped at stale coordinates. The second lookup's
-            // match is tapped without another settle, as before the settle existed.
-            let mut settle_pending = true;
+            // looked up again instead of being tapped at stale coordinates, and the reacquired
+            // target settles again within the same deadline. A third lookup taps its match as is.
+            let settle_deadline = Instant::now() + self.config.tap_settle_timeout;
+            let mut lookups = 0;
             let node = loop {
                 let wait = self
                     .wait_selector_with_options(
@@ -2848,10 +2863,10 @@ impl FlowExecutor {
                     }));
                 };
 
-                if !settle_pending {
+                lookups += 1;
+                if lookups > 2 {
                     break found;
                 }
-                settle_pending = false;
                 match self
                     .settle_tap_target(
                         driver,
@@ -2859,6 +2874,7 @@ impl FlowExecutor {
                         &selector,
                         found,
                         require_hittable,
+                        settle_deadline,
                         state,
                         cancel,
                     )
@@ -2874,12 +2890,7 @@ impl FlowExecutor {
                 }
             };
 
-            if let Some(rel_point) = selector.point {
-                let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
-                UiPoint::new(node.frame.x + offset.x, node.frame.y + offset.y)
-            } else {
-                node.tap_point()
-            }
+            tap_dispatch_point(&selector, &node)
         } else if let Some(pt_spec) = selector.point {
             let viewport = if !pt_spec.uses_percent() {
                 UiSize::new(
@@ -3664,7 +3675,8 @@ impl FlowExecutor {
     /// `require_hittable`, no longer has it hittable): the caller looks it up again rather than
     /// tapping stale coordinates. When the budget runs out, or an observation fails, the last
     /// seen match is returned and tapped as before. A capture already in flight at the deadline
-    /// is allowed to finish, so the iOS runner is never interrupted mid-request.
+    /// gets up to `TAP_SETTLE_CAPTURE_GRACE` to finish, so the iOS runner is normally not
+    /// interrupted mid-request, while a hung capture still cannot hold the tap.
     #[allow(clippy::too_many_arguments)]
     async fn settle_tap_target<D: PlatformDriver + ?Sized>(
         &self,
@@ -3673,11 +3685,11 @@ impl FlowExecutor {
         selector: &Selector,
         found: UiNode,
         require_hittable: bool,
+        deadline: Instant,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<Option<UiNode>, DriverError> {
-        let timeout = self.config.tap_settle_timeout;
-        if timeout.is_zero()
+        if self.config.tap_settle_timeout.is_zero()
             || !driver
                 .capabilities()
                 .supports(DriverCapability::AccessibilityTree)
@@ -3692,7 +3704,6 @@ impl FlowExecutor {
         let allow_known_hash = !self.config.include_system_ui
             && !selector.uses_unhashed_fields()
             && selector.requires_enabled_everywhere();
-        let deadline = Instant::now() + timeout;
         let mut schedule = PollSchedule::default();
         let mut settle = SettleTracker::new(2);
         let mut previous_point = None;
@@ -3700,21 +3711,31 @@ impl FlowExecutor {
             && let Some(h) = state.last_hierarchy.as_ref().filter(|h| !h.truncated)
         {
             settle.observe_hash(h.hierarchy_hash_u64());
-            previous_point = Some(found.tap_point());
+            previous_point = Some(tap_dispatch_point(selector, &found));
         }
         let mut target = found;
 
         while Instant::now() < deadline {
+            // A capture in flight at the deadline gets a short grace to finish (dropping an iOS
+            // request marks the runner dirty), but never more: a hung capture cannot hold the
+            // tap past `deadline + TAP_SETTLE_CAPTURE_GRACE`.
+            let hard_stop = deadline + TAP_SETTLE_CAPTURE_GRACE;
             let fetched = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
-                res = self.fetch_fresh_hierarchy_with_cache(
-                    driver,
-                    app_id,
-                    allow_known_hash,
-                    state,
-                    cancel,
-                ) => res,
+                timed = tokio::time::timeout(
+                    hard_stop.saturating_duration_since(Instant::now()),
+                    self.fetch_fresh_hierarchy_with_cache(
+                        driver,
+                        app_id,
+                        allow_known_hash,
+                        state,
+                        cancel,
+                    ),
+                ) => match timed {
+                    Ok(res) => res,
+                    Err(_) => break,
+                },
             };
             let h = match fetched {
                 Ok(h) => h,
@@ -3749,7 +3770,7 @@ impl FlowExecutor {
                 let Some(node) = matched else {
                     return Ok(None);
                 };
-                let point = node.tap_point();
+                let point = tap_dispatch_point(selector, &node);
                 let hash_settled = settle.observe_hash(h.hierarchy_hash_u64()).is_settled();
                 let point_settled = previous_point == Some(point);
                 previous_point = Some(point);

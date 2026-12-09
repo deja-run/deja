@@ -5350,3 +5350,99 @@ async fn deja98_settle_lets_an_in_flight_capture_finish_at_the_deadline() {
         "the delayed settle capture completed: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn deja98_reacquired_target_settles_again_before_the_tap() {
+    // Codex R2 F1: when the target briefly leaves the screen during the settle, the target found
+    // again must settle too, within the same deadline, before it is tapped.
+    let ws = TempDir::new("deja98-reacquire");
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    let driver = MockDriver::full();
+    driver.push_hierarchy(at(100.0)); // lookup
+    driver.push_hierarchy(hierarchy_of(vec![node(
+        0,
+        None,
+        "spinner",
+        "Loading",
+        UiRect::new(0.0, 0.0, 10.0, 10.0),
+    )])); // settle: complete capture without the target
+    driver.push_hierarchy(at(600.0)); // second lookup: target back, still moving
+    driver.push_hierarchy(at(400.0));
+    driver.set_screen(at(300.0));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+#[tokio::test]
+async fn deja98_hung_settle_capture_cannot_hold_the_tap() {
+    // Codex R2 F2: a capture that hangs past the deadline (e.g. a Web CDP request) gets only the
+    // short grace, then the tap is dispatched at the last seen position.
+    let ws = TempDir::new("deja98-hung-capture");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.set_screen(screen);
+    {
+        let mut st = driver.state.lock().unwrap();
+        st.hierarchy_delays.push_back(Duration::ZERO);
+        st.hierarchy_delays.push_back(Duration::from_secs(30));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(50);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "hung capture held the tap: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja98_settle_compares_the_dispatched_relative_point() {
+    // Codex R2 F3: with an explicit relative `point`, the tap lands inside the full frame, so an
+    // animated clip (`visible_frame`) must not keep the settle waiting.
+    let ws = TempDir::new("deja98-relative-point");
+    let driver = MockDriver::full();
+    for i in 0..200 {
+        let mut n = node(
+            0,
+            None,
+            "today.answer",
+            "Answer",
+            UiRect::new(0.0, 200.0, 400.0, 100.0),
+        );
+        n.visible_frame = Some(UiRect::new(0.0, 200.0, 400.0, 10.0 + f64::from(i % 50)));
+        driver.push_hierarchy(hierarchy_of(vec![n]));
+    }
+    let started = Instant::now();
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n    point: \"50%,50%\"\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(200.0, 250.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "settle waited on the clip: {:?}",
+        started.elapsed()
+    );
+}
