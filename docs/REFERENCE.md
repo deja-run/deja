@@ -105,6 +105,7 @@ value when `verificationTimeoutMs` is not set. `DEJA_MAESTRO` is rejected (see [
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
 By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
 `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
+Once a tap target is found, the tap waits up to 3 s for the screen to settle (two identical hierarchy captures in a row), then taps the target where it sits on the settled screen, like Maestro (DEJA-98). A tap made during a launch or dialog animation could otherwise do nothing, such as leave a text field without keyboard focus. A screen that never settles is still tapped after 3 s (plus up to 2 s for a capture already in progress).
 The spike also recognizes its more specific repair override; the production config's documented
 budget is `repair.timeBudgetMs`.
 

@@ -33,7 +33,7 @@ use crate::classifier::{
 };
 use crate::driver::{
     ActAction, ActPayload, DriverError, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
-    SwipeParams, UiHierarchy, UiPoint, UiSize, WaitSelectorRequest, is_valid_hex_hash,
+    SwipeParams, UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorRequest, is_valid_hex_hash,
 };
 use crate::parser::{
     AppTargetStep, AssertNotVisibleStep, AssertVisibleStep, Condition, EraseTextStep,
@@ -77,6 +77,28 @@ pub const DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS: usize = 3;
 /// enter the accessibility tree long after the screen already looks static. Callers that prefer
 /// early failure on a static screen set a finite value (`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS`).
 pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::MAX;
+
+/// Default bound on the pre-tap settle wait for selector taps (DEJA-98). Once a tap target is
+/// found, the executor waits until two consecutive non-truncated hierarchy hashes match (or this
+/// timeout passes) and taps the target's frame from the settled screen, like Maestro's
+/// settle-before-tap. A tap dispatched mid-transition (right after `launchApp`, or while a
+/// dialog animates in) can land without effect, e.g. a text field that never gains keyboard
+/// focus. A screen that never settles still gets its tap at the last seen position.
+pub const DEFAULT_TAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a hierarchy capture already in flight at the tap settle deadline may still run.
+const TAP_SETTLE_CAPTURE_GRACE: Duration = Duration::from_secs(2);
+
+/// The point a selector tap dispatches to: the selector's relative `point` inside the target's
+/// full frame when given, otherwise the target's visible center.
+fn tap_dispatch_point(selector: &Selector, node: &UiNode) -> UiPoint {
+    if let Some(rel_point) = selector.point {
+        let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
+        UiPoint::new(node.frame.x + offset.x, node.frame.y + offset.y)
+    } else {
+        node.tap_point()
+    }
+}
 
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
@@ -281,6 +303,9 @@ pub struct FlowExecutionConfig {
     /// The step timeout always ends the wait first when it is shorter. Defaults to the full step
     /// timeout; see [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
     pub action_fail_fast_min_wait: Duration,
+    /// Upper bound on the pre-tap settle wait for selector taps (see
+    /// [`DEFAULT_TAP_SETTLE_TIMEOUT`]). `Duration::ZERO` taps as soon as the target is found.
+    pub tap_settle_timeout: Duration,
     pub include_system_ui: bool,
     pub redactor: Redactor,
     pub provider_redactor: ProviderKeyRedactor,
@@ -316,6 +341,7 @@ impl FlowExecutionConfig {
             flow_timeout: None,
             action_fail_fast_settle_polls: Some(DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS),
             action_fail_fast_min_wait: DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
+            tap_settle_timeout: DEFAULT_TAP_SETTLE_TIMEOUT,
             include_system_ui: false,
             redactor: create_redactor(&ws_str, None, &[]),
             provider_redactor: provider_key_redactor(std::iter::empty::<(&str, &str)>()),
@@ -2774,69 +2800,107 @@ impl FlowExecutor {
             )?;
 
             let require_hittable = driver.platform() == "web";
-            let wait = self
-                .wait_selector_with_options(
-                    driver,
-                    &app_id,
-                    selector.clone(),
-                    false,
-                    require_hittable,
-                    self.config.default_step_timeout,
-                    self.config.action_fail_fast_settle_polls,
-                    // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
-                    self.config.action_fail_fast_min_wait,
-                    state,
-                    cancel,
-                )
-                .await
-                .map_err(|err| {
-                    self.driver_err_to_failed_step(step_index, command, label.clone(), err)
-                })?;
-            settled_early = wait.settled_early;
-
-            let Some(node) = wait.matched_node else {
-                if selector.optional {
-                    debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
-                    return Ok((false, 0));
-                }
-                let occluded = require_hittable
-                    && wait.hierarchy.as_ref().is_some_and(|h| {
-                        CompiledSelector::compile(&selector)
-                            .ok()
-                            .and_then(|c| c.match_one(&h.nodes))
-                            .is_some_and(|n| !n.hittable)
-                    });
-                let detail_msg = if occluded {
-                    format!(
-                        "element is occluded / not hittable for {}: {}",
-                        selector.describe(),
-                        wait.visible_context.format_summary()
-                    )
-                } else {
-                    format!(
-                        "element not found for {}: {}",
-                        selector.describe(),
-                        wait.visible_context.format_summary()
-                    )
+            // DEJA-98: a target that is gone, or no longer hittable, on the settled screen is
+            // looked up again instead of being tapped at stale coordinates, and the reacquired
+            // target settles again within the same deadline. The deadline starts at the first
+            // match, so a late target keeps its full settle; lookups after a miss only wait for
+            // what is left of it. A third lookup taps its match as is.
+            let mut settle_deadline: Option<Instant> = None;
+            let mut lookups = 0;
+            let node = loop {
+                let lookup_timeout = match settle_deadline {
+                    None => self.config.default_step_timeout,
+                    Some(deadline) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(self.config.default_step_timeout),
                 };
-                return Err(Box::new(FailedStepContext {
-                    step_index,
-                    command: command.to_string(),
-                    label,
-                    kind: StepFailureKind::SelectorNotFound,
-                    message: self.scrub(&detail_msg),
-                    failed_app_id: None,
-                    visible_context: Some(wait.visible_context),
-                    crash_signal: None,
-                }));
+                let wait = self
+                    .wait_selector_with_options(
+                        driver,
+                        &app_id,
+                        selector.clone(),
+                        false,
+                        require_hittable,
+                        lookup_timeout,
+                        self.config.action_fail_fast_settle_polls,
+                        // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
+                        self.config.action_fail_fast_min_wait,
+                        state,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| {
+                        self.driver_err_to_failed_step(step_index, command, label.clone(), err)
+                    })?;
+                settled_early = wait.settled_early;
+
+                let Some(found) = wait.matched_node else {
+                    if selector.optional {
+                        debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
+                        return Ok((false, 0));
+                    }
+                    let occluded = require_hittable
+                        && wait.hierarchy.as_ref().is_some_and(|h| {
+                            CompiledSelector::compile(&selector)
+                                .ok()
+                                .and_then(|c| c.match_one(&h.nodes))
+                                .is_some_and(|n| !n.hittable)
+                        });
+                    let detail_msg = if occluded {
+                        format!(
+                            "element is occluded / not hittable for {}: {}",
+                            selector.describe(),
+                            wait.visible_context.format_summary()
+                        )
+                    } else {
+                        format!(
+                            "element not found for {}: {}",
+                            selector.describe(),
+                            wait.visible_context.format_summary()
+                        )
+                    };
+                    return Err(Box::new(FailedStepContext {
+                        step_index,
+                        command: command.to_string(),
+                        label,
+                        kind: StepFailureKind::SelectorNotFound,
+                        message: self.scrub(&detail_msg),
+                        failed_app_id: None,
+                        visible_context: Some(wait.visible_context),
+                        crash_signal: None,
+                    }));
+                };
+
+                let deadline = *settle_deadline
+                    .get_or_insert_with(|| Instant::now() + self.config.tap_settle_timeout);
+                lookups += 1;
+                if lookups > 2 {
+                    break found;
+                }
+                match self
+                    .settle_tap_target(
+                        driver,
+                        &app_id,
+                        &selector,
+                        found,
+                        require_hittable,
+                        deadline,
+                        state,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| {
+                        self.driver_err_to_failed_step(step_index, command, label.clone(), err)
+                    })? {
+                    Some(settled) => break settled,
+                    None => debug!(
+                        command,
+                        "tap target left the settled screen; looking it up again"
+                    ),
+                }
             };
 
-            if let Some(rel_point) = selector.point {
-                let offset = rel_point.resolve(UiSize::new(node.frame.width, node.frame.height));
-                UiPoint::new(node.frame.x + offset.x, node.frame.y + offset.y)
-            } else {
-                node.tap_point()
-            }
+            tap_dispatch_point(&selector, &node)
         } else if let Some(pt_spec) = selector.point {
             let viewport = if !pt_spec.uses_percent() {
                 UiSize::new(
@@ -3609,6 +3673,134 @@ impl FlowExecutor {
             .map_err(|err| {
                 self.driver_err_to_failed_step(step_index, "waitForAnimationToEnd", label, err)
             })
+    }
+
+    /// Pre-tap settle (DEJA-98): waits up to `tap_settle_timeout` until two consecutive
+    /// non-truncated hierarchy captures have the same hash and put the target's tap point in the
+    /// same place, then returns the target as it appears on the settled screen. The capture the
+    /// selector wait just made seeds the comparison, so a screen that is already static costs one
+    /// extra hierarchy fetch. Captures follow the same `knownHash` rules as the selector wait.
+    ///
+    /// Returns `None` when the latest complete capture no longer has the target (or, when
+    /// `require_hittable`, no longer has it hittable): the caller looks it up again rather than
+    /// tapping stale coordinates. When the budget runs out, or an observation fails, the last
+    /// seen match is returned and tapped as before. A capture already in flight at the deadline
+    /// gets up to `TAP_SETTLE_CAPTURE_GRACE` to finish, so the iOS runner is normally not
+    /// interrupted mid-request, while a hung capture still cannot hold the tap.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_tap_target<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        selector: &Selector,
+        found: UiNode,
+        require_hittable: bool,
+        deadline: Instant,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<Option<UiNode>, DriverError> {
+        if self.config.tap_settle_timeout.is_zero()
+            || !driver
+                .capabilities()
+                .supports(DriverCapability::AccessibilityTree)
+        {
+            return Ok(Some(found));
+        }
+        let Ok(compiled) = CompiledSelector::compile(selector) else {
+            return Ok(Some(found));
+        };
+        // Same cache eligibility as `selector::wait_local`: selectors that read unhashed fields,
+        // or that can match disabled nodes, need full captures every time.
+        let allow_known_hash = !self.config.include_system_ui
+            && !selector.uses_unhashed_fields()
+            && selector.requires_enabled_everywhere();
+        let mut schedule = PollSchedule::default();
+        let mut settle = SettleTracker::new(2);
+        let mut previous_point = None;
+        if state.last_hierarchy_is_fresh
+            && let Some(h) = state.last_hierarchy.as_ref().filter(|h| !h.truncated)
+        {
+            settle.observe_hash(h.hierarchy_hash_u64());
+            previous_point = Some(tap_dispatch_point(selector, &found));
+        }
+        let mut target = found;
+
+        while Instant::now() < deadline {
+            // A capture in flight at the deadline gets a short grace to finish (dropping an iOS
+            // request marks the runner dirty), but never more: a hung capture cannot hold the
+            // tap past `deadline + TAP_SETTLE_CAPTURE_GRACE`.
+            let hard_stop = deadline + TAP_SETTLE_CAPTURE_GRACE;
+            let fetched = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                timed = tokio::time::timeout(
+                    hard_stop.saturating_duration_since(Instant::now()),
+                    self.fetch_fresh_hierarchy_with_cache(
+                        driver,
+                        app_id,
+                        allow_known_hash,
+                        state,
+                        cancel,
+                    ),
+                ) => match timed {
+                    Ok(res) => res,
+                    Err(_) => break,
+                },
+            };
+            let h = match fetched {
+                Ok(h) => h,
+                // Cancellation, a crash or a closed session end the step as they would anywhere
+                // else (a crash keeps its `app_crash` classification). Any other observation
+                // error only ends the settle early: the tap still runs as it did before.
+                Err(
+                    err @ (DriverError::Cancelled
+                    | DriverError::AppCrashed(_)
+                    | DriverError::SessionClosed(_)),
+                ) => return Err(err),
+                Err(err) => {
+                    debug!(
+                        app_id,
+                        error = %self.scrub(&err.to_string()),
+                        "tap settle observation failed; tapping anyway"
+                    );
+                    break;
+                }
+            };
+            let matched = compiled
+                .match_one(&h.nodes)
+                .filter(|n| !require_hittable || n.hittable)
+                .cloned();
+            if h.truncated {
+                settle.reset();
+                previous_point = None;
+                if let Some(node) = matched {
+                    target = node;
+                }
+            } else {
+                let Some(node) = matched else {
+                    return Ok(None);
+                };
+                let point = tap_dispatch_point(selector, &node);
+                let hash_settled = settle.observe_hash(h.hierarchy_hash_u64()).is_settled();
+                let point_settled = previous_point == Some(point);
+                previous_point = Some(point);
+                target = node;
+                if hash_settled && point_settled {
+                    debug!(app_id, "tap target settled");
+                    break;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(delay) = schedule.next_delay(remaining) else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        Ok(Some(target))
     }
 
     async fn wait_for_hierarchy_settle<D: PlatformDriver + ?Sized>(
@@ -5968,6 +6160,8 @@ mod scrub_tests {
         let mut cfg = FlowExecutionConfig::new(std::env::temp_dir());
         cfg.app_id_override = Some("dev.deja.app".to_string());
         cfg.capture_final_visible_context = true;
+        // This test counts hierarchy calls around the final capture; no pre-tap settle fetch.
+        cfg.tap_settle_timeout = std::time::Duration::ZERO;
         let exec = FlowExecutor::new(cfg);
 
         // `tapOn` succeeds on call #1 and invalidates `last_hierarchy_is_fresh`;
