@@ -344,6 +344,27 @@ pub fn validate_launch_inputs(
     Ok(bundle)
 }
 
+const ACCESSIBILITY_DOMAIN: &str = "com.apple.Accessibility";
+const REDUCE_MOTION_KEY: &str = "ReduceMotionEnabled";
+
+/// A simulator's Reduce Motion preference, as stored in `com.apple.Accessibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceMotionState {
+    /// The key was never written, which iOS treats as off.
+    Unset,
+    Off,
+    On,
+}
+
+/// Whether `err` is `defaults` exiting 1 with one of `messages`, i.e. reporting a missing key.
+fn is_missing_default(err: &IosDriverError, messages: &[&str]) -> bool {
+    matches!(
+        err,
+        IosDriverError::CommandFailed { status: Some(1), stderr, .. }
+            if messages.iter().any(|m| stderr.contains(m))
+    )
+}
+
 impl Simctl {
     pub fn new() -> Self {
         Self::default()
@@ -473,13 +494,82 @@ impl Simctl {
             &canonical,
             "defaults",
             "write",
-            "com.apple.Accessibility",
-            "ReduceMotionEnabled",
+            ACCESSIBILITY_DOMAIN,
+            REDUCE_MOTION_KEY,
             "-int",
             value,
         ])
         .await?;
         Ok(())
+    }
+
+    /// Reads the current Reduce Motion preference. Anything other than `1`, `0`, or a missing key is
+    /// an error, so callers never mistake an unreadable value for a known one.
+    pub async fn read_reduce_motion(&self, udid: &str) -> Result<ReduceMotionState> {
+        let canonical = validate_udid(udid)?;
+        let args = [
+            "spawn",
+            &canonical,
+            "defaults",
+            "read",
+            ACCESSIBILITY_DOMAIN,
+            REDUCE_MOTION_KEY,
+        ];
+        let output = match self.run_simctl(&args).await {
+            Ok(output) => output,
+            Err(err) if is_missing_default(&err, &["Could not find key", "does not exist"]) => {
+                return Ok(ReduceMotionState::Unset);
+            }
+            Err(err) => return Err(err),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        match stdout.trim() {
+            "1" => Ok(ReduceMotionState::On),
+            "0" => Ok(ReduceMotionState::Off),
+            other => Err(IosDriverError::CommandFailed {
+                program: "xcrun simctl".to_string(),
+                args: args.join(" "),
+                status: output.status.code(),
+                stderr: format!("unexpected {REDUCE_MOTION_KEY} value {other:?}"),
+            }),
+        }
+    }
+
+    /// Puts Reduce Motion back to `prior` after [`Self::set_reduce_motion`] turned it on.
+    pub async fn restore_reduce_motion(&self, udid: &str, prior: ReduceMotionState) -> Result<()> {
+        match prior {
+            ReduceMotionState::On => Ok(()),
+            ReduceMotionState::Off => self.set_reduce_motion(udid, false).await,
+            ReduceMotionState::Unset => {
+                let canonical = validate_udid(udid)?;
+                let deleted = self
+                    .run_simctl(&[
+                        "spawn",
+                        &canonical,
+                        "defaults",
+                        "delete",
+                        ACCESSIBILITY_DOMAIN,
+                        REDUCE_MOTION_KEY,
+                    ])
+                    .await;
+                match deleted {
+                    Err(err)
+                        if !is_missing_default(
+                            &err,
+                            &[
+                                "Could not find key",
+                                "does not exist",
+                                "not found",
+                                "There is no",
+                            ],
+                        ) =>
+                    {
+                        Err(err)
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
     }
 
     pub async fn ensure_booted(&self, udid: &str) -> Result<()> {
@@ -2250,6 +2340,117 @@ exit 0
         assert_eq!(
             std::fs::read(&outside_single_file).unwrap(),
             b"must-survive-file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `Simctl` whose `xcrun` logs its arguments to the returned file, then runs `body`.
+    #[cfg(unix)]
+    fn simctl_with_stub(root: &std::path::Path, body: &str) -> (super::Simctl, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = root.join("bin");
+        let log_file = root.join("simctl.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let _ = std::fs::remove_file(&log_file);
+        let xcrun = bin_dir.join("xcrun");
+        std::fs::write(
+            &xcrun,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\n{body}\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let simctl = super::Simctl::with_env(super::SimctlEnv {
+            env_path: Some(bin_dir.into_os_string()),
+            developer_dir: None,
+        });
+        (simctl, log_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_reduce_motion_maps_values_missing_keys_and_failures() {
+        use super::ReduceMotionState::{Off, On, Unset};
+
+        let root = unique_temp_dir("read-reduce-motion");
+        for (body, expected) in [
+            ("echo 1", Some(On)),
+            ("echo 0", Some(Off)),
+            (
+                "echo \"Error: Could not find key 'ReduceMotionEnabled' in domain\" >&2; exit 1",
+                Some(Unset),
+            ),
+            (
+                "echo 'The domain/default pair of (a, b) does not exist' >&2; exit 1",
+                Some(Unset),
+            ),
+            ("echo 'does not exist' >&2; exit 2", None),
+            (
+                "echo 'Unable to lookup in current state: Shutdown' >&2; exit 1",
+                None,
+            ),
+            ("echo maybe", None),
+            ("exit 0", None),
+        ] {
+            let (simctl, log) = simctl_with_stub(&root, body);
+            let read = simctl.read_reduce_motion(TEST_UDID).await;
+            assert_eq!(read.as_ref().ok(), expected.as_ref(), "{body}: {read:?}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!(
+                    "simctl spawn {TEST_UDID} defaults read com.apple.Accessibility ReduceMotionEnabled\n"
+                )
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_reduce_motion_writes_deletes_or_does_nothing() {
+        use super::ReduceMotionState::{Off, On, Unset};
+
+        let root = unique_temp_dir("restore-reduce-motion");
+        let key = "com.apple.Accessibility ReduceMotionEnabled";
+
+        let (simctl, log) = simctl_with_stub(&root, "exit 0");
+        simctl.restore_reduce_motion(TEST_UDID, On).await.unwrap();
+        assert!(!log.exists(), "`On` must run no command");
+        simctl.restore_reduce_motion(TEST_UDID, Off).await.unwrap();
+        simctl
+            .restore_reduce_motion(TEST_UDID, Unset)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "simctl spawn {TEST_UDID} defaults write {key} -int 0\nsimctl spawn {TEST_UDID} defaults delete {key}\n"
+            )
+        );
+
+        for missing in [
+            "Could not find key",
+            "does not exist",
+            "Domain not found",
+            "There is no such default",
+        ] {
+            let (simctl, _) = simctl_with_stub(&root, &format!("echo '{missing}' >&2; exit 1"));
+            simctl
+                .restore_reduce_motion(TEST_UDID, Unset)
+                .await
+                .unwrap_or_else(|err| panic!("`{missing}` means already unset: {err}"));
+            assert!(simctl.restore_reduce_motion(TEST_UDID, Off).await.is_err());
+        }
+        let (simctl, _) = simctl_with_stub(&root, "echo 'device is shut down' >&2; exit 1");
+        assert!(
+            simctl
+                .restore_reduce_motion(TEST_UDID, Unset)
+                .await
+                .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&root);

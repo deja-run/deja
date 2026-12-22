@@ -19,10 +19,10 @@ use deja_core::{
     collect_flow_closure, holds_forbidden_value, manifest_walk_key, normalize_goal,
 };
 use deja_flow::{
-    ClassificationInput, DriverCapability, DriverError, EnvStack, FailureClassifier,
-    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep, MAX_PREFLIGHT_VISITS,
-    ParsedFlow, PlatformDriver, RunFlowTarget, RunTimingBreakdown, VisibleContext,
-    count_assertions_in_closure, parse_flow, validate_closure_app_id_confinement,
+    ClassificationInput, DriverCapability, DriverError, EnvStack, FailedStepReport,
+    FailureClassifier, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep,
+    MAX_PREFLIGHT_VISITS, ParsedFlow, PlatformDriver, RunFlowTarget, RunTimingBreakdown,
+    VisibleContext, count_assertions_in_closure, parse_flow, validate_closure_app_id_confinement,
     validate_flow_app_id_confinement,
 };
 use deja_store::{
@@ -869,6 +869,7 @@ struct ExecutedAttempt {
     assertions_executed: u64,
     failure: Option<WalkFailure>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     timing: RunTimingBreakdown,
     errors: Vec<String>,
     artifacts: Vec<RunArtifact>,
@@ -914,6 +915,7 @@ async fn execute_single_closure_attempt(
                 crash: None,
             }),
             visible_context: None,
+            failed_step: None,
             timing: RunTimingBreakdown::default(),
             errors: vec![msg],
             artifacts: Vec::new(),
@@ -1004,6 +1006,7 @@ async fn execute_single_closure_attempt(
         assertions_executed: outcome.assertions_executed,
         failure: outcome.failure,
         visible_context,
+        failed_step: outcome.failed_step.as_ref().map(|fs| fs.to_report()),
         timing: outcome.timing,
         errors,
         artifacts,
@@ -1508,6 +1511,7 @@ async fn handle_deja_run(
                     None,
                     None,
                     None,
+                    None,
                     vec![ctx.redaction.redact_str(&detail)],
                     timing,
                     &immutable_report_rel,
@@ -1711,6 +1715,7 @@ async fn handle_deja_run(
                 None,
                 None,
                 None,
+                None,
                 vec![ctx.redaction.redact_str(&drift_msg)],
                 timing,
                 &immutable_report_rel,
@@ -1773,6 +1778,11 @@ async fn handle_deja_run(
         } else {
             first.visible_context.clone()
         };
+        let failed_step = if final_passed {
+            None
+        } else {
+            first.failed_step.clone()
+        };
 
         // Write the immutable report file FIRST (without updating `latest.json` yet) so SQLite
         // records `report_path` ONLY when that immutable report file already exists on disk, while
@@ -1806,6 +1816,7 @@ async fn handle_deja_run(
             &pre_core_result,
             runtime.as_deref(),
             visible_context.as_ref(),
+            failed_step.as_ref(),
             &timing,
             &immutable_report_rel,
         );
@@ -1969,6 +1980,7 @@ async fn handle_deja_run(
                 None,
                 None,
                 None,
+                None,
                 vec![ctx.redaction.redact_str(&err.to_string())],
                 timing,
                 &immutable_report_rel,
@@ -2013,6 +2025,7 @@ async fn handle_deja_run(
                 &core_result,
                 runtime.as_deref(),
                 visible_context.as_ref(),
+                failed_step.as_ref(),
                 &timing,
                 &immutable_report_rel,
             )
@@ -2024,6 +2037,7 @@ async fn handle_deja_run(
             core_result,
             runtime,
             visible_context,
+            failed_step,
             report_write_warning.into_iter().collect(),
             timing,
             written_immutable_path,
@@ -2384,6 +2398,9 @@ struct McpRunPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime: Option<String>,
     timing: RunTimingBreakdown,
+    /// Failing step of the same attempt that supplies `failure`; absent when the run passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_step: Option<FailedStepReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visible_elements: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2394,6 +2411,14 @@ struct McpRunPayload {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remembered: Option<bool>,
+}
+
+/// Redact the flow path of a [`FailedStepReport`]; its other fields never hold user text.
+fn redact_failed_step(redaction: &RedactionContext, step: &FailedStepReport) -> FailedStepReport {
+    FailedStepReport {
+        flow_file: step.flow_file.as_deref().map(|f| redaction.redact_str(f)),
+        ..step.clone()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2466,6 +2491,7 @@ fn serialize_redacted_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
 ) -> Result<Value, String> {
     let mut report_val = serde_json::to_value(core_report).map_err(|err| {
@@ -2484,6 +2510,11 @@ fn serialize_redacted_run_report(
         {
             obj.insert("visibleContext".to_string(), vc_val);
         }
+        if let Some(step) = failed_step
+            && let Ok(step_val) = serde_json::to_value(redact_failed_step(&ctx.redaction, step))
+        {
+            obj.insert("failedStep".to_string(), step_val);
+        }
     }
     Ok(ctx.redaction.redact_json(&report_val))
 }
@@ -2493,14 +2524,21 @@ fn write_immutable_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> (Option<String>, Option<String>) {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return (None, Some(warn)),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return (None, Some(warn)),
+    };
     match write_immutable_report_only(
         &ctx.config.canonical_workspace_root,
         immutable_report_rel,
@@ -2522,14 +2560,21 @@ fn publish_final_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> Option<String> {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return Some(warn),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return Some(warn),
+    };
     if let Err(err) = write_internal_reports(
         &ctx.config.canonical_workspace_root,
         ctx.config.store_id.as_deref(),
@@ -2548,14 +2593,21 @@ fn write_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> (Option<String>, Option<String>) {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return (None, Some(warn)),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return (None, Some(warn)),
+    };
     match write_internal_reports(
         &ctx.config.canonical_workspace_root,
         ctx.config.store_id.as_deref(),
@@ -2577,6 +2629,7 @@ fn assemble_run_tool_payload(
     core_result: RunResult,
     runtime: Option<String>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     warnings: Vec<String>,
     timing: RunTimingBreakdown,
     written_report_path: Option<String>,
@@ -2595,6 +2648,7 @@ fn assemble_run_tool_payload(
         result: core_result,
         runtime,
         timing,
+        failed_step,
         visible_elements,
         visible_elements_truncated,
         report_path: written_report_path,
@@ -2621,6 +2675,7 @@ fn build_run_tool_payload(
     assertions: Option<u64>,
     failure: Option<WalkFailure>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     execution: Option<ExecutionResult>,
     attempts: Option<Vec<RunAttempt>>,
     errors: Vec<String>,
@@ -2654,6 +2709,7 @@ fn build_run_tool_payload(
         &core_result,
         runtime.as_deref(),
         visible_context.as_ref(),
+        failed_step.as_ref(),
         &timing,
         immutable_report_rel,
     );
@@ -2662,6 +2718,7 @@ fn build_run_tool_payload(
         core_result,
         runtime,
         visible_context,
+        failed_step,
         report_write_warning.into_iter().collect(),
         timing,
         written_report_path,
@@ -2971,6 +3028,7 @@ async fn handle_deja_remember(
                 None,
                 None,
                 None,
+                None,
                 vec![format!(
                     "the flow's assertions changed (manifest {}, now {}); review and run `deja remember --accept-assertion-change` from the CLI",
                     ex.assertions_sha256, expected_assertions_sha256
@@ -3125,6 +3183,7 @@ async fn handle_deja_remember(
             None,
             None,
             None,
+            None,
             vec![ctx.redaction.redact_str(&drift_msg)],
             timing,
             &immutable_report_rel,
@@ -3172,6 +3231,7 @@ async fn handle_deja_remember(
             assertion_count,
             last_attempt.failure.clone(),
             last_attempt.visible_context.clone(),
+            last_attempt.failed_step.clone(),
             Some(to_execution_result(last_attempt, Some(&closure))),
             attempts_report,
             last_attempt.errors.clone(),
@@ -3209,6 +3269,7 @@ async fn handle_deja_remember(
             Some(candidate_rel),
             Some(main_sha256),
             assertion_count,
+            None,
             None,
             None,
             Some(to_execution_result(last_attempt, Some(&closure))),
@@ -3249,6 +3310,7 @@ async fn handle_deja_remember(
         ctx,
         &pre_core_result,
         runtime.as_deref(),
+        None,
         None,
         &timing,
         &immutable_report_rel,
@@ -3339,6 +3401,7 @@ async fn handle_deja_remember(
                     assertion_count,
                     None,
                     None,
+                    None,
                     Some(to_execution_result(last_attempt, Some(&closure))),
                     None,
                     vec![ctx.redaction.redact_str(&err.to_string())],
@@ -3383,6 +3446,7 @@ async fn handle_deja_remember(
             &core_result,
             runtime.as_deref(),
             None,
+            None,
             &timing,
             &immutable_report_rel,
         )
@@ -3393,6 +3457,7 @@ async fn handle_deja_remember(
     let payload = assemble_run_tool_payload(
         core_result,
         runtime,
+        None,
         None,
         report_write_warning.into_iter().collect(),
         timing,
@@ -3754,6 +3819,14 @@ async fn handle_deja_exec_batch(
         }
         if let Some(failure) = outcome.failure {
             out.insert("failure".to_string(), json!(failure));
+        }
+        if let Some(ref step) = outcome.failed_step {
+            let mut step = redact_failed_step(&ctx.redaction, &step.to_report());
+            if steps_val.is_array() {
+                // Array steps are re-serialized onto one line, so a line number means nothing.
+                step.flow_line = None;
+            }
+            out.insert("failedStep".to_string(), json!(step));
         }
         if !errors.is_empty() {
             out.insert("errors".to_string(), json!(errors));

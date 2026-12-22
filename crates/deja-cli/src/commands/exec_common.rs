@@ -15,9 +15,9 @@ use deja_core::{
 };
 pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
-    ClassificationInput, DriverCapability, FailureClassifier, FlowExecutionConfig,
-    FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown, VisibleContext,
-    count_assertions_in_closure,
+    ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
+    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown,
+    VisibleContext, count_assertions_in_closure,
 };
 use deja_store::{ConsumerFlows, ConsumerFlowsOptions, now_iso8601};
 use serde_json::{Value, json};
@@ -708,6 +708,8 @@ pub struct ExecutedAttempt {
     pub assertions_executed: u64,
     pub failure: Option<WalkFailure>,
     pub visible_context: Option<VisibleContext>,
+    /// Location of the failing step behind `failure` (`None` when the attempt passed).
+    pub failed_step: Option<FailedStepReport>,
     pub timing: RunTimingBreakdown,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
@@ -838,6 +840,7 @@ pub async fn execute_single_attempt_with_screenshot_dir(
         assertions_executed: outcome.assertions_executed,
         failure: outcome.failure,
         visible_context,
+        failed_step: outcome.failed_step.as_ref().map(|fs| fs.to_report()),
         timing: outcome.timing,
         errors,
         artifacts,
@@ -916,6 +919,7 @@ pub fn build_base_report(
         runtime,
         timing: None,
         visible_context: None,
+        failed_step: None,
     }
 }
 

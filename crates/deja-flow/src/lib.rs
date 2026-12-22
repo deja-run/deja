@@ -28,8 +28,8 @@ pub use capabilities::{
 };
 pub use checkpoint::{CheckpointReport, CheckpointSettings, CheckpointStatus};
 pub use classifier::{
-    ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
-    count_assertions_in_closure, count_assertions_in_flow_yaml,
+    ClassificationInput, FailedStepContext, FailedStepReport, FailureClassifier, StepFailureKind,
+    StepSource, count_assertions_in_closure, count_assertions_in_flow_yaml,
 };
 pub use driver::{
     ActAction, ActOutcome, ActPayload, DriverCrashSignal, DriverError, DriverFuture, KeyPress,
@@ -51,16 +51,16 @@ pub use junit::{
 };
 pub use parser::{
     AddMediaStep, AppTargetStep, AssertNotVisibleStep, AssertVisibleStep, Condition, EraseTextStep,
-    ExtendedWaitUntilStep, FlowHeader, FlowParseError, FlowStep, InputTextStep, LaunchAppStep,
-    MAX_PREFLIGHT_VISITS, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep, RetryStep,
-    RunFlowStep, RunFlowTarget, ScrollDirection, ScrollUntilVisibleStep, SwipeStep,
-    TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, parse_flow,
+    ExtendedWaitUntilStep, FlowHeader, FlowLines, FlowParseError, FlowStep, InputTextStep,
+    LaunchAppStep, MAX_PREFLIGHT_VISITS, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep,
+    RetryStep, RunFlowStep, RunFlowTarget, ScrollDirection, ScrollUntilVisibleStep, StepLines,
+    SwipeStep, TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, parse_flow,
     validate_closure_app_id_confinement, validate_flow_app_id_confinement,
 };
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, Selector, SelectorError, build_visible_context,
-    wait_local,
+    build_visible_context_for_target, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
 

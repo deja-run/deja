@@ -1211,6 +1211,11 @@ pub async fn run(
     } else {
         first.visible_context.clone()
     };
+    report.failed_step = if final_passed {
+        None
+    } else {
+        first.failed_step.clone()
+    };
 
     finalize_run_report(
         deps,

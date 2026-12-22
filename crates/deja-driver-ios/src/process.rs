@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
@@ -736,7 +736,8 @@ pub struct ManagedXcodebuild {
     developer_dir: Option<OsString>,
     shut_down: bool,
     // Declared LAST so even on unexpected Drop it releases only after all cleanup completes.
-    sim_lock: Option<SimulatorLockGuard>,
+    // A caller may hold another clone to keep ownership a little longer.
+    sim_lock: Option<Arc<SimulatorLockGuard>>,
 }
 
 impl ManagedXcodebuild {
@@ -747,7 +748,7 @@ impl ManagedXcodebuild {
         xctestrun_path: PathBuf,
         env_path: Option<OsString>,
         developer_dir: Option<OsString>,
-        sim_lock: Option<SimulatorLockGuard>,
+        sim_lock: Option<Arc<SimulatorLockGuard>>,
     ) -> Self {
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         Self {
@@ -769,6 +770,11 @@ impl ManagedXcodebuild {
 
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
+    }
+
+    /// Another handle to the simulator lock, so a caller can keep ownership past [`Self::shutdown`].
+    pub fn sim_lock(&self) -> Option<Arc<SimulatorLockGuard>> {
+        self.sim_lock.clone()
     }
 
     /// Gracefully terminates the entire `xcodebuild` process group (`SIGTERM` -> 1500ms ->
@@ -937,6 +943,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const TARGET_UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
@@ -1214,7 +1221,7 @@ mod tests {
             xctestrun_path,
             Some(OsString::from("/nonexistent-empty-path")),
             None,
-            Some(sim_lock),
+            Some(Arc::new(sim_lock)),
         );
 
         // Give the shell a moment to install `trap '' TERM`, then cancel `shutdown()` mid-flight.
@@ -1248,6 +1255,52 @@ mod tests {
         acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID)
             .expect("simulator lock must be released after Drop completes");
 
+        let _ = std::fs::remove_dir_all(&deja_home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloned_sim_lock_keeps_simulator_owned_after_shutdown() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let deja_home =
+            std::env::temp_dir().join(format!("deja-managed-lock-{}-{nanos}", std::process::id()));
+        let run_dir = deja_home.join("run");
+        std::fs::create_dir_all(&run_dir).expect("create run_dir");
+        let locks_dir = deja_home.join("locks");
+        let sim_lock = acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID).expect("lock sim");
+
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_process_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn child");
+        let child_pid = child.id().expect("child pid");
+        let mut managed = ManagedXcodebuild::new(
+            child,
+            TARGET_UDID.to_string(),
+            run_dir.clone(),
+            run_dir.join(format!("{TARGET_UDID}.xctestrun")),
+            Some(OsString::from("/nonexistent-empty-path")),
+            None,
+            Some(Arc::new(sim_lock)),
+        );
+
+        let held = managed.sim_lock().expect("live session holds the lock");
+        managed.shutdown().await.expect("shutdown");
+        drop(managed);
+        assert!(!super::unix_signals::is_pid_alive(child_pid));
+        assert!(matches!(
+            acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID),
+            Err(IosDriverError::SimulatorBusy { .. })
+        ));
+
+        drop(held);
+        acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID).expect("lock is free again");
         let _ = std::fs::remove_dir_all(&deja_home);
     }
 

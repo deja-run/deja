@@ -389,6 +389,53 @@ Limits of the labels, which stay advisory:
 Not yet recorded on a real simulator: see `spikes/003-ios-deja/README.md` for the first-launch crash
 mode that will produce the evidence.
 
+### Failure diagnostics in reports
+
+A failed `run`, `remember` or MCP result adds an optional `failedStep` object next to `failure`. It
+describes the attempt that supplies `failure`, and is absent when the run passed:
+
+```json
+"failedStep": {
+  "stepIndex": 1,
+  "command": "tapOn",
+  "kind": "selector_not_found",
+  "flowFile": "flows/checkout.yaml",
+  "flowLine": 4
+}
+```
+
+- `stepIndex` is the 0-based count of leaf steps executed at run time, not a position in the file.
+  `runFlow`, `repeat` and `retry` containers do not increment it; hooks, every loop iteration and
+  every retry do. Use `flowFile` and `flowLine` to find the step.
+- `command` is the failing command, and `kind` says how it failed: `timeout`, `cancelled`,
+  `unsupported_capability`, `transport`, `parse_or_confinement`, `limit_exceeded`, `app_crash`,
+  `no_keyboard_focus`, `assertion_failed`, `selector_not_found`, `navigation_failed` or `other`.
+- `flowFile` is the workspace-relative, redacted path of the file that holds the innermost failing
+  step, so a failure inside a subflow names the subflow. Without a manifest, `deja run` replays the
+  stored copy under `.deja/flows/`, and that is the path shown. `flowLine` is the 1-based line. Each
+  is left out when unknown: `deja_exec_batch` steps sent as YAML have a line but no file, and steps
+  sent as an array have neither.
+- Human output prints the same place as `at: <file>:<line> (step index <n>)` below the `failure:`
+  line. JUnit files, `attempts` and the `deja-summary v=1` line are unchanged.
+
+**No keyboard focus (iOS).** `inputText` types nothing when no element has keyboard focus. The step
+fails with `failedStep.kind` `no_keyboard_focus`, `failure` is `unknown` and `repairEligible` is
+`false`; a crash signal still wins. Tap the field before typing. `pressKey` and `eraseText` do not
+report this kind.
+
+**What was on screen.** When a wait for an element fails, `visibleContext` (`visibleElements` over
+MCP, `saw: [...]` in human output) lists up to 30 on-screen texts and IDs. Those most like the
+missing selector come first, so a missed `tab.feed` shows `tab.home` before a long list of rows; the
+rest keep screen order. On-screen keyboards and system chrome are left out.
+
+**Reduce Motion (iOS).** Unless `disableAnimations` is `false`, Déjà turns on the simulator's
+`ReduceMotionEnabled` setting when it attaches and puts the earlier value back when the driver shuts
+down. With the warm daemon that is when the daemon drops the device or stops, not after each run. If
+Déjà is killed with `SIGKILL`, or cannot read the earlier value, the setting stays on.
+
+**Upgrading.** Run `deja daemon stop` after upgrading Déjà. The client does not reject a daemon
+started by another version, so an old one would keep serving the old behavior until it stops.
+
 ### App-state checkpoints (iOS, opt-in)
 
 `deja run --checkpoints` (or `DEJA_CHECKPOINTS=1`) lets flows that share an expensive start, such as

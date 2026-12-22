@@ -67,6 +67,8 @@ struct Model {
     keychain_clears: usize,
     /// Delay inside `restore_app_state` (a large snapshot).
     restore_delay: Option<Duration>,
+    /// `inputText: cancel` cancels this caller token.
+    cancel_on_input: Option<CancellationToken>,
     logins: usize,
     snapshots: usize,
     restores: usize,
@@ -370,6 +372,10 @@ impl PlatformDriver for AppModel {
                 m.screen = "Home".to_string();
             } else if text == "break" && m.break_restored_state && m.restored {
                 m.screen = "Broken".to_string();
+            } else if text == "cancel"
+                && let Some(token) = &m.cancel_on_input
+            {
+                token.cancel();
             }
         });
         ok()
@@ -894,4 +900,45 @@ async fn a_clean_launch_without_clear_keychain_is_ineligible_and_never_touches_t
         );
         assert_eq!(m.snapshots, 0);
     });
+}
+
+#[tokio::test]
+async fn steps_after_a_restored_prefix_keep_their_own_source_lines() {
+    for (root, login, line) in [
+        (
+            "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- inputText: cancel\n- assertVisible: Home\n",
+            LOGIN_PLAIN,
+            8,
+        ),
+        (
+            "appId: app.test\n---\n- runFlow: login.yaml\n- inputText: cancel\n- assertVisible: Home\n",
+            LOGIN_WITH_LAUNCH,
+            5,
+        ),
+    ] {
+        let fx = Fixture::new(root, login);
+        let driver = AppModel::new();
+        assert_eq!(
+            status(&fx.run(&driver, true).await),
+            CheckpointStatus::Created
+        );
+
+        // A caller cancellation is the one failure after a hit that is not replayed cold.
+        let cancel = CancellationToken::new();
+        driver.with(|m| m.cancel_on_input = Some(cancel.clone()));
+        let mut config = FlowExecutionConfig::new(fx.ws.0.clone());
+        config.checkpoints = Some(CheckpointSettings::new(
+            fx.store.0.join("checkpoints"),
+            "engine-test:ios:build-1".to_string(),
+        ));
+        let outcome = FlowExecutor::new(config)
+            .execute_file(&driver, &fx.ws.0.join("root.yaml"), &cancel)
+            .await;
+        assert_eq!(status(&outcome), CheckpointStatus::Hit);
+        let failed = outcome.failed_step.expect("cancelled step");
+        assert_eq!(failed.command, "assertVisible");
+        let source = failed.source.expect("source");
+        assert_eq!(source.flow_file.as_deref(), Some("root.yaml"));
+        assert_eq!(source.flow_line, Some(line));
+    }
 }

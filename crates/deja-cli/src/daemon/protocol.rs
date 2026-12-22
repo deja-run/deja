@@ -1,7 +1,7 @@
 //! Bounded NDJSON IPC protocol for the persistent warm driver daemon (`DEJA-78`).
 //!
 //! Enforces a hard 32 MiB maximum frame size with a cancel-safe bounded line reader, lossless
-//! round-trip serialization for every [`PlatformDriver`] method and all 10 [`DriverError`]
+//! round-trip serialization for every [`PlatformDriver`] method and all 11 [`DriverError`]
 //! variants, and strict secret isolation (never transmitting client redactors or API-key env vars).
 
 use std::collections::BTreeMap;
@@ -442,7 +442,7 @@ impl From<WireFactoryError> for DriverFactoryError {
     }
 }
 
-/// Lossless wire representation of all 10 [`DriverError`] variants.
+/// Lossless wire representation of all 11 [`DriverError`] variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WireDriverError {
@@ -462,6 +462,9 @@ pub enum WireDriverError {
         detail: String,
     },
     AppCrashed(DriverCrashSignal),
+    NoKeyboardFocus {
+        detail: String,
+    },
     InvalidArgument {
         message: String,
     },
@@ -548,6 +551,7 @@ impl From<DriverError> for WireDriverError {
                 Self::NavigationFailed { target, detail }
             }
             DriverError::AppCrashed(sig) => Self::AppCrashed(sig),
+            DriverError::NoKeyboardFocus { detail } => Self::NoKeyboardFocus { detail },
             DriverError::InvalidArgument(message) => Self::InvalidArgument { message },
             DriverError::Transport {
                 operation,
@@ -588,6 +592,7 @@ impl From<WireDriverError> for DriverError {
                 Self::NavigationFailed { target, detail }
             }
             WireDriverError::AppCrashed(sig) => Self::AppCrashed(sig),
+            WireDriverError::NoKeyboardFocus { detail } => Self::NoKeyboardFocus { detail },
             WireDriverError::InvalidArgument { message } => Self::InvalidArgument(message),
             WireDriverError::Transport {
                 operation,
@@ -724,6 +729,24 @@ pub enum WireDriverResult {
 }
 
 impl WireDriverResult {
+    /// Replaces an error the client cannot decode, which would make it drop the connection, with
+    /// one that every client version knows.
+    #[must_use]
+    pub fn for_client(self, supports_no_keyboard_focus: bool) -> Self {
+        match self {
+            Self::Err {
+                error: WireDriverError::NoKeyboardFocus { detail },
+            } if !supports_no_keyboard_focus => Self::Err {
+                error: WireDriverError::Transport {
+                    operation: "inputText".to_string(),
+                    detail,
+                    transient: false,
+                },
+            },
+            other => other,
+        }
+    }
+
     pub fn from_result(res: Result<WireDriverValue, DriverError>) -> Self {
         match res {
             Ok(data) => Self::Ok { data },
@@ -784,6 +807,10 @@ pub enum ClientMessage {
     AcquireLease {
         ctx: WireDriverContext,
         session_key: String,
+        /// `true` when this client can decode [`WireDriverError::NoKeyboardFocus`]. Older clients
+        /// omit it and get [`WireDriverError::Transport`] instead.
+        #[serde(default)]
+        supports_no_keyboard_focus: bool,
     },
     Rpc {
         id: u64,
@@ -953,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_driver_error_variants_round_trip_losslessly() {
+    fn all_eleven_driver_error_variants_round_trip_losslessly() {
         let cases = vec![
             DriverError::Unsupported(UnsupportedCapability {
                 platform: "web".to_string(),
@@ -980,6 +1007,9 @@ mod tests {
                 process: Some("App".to_string()),
                 detail: Some("SIGABRT".to_string()),
             }),
+            DriverError::NoKeyboardFocus {
+                detail: "no focused text field".to_string(),
+            },
             DriverError::InvalidArgument("bad coord".to_string()),
             DriverError::Transport {
                 operation: "tap".to_string(),
@@ -990,8 +1020,10 @@ mod tests {
             DriverError::Io(io::Error::new(ErrorKind::BrokenPipe, "broken pipe")),
         ];
 
+        assert_eq!(cases.len(), 11);
         for orig in cases {
             let orig_str = orig.to_string();
+            let orig_variant = std::mem::discriminant(&orig);
             let wire = WireDriverError::from(orig);
             let json = serde_json::to_string(&wire).expect("serialize WireDriverError");
             let parsed: WireDriverError =
@@ -999,7 +1031,49 @@ mod tests {
             assert_eq!(wire, parsed);
             let round_tripped = DriverError::from(parsed);
             assert_eq!(round_tripped.to_string(), orig_str);
+            assert_eq!(std::mem::discriminant(&round_tripped), orig_variant);
         }
+    }
+
+    #[test]
+    fn no_keyboard_focus_has_a_stable_wire_shape() {
+        let wire = WireDriverError::from(DriverError::NoKeyboardFocus {
+            detail: "nothing focused".to_string(),
+        });
+        assert_eq!(
+            serde_json::to_value(&wire).expect("serialize"),
+            serde_json::json!({ "kind": "noKeyboardFocus", "detail": "nothing focused" })
+        );
+        assert_eq!(
+            DriverError::from(wire).to_string(),
+            "no keyboard focus: nothing focused"
+        );
+    }
+
+    #[test]
+    fn only_no_keyboard_focus_is_downgraded_for_older_clients() {
+        let focus = WireDriverResult::Err {
+            error: WireDriverError::NoKeyboardFocus {
+                detail: "nothing focused".to_string(),
+            },
+        };
+        assert_eq!(focus.clone().for_client(true), focus);
+        assert_eq!(
+            serde_json::to_value(focus.for_client(false)).expect("serialize"),
+            serde_json::json!({
+                "status": "err",
+                "error": {
+                    "kind": "transport",
+                    "operation": "inputText",
+                    "detail": "nothing focused",
+                    "transient": false
+                }
+            })
+        );
+        let other = WireDriverResult::Err {
+            error: WireDriverError::Cancelled,
+        };
+        assert_eq!(other.clone().for_client(false), other);
     }
 
     #[tokio::test]

@@ -728,6 +728,10 @@ pub enum DriverError {
     #[error("app crashed ({})", .0.source_label())]
     AppCrashed(DriverCrashSignal),
 
+    /// Text input was requested while no element held keyboard focus.
+    #[error("no keyboard focus: {detail}")]
+    NoKeyboardFocus { detail: String },
+
     #[error("invalid driver argument: {0}")]
     InvalidArgument(String),
 

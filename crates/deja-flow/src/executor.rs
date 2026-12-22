@@ -29,7 +29,7 @@ use crate::checkpoint::{
     screen_signature, snapshot_subflow_files,
 };
 use crate::classifier::{
-    ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
+    ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind, StepSource,
 };
 use crate::driver::{
     ActAction, ActPayload, DriverError, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
@@ -39,10 +39,12 @@ use crate::parser::{
     AppTargetStep, AssertNotVisibleStep, AssertVisibleStep, Condition, EraseTextStep,
     ExtendedWaitUntilStep, FlowParseError, FlowStep, InputTextStep, LaunchAppStep, OpenLinkStep,
     ParsedFlow, PressKeyStep, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, ScrollDirection,
-    ScrollUntilVisibleStep, SwipeStep, TakeScreenshotStep, TapStep, WaitForAnimationToEndStep,
-    parse_flow,
+    ScrollUntilVisibleStep, StepLines, SwipeStep, TakeScreenshotStep, TapStep,
+    WaitForAnimationToEndStep, parse_flow,
 };
-use crate::selector::{self, CompiledSelector, Selector, build_visible_context};
+use crate::selector::{
+    self, CompiledSelector, Selector, build_visible_context, build_visible_context_for_target,
+};
 use crate::timing::{RunTimingBreakdown, StepTiming};
 
 /// Maximum byte length produced by a single `${VAR}` interpolation pass (64 KiB).
@@ -416,6 +418,38 @@ impl Drop for TimeoutGuard {
 }
 
 type StepResult<T = ()> = Result<T, Box<FailedStepContext>>;
+
+/// Joins the components of a relative path with `/`. A literal `\` in a Unix file name is kept, so
+/// exact-value redaction still matches it.
+fn slash_path(rel: &Path) -> Option<String> {
+    let parts = rel
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Records where a failing step is written, unless a more deeply nested step already did.
+///
+/// Must run while the failing flow is still on top of `call_stack`.
+fn attach_source(failed: &mut FailedStepContext, state: &RuntimeState, line: Option<&StepLines>) {
+    if failed.source.is_some() {
+        return;
+    }
+    // A path outside the workspace is dropped rather than reported as an absolute path.
+    let flow_file = state
+        .call_stack
+        .last()
+        .and_then(|path| path.strip_prefix(&state.canonical_workspace).ok())
+        .and_then(slash_path);
+    failed.source = Some(StepSource {
+        flow_file,
+        flow_line: line.and_then(|l| l.line),
+    });
+}
 
 struct RuntimeState {
     canonical_workspace: PathBuf,
@@ -935,6 +969,7 @@ impl FlowExecutor {
                     failed_app_id: scrubbed_app_id.clone(),
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 };
                 let failure = FailureClassifier::classify(&ClassificationInput {
                     passed: false,
@@ -1078,6 +1113,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         };
         let failure = FailureClassifier::classify(&ClassificationInput {
             passed: false,
@@ -1129,6 +1165,11 @@ impl FlowExecutor {
         {
             sig.detail = Some(self.scrub(detail));
         }
+        if let Some(ref mut source) = ctx.source
+            && let Some(ref file) = source.flow_file
+        {
+            source.flow_file = Some(self.scrub(file));
+        }
     }
 
     fn execute_parsed_flow<'a, D: PlatformDriver + ?Sized>(
@@ -1153,6 +1194,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
                 header_env.insert(k.clone(), interp);
             }
@@ -1182,6 +1224,7 @@ impl FlowExecutor {
                             failed_app_id: None,
                             visible_context: None,
                             crash_signal: None,
+                            source: None,
                         }));
                     }
                 },
@@ -1209,7 +1252,10 @@ impl FlowExecutor {
             } else {
                 None
             };
-            let main_steps: &[FlowStep] = checkpoint_steps.as_deref().unwrap_or(&flow.steps);
+            let (main_steps, main_lines): (&[FlowStep], &[StepLines]) = match checkpoint_steps {
+                Some((ref steps, ref lines)) => (steps, lines),
+                None => (&flow.steps, &flow.lines.steps),
+            };
 
             // 1. onFlowStart -> 2. main steps. An attempt aborted while planning its checkpoint
             // runs nothing; the caller replays it cold.
@@ -1223,19 +1269,27 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }))
             } else {
-                self.execute_steps(driver, &flow.header.on_flow_start, flow_dir, state, cancel)
-                    .await
+                self.execute_steps(
+                    driver,
+                    &flow.header.on_flow_start,
+                    &flow.lines.on_flow_start,
+                    flow_dir,
+                    state,
+                    cancel,
+                )
+                .await
             };
             if primary_result.is_ok() {
                 primary_result = if !is_child_flow && state.checkpoint.is_some() {
                     self.execute_root_steps_with_checkpoint(
-                        driver, main_steps, flow_dir, state, cancel,
+                        driver, main_steps, main_lines, flow_dir, state, cancel,
                     )
                     .await
                 } else {
-                    self.execute_steps(driver, main_steps, flow_dir, state, cancel)
+                    self.execute_steps(driver, main_steps, main_lines, flow_dir, state, cancel)
                         .await
                 };
             }
@@ -1258,6 +1312,7 @@ impl FlowExecutor {
                     .execute_steps(
                         driver,
                         &flow.header.on_flow_complete,
+                        &flow.lines.on_flow_complete,
                         flow_dir,
                         state,
                         cancel,
@@ -1332,7 +1387,8 @@ impl FlowExecutor {
     }
 
     /// Plans checkpoint use for the root flow. Returns replacement root steps on a restored hit;
-    /// otherwise `None`, possibly scheduling checkpoint creation after the prefix.
+    /// otherwise `None`, possibly scheduling checkpoint creation after the prefix. The returned
+    /// line table is parallel to the steps; synthetic relaunch steps have no line.
     async fn prepare_checkpoint<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
@@ -1340,7 +1396,7 @@ impl FlowExecutor {
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
-    ) -> Option<Vec<FlowStep>> {
+    ) -> Option<(Vec<FlowStep>, Vec<StepLines>)> {
         let settings = self.config.checkpoints.as_ref()?;
         let ineligible = |state: &mut RuntimeState, reason: String| {
             debug!(reason = %reason, "flow does not qualify for a checkpoint");
@@ -1584,9 +1640,13 @@ impl FlowExecutor {
                                 expected: screen_hash,
                             },
                         });
+                        let mut lines = vec![StepLines::default(); relaunch.len()];
+                        lines.extend_from_slice(
+                            flow.lines.steps.get(shape.prefix_len..).unwrap_or_default(),
+                        );
                         let mut steps = relaunch;
                         steps.extend_from_slice(&flow.steps[shape.prefix_len..]);
-                        Some(steps)
+                        Some((steps, lines))
                     }
                     Err(_) if cancel.is_cancelled() => {
                         // Out of time (or cancelled) mid-restore: keep the checkpoint and let
@@ -1623,10 +1683,12 @@ impl FlowExecutor {
     }
 
     /// Root step loop that runs the scheduled checkpoint hook right after its root step.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_root_steps_with_checkpoint<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
         steps: &[FlowStep],
+        lines: &[StepLines],
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
@@ -1635,19 +1697,7 @@ impl FlowExecutor {
         // synthetic inline relaunch of a subflow-owned launch must do the same.
         let parent_app_id = state.app_id.clone();
         for (index, step) in steps.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(Box::new(FailedStepContext {
-                    step_index: state.step_counter,
-                    command: step.command_name().to_string(),
-                    label: step.display_label(),
-                    kind: StepFailureKind::Cancelled,
-                    message: "flow execution cancelled".to_string(),
-                    failed_app_id: None,
-                    visible_context: None,
-                    crash_signal: None,
-                }));
-            }
-            self.execute_step(driver, step, flow_dir, state, cancel)
+            self.execute_located_step(driver, step, lines.get(index), flow_dir, state, cancel)
                 .await?;
             if state
                 .checkpoint
@@ -1682,6 +1732,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         })
     }
 
@@ -1786,7 +1837,7 @@ impl FlowExecutor {
                 state.last_hierarchy_is_fresh = false;
                 let parent_app_id = state.app_id.clone();
                 let relaunched = self
-                    .execute_steps(driver, &relaunch_steps, flow_dir, state, cancel)
+                    .execute_steps(driver, &relaunch_steps, &[], flow_dir, state, cancel)
                     .await;
                 if active.restore_parent_app_id {
                     state.app_id = parent_app_id;
@@ -1944,28 +1995,50 @@ impl FlowExecutor {
         &'a self,
         driver: &'a D,
         steps: &'a [FlowStep],
+        lines: &'a [StepLines],
         flow_dir: &'a Path,
         state: &'a mut RuntimeState,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = StepResult> + Send + 'a>> {
         Box::pin(async move {
-            for step in steps {
-                if cancel.is_cancelled() {
-                    return Err(Box::new(FailedStepContext {
-                        step_index: state.step_counter,
-                        command: step.command_name().to_string(),
-                        label: step.display_label(),
-                        kind: StepFailureKind::Cancelled,
-                        message: "flow execution cancelled".to_string(),
-                        failed_app_id: None,
-                        visible_context: None,
-                        crash_signal: None,
-                    }));
-                }
-                self.execute_step(driver, step, flow_dir, state, cancel)
+            for (index, step) in steps.iter().enumerate() {
+                self.execute_located_step(driver, step, lines.get(index), flow_dir, state, cancel)
                     .await?;
             }
             Ok(())
+        })
+    }
+
+    /// Runs one step and, on failure, records where that step is written.
+    async fn execute_located_step<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        step: &FlowStep,
+        lines: Option<&StepLines>,
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        let result = if cancel.is_cancelled() {
+            Err(Box::new(FailedStepContext {
+                step_index: state.step_counter,
+                command: step.command_name().to_string(),
+                label: step.display_label(),
+                kind: StepFailureKind::Cancelled,
+                message: "flow execution cancelled".to_string(),
+                failed_app_id: None,
+                visible_context: None,
+                crash_signal: None,
+                source: None,
+            }))
+        } else {
+            let child_lines = lines.map_or(&[][..], |l| l.children.as_slice());
+            self.execute_step(driver, step, child_lines, flow_dir, state, cancel)
+                .await
+        };
+        result.map_err(|mut failed| {
+            attach_source(&mut failed, state, lines);
+            failed
         })
     }
 
@@ -1973,6 +2046,7 @@ impl FlowExecutor {
         &'a self,
         driver: &'a D,
         step: &'a FlowStep,
+        child_lines: &'a [StepLines],
         flow_dir: &'a Path,
         state: &'a mut RuntimeState,
         cancel: &'a CancellationToken,
@@ -1980,13 +2054,19 @@ impl FlowExecutor {
         Box::pin(async move {
             match step {
                 FlowStep::RunFlow(s) => {
-                    return self.exec_run_flow(driver, s, flow_dir, state, cancel).await;
+                    return self
+                        .exec_run_flow(driver, s, child_lines, flow_dir, state, cancel)
+                        .await;
                 }
                 FlowStep::Repeat(s) => {
-                    return self.exec_repeat(driver, s, flow_dir, state, cancel).await;
+                    return self
+                        .exec_repeat(driver, s, child_lines, flow_dir, state, cancel)
+                        .await;
                 }
                 FlowStep::Retry(s) => {
-                    return self.exec_retry(driver, s, flow_dir, state, cancel).await;
+                    return self
+                        .exec_retry(driver, s, child_lines, flow_dir, state, cancel)
+                        .await;
                 }
                 _ => {}
             }
@@ -2129,6 +2209,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
             return Ok(interpolated);
         }
@@ -2147,6 +2228,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         }))
     }
 
@@ -2172,6 +2254,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })
             })
     }
@@ -2194,6 +2277,7 @@ impl FlowExecutor {
             DriverError::Transport { .. } | DriverError::SessionClosed(_) => {
                 (StepFailureKind::Transport, None)
             }
+            DriverError::NoKeyboardFocus { .. } => (StepFailureKind::NoKeyboardFocus, None),
             DriverError::InvalidArgument(_) => (StepFailureKind::ParseOrConfinement, None),
             DriverError::Io(_) => (StepFailureKind::Transport, None),
         };
@@ -2206,6 +2290,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal,
+            source: None,
         })
     }
 
@@ -2254,6 +2339,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     })?;
                     LaunchArgumentValue::String(interp)
                 }
@@ -2366,6 +2452,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = format!("Open link \"{}\"", self.scrub(&url));
         let opts = OpenLinkOptions {
@@ -2401,6 +2488,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
             let mut resolved = Vec::with_capacity(step.files.len());
             for (idx, raw_path) in step.files.iter().enumerate() {
@@ -2421,6 +2509,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
                 resolved.push(staged_path);
             }
@@ -2450,6 +2539,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
             resolved.push(confined.canonical);
         }
@@ -2779,6 +2869,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = self.scrub(
             &step
@@ -2868,6 +2959,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: Some(wait.visible_context),
                         crash_signal: None,
+                        source: None,
                     }));
                 };
 
@@ -2939,6 +3031,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         };
 
@@ -2955,6 +3048,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         }
 
@@ -3105,6 +3199,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         self.dispatch_action(
             driver,
@@ -3169,6 +3264,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = format!("Press key \"{key}\"");
         if key.eq_ignore_ascii_case("back") {
@@ -3297,6 +3393,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     })?;
             let wait = self
                 .wait_selector(
@@ -3327,6 +3424,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: Some(wait.visible_context),
                     crash_signal: None,
+                    source: None,
                 }));
             };
             node.frame
@@ -3393,6 +3491,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = step
             .label
@@ -3417,6 +3516,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         })?;
 
         let started = Instant::now();
@@ -3607,8 +3707,9 @@ impl FlowExecutor {
             .last_hierarchy
             .as_ref()
             .map(|h| {
-                build_visible_context(
+                build_visible_context_for_target(
                     &h.nodes,
+                    &selector,
                     Some(&self.config.redactor),
                     Some(&self.config.provider_redactor),
                     VisibleContext::DEFAULT_LIMIT,
@@ -3643,6 +3744,7 @@ impl FlowExecutor {
             failed_app_id: Some(app_id),
             visible_context: Some(visible_context),
             crash_signal: None,
+            source: None,
         }))
     }
 
@@ -3888,6 +3990,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = format!("Take screenshot \"{}\"", self.scrub(&raw_path));
 
@@ -3921,6 +4024,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }));
             };
             confine_write_path_strict_dir(
@@ -3952,6 +4056,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         })?;
 
         if self.config.screenshot_no_clobber && fs::symlink_metadata(&target_path).is_ok() {
@@ -3967,6 +4072,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         }
 
@@ -3997,6 +4103,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
 
             // Re-verify `strict_dir` directly before atomic file creation; `target_path` is a
@@ -4011,6 +4118,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
             if strict_meta.file_type().is_symlink() || !strict_meta.file_type().is_dir() {
                 return Err(Box::new(FailedStepContext {
@@ -4023,6 +4131,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }));
             }
             let canon_strict = fs::canonicalize(strict_dir).map_err(|err| FailedStepContext {
@@ -4034,6 +4143,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
             if canon_strict == state.canonical_workspace
                 || !canon_strict.starts_with(&state.canonical_workspace)
@@ -4048,6 +4158,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }));
             }
             let flat_name = target_path.file_name().ok_or_else(|| FailedStepContext {
@@ -4059,6 +4170,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
             let final_target = canon_strict.join(flat_name);
             let write_res = (|| -> std::io::Result<()> {
@@ -4094,6 +4206,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }
             })?;
             state.screenshots.push(final_target);
@@ -4110,6 +4223,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         }
 
@@ -4141,6 +4255,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }
             })?;
         } else {
@@ -4153,6 +4268,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         }
 
@@ -4184,6 +4300,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = self.scrub(
             &step
@@ -4242,6 +4359,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: Some(wait.visible_context),
             crash_signal: None,
+            source: None,
         }))
     }
 
@@ -4269,6 +4387,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
         let label = self.scrub(
             &step
@@ -4327,6 +4446,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: Some(wait.visible_context),
             crash_signal: None,
+            source: None,
         }))
     }
 
@@ -4360,6 +4480,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
         let label = self.scrub(&step.label.clone().unwrap_or_else(|| {
             if not_visible {
@@ -4412,6 +4533,7 @@ impl FlowExecutor {
             failed_app_id: None,
             visible_context: Some(wait.visible_context),
             crash_signal: None,
+            source: None,
         }))
     }
 
@@ -4457,6 +4579,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     })?;
             let allows_known_hash =
                 !interpolated.uses_unhashed_fields() && interpolated.requires_enabled_everywhere();
@@ -4470,6 +4593,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 })?;
             Some((compiled, allows_known_hash))
         } else {
@@ -4488,6 +4612,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     }
                 })?;
                 let allows_known_hash = !interpolated.uses_unhashed_fields()
@@ -4502,6 +4627,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     })?;
                 Some((compiled, allows_known_hash))
             } else {
@@ -4547,6 +4673,7 @@ impl FlowExecutor {
         &self,
         driver: &D,
         step: &RunFlowStep,
+        child_lines: &[StepLines],
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
@@ -4566,6 +4693,7 @@ impl FlowExecutor {
             .exec_subflow_target(
                 driver,
                 &step.target,
+                child_lines,
                 &step.env,
                 flow_dir,
                 "runFlow",
@@ -4598,6 +4726,7 @@ impl FlowExecutor {
         &self,
         driver: &D,
         target: &RunFlowTarget,
+        child_lines: &[StepLines],
         child_env_raw: &BTreeMap<String, String>,
         flow_dir: &Path,
         command: &str,
@@ -4618,6 +4747,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             })?;
             child_env.insert(k.clone(), interp);
         }
@@ -4629,7 +4759,7 @@ impl FlowExecutor {
 
         let result = match target {
             RunFlowTarget::Commands(commands) => {
-                self.execute_steps(driver, commands, flow_dir, state, cancel)
+                self.execute_steps(driver, commands, child_lines, flow_dir, state, cancel)
                     .await
             }
             RunFlowTarget::File(raw_rel) => {
@@ -4645,6 +4775,7 @@ impl FlowExecutor {
                         failed_app_id: None,
                         visible_context: None,
                         crash_signal: None,
+                        source: None,
                     }))
                 } else if let Some(ref snapshot) = self.config.closure_snapshot {
                     match validate_relative_path_syntax(raw_rel, "subflow").and_then(|()| {
@@ -4667,6 +4798,7 @@ impl FlowExecutor {
                             failed_app_id: None,
                             visible_context: None,
                             crash_signal: None,
+                            source: None,
                         })),
                         Ok(lexical_subflow) => {
                             if state.call_stack.contains(&lexical_subflow) {
@@ -4679,6 +4811,7 @@ impl FlowExecutor {
                                     failed_app_id: None,
                                     visible_context: None,
                                     crash_signal: None,
+                                    source: None,
                                 }))
                             } else if state.call_stack.len() >= MAX_FLOW_DEPTH {
                                 Err(Box::new(FailedStepContext {
@@ -4692,6 +4825,7 @@ impl FlowExecutor {
                                     failed_app_id: None,
                                     visible_context: None,
                                     crash_signal: None,
+                                    source: None,
                                 }))
                             } else {
                                 let rel_key = lexical_subflow
@@ -4715,6 +4849,7 @@ impl FlowExecutor {
                                         failed_app_id: None,
                                         visible_context: None,
                                         crash_signal: None,
+                                        source: None,
                                     })),
                                     Ok(sub_parsed) => {
                                         let sub_dir = lexical_subflow
@@ -4756,6 +4891,7 @@ impl FlowExecutor {
                             failed_app_id: None,
                             visible_context: None,
                             crash_signal: None,
+                            source: None,
                         })),
                         Ok(confined_subflow) => {
                             if state.call_stack.contains(&confined_subflow.canonical) {
@@ -4768,6 +4904,7 @@ impl FlowExecutor {
                                     failed_app_id: None,
                                     visible_context: None,
                                     crash_signal: None,
+                                    source: None,
                                 }))
                             } else if state.call_stack.len() >= MAX_FLOW_DEPTH {
                                 Err(Box::new(FailedStepContext {
@@ -4781,6 +4918,7 @@ impl FlowExecutor {
                                     failed_app_id: None,
                                     visible_context: None,
                                     crash_signal: None,
+                                    source: None,
                                 }))
                             } else {
                                 match read_bounded_file(&confined_subflow.canonical, MAX_FILE_BYTES)
@@ -4797,6 +4935,7 @@ impl FlowExecutor {
                                         failed_app_id: None,
                                         visible_context: None,
                                         crash_signal: None,
+                                        source: None,
                                     })),
                                     Ok(sub_parsed) => {
                                         // Keep the lexical parent directory (matching
@@ -4841,6 +4980,7 @@ impl FlowExecutor {
         &self,
         driver: &D,
         step: &RepeatStep,
+        child_lines: &[StepLines],
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
@@ -4860,6 +5000,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         }
 
@@ -4880,6 +5021,7 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }));
             }
             if let Some(ref cond) = step.while_cond {
@@ -4890,7 +5032,7 @@ impl FlowExecutor {
                     return Ok(());
                 }
             }
-            self.execute_steps(driver, &step.commands, flow_dir, state, cancel)
+            self.execute_steps(driver, &step.commands, child_lines, flow_dir, state, cancel)
                 .await?;
             iteration += 1;
         }
@@ -4913,6 +5055,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         }
 
@@ -4923,6 +5066,7 @@ impl FlowExecutor {
         &self,
         driver: &D,
         step: &RetryStep,
+        child_lines: &[StepLines],
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
@@ -4941,6 +5085,7 @@ impl FlowExecutor {
                 failed_app_id: None,
                 visible_context: None,
                 crash_signal: None,
+                source: None,
             }));
         }
 
@@ -4958,12 +5103,14 @@ impl FlowExecutor {
                     failed_app_id: None,
                     visible_context: None,
                     crash_signal: None,
+                    source: None,
                 }));
             }
             match self
                 .exec_subflow_target(
                     driver,
                     &step.target,
+                    child_lines,
                     &step.env,
                     flow_dir,
                     "retry",
@@ -5718,6 +5865,7 @@ mod scrub_tests {
                 3,
             )),
             crash_signal: None,
+            source: None,
         };
 
         executor.scrub_failed_step(&mut failed);

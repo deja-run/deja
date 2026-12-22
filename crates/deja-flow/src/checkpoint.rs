@@ -929,6 +929,28 @@ mod tests {
     }
 
     #[test]
+    fn key_ignores_the_lines_steps_are_written_on() {
+        let flow = parse("appId: a\n---\n- runFlow:\n    commands:\n      - back\n");
+        let moved = parse(
+            "# note\n\nappId: a\n---\n\n- runFlow:\n    # note\n    commands:\n\n      - back\n",
+        );
+        assert_ne!(flow.lines, moved.lines);
+        let empty = BTreeMap::new();
+        let key = |steps: &[FlowStep]| {
+            checkpoint_key(&KeyInputs {
+                salt: "s",
+                scope: "ios:u:r",
+                app_id: "a",
+                prefix_steps: steps,
+                files: &empty,
+                env: &empty,
+            })
+            .expect("key")
+        };
+        assert_eq!(key(&flow.steps), key(&moved.steps));
+    }
+
+    #[test]
     fn snapshot_walk_follows_nested_references() {
         let mut snap = BTreeMap::new();
         snap.insert(

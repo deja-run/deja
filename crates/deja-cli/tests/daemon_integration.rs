@@ -28,6 +28,7 @@ use deja_cli::daemon::paths::{
     probe_daemon_lock_held, read_daemon_metadata, write_daemon_metadata,
 };
 use deja_cli::daemon::pool::ReleaseIdleOutcome;
+use deja_cli::daemon::protocol::{ClientMessage, DriverOp, WireDriverContext};
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
     DoctorCheck, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
@@ -131,6 +132,8 @@ struct DaemonMockDriver {
     shutdown_delay_ms: Arc<AtomicU64>,
     /// Count of `shutdown` calls that ran to completion (after `shutdown_delay_ms`).
     shutdown_completed: Arc<AtomicUsize>,
+    /// If `true`, typing through `act_and_observe` fails with `NoKeyboardFocus`.
+    no_keyboard_focus: bool,
 }
 
 impl DaemonMockDriver {
@@ -160,6 +163,7 @@ impl DaemonMockDriver {
             block_hierarchy_until_cancel: Arc::new(AtomicBool::new(false)),
             shutdown_delay_ms: Arc::new(AtomicU64::new(0)),
             shutdown_completed: Arc::new(AtomicUsize::new(0)),
+            no_keyboard_focus: false,
         }
     }
 
@@ -541,11 +545,17 @@ impl PlatformDriver for DaemonMockDriver {
     ) -> DriverFuture<'a, ActOutcome> {
         let app_id = req.app_id.clone();
         let want_h = req.return_hierarchy;
+        let types_text = matches!(req.action, ActAction::InputText { .. });
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
             self.record("act_and_observe");
+            if types_text && self.no_keyboard_focus {
+                return Err(DriverError::NoKeyboardFocus {
+                    detail: "no focused text field".to_string(),
+                });
+            }
             let h = if want_h {
                 Some(build_hierarchy(
                     &app_id,
@@ -2845,6 +2855,293 @@ async fn deja89_r3_cancelled_control_request_closes_the_connection() {
         matches!(status, Err(DriverError::SessionClosed(_))),
         "a cancelled control request must close the connection, got {status:?}"
     );
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}
+
+// ===========================================================================
+// DEJA-83 / DEJA-99: diagnostics keep their meaning across daemon IPC
+// ===========================================================================
+
+#[tokio::test]
+async fn deja83_daemon_client_ranks_similar_ids_first_when_rebuilding_visible_context() {
+    let dir = ShortDaemonDir::new("d83-rank");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let secret = "TabSecret4242";
+
+    // 56 feed rows, then a bottom tab bar in document order: 60 nodes.
+    let mut nodes: Vec<UiNode> = (0..56)
+        .map(|i| sample_node(&format!("post.{i}"), &format!("Post {i}")))
+        .collect();
+    for name in ["home", "search", "inbox", "profile"] {
+        nodes.push(sample_node(&format!("tab.{name}"), ""));
+    }
+    nodes[59].label = format!("Hi {secret}");
+    nodes[59].title = String::new();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        node.index = i;
+    }
+    let factory = DaemonMockFactory::new(Arc::new(move |_, _| {
+        let d = DaemonMockDriver::new("ios");
+        *d.hierarchy_nodes.lock().unwrap() = nodes.clone();
+        d
+    }));
+    let server = DaemonServer::bind(
+        paths,
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let ctx = sample_ctx(
+        "ios",
+        "83838383-1111-2222-3333-444444444444",
+        "dev.deja.app",
+    );
+    let driver = df.create(&ctx, &cancel).await.unwrap();
+
+    let mut req =
+        WaitSelectorRequest::visible(&ctx.app_id, Selector::by_id("tab.feed"), Duration::ZERO);
+    // A redactor makes the client rebuild the context from the returned hierarchy.
+    req.redactor = Some(create_redactor("/tmp/ws", None, &[secret.to_string()]));
+    let out = driver.wait_for_selector(&req, &cancel).await.unwrap();
+    assert!(!out.matched);
+    let items = out.visible_context.items();
+    for name in ["tab.home", "tab.search", "tab.inbox", "tab.profile"] {
+        assert!(
+            items[..5].iter().any(|item| item == name),
+            "{name} must be listed first: {items:?}"
+        );
+    }
+    assert_eq!(items.len(), VisibleContext::DEFAULT_LIMIT);
+    assert!(out.visible_context.is_truncated());
+    assert!(items.iter().any(|item| item == "post.0"));
+    assert!(!items.iter().any(|item| item.contains(secret)), "{items:?}");
+
+    driver.shutdown().await.unwrap();
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn deja99_missing_keyboard_focus_survives_the_daemon_and_reaches_the_report() {
+    let dir = ShortDaemonDir::new("d99-focus");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let ws = ShortDaemonDir::new("d99-focus-ws");
+    fs::create_dir_all(ws.path().join("flows")).unwrap();
+    fs::write(ws.path().join("App.bin"), b"v1").unwrap();
+    fs::write(
+        ws.path().join("flows/type.yaml"),
+        "appId: dev.deja.app\n---\n- launchApp\n- inputText: hello\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("deja.config.json"),
+        json!({
+            "workspaceRoot": ".",
+            "platform": "ios",
+            "appId": "dev.deja.app",
+            "adapter": "maestro-ios/v1",
+            "buildPath": "App.bin",
+            "device": "99999999-1111-2222-3333-444444444444"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| {
+        let mut d = DaemonMockDriver::new("ios");
+        d.no_keyboard_focus = true;
+        d
+    }));
+    let server = DaemonServer::bind(
+        paths,
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+
+    let (sink, captured) = OutputSink::captured();
+    let deps = CliDeps {
+        cwd: fs::canonicalize(ws.path()).unwrap(),
+        env: BTreeMap::new(),
+        home_dir: None,
+        output: sink,
+        driver_factory: Arc::new(DaemonDriverFactory::with_daemon_dir(
+            Arc::clone(&factory) as Arc<dyn DriverFactory>,
+            dir.path().to_path_buf(),
+            false,
+        )),
+        doctor_probes: Arc::new(NoopDoctorProbes),
+        cancel: CancellationToken::new(),
+        cancel_signal: Arc::new(AtomicU8::new(0)),
+    };
+    let code = run_cli_from_args(
+        [
+            "deja",
+            "remember",
+            "type",
+            "--flow",
+            "flows/type.yaml",
+            "--json",
+        ],
+        &deps,
+    )
+    .await;
+    let out = captured.lock().unwrap().clone();
+    assert_eq!(code, 1, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["outcome"], "failed");
+    assert_eq!(rep["failure"]["category"], "unknown");
+    assert_eq!(rep["failure"]["repairEligible"], false);
+    assert_eq!(rep["failedStep"]["kind"], "no_keyboard_focus");
+    assert_eq!(rep["failedStep"]["flowFile"], "flows/type.yaml");
+    assert_eq!(rep["failedStep"]["flowLine"], 4);
+
+    // The error came from the pooled driver and left it warm.
+    let pooled = factory.created_drivers.lock().unwrap()[0].clone();
+    assert!(
+        pooled
+            .recorded_ops
+            .lock()
+            .unwrap()
+            .contains(&"act_and_observe".to_string())
+    );
+    assert_eq!(pooled.shutdown_count.load(Ordering::SeqCst), 0);
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = ShortDaemonDir::new("d99-old");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| {
+        let mut d = DaemonMockDriver::new("ios");
+        d.no_keyboard_focus = true;
+        d
+    }));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+
+    let ctx = sample_ctx(
+        "ios",
+        "99999999-1111-2222-3333-444444444445",
+        "dev.deja.app",
+    );
+    let req = ActPayload {
+        app_id: "dev.deja.app".to_string(),
+        action: ActAction::InputText {
+            text: "hello".to_string(),
+        },
+        post_action_delay_ms: None,
+        return_hierarchy: false,
+        include_system_ui: false,
+        known_hash: None,
+    };
+
+    // An older client's exact frames: `AcquireLease` without the new field.
+    let mut acquire = serde_json::to_value(ClientMessage::AcquireLease {
+        ctx: WireDriverContext::from_driver_context(&ctx),
+        session_key: "old".to_string(),
+        supports_no_keyboard_focus: true,
+    })
+    .unwrap();
+    assert_eq!(
+        acquire
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_no_keyboard_focus"),
+        Some(json!(true))
+    );
+    let (read, mut write) = tokio::net::UnixStream::connect(&paths.socket)
+        .await
+        .unwrap()
+        .into_split();
+    let mut replies = BufReader::new(read).lines();
+    write
+        .write_all(format!("{acquire}\n").as_bytes())
+        .await
+        .unwrap();
+    let lease: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(lease["type"], "leaseAcquired", "{lease}");
+    // The connection stays usable, so a second RPC gets the same answer.
+    for id in [1, 2] {
+        let rpc = serde_json::to_value(ClientMessage::Rpc {
+            id,
+            op: DriverOp::ActAndObserve { req: req.clone() },
+        })
+        .unwrap();
+        write
+            .write_all(format!("{rpc}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "type": "rpcResult",
+                "id": id,
+                "result": {
+                    "status": "err",
+                    "error": {
+                        "kind": "transport",
+                        "operation": "inputText",
+                        "detail": "no focused text field",
+                        "transient": false
+                    }
+                }
+            })
+        );
+    }
+    let release = serde_json::to_value(ClientMessage::LeaseRelease).unwrap();
+    write
+        .write_all(format!("{release}\n").as_bytes())
+        .await
+        .unwrap();
+    let released: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(released["type"], "leaseReleased");
+
+    // A current client gets the typed error from the same daemon.
+    let cancel = CancellationToken::new();
+    let current = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    )
+    .create(&ctx, &cancel)
+    .await
+    .unwrap();
+    let err = current
+        .act_and_observe(&req, &cancel)
+        .await
+        .expect_err("typing fails");
+    assert!(
+        matches!(&err, DriverError::NoKeyboardFocus { detail } if detail == "no focused text field"),
+        "{err:?}"
+    );
+    current.shutdown().await.unwrap();
 
     srv_cancel.cancel();
     srv_handle.await.unwrap();

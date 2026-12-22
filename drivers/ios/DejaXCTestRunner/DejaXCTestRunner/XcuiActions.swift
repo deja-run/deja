@@ -9,6 +9,9 @@ final class XcuiActions {
     private static let maxTextLength = 16_384
     private static let maxSelectorLength = 4_096
     private static let maxVisibleSampleItems = 30
+    // Most sample strings taken from nodes resembling a missed selector (DEJA-83). Keep in step with
+    // `MAX_RANKED_DESCRIPTORS` in `crates/deja-flow/src/selector.rs`.
+    private static let maxRankedSampleItems = 20
     private static let springboardBundleId = "com.apple.springboard"
 
     private static let fnvOffsetBasis: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -64,6 +67,11 @@ final class XcuiActions {
         let isOnScreen: Bool
         let frame: CGRect
         let inVolatileChrome: Bool
+
+        /// Selector-visible text fields, in display order.
+        var sampleTexts: [String] {
+            [label, title, value ?? "", identifier, placeholderValue ?? ""]
+        }
 
         func toJsonDict() -> [String: Any] {
             var dict: [String: Any] = [
@@ -332,12 +340,25 @@ final class XcuiActions {
         case .failure(let err):
             return HttpResponse.jsonError(status: 400, message: err.message)
         case .success(let action):
-            let hadKeyboard = executeAction(appId: appId, action: action)
-            return HttpResponse.json(200, object: [
-                "ok": true,
-                "hadSoftwareKeyboard": hadKeyboard ?? false,
-            ])
+            switch executeAction(appId: appId, action: action) {
+            case .noKeyboardFocus:
+                return noKeyboardFocusResponse()
+            case .done(let hadKeyboard):
+                return HttpResponse.json(200, object: [
+                    "ok": true,
+                    "hadSoftwareKeyboard": hadKeyboard ?? false,
+                ])
+            }
         }
+    }
+
+    // The message must never include the text that was to be typed: it may be a secret.
+    private func noKeyboardFocusResponse() -> HttpResponse {
+        HttpResponse.jsonError(
+            status: 422,
+            message: "no element has keyboard focus; text was not typed",
+            errorCode: "no_keyboard_focus"
+        )
     }
 
     private func handleKey(_ request: HttpRequest) -> HttpResponse {
@@ -409,7 +430,13 @@ final class XcuiActions {
         let includeSystemUi = boolValue(json["includeSystemUi"]) ?? false
 
         let started = Date()
-        let hadSoftwareKeyboard = executeAction(appId: appId, action: validatedAction)
+        let hadSoftwareKeyboard: Bool?
+        switch executeAction(appId: appId, action: validatedAction) {
+        case .done(let hadKeyboard):
+            hadSoftwareKeyboard = hadKeyboard
+        case .noKeyboardFocus:
+            return noKeyboardFocusResponse()
+        }
 
         if postActionDelayMs > 0 {
             RunLoop.current.run(until: Date().addingTimeInterval(Double(postActionDelayMs) / 1000.0))
@@ -567,7 +594,9 @@ final class XcuiActions {
             delayMs = min(150, delayMs * 2)
         }
 
-        let visibleSample = lastCapture.map { extractVisibleSample($0.nodes) } ?? []
+        let visibleSample = lastCapture.map {
+            extractVisibleSample($0.nodes, identifier: identifier, text: text)
+        } ?? []
         var timeoutBody: [String: Any] = [
             "matched": false,
             "elapsedMs": elapsedMs(since: started),
@@ -719,7 +748,17 @@ final class XcuiActions {
         return .success(.key(key: key, mapped: mapped, count: count))
     }
 
-    private func executeAction(appId: String, action: ValidatedAction) -> Bool? {
+    private enum ActionOutcome {
+        case done(hadSoftwareKeyboard: Bool?)
+        case noKeyboardFocus
+    }
+
+    private enum TypeOutcome {
+        case typed(hadKeyboard: Bool)
+        case noKeyboardFocus
+    }
+
+    private func executeAction(appId: String, action: ValidatedAction) -> ActionOutcome {
         let previousTap = lastSingleTap
         lastSingleTap = nil
         switch action {
@@ -748,7 +787,7 @@ final class XcuiActions {
                     target.tap()
                 }
             }
-            return nil
+            return .done(hadSoftwareKeyboard: nil)
 
         case .swipe(let startX, let startY, let endX, let endY, let durationMs, let holdDurationMs):
             let distance = hypot(endX - startX, endY - startY)
@@ -766,18 +805,23 @@ final class XcuiActions {
                 withVelocity: XCUIGestureVelocity(rawValue: CGFloat(clampedVelocity)),
                 thenHoldForDuration: Double(holdDurationMs) / 1000.0
             )
-            return nil
+            return .done(hadSoftwareKeyboard: nil)
 
         case .type(let text, let settleKeyboard):
             let refocus = previousTap.flatMap { tap in
                 tap.appId == appId ? (point: tap.point, field: tap.field) : nil
             }
-            return performType(
+            switch performType(
                 appId: appId,
                 text: text,
                 settleKeyboard: settleKeyboard,
                 refocus: refocus
-            )
+            ) {
+            case .typed(let hadKeyboard):
+                return .done(hadSoftwareKeyboard: hadKeyboard)
+            case .noKeyboardFocus:
+                return .noKeyboardFocus
+            }
 
         case .key(let key, let mapped, let count):
             if key.lowercased() == "home" {
@@ -790,7 +834,7 @@ final class XcuiActions {
                     app.typeText(mapped)
                 }
             }
-            return nil
+            return .done(hadSoftwareKeyboard: nil)
         }
     }
 
@@ -799,7 +843,7 @@ final class XcuiActions {
         text: String,
         settleKeyboard: Bool,
         refocus: (point: CGPoint, field: TextInputHit)?
-    ) -> Bool {
+    ) -> TypeOutcome {
         let app = XCUIApplication(bundleIdentifier: appId)
 
         // Pre-type focus settle: single-pass snapshot inspection avoids separate app.keyboards IPCs
@@ -808,7 +852,18 @@ final class XcuiActions {
         var keyboardVisibleInSnapshot = false
         var checkedOutOfProcessKeyboard = false
         var focused = false
+        // Only a focused element in a snapshot counts: a visible keyboard may belong to a field that
+        // is resigning focus.
+        var hasSnapshotFocus = false
         var lastSnapshot: XCUIElementSnapshot?
+
+        // `hasKeyboardFocus` is the attribute `typeText` itself checks.
+        func hasKeyboardFocusPredicateExists() -> Bool {
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "hasKeyboardFocus == true"))
+                .firstMatch
+                .exists
+        }
 
         func waitForFocus(_ seconds: TimeInterval) {
             let focusDeadline = Date().addingTimeInterval(seconds)
@@ -819,15 +874,20 @@ final class XcuiActions {
                     if info.keyboardHeight > 0 {
                         hadSoftwareKeyboard = true
                         keyboardVisibleInSnapshot = true
-                        focused = true
-                        return
                     }
                     if info.hasFocus {
+                        hasSnapshotFocus = true
+                        focused = true
                         // Check once for out-of-process software keyboard (e.g. InputUI on simulator).
-                        checkedOutOfProcessKeyboard = true
-                        if app.keyboards.firstMatch.exists {
-                            hadSoftwareKeyboard = true
+                        if !hadSoftwareKeyboard && !checkedOutOfProcessKeyboard {
+                            checkedOutOfProcessKeyboard = true
+                            hadSoftwareKeyboard = app.keyboards.firstMatch.exists
                         }
+                        return
+                    }
+                    // A keyboard can stay up while focus moves between fields, so it is only a hint
+                    // that the snapshot may have missed the focused one. Keep polling without focus.
+                    if info.keyboardHeight > 0 && hasKeyboardFocusPredicateExists() {
                         focused = true
                         return
                     }
@@ -854,6 +914,13 @@ final class XcuiActions {
 
         if !hadSoftwareKeyboard && !checkedOutOfProcessKeyboard && app.keyboards.firstMatch.exists {
             hadSoftwareKeyboard = true
+        }
+
+        // DEJA-99: `typeText` without keyboard focus records an XCTest failure and drops the text, so
+        // report it instead. Snapshot `hasFocus` can miss a focused field, and a keyboard can stay
+        // visible while its field resigns focus.
+        if !hasSnapshotFocus && !hasKeyboardFocusPredicateExists() {
+            return .noKeyboardFocus
         }
 
         app.typeText(text)
@@ -887,7 +954,7 @@ final class XcuiActions {
             }
         }
 
-        return hadSoftwareKeyboard
+        return .typed(hadKeyboard: hadSoftwareKeyboard)
     }
 
     private enum CaptureResult {
@@ -1037,31 +1104,204 @@ final class XcuiActions {
         return nodes.first(where: matches)
     }
 
-    private func extractVisibleSample(_ nodes: [CapturedNode]) -> [String] {
+    /// Bounded raw strings describing the screen when a selector was not found. Strings of nodes that
+    /// resemble the target come first, best match first; the remaining slots keep document order.
+    ///
+    /// Mirrors `build_visible_context_for_target` in `crates/deja-flow/src/selector.rs`.
+    private func extractVisibleSample(
+        _ nodes: [CapturedNode],
+        identifier: String?,
+        text: String?
+    ) -> [String] {
+        // Leave on-screen keyboards out: their keys would crowd out the app's own content.
+        // Parents always precede their children in `nodes`.
+        var inKeyboard = [Bool](repeating: false, count: nodes.count)
+        var eligible: [CapturedNode] = []
+        for (position, node) in nodes.enumerated() {
+            inKeyboard[position] = equalsAsciiIgnoreCase(node.elementType, "Keyboard")
+                || (node.parentIndex.map { $0 < position && inKeyboard[$0] } ?? false)
+            if inKeyboard[position] || node.inVolatileChrome || !node.isOnScreen { continue }
+            eligible.append(node)
+        }
+
         var result: [String] = []
         var seen = Set<String>()
-        for node in nodes {
-            if node.inVolatileChrome || !node.isOnScreen { continue }
-            let rawCandidates: [String] = [
-                node.label,
-                node.title,
-                node.identifier,
-                node.value ?? "",
-                node.placeholderValue ?? "",
-            ]
-            for raw in rawCandidates {
+        func append(_ node: CapturedNode, limit: Int) {
+            for raw in node.sampleTexts where result.count < limit {
                 // Preserve exact raw whitespace/newlines so Rust exact-value redactors match
                 // secrets containing repeated spaces or newlines BEFORE whitespace normalization.
                 if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
                 if seen.insert(raw).inserted {
                     result.append(raw)
-                    if result.count >= Self.maxVisibleSampleItems {
-                        return result
+                }
+            }
+        }
+
+        let profile = TargetProfile(patterns: [identifier, text].compactMap { $0 })
+        let ranked = eligible.enumerated()
+            .map { (position: $0.offset, score: profile.score($0.element), node: $0.element) }
+            .filter { $0.score > 0 }
+            .sorted { $0.score != $1.score ? $0.score > $1.score : $0.position < $1.position }
+        for entry in ranked where result.count < Self.maxRankedSampleItems {
+            append(entry.node, limit: Self.maxRankedSampleItems)
+        }
+        for node in eligible where result.count < Self.maxVisibleSampleItems {
+            append(node, limit: Self.maxVisibleSampleItems)
+        }
+        return result
+    }
+
+    /// What a selector's identifier and text say about the element it was looking for. Mirrors
+    /// `TargetProfile` in `crates/deja-flow/src/selector.rs`; works on Unicode scalars like Rust.
+    private struct TargetProfile {
+        private static let interactiveTypes: Set<String> = [
+            "button", "link", "textfield", "securetextfield", "searchfield", "textview", "switch",
+            "toggle", "checkbox", "radiobutton", "slider", "menuitem", "tab", "cell",
+        ]
+        private static let namespaceSeparators: Set<Unicode.Scalar> = [".", ":", "/", "_", "-"]
+        private static let quantifiers: Set<Unicode.Scalar> = ["*", "+", "?", "{"]
+        private static let regexStops: Set<Unicode.Scalar> = ["*", "+", "?", "[", "(", "{", "|"]
+
+        private var literals = Set<String>()
+        private var namespaces: [String] = []
+        private var tokens = Set<String>()
+
+        init(patterns: [String]) {
+            for pattern in patterns {
+                let body = Self.stripAnchors(Array(pattern.unicodeScalars))
+                let literal = Self.normalized(Self.leadingLiteral(body))
+                let scalars = Array(literal.unicodeScalars)
+                if let end = scalars.lastIndex(where: Self.namespaceSeparators.contains) {
+                    let namespace = scalars[...end]
+                    if namespace.contains(where: Self.isAlphanumeric) {
+                        namespaces.append(Self.string(namespace))
+                    }
+                }
+                if !literal.isEmpty {
+                    literals.insert(literal)
+                }
+                Self.collectTokens(Self.stripEscapes(body), into: &tokens)
+            }
+        }
+
+        func score(_ node: CapturedNode) -> Int {
+            if literals.isEmpty && tokens.isEmpty { return 0 }
+            let texts = node.sampleTexts
+            var score = 0
+            if texts.contains(where: { literals.contains(Self.normalized($0)) }) {
+                score += 1_000
+            }
+            let identifier = node.identifier.lowercased()
+            if namespaces.contains(where: { identifier.hasPrefix($0) }) {
+                score += 400
+            }
+            var nodeTokens = Set<String>()
+            for text in texts {
+                Self.collectTokens(Array(text.unicodeScalars), into: &nodeTokens)
+            }
+            score += 100 * min(3, tokens.intersection(nodeTokens).count)
+            if score > 0 && Self.interactiveTypes.contains(node.elementType.lowercased()) {
+                score += 40
+            }
+            return score
+        }
+
+        private static func normalized(_ text: String) -> String {
+            text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        private static func string<S: Sequence>(_ scalars: S) -> String where S.Element == Unicode.Scalar {
+            var view = String.UnicodeScalarView()
+            view.append(contentsOf: scalars)
+            return String(view)
+        }
+
+        private static func isAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
+            scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        }
+
+        private static func isAsciiPunctuation(_ scalar: Unicode.Scalar) -> Bool {
+            switch scalar.value {
+            case 33...47, 58...64, 91...96, 123...126: return true
+            default: return false
+            }
+        }
+
+        /// Removes a leading `^` and an unescaped trailing `$`.
+        private static func stripAnchors(_ pattern: [Unicode.Scalar]) -> [Unicode.Scalar] {
+            var body = pattern[...]
+            if body.first == "^" {
+                body = body.dropFirst()
+            }
+            if body.last == "$" {
+                let rest = body.dropLast()
+                let trailingBackslashes = rest.reversed().prefix { $0 == "\\" }.count
+                if trailingBackslashes % 2 == 0 {
+                    body = rest
+                }
+            }
+            return Array(body)
+        }
+
+        /// Literal text a pattern starts with, up to its first unescaped regex metacharacter. A bare
+        /// `.` without a quantifier counts as a literal dot, since ids such as `tab.feed` are usually
+        /// written unescaped.
+        private static func leadingLiteral(_ body: [Unicode.Scalar]) -> String {
+            var out: [Unicode.Scalar] = []
+            var index = 0
+            while index < body.count {
+                let scalar = body[index]
+                let next = index + 1 < body.count ? body[index + 1] : nil
+                if scalar == "\\" {
+                    guard let next, isAsciiPunctuation(next) else { break }
+                    out.append(next)
+                    index += 2
+                    continue
+                }
+                if regexStops.contains(scalar) { break }
+                if scalar == ".", let next, quantifiers.contains(next) { break }
+                out.append(scalar)
+                index += 1
+            }
+            return string(out)
+        }
+
+        /// Replaces `\d`-style classes with a space and unescapes everything else.
+        private static func stripEscapes(_ body: [Unicode.Scalar]) -> [Unicode.Scalar] {
+            var out: [Unicode.Scalar] = []
+            var escaped = false
+            for scalar in body {
+                if escaped {
+                    out.append(isAlphanumeric(scalar) ? " " : scalar)
+                    escaped = false
+                } else if scalar == "\\" {
+                    escaped = true
+                } else {
+                    out.append(scalar)
+                }
+            }
+            return out
+        }
+
+        /// Adds the lowercase words of `text` (split on non-alphanumerics and camelCase boundaries)
+        /// that are at least two characters long.
+        private static func collectTokens(_ text: [Unicode.Scalar], into out: inout Set<String>) {
+            for word in text.split(whereSeparator: { !isAlphanumeric($0) }).map(Array.init) {
+                var start = 0
+                for i in 1...word.count {
+                    let boundary = i == word.count
+                        || (word[i].properties.isUppercase
+                            && (!word[i - 1].properties.isUppercase
+                                || (i + 1 < word.count && word[i + 1].properties.isLowercase)))
+                    if boundary {
+                        if i - start >= 2 {
+                            out.insert(string(word[start..<i]).lowercased())
+                        }
+                        start = i
                     }
                 }
             }
         }
-        return result
     }
 
     private func mapKeyboardKey(_ key: String) -> String? {

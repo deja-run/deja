@@ -1739,3 +1739,81 @@ async fn flow_executor_drives_deja_fixture_end_to_end_and_reuses_warm_session() 
     println!("miss_visible_context: {}", visible_ctx.format_summary());
     println!("orphaned_xcodebuild_pids: {}", orphans.len());
 }
+
+/// DEJA-99 and Reduce Motion on a real simulator, using the built-in Settings app so nothing is
+/// installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires macOS + Xcode + dedicated iOS simulator (DEJA_IOS_TEST_UDID)"]
+async fn typing_without_focus_is_refused_and_reduce_motion_is_restored() {
+    const SETTINGS: &str = "com.apple.Preferences";
+
+    let udid = require_test_udid();
+    let env = sanitized_simctl_env();
+    let simctl = Simctl::with_env(env.clone());
+    simctl.ensure_booted(&udid).await.expect("boot");
+    let before = simctl.read_reduce_motion(&udid).await.expect("read before");
+    simctl
+        .terminate_app(&udid, SETTINGS)
+        .await
+        .expect("terminate Settings");
+
+    let deja_home = TempDirGuard::new("focus");
+    let mut cfg = IosDriverConfig::new(udid.clone());
+    cfg.env = env;
+    cfg.deja_home = Some(deja_home.path().to_path_buf());
+    cfg.startup_timeout = Duration::from_secs(180);
+    let driver = IosDriver::new(cfg).expect("driver");
+    let cancel = CancellationToken::new();
+
+    // Run the checks in a block so a failure still shuts down and restores the simulator.
+    let checks = async {
+        driver.ensure_session(&cancel).await?;
+        simctl
+            .launch_app(&udid, SETTINGS, &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .map_err(|err| DriverError::Io(std::io::Error::other(err)))?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let first = driver.input_text(SETTINGS, "deja", &cancel).await;
+        // The refusal must leave the runner usable, not crash the XCTest process.
+        let second = driver.input_text(SETTINGS, "deja", &cancel).await;
+        let hierarchy = driver.hierarchy(SETTINGS, false, None, &cancel).await?;
+        let search = hierarchy
+            .nodes
+            .iter()
+            .find(|n| n.element_type == "SearchField" && n.is_on_screen)
+            .map(|n| n.frame.center());
+        // With focus, typing works as before.
+        let focused = match search {
+            Some(point) => {
+                driver.tap_point(SETTINGS, point, &cancel).await?;
+                Some(driver.input_text(SETTINGS, "deja", &cancel).await)
+            }
+            None => None,
+        };
+        let typed = driver
+            .hierarchy(SETTINGS, false, None, &cancel)
+            .await?
+            .nodes
+            .iter()
+            .any(|n| n.value.as_deref() == Some("deja"));
+        Ok::<_, DriverError>((first, second, focused, typed, driver.attach_count()))
+    }
+    .await;
+    let _ = simctl.terminate_app(&udid, SETTINGS).await;
+    driver.shutdown().await.expect("shutdown");
+
+    let after = simctl.read_reduce_motion(&udid).await.expect("read after");
+    assert_eq!(after, before, "Reduce Motion must be restored");
+    let (first, second, focused, typed, attaches) = checks.expect("live checks");
+    for res in [first, second] {
+        assert!(
+            matches!(res, Err(DriverError::NoKeyboardFocus { .. })),
+            "{res:?}"
+        );
+    }
+    assert!(
+        matches!(focused, Some(Ok(()))) && typed,
+        "Settings search: {focused:?}, typed={typed}"
+    );
+    assert_eq!(attaches, 1, "the runner session must stay warm");
+}

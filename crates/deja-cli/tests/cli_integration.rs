@@ -109,6 +109,7 @@ struct MockDriver {
     crash_signal: Arc<Mutex<Option<DriverCrashSignal>>>,
     on_launch: Option<OnLaunchHook>,
     on_ensure_session: Option<OnEnsureSessionHook>,
+    no_keyboard_focus: bool,
 }
 
 impl MockDriver {
@@ -128,6 +129,7 @@ impl MockDriver {
             crash_signal: Arc::new(Mutex::new(None)),
             on_launch: None,
             on_ensure_session: None,
+            no_keyboard_focus: false,
         }
     }
 
@@ -346,7 +348,14 @@ impl PlatformDriver for MockDriver {
         _text: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            if self.no_keyboard_focus {
+                return Err(DriverError::NoKeyboardFocus {
+                    detail: "no focused text field".to_string(),
+                });
+            }
+            Ok(())
+        })
     }
 
     fn erase_text<'a>(
@@ -8695,5 +8704,222 @@ fn regression_r2_f8_invalid_mcp_store_arg_not_echoed_to_stderr() {
     assert!(
         !stderr.contains(&secret_store_path) && !stderr.contains("secret-home"),
         "raw rejected --store path must never be echoed to stderr: {stderr}"
+    );
+}
+
+// ===========================================================================
+// DEJA-99 / DEJA-100: failing step location in reports
+// ===========================================================================
+
+fn write_diagnostics_ws(ws: &TempWs, flow: &str) {
+    ws.write_build("build/App.bin", b"v1");
+    ws.write(
+        "deja.config.json",
+        &json!({
+            "workspaceRoot": ".",
+            "platform": "ios",
+            "appId": TEST_APP_ID,
+            "adapter": "maestro-ios/v1",
+            "buildPath": "build/App.bin",
+            "device": TEST_UDID
+        })
+        .to_string(),
+    );
+    ws.write("flows/checkout.yaml", flow);
+}
+
+async fn run_with(
+    ws: &TempWs,
+    driver: &MockDriver,
+    args: &[&str],
+) -> (u8, deja_cli::output::CapturedOutput) {
+    let (mut deps, cap) = make_deps(
+        &ws.path,
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver.clone())),
+        default_probes(),
+        CancellationToken::new(),
+    );
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
+    );
+    let code = run_cli_from_args(args.iter().copied(), &deps).await;
+    let out = cap.lock().unwrap().clone();
+    (code, out)
+}
+
+#[tokio::test]
+async fn deja100_failed_step_comes_from_the_attempt_that_supplies_failure() {
+    let ws = TempWs::new("deja100-run");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn:\n    id: buy_btn\n- assertVisible:\n    text: Done\n    timeout: 40\n",
+    );
+    ws.write("goals.txt", "batch\n");
+
+    // Launches 0 to 2 pass (one `remember` per goal). After that each run gets two attempts: the
+    // first misses `buy_btn` (step 1), the second misses `Done` (step 2).
+    let buy = node_with_label("buy_btn", "Buy");
+    let trees = [
+        vec![buy.clone(), node_with_label("done", "Done")],
+        vec![node_with_label("other", "Other")],
+        vec![buy],
+    ]
+    .map(|nodes| hierarchy_with_nodes(TEST_APP_ID, nodes));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let mut driver = MockDriver::new(vec![trees[0].clone()]);
+    let (script, counter) = (driver.hierarchies.clone(), launches.clone());
+    driver = driver.with_on_launch(Arc::new(move |_| {
+        let tree = match counter.fetch_add(1, Ordering::SeqCst) {
+            0..=2 => &trees[0],
+            n if n % 2 == 1 => &trees[1],
+            _ => &trees[2],
+        };
+        *script.lock().unwrap() = vec![tree.clone()];
+    }));
+
+    for goal in ["checkout", "batch", "human"] {
+        let (code, out) = run_with(
+            &ws,
+            &driver,
+            &[
+                "deja",
+                "remember",
+                goal,
+                "--flow",
+                "flows/checkout.yaml",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{out:?}");
+        let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(rep.get("failedStep").is_none(), "a pass has no failedStep");
+    }
+
+    // Without a manifest a replay runs the stored copy, so that is the file it names.
+    let expected = |rep: &Value| {
+        json!({
+            "stepIndex": 1,
+            "command": "tapOn",
+            "kind": "selector_not_found",
+            "flowFile": rep["yamlPath"],
+            "flowLine": 4
+        })
+    };
+
+    // Attempt 1 fails at step 1 and attempt 2 at step 2; the report describes attempt 1.
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "run", "checkout", "--rerun-failed", "--json"],
+    )
+    .await;
+    assert_eq!(code, 7, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["failure"], rep["attempts"][0]["failure"]);
+    assert_ne!(rep["failure"], rep["attempts"][1]["failure"]);
+    assert!(rep["yamlPath"].is_string());
+    assert_eq!(rep["failedStep"], expected(&rep));
+    assert!(rep["failure"].get("failedStep").is_none());
+    assert!(rep["attempts"][0].get("failedStep").is_none());
+    let latest: Value = serde_json::from_str(
+        &fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(latest["failedStep"], expected(&rep));
+
+    // Batch goals carry the same field in their embedded report.
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &[
+            "deja",
+            "run",
+            "--goals",
+            "goals.txt",
+            "--rerun-failed",
+            "--json",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    let goal = &rep["goals"][0]["report"];
+    assert_eq!(goal["failedStep"], expected(goal), "{rep}");
+
+    // Human output prints the location under the failure line; the summary line is unaffected.
+    let (_, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "run", "human", "--rerun-failed", "--summary"],
+    )
+    .await;
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    let stored = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("  flow: "))
+        .expect("flow line");
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("  failure: "))
+        .expect("failure line");
+    assert_eq!(
+        lines[at + 1],
+        format!("  at: {stored}:4 (step index 1)"),
+        "{}",
+        out.stdout
+    );
+    let summary = lines.last().unwrap();
+    assert!(summary.starts_with("deja-summary v=1 outcome=flaky "));
+    assert!(!summary.contains(".yaml") && !summary.contains("index"));
+}
+
+#[tokio::test]
+async fn deja99_missing_keyboard_focus_reports_unknown_and_is_not_repairable() {
+    let ws = TempWs::new("deja99-focus");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- inputText: hello\n",
+    );
+    let mut driver = MockDriver::new(vec![hierarchy_with_nodes(
+        TEST_APP_ID,
+        vec![node_with_label("email", "Email")],
+    )]);
+    driver.no_keyboard_focus = true;
+
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &[
+            "deja",
+            "remember",
+            "checkout",
+            "--flow",
+            "flows/checkout.yaml",
+            "--summary",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["outcome"], "failed");
+    assert_eq!(rep["failure"]["category"], "unknown");
+    assert_eq!(rep["failure"]["repairEligible"], false);
+    assert_eq!(
+        rep["failedStep"],
+        json!({
+            "stepIndex": 1,
+            "command": "inputText",
+            "kind": "no_keyboard_focus",
+            "flowFile": "flows/checkout.yaml",
+            "flowLine": 4
+        })
+    );
+    assert!(
+        out.stderr.contains("outcome=failed") && out.stderr.contains(" failure=unknown "),
+        "{}",
+        out.stderr
     );
 }

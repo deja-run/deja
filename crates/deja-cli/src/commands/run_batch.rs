@@ -2365,6 +2365,11 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         } else {
             first.visible_context.clone()
         };
+        report.failed_step = if final_passed {
+            None
+        } else {
+            first.failed_step.clone()
+        };
 
         persist_per_goal_internal_report(
             &ctx.config.workspace_root,
