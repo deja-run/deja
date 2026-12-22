@@ -230,6 +230,35 @@ fn dense_overlapping_values_collapse_quickly() {
     assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
 }
 
+/// The secret matches at almost every byte, so a search that starts again after each match would compare
+/// 250 million bytes.
+#[test]
+fn long_repeated_values_collapse_quickly() {
+    for unit in ["a", "ab", "é"] {
+        let repeat = |len: usize| unit.repeat(len / unit.len());
+        let text = repeat(64 * 1024);
+        let redactor = create_redactor("", None, &[repeat(4 * 1024)]);
+        let provider = provider_key_redactor([("API_TOKEN", repeat(4 * 1024 - 2))]);
+        // The fastest of a few runs, so that a busy machine does not matter.
+        let fastest = |redact: &dyn Fn() -> String, expected: &str| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert_eq!(redact(), expected);
+                    started.elapsed().as_millis()
+                })
+                .min()
+                .unwrap()
+        };
+        let took = [
+            fastest(&|| redactor.redact(&text), "<redacted-fixture-value>"),
+            fastest(&|| provider.redact(&text), "<redacted-secret>"),
+        ];
+        println!("{unit}: {took:?} ms");
+        assert!(took.iter().all(|&ms| ms < 200), "{unit}: {took:?} ms");
+    }
+}
+
 #[test]
 fn combined_redaction_finds_everything_before_it_hides_anything() {
     const FIXTURE: &str = "<redacted-fixture-value>";
@@ -251,6 +280,39 @@ fn combined_redaction_finds_everything_before_it_hides_anything() {
             "",
             "x postgres://user:supersecretpw@db.example.com",
             "x $@db.example.com",
+        ),
+        // One value is glued to the scheme of a URL, which is then too long to be one or starts with a
+        // digit, and another value covers the `://`.
+        (
+            &["sample-0123456789-0123456789-0123456789-"],
+            "postgres://us",
+            "sample-0123456789-0123456789-0123456789-postgres://user:supersecretpw@db.example.com",
+            "#$er:$@db.example.com",
+        ),
+        (
+            &["1-blue-"],
+            "res://us",
+            "1-blue-postgres://user:supersecretpw@db",
+            "#postg$er:$@db",
+        ),
+        (
+            &["res://us"],
+            "1-blue-x",
+            "1-blue-xpostgres://user:supersecretpw@db",
+            "$postg#er:$@db",
+        ),
+        (
+            &["1-blue-", "res://us"],
+            "",
+            "1-blue-postgres://user:supersecretpw@db",
+            "#postg#er:$@db",
+        ),
+        // One value covers the `://`, and another one a `/` in the password.
+        (
+            &["b/c"],
+            "res://us",
+            "postgres://user:ab/cd@db.example.com",
+            "postg$er:$@db.example.com",
         ),
         // A fixture value and an environment secret that overlap, in both orders.
         (

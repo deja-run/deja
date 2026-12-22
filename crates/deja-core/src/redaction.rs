@@ -184,8 +184,7 @@ pub fn is_key_like_name(name: &str) -> bool {
 pub struct Redactor {
     /// Workspace and home paths with their placeholders, replaced in order.
     paths: Vec<(String, &'static str)>,
-    /// Non-empty values to hide, without duplicates.
-    fixture_values: Vec<String>,
+    fixture_values: Vec<Literal>,
 }
 
 impl Redactor {
@@ -193,7 +192,7 @@ impl Redactor {
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         let text = self.replace_paths(text);
-        replace_spans(&text, literal_sources(&self.literals())).unwrap_or(text)
+        replace_spans(&text, literal_sources(&self.fixture_values)).unwrap_or(text)
     }
 
     fn replace_paths(&self, text: &str) -> String {
@@ -202,13 +201,6 @@ impl Redactor {
             out = out.replace(search.as_str(), replacement);
         }
         out
-    }
-
-    fn literals(&self) -> Vec<Literal<'_>> {
-        self.fixture_values
-            .iter()
-            .map(|value| (value.as_str(), SpanKind::Fixture))
-            .collect()
     }
 }
 
@@ -220,8 +212,7 @@ impl Redactor {
 #[must_use]
 pub fn redact_combined(redactor: &Redactor, provider: &ProviderKeyRedactor, text: &str) -> String {
     let text = redactor.replace_paths(text);
-    let literals = [redactor.literals(), provider.literals()].concat();
-    replace_secrets(&text, &literals).unwrap_or(text)
+    replace_secrets(&text, &redactor.fixture_values, &provider.env_values).unwrap_or(text)
 }
 
 /// What a [`Span`] hides, which decides its placeholder.
@@ -245,53 +236,127 @@ struct Span {
 
 type Spans<'a> = Box<dyn Iterator<Item = Span> + 'a>;
 
-/// Finds spans of one kind in a text, one at a time and ordered by start.
+/// A non-empty value to hide.
+#[derive(Debug, Clone)]
+struct Literal {
+    value: String,
+    kind: SpanKind,
+    /// The Knuth-Morris-Pratt table: for each prefix of `value`, the length of the longest shorter
+    /// prefix that it ends with.
+    borders: Vec<usize>,
+}
+
+impl Literal {
+    /// Literals for all non-empty `values`, without duplicates.
+    fn all(mut values: Vec<String>, kind: SpanKind) -> Vec<Self> {
+        values.retain(|value| !value.is_empty());
+        values.sort_unstable();
+        values.dedup();
+        let new = |value: String| {
+            let mut borders = vec![0; value.len()];
+            for index in 1..value.len() {
+                borders[index] = next_match_len(
+                    value.as_bytes(),
+                    &borders,
+                    borders[index - 1],
+                    value.as_bytes()[index],
+                );
+            }
+            Self {
+                value,
+                kind,
+                borders,
+            }
+        };
+        values.into_iter().map(new).collect()
+    }
+}
+
+/// How much of `value` matches up to and including `byte`, if `matched` bytes, but not all, matched
+/// before it.
+fn next_match_len(value: &[u8], borders: &[usize], mut matched: usize, byte: u8) -> usize {
+    while matched > 0 && value[matched] != byte {
+        matched = borders[matched - 1];
+    }
+    matched + usize::from(value[matched] == byte)
+}
+
+/// Finds every occurrence of a literal in a text, also those that overlap, in linear time.
+struct LiteralSearch<'a> {
+    literal: &'a Literal,
+    /// The text before this byte is done.
+    position: usize,
+    /// How much of the value the text before `position` ends with. An occurrence can start there.
+    matched: usize,
+}
+
+impl LiteralSearch<'_> {
+    /// The next span in `text`: an occurrence, together with all that overlap it.
+    fn next(&mut self, text: &str) -> Option<Span> {
+        let Literal {
+            value,
+            kind,
+            borders,
+        } = self.literal;
+        let mut span: Option<Span> = None;
+        loop {
+            if span.is_some_and(|span| self.position - self.matched >= span.end) {
+                return span;
+            }
+            if self.matched == 0 {
+                // Nothing to continue. This runs at most once per occurrence, so it stays linear.
+                while !text.is_char_boundary(self.position) {
+                    self.position += 1;
+                }
+                self.position += text[self.position..].find(value.as_str())? + value.len();
+                self.matched = value.len();
+            } else {
+                let Some(&byte) = text.as_bytes().get(self.position) else {
+                    return span;
+                };
+                self.matched = next_match_len(value.as_bytes(), borders, self.matched, byte);
+                self.position += 1;
+            }
+            if self.matched == value.len() {
+                self.matched = borders[value.len() - 1];
+                let start = span.map_or(self.position - value.len(), |span| span.start);
+                span = Some(Span {
+                    start,
+                    end: self.position,
+                    kind: *kind,
+                });
+            }
+        }
+    }
+}
+
+/// Finds spans in a text, one at a time and ordered by start.
 enum SpanSource<'a> {
-    /// Every occurrence of a non-empty `value` from the byte `from` on, also those that overlap.
-    Literal {
-        value: &'a str,
-        kind: SpanKind,
-        from: usize,
-    },
+    Literal(LiteralSearch<'a>),
     /// Spans that are already in order.
     Pattern(Spans<'a>),
 }
 
-/// A non-empty value to hide.
-type Literal<'a> = (&'a str, SpanKind);
-
-fn literal_sources<'a>(literals: &[Literal<'a>]) -> Vec<SpanSource<'a>> {
-    literals
-        .iter()
-        .map(|&(value, kind)| SpanSource::Literal {
-            value,
-            kind,
-            from: 0,
-        })
-        .collect()
-}
-
 impl SpanSource<'_> {
-    /// The next span in `text`. Occurrences of a literal that end at or before `covered` may be left out.
-    fn next(&mut self, text: &str, covered: usize) -> Option<Span> {
+    fn next(&mut self, text: &str) -> Option<Span> {
         match self {
-            Self::Literal { value, kind, from } => {
-                // An occurrence that starts before this byte also ends before or at `covered`.
-                *from = (*from).max(covered.saturating_sub(value.len() - 1));
-                while !text.is_char_boundary(*from) {
-                    *from += 1;
-                }
-                let start = *from + text[*from..].find(*value)?;
-                *from = start + 1;
-                Some(Span {
-                    start,
-                    end: start + value.len(),
-                    kind: *kind,
-                })
-            }
+            Self::Literal(search) => search.next(text),
             Self::Pattern(spans) => spans.next(),
         }
     }
+}
+
+fn literal_sources<'a>(literals: impl IntoIterator<Item = &'a Literal>) -> Vec<SpanSource<'a>> {
+    literals
+        .into_iter()
+        .map(|literal| {
+            SpanSource::Literal(LiteralSearch {
+                literal,
+                position: 0,
+                matched: 0,
+            })
+        })
+        .collect()
 }
 
 /// Calls `each` in order for everything that `sources` find in `text`.
@@ -302,7 +367,7 @@ fn for_each_merged(text: &str, mut sources: Vec<SpanSource<'_>>, mut each: impl 
     let mut upcoming: BinaryHeap<Reverse<(Span, usize)>> = sources
         .iter_mut()
         .enumerate()
-        .filter_map(|(index, source)| Some(Reverse((source.next(text, 0)?, index))))
+        .filter_map(|(index, source)| Some(Reverse((source.next(text)?, index))))
         .collect();
     let Some(&Reverse((mut current, _))) = upcoming.peek() else {
         return;
@@ -317,7 +382,7 @@ fn for_each_merged(text: &str, mut sources: Vec<SpanSource<'_>>, mut each: impl 
                 current.kind = SpanKind::Secret;
             }
         }
-        if let Some(next) = sources[index].next(text, current.end) {
+        if let Some(next) = sources[index].next(text) {
             upcoming.push(Reverse((next, index)));
         }
     }
@@ -364,12 +429,14 @@ fn blank_spans(text: &str, sources: Vec<SpanSource<'_>>) -> Option<String> {
     Some(out)
 }
 
-/// Replace the `literals` and what the provider patterns find in `text`, or return `None` if there is
+/// Replace the literals and what the provider patterns find in `text`, or return `None` if there is
 /// nothing to hide.
-fn replace_secrets(text: &str, literals: &[Literal<'_>]) -> Option<String> {
+fn replace_secrets(text: &str, fixtures: &[Literal], secrets: &[Literal]) -> Option<String> {
+    let literals = || literal_sources(fixtures.iter().chain(secrets));
     // Some patterns match only once their neighbor is hidden, such as a key glued to a value, or a URL
     // password with a `/` in a hidden part. So each pattern also gets the text without the finds so far.
-    let mut blanked = blank_spans(text, literal_sources(literals));
+    let without_literals = blank_spans(text, literals());
+    let mut blanked = without_literals.clone();
     let mut found: Vec<Span> = Vec::new();
     for pattern in PROVIDER_PATTERNS {
         let rest = blanked.as_deref().unwrap_or(text);
@@ -383,10 +450,25 @@ fn replace_secrets(text: &str, literals: &[Literal<'_>]) -> Option<String> {
     blanked?;
     found.sort_unstable();
 
-    let mut sources = literal_sources(literals);
+    // The other way round, a hidden part can keep a pattern from matching. So the patterns also get the
+    // text as it is, and with only the fixture values or only the environment secrets hidden: one can
+    // be glued to the scheme of a URL while the other covers its `://`.
+    let without_one_kind: Vec<String> = match (
+        blank_spans(text, literal_sources(fixtures)),
+        blank_spans(text, literal_sources(secrets)),
+    ) {
+        (Some(without_fixtures), Some(without_secrets)) => vec![without_fixtures, without_secrets],
+        // Same as `without_literals`.
+        _ => Vec::new(),
+    };
+    let mut sources = literals();
     sources.push(SpanSource::Pattern(Box::new(found.into_iter())));
-    // The other way round, a hidden part can keep a pattern from matching, such as the scheme of a URL.
-    sources.extend(PROVIDER_PATTERNS.map(|pattern| SpanSource::Pattern(pattern(text))));
+    for view in iter::once(text).chain(without_one_kind.iter().map(String::as_str)) {
+        sources.extend(PROVIDER_PATTERNS.map(|pattern| SpanSource::Pattern(pattern(view))));
+    }
+    if let Some(ref hidden) = without_literals {
+        sources.push(SpanSource::Pattern(url_passwords(text, hidden)));
+    }
     replace_spans(text, sources)
 }
 
@@ -408,16 +490,9 @@ pub fn create_redactor(
     {
         paths.push((home.to_string(), "<home>"));
     }
-    let mut fixture_values: Vec<String> = fixture_values
-        .iter()
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .collect();
-    fixture_values.sort_unstable();
-    fixture_values.dedup();
     Redactor {
         paths,
-        fixture_values,
+        fixture_values: Literal::all(fixture_values.to_vec(), SpanKind::Fixture),
     }
 }
 
@@ -485,7 +560,10 @@ fn is_ascii_word_byte(byte: u8) -> bool {
 
 /// The first URL password in `input` from `search_from` on, found in linear time. Matches:
 /// `/(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]{1,1024}(?=@)/g`
-fn next_url_password(input: &str, mut search_from: usize) -> Option<Span> {
+///
+/// `hidden` is `input` or the same text with [`BLANK`]s. The limits for a scheme do not apply to one that
+/// is partly blank there, because a value can be glued to it.
+fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Option<Span> {
     let bytes = input.as_bytes();
 
     while let Some(rel_sep) = input[search_from..].find("://") {
@@ -498,7 +576,8 @@ fn next_url_password(input: &str, mut search_from: usize) -> Option<Span> {
         }
         let scheme_len = sep - scheme_start;
         let is_scheme = (1..=32).contains(&scheme_len) && bytes[scheme_start].is_ascii_alphabetic();
-        let is_hidden = input[..sep].ends_with(BLANK);
+        let is_hidden = input[..sep].ends_with(BLANK)
+            || hidden.as_bytes()[scheme_start..sep].contains(&(BLANK as u8));
         if !is_scheme && !is_hidden {
             search_from = sep + 3;
             continue;
@@ -554,12 +633,7 @@ fn next_url_password(input: &str, mut search_from: usize) -> Option<Span> {
 type Pattern = fn(&str) -> Spans<'_>;
 
 const PROVIDER_PATTERNS: [Pattern; 7] = [
-    |text| {
-        let first = next_url_password(text, 0);
-        Box::new(iter::successors(first, |password| {
-            next_url_password(text, password.end)
-        }))
-    },
+    |text| url_passwords(text, text),
     |text| keys(text, sk_pk_rk_regex(), is_token_word_char, None),
     |text| keys(text, gh_token_regex(), is_token_word_char, None),
     |text| keys(text, github_pat_regex(), is_token_word_char, None),
@@ -579,6 +653,13 @@ const PROVIDER_PATTERNS: [Pattern; 7] = [
         }))
     },
 ];
+
+fn url_passwords<'a>(text: &'a str, hidden: &'a str) -> Spans<'a> {
+    let first = next_url_password(text, hidden, 0);
+    Box::new(iter::successors(first, move |password| {
+        next_url_password(text, hidden, password.end)
+    }))
+}
 
 fn keys<'a>(
     text: &'a str,
@@ -616,21 +697,14 @@ fn bounded_matches<'a>(
 /// Redacts values of key-like environment variables plus URL passwords and provider token shapes.
 #[derive(Debug, Clone)]
 pub struct ProviderKeyRedactor {
-    env_values: Vec<String>,
+    env_values: Vec<Literal>,
 }
 
 impl ProviderKeyRedactor {
     /// Redact environment secret values, URL passwords, and provider key shapes in linear time.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        replace_secrets(text, &self.literals()).unwrap_or_else(|| text.to_string())
-    }
-
-    fn literals(&self) -> Vec<Literal<'_>> {
-        self.env_values
-            .iter()
-            .map(|value| (value.as_str(), SpanKind::Secret))
-            .collect()
+        replace_secrets(text, &[], &self.env_values).unwrap_or_else(|| text.to_string())
     }
 }
 
@@ -642,7 +716,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let mut env_values: Vec<String> = env
+    let env_values: Vec<String> = env
         .into_iter()
         .filter_map(|(name, value)| {
             let floor = secret_floor(name.as_ref())?;
@@ -654,7 +728,7 @@ where
             }
         })
         .collect();
-    env_values.sort_unstable();
-    env_values.dedup();
-    ProviderKeyRedactor { env_values }
+    ProviderKeyRedactor {
+        env_values: Literal::all(env_values, SpanKind::Secret),
+    }
 }
