@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
-    WalkFailure, create_redactor, provider_key_redactor,
+    WalkFailure, create_redactor, provider_key_redactor, redact_combined,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,6 +46,7 @@ use crate::selector::{
     self, CompiledSelector, Selector, build_visible_context, build_visible_context_for_target,
 };
 use crate::timing::{RunTimingBreakdown, StepTiming};
+use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum byte length produced by a single `${VAR}` interpolation pass (64 KiB).
 pub const MAX_INTERPOLATED_BYTES: usize = 64 * 1024;
@@ -128,11 +129,24 @@ pub enum FlowExecutionError {
 #[derive(Debug, Clone, Default)]
 pub struct EnvStack {
     frames: Vec<BTreeMap<String, String>>,
+    /// Shadow every frame, whatever is pushed later.
+    overrides: BTreeMap<String, String>,
 }
 
 impl EnvStack {
     pub fn new(base: BTreeMap<String, String>) -> Self {
-        Self { frames: vec![base] }
+        Self::with_overrides(base, BTreeMap::new())
+    }
+
+    /// A stack whose `overrides` (command-line `-e KEY=VAL`) win over `base` and every pushed frame.
+    pub fn with_overrides(
+        base: BTreeMap<String, String>,
+        overrides: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            frames: vec![base],
+            overrides,
+        }
     }
 
     pub fn push(&mut self, frame: BTreeMap<String, String>) {
@@ -144,6 +158,9 @@ impl EnvStack {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
+        if let Some(val) = self.overrides.get(key) {
+            return Some(val.as_str());
+        }
         for frame in self.frames.iter().rev() {
             if let Some(val) = frame.get(key) {
                 return Some(val.as_str());
@@ -160,6 +177,7 @@ impl EnvStack {
                 out.insert(k.clone(), v.clone());
             }
         }
+        out.extend(self.overrides.clone());
         out
     }
 
@@ -293,6 +311,10 @@ pub struct FlowExecutionConfig {
     pub screenshot_no_clobber: bool,
     pub app_id_override: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Command-line `-e KEY=VAL` values. They win over `env`, flow headers and `runFlow.env`.
+    pub env_overrides: BTreeMap<String, String>,
+    /// Suite-wide hooks from a workspace `config.yaml`, run around the root flow's own hooks.
+    pub workspace_hooks: Option<Arc<WorkspaceHooks>>,
     pub default_step_timeout: Duration,
     pub default_animation_timeout: Duration,
     pub flow_timeout: Option<Duration>,
@@ -338,6 +360,8 @@ impl FlowExecutionConfig {
             screenshot_no_clobber: false,
             app_id_override: None,
             env: BTreeMap::new(),
+            env_overrides: BTreeMap::new(),
+            workspace_hooks: None,
             default_step_timeout: DEFAULT_STEP_TIMEOUT,
             default_animation_timeout: DEFAULT_ANIMATION_TIMEOUT,
             flow_timeout: None,
@@ -363,6 +387,21 @@ impl FlowExecutionConfig {
             map.insert(file.source.clone(), file.bytes.clone());
         }
         self.closure_snapshot = Some(map);
+        self
+    }
+
+    /// Run `hooks` around the root flow, adding the files they read to the closure snapshot. Call this
+    /// after [`Self::with_closure_snapshot`].
+    #[must_use]
+    pub fn with_workspace_hooks(mut self, hooks: Arc<WorkspaceHooks>) -> Self {
+        if let Some(ref mut snapshot) = self.closure_snapshot {
+            for file in &hooks.closure.files {
+                snapshot
+                    .entry(file.source.clone())
+                    .or_insert_with(|| file.bytes.clone());
+            }
+        }
+        self.workspace_hooks = Some(hooks);
         self
     }
 }
@@ -831,7 +870,10 @@ impl FlowExecutor {
         let mut state = RuntimeState {
             canonical_workspace,
             platform: driver.platform(),
-            env: EnvStack::new(self.config.env.clone()),
+            env: EnvStack::with_overrides(
+                self.config.env.clone(),
+                self.config.env_overrides.clone(),
+            ),
             app_id: self.config.app_id_override.clone(),
             step_counter: 0,
             assertions_executed: 0,
@@ -851,15 +893,8 @@ impl FlowExecutor {
         let exec_started = Instant::now();
         let result = match driver.ensure_session(&child_cancel).await {
             Ok(()) => {
-                self.execute_parsed_flow(
-                    driver,
-                    parsed,
-                    &flow_dir,
-                    false,
-                    &mut state,
-                    &child_cancel,
-                )
-                .await
+                self.execute_root_flow(driver, parsed, &flow_dir, &mut state, &child_cancel)
+                    .await
             }
             Err(err) => Err(self.driver_err_to_failed_step(
                 0,
@@ -1154,9 +1189,7 @@ impl FlowExecutor {
     }
 
     fn scrub(&self, text: &str) -> String {
-        self.config
-            .provider_redactor
-            .redact(&self.config.redactor.redact(text))
+        redact_combined(&self.config.redactor, &self.config.provider_redactor, text)
     }
 
     fn scrub_failed_step(&self, ctx: &mut FailedStepContext) {
@@ -1178,6 +1211,105 @@ impl FlowExecutor {
         {
             source.flow_file = Some(self.scrub(file));
         }
+    }
+
+    /// Combines a flow's result with that of its `onFlowComplete` steps. An earlier failure wins, and
+    /// the hook's error is then only recorded.
+    fn merge_complete_hook(
+        &self,
+        primary: StepResult,
+        complete: StepResult,
+        state: &mut RuntimeState,
+    ) -> StepResult {
+        let Err(mut hook_err) = complete else {
+            return primary;
+        };
+        if hook_err.failed_app_id.is_none() {
+            hook_err.failed_app_id = state.app_id.clone();
+        }
+        if primary.is_ok() {
+            return Err(hook_err);
+        }
+        self.scrub_failed_step(&mut hook_err);
+        warn!(
+            command = %hook_err.command,
+            "onFlowComplete hook failed after primary flow failure; preserving primary error"
+        );
+        state
+            .hook_errors
+            .push(format!("{}: {}", hook_err.label, hook_err.message));
+        primary
+    }
+
+    /// Runs the root flow inside the workspace hooks: workspace `onFlowStart`, the flow with its own
+    /// hooks, then workspace `onFlowComplete`, which also runs after a failure.
+    async fn execute_root_flow<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        flow: &ParsedFlow,
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        let Some(hooks) = self.config.workspace_hooks.as_deref() else {
+            return self
+                .execute_parsed_flow(driver, flow, flow_dir, false, state, cancel)
+                .await;
+        };
+        let (header, lines) = (&hooks.flow.header, &hooks.flow.lines);
+        let mut result = self
+            .execute_workspace_hook(
+                driver,
+                hooks,
+                &header.on_flow_start,
+                &lines.on_flow_start,
+                state,
+                cancel,
+            )
+            .await;
+        if result.is_ok() {
+            result = self
+                .execute_parsed_flow(driver, flow, flow_dir, false, state, cancel)
+                .await;
+        }
+        if let Err(ref mut failed) = result
+            && failed.failed_app_id.is_none()
+        {
+            failed.failed_app_id = state.app_id.clone();
+        }
+        if cancel.is_cancelled() || state.checkpoint_info.abort.is_some() {
+            return result;
+        }
+        let complete = self
+            .execute_workspace_hook(
+                driver,
+                hooks,
+                &header.on_flow_complete,
+                &lines.on_flow_complete,
+                state,
+                cancel,
+            )
+            .await;
+        self.merge_complete_hook(result, complete, state)
+    }
+
+    /// Runs hook steps with the workspace config on top of the call stack, so failures point at it.
+    async fn execute_workspace_hook<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        hooks: &WorkspaceHooks,
+        steps: &[FlowStep],
+        lines: &[StepLines],
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        let dir = hooks.source.parent().unwrap_or(&hooks.source);
+        state.call_stack.push(hooks.source.clone());
+        let result = self
+            .execute_steps(driver, steps, lines, dir, state, cancel)
+            .await;
+        state.call_stack.pop();
+        result
     }
 
     fn execute_parsed_flow<'a, D: PlatformDriver + ?Sized>(
@@ -1326,23 +1458,7 @@ impl FlowExecutor {
                         cancel,
                     )
                     .await;
-                if let Err(mut hook_err) = complete_result {
-                    if hook_err.failed_app_id.is_none() {
-                        hook_err.failed_app_id = state.app_id.clone();
-                    }
-                    if primary_result.is_err() {
-                        self.scrub_failed_step(&mut hook_err);
-                        warn!(
-                            command = %hook_err.command,
-                            "onFlowComplete hook failed after primary flow failure; preserving primary error"
-                        );
-                        state
-                            .hook_errors
-                            .push(format!("{}: {}", hook_err.label, hook_err.message));
-                    } else {
-                        primary_result = Err(hook_err);
-                    }
-                }
+                primary_result = self.merge_complete_hook(primary_result, complete_result, state);
             }
 
             if is_child_flow {
@@ -1412,6 +1528,16 @@ impl FlowExecutor {
                 .checkpoint_info
                 .set(CheckpointStatus::Ineligible, Some(reason));
         };
+
+        if self
+            .config
+            .workspace_hooks
+            .as_ref()
+            .is_some_and(|hooks| !hooks.flow.header.on_flow_start.is_empty())
+        {
+            ineligible(state, "the workspace has onFlowStart hooks".to_string());
+            return None;
+        }
 
         // The prefix subflow is the first plain `runFlow` file among the first two root steps.
         let subflow_path = flow.steps.iter().take(2).find_map(|step| match step {
@@ -5813,7 +5939,7 @@ fn stage_snapshot_media_file(
     Ok(dest)
 }
 
-fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, FlowExecutionError> {
+pub(crate) fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, FlowExecutionError> {
     let file = File::open(path).map_err(|err| {
         FlowExecutionError::PathConfinement(format!("failed to open file: {err}"))
     })?;

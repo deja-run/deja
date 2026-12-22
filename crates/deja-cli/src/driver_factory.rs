@@ -17,12 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::fingerprint_tree_cancellable;
-use deja_driver_ios::cache::{
-    build_cache_key, detect_toolchain, native_simulator_arch, resolve_deja_home,
-};
+use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
 use deja_driver_ios::{
-    IosDriver, IosDriverConfig, Simctl, SimctlEnv, default_crash_report_dir, embed,
-    find_device_runtime_version,
+    IosDriver, IosDriverConfig, IosRunnerCacheKey, Simctl, SimctlEnv, default_crash_report_dir,
+    find_device_runtime_version, ios_runner_cache_dir,
 };
 use deja_driver_web::{
     ScreenSize, WebDriver, WebDriverConfig, WebDriverError, discover_working_chromium,
@@ -243,7 +241,7 @@ pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFac
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealDriverFactory;
 
-fn simctl_env_from_map(env: &BTreeMap<String, String>) -> SimctlEnv {
+pub(crate) fn simctl_env_from_map(env: &BTreeMap<String, String>) -> SimctlEnv {
     SimctlEnv {
         env_path: env.get("PATH").map(OsString::from),
         developer_dir: env.get("DEVELOPER_DIR").map(OsString::from),
@@ -1252,15 +1250,9 @@ impl DoctorProbes for RealDoctorProbes {
                     });
                     match resolve_deja_home(deja_home_override) {
                         Ok(home) => {
-                            let source_sha = embed::source_sha256();
-                            let arch = native_simulator_arch();
-                            let cache_key =
-                                build_cache_key(&tc.xcode_build, &tc.ios_sdk, arch, &source_sha);
-                            let marker = home
-                                .join("ios-runner")
-                                .join("builds")
-                                .join(&cache_key)
-                                .join("ready.marker");
+                            let cache_key = IosRunnerCacheKey::new(tc).cache_key;
+                            let marker =
+                                ios_runner_cache_dir(&home, &cache_key).join("ready.marker");
                             if marker.is_file() {
                                 checks.push(DoctorCheck {
                                     name: "ios-runner-cache".to_string(),

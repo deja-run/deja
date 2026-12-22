@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use deja_core::{
     ArtifactKind, CacheStatus, EngineReport, EngineSource, FailureCategory, ProviderKeyRedactor,
     Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, create_redactor,
-    normalize_goal, provider_key_redactor, redact_json,
+    normalize_goal, provider_key_redactor, redact_combined, redact_json_combined, secret_floor,
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
@@ -170,6 +170,22 @@ pub struct BatchGoalResult {
     pub errors: Vec<String>,
 }
 
+/// Which suite a `deja test` report is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuiteReport {
+    /// Workspace-relative.
+    pub path: String,
+    /// Workspace config that was used, workspace-relative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    /// `--shard`, as `K/N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+    /// Flows selected in the whole suite, before `--shard`.
+    pub selected_flows: usize,
+}
+
 /// Structured report emitted for multi-goal batch runs (`deja run --goals ...` / `deja run --all`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +214,9 @@ pub struct CliBatchRunReport {
     pub scheduled_order: Vec<String>,
     pub counts: BatchCounts,
     pub goals: Vec<BatchGoalResult>,
+    /// Present for `deja test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<SuiteReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<RunArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -252,10 +271,37 @@ impl RedactionContext {
         Self { redactor, provider }
     }
 
+    /// [`Self::new`] that also hides the values of secret-like variables given to flows, such as
+    /// `-e PASSWORD=...`. The same names count as secret as for process environment variables.
+    #[must_use]
+    pub fn with_flow_env<'a>(
+        workspace_root: &Path,
+        home_dir: Option<&Path>,
+        forbidden_values: &[String],
+        env_vars: &BTreeMap<String, String>,
+        flow_env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Self {
+        let mut hidden = forbidden_values.to_vec();
+        for (name, value) in flow_env {
+            // `${NAME}` on its own only refers to a value.
+            let is_reference = value
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .is_some_and(|name| !name.contains(['$', '{', '}']));
+            if secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
+                && !is_reference
+                && !hidden.contains(value)
+            {
+                hidden.push(value.clone());
+            }
+        }
+        Self::new(workspace_root, home_dir, &hidden, env_vars)
+    }
+
     /// Redact an arbitrary text string through both configured and provider-key redactors.
     #[must_use]
     pub fn redact_str(&self, text: &str) -> String {
-        self.provider.redact(&self.redactor.redact(text))
+        redact_combined(&self.redactor, &self.provider, text)
     }
 
     /// Derive a safe display/export `goalKey` by redacting `raw_goal` BEFORE normalizing/lowercasing,
@@ -286,8 +332,7 @@ impl RedactionContext {
     /// Recursively redact a JSON value (secret key names + workspace/home/fixture + provider patterns).
     #[must_use]
     pub fn redact_json(&self, value: &Value) -> Value {
-        let first = redact_json(value, &self.redactor);
-        redact_json_provider_pass(&first, &self.provider)
+        redact_json_combined(value, &self.redactor, &self.provider)
     }
 
     /// Serialize and redact a [`CliRunReport`] to a JSON value.
@@ -347,26 +392,6 @@ fn slugify_for_redaction(lower: &str) -> String {
         slug.pop();
     }
     slug
-}
-
-fn redact_json_provider_pass(value: &Value, provider: &ProviderKeyRedactor) -> Value {
-    match value {
-        Value::String(s) => Value::String(provider.redact(s)),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| redact_json_provider_pass(item, provider))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), redact_json_provider_pass(v, provider));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
 }
 
 /// Convert a path inside `workspace_root` to a clean workspace-relative `/` string when possible.
@@ -797,7 +822,12 @@ pub fn print_human_batch_report(
 ) {
     let fp_short = format_fingerprint_12(&report.build_fingerprint);
     out.writeln_stdout(&format!(
-        "Déjà run (batch): {} (total={}, passed={}, failed={}, flaky={}, drifted={}, cancelled={}, skipped={}, errored={}, build={}, duration={}ms)",
+        "{}: {} (total={}, passed={}, failed={}, flaky={}, drifted={}, cancelled={}, skipped={}, errored={}, build={}, duration={}ms)",
+        if report.suite.is_some() {
+            "Déjà test"
+        } else {
+            "Déjà run (batch)"
+        },
         report.outcome,
         report.counts.total,
         report.counts.passed,
@@ -833,6 +863,15 @@ pub fn print_human_batch_report(
             entry.duration_ms,
             device_str,
         ));
+        if report.suite.is_some()
+            && let Some(line) = entry
+                .report
+                .as_ref()
+                .and_then(|run| run.failed_step.as_ref())
+                .and_then(|step| format_failed_step_location(step, redaction))
+        {
+            out.writeln_stdout(&format!("  {line}"));
+        }
         for err in &entry.errors {
             out.writeln_stderr(&format!("    error: {}", redaction.redact_str(err)));
         }
@@ -1194,10 +1233,35 @@ mod tests {
                 report: Some(with),
                 errors: Vec::new(),
             }],
+            suite: None,
             artifacts: Vec::new(),
             errors: Vec::new(),
         };
         let json = redaction.redact_batch_report(&batch).unwrap();
         assert_eq!(json["goals"][0]["report"]["failedStep"], failed_step);
+    }
+
+    /// A fixture value covers the scheme of a URL with a password, and a fixture value overlaps an
+    /// environment secret.
+    #[test]
+    fn redaction_hides_secrets_that_overlap_fixture_values() {
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "shared-right-part".to_string())]);
+        let redaction = RedactionContext::new(
+            Path::new("/tmp/ws"),
+            None,
+            &["blue-sample", "sample postgres", "left-part-shared"].map(String::from),
+            &env,
+        );
+        for (text, expected) in [
+            (
+                "blue-sample postgres://user:supersecretpw@db.example.com",
+                "<redacted-fixture-value>://user:<redacted-secret>@db.example.com",
+            ),
+            ("a left-part-shared-right-part b", "a <redacted-secret> b"),
+        ] {
+            assert_eq!(redaction.redact_str(text), expected);
+            let json = redaction.redact_json(&serde_json::json!({"steps": [{"text": text}]}));
+            assert_eq!(json, serde_json::json!({"steps": [{"text": expected}]}));
+        }
     }
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use deja_core::provider_key_redactor;
+use deja_core::{provider_key_redactor, redact_combined};
 use deja_flow::{
     ActOutcome, ActPayload, DriverCapabilities, DriverCrashSignal, DriverError, DriverFuture,
     KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint,
@@ -1166,11 +1166,10 @@ impl PlatformDriver for DaemonDriver {
                             let provider =
                                 req.provider_redactor.as_ref().unwrap_or(&default_provider);
                             outcome.visible_context = outcome.visible_context.map_items(|item| {
-                                let step1 = match req.redactor.as_ref() {
-                                    Some(r) => r.redact(item),
-                                    None => item.to_string(),
-                                };
-                                provider.redact(&step1)
+                                match req.redactor.as_ref() {
+                                    Some(redactor) => redact_combined(redactor, provider, item),
+                                    None => provider.redact(item),
+                                }
                             });
                         }
                         if !req.return_hierarchy {

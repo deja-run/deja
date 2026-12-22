@@ -15,4 +15,6 @@ pub mod migrate;
 pub mod remember;
 pub mod run;
 pub mod run_batch;
+pub mod runner;
 pub mod stats;
+pub mod test_suite;

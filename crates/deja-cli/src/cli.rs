@@ -34,6 +34,9 @@ pub enum Commands {
     /// Replay a remembered walk on the current build with zero model calls.
     Run(RunArgs),
 
+    /// Run a Maestro flow or suite directory as is, without remembering it first.
+    Test(TestArgs),
+
     /// Execute a reviewed YAML flow and persist it only on a complete pass.
     Remember(RememberArgs),
 
@@ -69,6 +72,9 @@ pub enum Commands {
 
     /// Manage the persistent warm driver daemon (`start`, `status`, `stop`).
     Daemon(DaemonArgs),
+
+    /// Build the native device runner ahead of time, or print its cache key for CI.
+    Runner(RunnerArgs),
 }
 
 /// Arguments for `deja run [<goal>... | --goals <FILE> | --all]`.
@@ -127,9 +133,176 @@ pub struct RunArgs {
     #[arg(long)]
     pub checkpoints: bool,
 
+    /// With `--all`, only goals whose flow has one of these tags (repeatable or comma-separated).
+    #[arg(long, value_delimiter = ',', value_name = "TAG")]
+    pub include_tags: Vec<String>,
+
+    /// With `--all`, skip goals whose flow has one of these tags (repeatable or comma-separated).
+    #[arg(long, value_delimiter = ',', value_name = "TAG")]
+    pub exclude_tags: Vec<String>,
+
+    /// Set a flow variable for this run (repeatable). Wins over the config's and the flow's `env`.
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+
     /// Hidden trap so `deja run --flow ...` emits a clear exit-2 usage message.
     #[arg(long, hide = true, value_name = "FILE")]
     pub flow: Option<PathBuf>,
+}
+
+/// Arguments for `deja test <PATH>`.
+#[derive(Debug, Args)]
+pub struct TestArgs {
+    /// A Maestro flow file, or a suite directory (with an optional `config.yaml`).
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Workspace config to use instead of the suite's own `config.yaml`.
+    #[arg(long, value_name = "FILE")]
+    pub config_yaml: Option<PathBuf>,
+
+    /// Only flows with one of these tags (repeatable or comma-separated). Replaces `includeTags`.
+    #[arg(long, value_delimiter = ',', value_name = "TAG")]
+    pub include_tags: Vec<String>,
+
+    /// Skip flows with one of these tags (repeatable or comma-separated). Replaces `excludeTags`.
+    #[arg(long, value_delimiter = ',', value_name = "TAG")]
+    pub exclude_tags: Vec<String>,
+
+    /// Set a flow variable (repeatable). Wins over every `env` in config.yaml and the flows.
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+
+    /// Platform the config must be for. Defaults to the config's `platform`.
+    #[arg(long, value_enum, value_name = "PLATFORM")]
+    pub platform: Option<Platform>,
+
+    /// App under test. Defaults to the config's `appId`.
+    #[arg(long, value_name = "ID")]
+    pub app_id: Option<String>,
+
+    /// Target device(s) (repeatable or comma-separated). Flows are spread over all of them.
+    #[arg(
+        long = "device",
+        visible_alias = "devices",
+        value_delimiter = ',',
+        value_name = "IDS"
+    )]
+    pub devices: Vec<String>,
+
+    /// Number of the given devices to run on in parallel (default: all of them).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub shards: Option<u32>,
+
+    /// Run only part K of N of the suite, for splitting it over CI jobs (for example `1/2`).
+    #[arg(long, value_name = "K/N")]
+    pub shard: Option<String>,
+
+    /// Keep going after a flow fails, whatever config.yaml says.
+    #[arg(long, conflicts_with = "fail_fast")]
+    pub continue_on_failure: bool,
+
+    /// Start no more flows after one fails, whatever config.yaml says.
+    #[arg(long)]
+    pub fail_fast: bool,
+
+    /// Rerun a failed flow once to detect flakiness (exit 7).
+    #[arg(long)]
+    pub rerun_failed: bool,
+
+    /// Number of retries after a failure (`--retries 1` matches `--rerun-failed`).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=10))]
+    pub retries: Option<u8>,
+
+    /// Restore verified app-state checkpoints instead of replaying a shared clean-launch prefix.
+    #[arg(long, conflicts_with = "no_checkpoints")]
+    pub checkpoints: bool,
+
+    /// Replay every flow in full, even with `DEJA_CHECKPOINTS=1`.
+    #[arg(long)]
+    pub no_checkpoints: bool,
+
+    /// Limit for one attempt at a flow.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    pub timeout: Option<u64>,
+
+    /// How long a step waits for its element when the flow sets no timeout.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    pub step_timeout: Option<u64>,
+
+    /// Write a redacted JUnit XML report to this path.
+    #[arg(long, value_name = "PATH")]
+    pub junit: Option<PathBuf>,
+
+    /// Write a copy of the redacted JSON report to this path.
+    #[arg(long, value_name = "PATH")]
+    pub report: Option<PathBuf>,
+
+    /// Write a redacted Markdown summary to this path (for example `$GITHUB_STEP_SUMMARY`).
+    #[arg(long, value_name = "PATH")]
+    pub markdown_summary: Option<PathBuf>,
+}
+
+/// Platform names accepted on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Platform {
+    Ios,
+    Android,
+    Web,
+}
+
+impl Platform {
+    /// The name used in `deja.config.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Web => "web",
+        }
+    }
+}
+
+/// Arguments for `deja runner <subcommand>`.
+#[derive(Debug, Args)]
+pub struct RunnerArgs {
+    #[command(subcommand)]
+    pub command: RunnerCommand,
+}
+
+/// Subcommands under `deja runner`.
+#[derive(Debug, Subcommand)]
+pub enum RunnerCommand {
+    /// Print the key of the runner build for this Xcode, without building anything.
+    CacheKey(RunnerCacheKeyArgs),
+
+    /// Build the runner now if this Xcode's build is not cached yet.
+    Warmup(RunnerWarmupArgs),
+}
+
+/// Platforms a device runner is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RunnerPlatform {
+    Ios,
+    Android,
+}
+
+/// Arguments for `deja runner cache-key`.
+#[derive(Debug, Args)]
+pub struct RunnerCacheKeyArgs {
+    #[arg(long, value_enum, default_value = "ios")]
+    pub platform: RunnerPlatform,
+}
+
+/// Arguments for `deja runner warmup`.
+#[derive(Debug, Args)]
+pub struct RunnerWarmupArgs {
+    #[arg(long, value_enum, default_value = "ios")]
+    pub platform: RunnerPlatform,
+
+    /// Also check that this simulator exists. It is never booted; the build fits every simulator.
+    #[arg(long, value_name = "UDID")]
+    pub device: Option<String>,
 }
 
 /// Arguments for `deja remember <goal>... --flow <candidate.yaml>`.
@@ -409,6 +582,51 @@ mod tests {
             Some(Commands::Run(args)) => assert_eq!(args.devices, vec!["d1", "", "d2"]),
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_parses_repeated_and_comma_separated_lists() {
+        let parse = |extra: &[&str]| {
+            let args = ["deja", "test", "ios/.maestro"].iter().chain(extra);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Some(Commands::Test(args)) => args,
+                other => panic!("expected Test, got {other:?}"),
+            })
+        };
+        let args = parse(&[
+            "--include-tags",
+            "core,smoke",
+            "--include-tags",
+            "new",
+            "-e",
+            "A=1,2",
+            "--env",
+            "B=x",
+            "--device",
+            "d1",
+            "--devices",
+            "d2,d3",
+            "--platform",
+            "ios",
+        ])
+        .unwrap();
+        assert_eq!(args.path, PathBuf::from("ios/.maestro"));
+        assert_eq!(args.include_tags, ["core", "smoke", "new"]);
+        assert_eq!(args.env, ["A=1,2", "B=x"]);
+        assert_eq!(args.devices, ["d1", "d2", "d3"]);
+        assert_eq!(args.platform.map(Platform::as_str), Some("ios"));
+
+        for bad in [
+            &["--shards", "0"][..],
+            &["--retries", "11"],
+            &["--timeout", "0"],
+            &["--fail-fast", "--continue-on-failure"],
+            &["--checkpoints", "--no-checkpoints"],
+            &["--platform", "windows"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Cli::try_parse_from(["deja", "test"]).is_err());
     }
 
     #[test]

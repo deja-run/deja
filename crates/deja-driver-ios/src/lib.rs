@@ -10,7 +10,10 @@ pub mod process;
 pub mod runner;
 pub mod simctl;
 
-pub use cache::{RunnerBuildArtifact, ToolchainInfo, ensure_runner_built, resolve_deja_home};
+pub use cache::{
+    IosRunnerCacheKey, RunnerBuildArtifact, ToolchainInfo, ensure_runner_built,
+    ios_runner_cache_dir, ios_runner_cache_key, resolve_deja_home, warmup_ios_runner,
+};
 pub use client::{
     AGENT_TOKEN_HEADER, ActKind, ActRequest, ActResponse, ActionResponse, AgentClient,
     AppStateResponse, ElementFrame, HealthResponse, HierarchyNode, HierarchyResponse, KeyRequest,

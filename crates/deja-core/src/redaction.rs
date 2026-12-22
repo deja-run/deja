@@ -1,9 +1,11 @@
 //! Linear-time path, fixture, JSON-field, environment secret, URL password, and provider key redaction.
 
-use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::iter;
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Match, Regex};
 use serde_json::{Map, Value};
 
 use crate::contracts::is_js_whitespace;
@@ -13,6 +15,13 @@ pub const PASSWORD_FLOOR: usize = 4;
 
 /// Shortest value hidden for key/token/session-like environment variable names.
 pub const KEY_FLOOR: usize = 8;
+
+const FIXTURE_PLACEHOLDER: &str = "<redacted-fixture-value>";
+const SECRET_PLACEHOLDER: &str = "<redacted-secret>";
+
+/// Stands for each byte of a hidden part while [`replace_secrets`] looks for more. No pattern takes it
+/// for a part of a word or for whitespace.
+const BLANK: char = '\0';
 
 const SECRET_WORDS: &[&str] = &[
     "PASSWORD",
@@ -173,45 +182,318 @@ pub fn is_key_like_name(name: &str) -> bool {
 /// Deterministic substring redactor for workspace roots, home directories, and fixture values.
 #[derive(Debug, Clone)]
 pub struct Redactor {
-    replacements: Vec<(String, &'static str)>,
+    /// Workspace and home paths with their placeholders, replaced in order.
+    paths: Vec<(String, &'static str)>,
+    fixture_values: Vec<Literal>,
 }
 
 impl Redactor {
-    /// Apply every replacement in order to `text`.
+    /// Replace the paths in `text`, then every part of it that belongs to a fixture value.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
+        let text = self.replace_paths(text);
+        replace_spans(&text, literal_sources(&self.fixture_values)).unwrap_or(text)
+    }
+
+    fn replace_paths(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for (search, replacement) in &self.replacements {
-            if !search.is_empty() {
-                out = out.replace(search.as_str(), replacement);
-            }
+        for (search, replacement) in &self.paths {
+            out = out.replace(search.as_str(), replacement);
         }
         out
     }
 }
 
+/// Redact `text` with both redactors, like one after the other, but without one hiding from the other
+/// what it needs to find.
+///
+/// A fixture value can overlap an environment secret, or cover the scheme of a URL with a password. So
+/// everything is looked up in the same text, and overlapping finds are hidden together.
+#[must_use]
+pub fn redact_combined(redactor: &Redactor, provider: &ProviderKeyRedactor, text: &str) -> String {
+    let text = redactor.replace_paths(text);
+    replace_secrets(&text, &redactor.fixture_values, &provider.env_values).unwrap_or(text)
+}
+
+/// What a [`Span`] hides, which decides its placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SpanKind {
+    Fixture,
+    Secret,
+    /// The token after `Bearer`, which starts at `keyword_start`.
+    Bearer {
+        keyword_start: usize,
+    },
+}
+
+/// A byte range of a text to hide. The order is by `start` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Span {
+    start: usize,
+    end: usize,
+    kind: SpanKind,
+}
+
+type Spans<'a> = Box<dyn Iterator<Item = Span> + 'a>;
+
+/// A non-empty value to hide.
+#[derive(Debug, Clone)]
+struct Literal {
+    value: String,
+    kind: SpanKind,
+    /// The Knuth-Morris-Pratt table: for each prefix of `value`, the length of the longest shorter
+    /// prefix that it ends with.
+    borders: Vec<usize>,
+}
+
+impl Literal {
+    /// Literals for all non-empty `values`, without duplicates.
+    fn all(mut values: Vec<String>, kind: SpanKind) -> Vec<Self> {
+        values.retain(|value| !value.is_empty());
+        values.sort_unstable();
+        values.dedup();
+        let new = |value: String| {
+            let mut borders = vec![0; value.len()];
+            for index in 1..value.len() {
+                borders[index] = next_match_len(
+                    value.as_bytes(),
+                    &borders,
+                    borders[index - 1],
+                    value.as_bytes()[index],
+                );
+            }
+            Self {
+                value,
+                kind,
+                borders,
+            }
+        };
+        values.into_iter().map(new).collect()
+    }
+}
+
+/// How much of `value` matches up to and including `byte`, if `matched` bytes, but not all, matched
+/// before it.
+fn next_match_len(value: &[u8], borders: &[usize], mut matched: usize, byte: u8) -> usize {
+    while matched > 0 && value[matched] != byte {
+        matched = borders[matched - 1];
+    }
+    matched + usize::from(value[matched] == byte)
+}
+
+/// Finds every occurrence of a literal in a text, also those that overlap, in linear time.
+struct LiteralSearch<'a> {
+    literal: &'a Literal,
+    /// The text before this byte is done.
+    position: usize,
+    /// How much of the value the text before `position` ends with. An occurrence can start there.
+    matched: usize,
+}
+
+impl LiteralSearch<'_> {
+    /// The next span in `text`: an occurrence, together with all that overlap it.
+    fn next(&mut self, text: &str) -> Option<Span> {
+        let Literal {
+            value,
+            kind,
+            borders,
+        } = self.literal;
+        let mut span: Option<Span> = None;
+        loop {
+            if span.is_some_and(|span| self.position - self.matched >= span.end) {
+                return span;
+            }
+            if self.matched == 0 {
+                // Nothing to continue. This runs at most once per occurrence, so it stays linear.
+                while !text.is_char_boundary(self.position) {
+                    self.position += 1;
+                }
+                self.position += text[self.position..].find(value.as_str())? + value.len();
+                self.matched = value.len();
+            } else {
+                let Some(&byte) = text.as_bytes().get(self.position) else {
+                    return span;
+                };
+                self.matched = next_match_len(value.as_bytes(), borders, self.matched, byte);
+                self.position += 1;
+            }
+            if self.matched == value.len() {
+                self.matched = borders[value.len() - 1];
+                let start = span.map_or(self.position - value.len(), |span| span.start);
+                span = Some(Span {
+                    start,
+                    end: self.position,
+                    kind: *kind,
+                });
+            }
+        }
+    }
+}
+
+/// Finds spans in a text, one at a time and ordered by start.
+enum SpanSource<'a> {
+    Literal(LiteralSearch<'a>),
+    /// Spans that are already in order.
+    Pattern(Spans<'a>),
+}
+
+impl SpanSource<'_> {
+    fn next(&mut self, text: &str) -> Option<Span> {
+        match self {
+            Self::Literal(search) => search.next(text),
+            Self::Pattern(spans) => spans.next(),
+        }
+    }
+}
+
+fn literal_sources<'a>(literals: impl IntoIterator<Item = &'a Literal>) -> Vec<SpanSource<'a>> {
+    literals
+        .into_iter()
+        .map(|literal| {
+            SpanSource::Literal(LiteralSearch {
+                literal,
+                position: 0,
+                matched: 0,
+            })
+        })
+        .collect()
+}
+
+/// Calls `each` in order for everything that `sources` find in `text`.
+///
+/// Overlapping spans become one, so no part of them stays visible; spans that only touch stay separate.
+/// Only the next span of each source is kept in memory, however many there are.
+fn for_each_merged(text: &str, mut sources: Vec<SpanSource<'_>>, mut each: impl FnMut(Span)) {
+    let mut upcoming: BinaryHeap<Reverse<(Span, usize)>> = sources
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, source)| Some(Reverse((source.next(text)?, index))))
+        .collect();
+    let Some(&Reverse((mut current, _))) = upcoming.peek() else {
+        return;
+    };
+    while let Some(Reverse((span, index))) = upcoming.pop() {
+        if span.start >= current.end {
+            each(current);
+            current = span;
+        } else if span != current {
+            current.end = current.end.max(span.end);
+            if (current.kind, span.kind) != (SpanKind::Fixture, SpanKind::Fixture) {
+                current.kind = SpanKind::Secret;
+            }
+        }
+        if let Some(next) = sources[index].next(text) {
+            upcoming.push(Reverse((next, index)));
+        }
+    }
+    each(current);
+}
+
+/// Replace everything that `sources` find in `text`, or return `None` if they find nothing.
+fn replace_spans(text: &str, sources: Vec<SpanSource<'_>>) -> Option<String> {
+    let mut out = String::new();
+    let mut last_emit = 0_usize;
+    for_each_merged(text, sources, |span| {
+        match span.kind {
+            SpanKind::Bearer { keyword_start } if last_emit <= keyword_start => {
+                out.push_str(&text[last_emit..keyword_start]);
+                out.push_str("Bearer ");
+            }
+            _ => out.push_str(&text[last_emit..span.start]),
+        }
+        out.push_str(match span.kind {
+            SpanKind::Fixture => FIXTURE_PLACEHOLDER,
+            SpanKind::Secret | SpanKind::Bearer { .. } => SECRET_PLACEHOLDER,
+        });
+        last_emit = span.end;
+    });
+    if last_emit == 0 {
+        return None;
+    }
+    out.push_str(&text[last_emit..]);
+    Some(out)
+}
+
+/// Fill everything that `sources` find in `text` with [`BLANK`], which keeps all other bytes in place.
+/// Returns `None` if they find nothing.
+fn blank_spans(text: &str, sources: Vec<SpanSource<'_>>) -> Option<String> {
+    let mut out = String::new();
+    for_each_merged(text, sources, |span| {
+        out.push_str(&text[out.len()..span.start]);
+        out.extend(iter::repeat_n(BLANK, span.end - span.start));
+    });
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(&text[out.len()..]);
+    Some(out)
+}
+
+/// Replace the literals and what the provider patterns find in `text`, or return `None` if there is
+/// nothing to hide.
+fn replace_secrets(text: &str, fixtures: &[Literal], secrets: &[Literal]) -> Option<String> {
+    let literals = || literal_sources(fixtures.iter().chain(secrets));
+    // Some patterns match only once their neighbor is hidden, such as a key glued to a value, or a URL
+    // password with a `/` in a hidden part. So each pattern also gets the text without the finds so far.
+    let without_literals = blank_spans(text, literals());
+    let mut blanked = without_literals.clone();
+    let mut found: Vec<Span> = Vec::new();
+    for pattern in PROVIDER_PATTERNS {
+        let rest = blanked.as_deref().unwrap_or(text);
+        let first = found.len();
+        found.extend(pattern(rest));
+        let new = found[first..].iter().copied();
+        if let Some(next) = blank_spans(rest, vec![SpanSource::Pattern(Box::new(new))]) {
+            blanked = Some(next);
+        }
+    }
+    blanked?;
+    found.sort_unstable();
+
+    // The other way round, a hidden part can keep a pattern from matching. So the patterns also get the
+    // text as it is, and with only the fixture values or only the environment secrets hidden: one can
+    // be glued to the scheme of a URL while the other covers its `://`.
+    let without_one_kind: Vec<String> = match (
+        blank_spans(text, literal_sources(fixtures)),
+        blank_spans(text, literal_sources(secrets)),
+    ) {
+        (Some(without_fixtures), Some(without_secrets)) => vec![without_fixtures, without_secrets],
+        // Same as `without_literals`.
+        _ => Vec::new(),
+    };
+    let mut sources = literals();
+    sources.push(SpanSource::Pattern(Box::new(found.into_iter())));
+    for view in iter::once(text).chain(without_one_kind.iter().map(String::as_str)) {
+        sources.extend(PROVIDER_PATTERNS.map(|pattern| SpanSource::Pattern(pattern(view))));
+    }
+    if let Some(ref hidden) = without_literals {
+        sources.push(SpanSource::Pattern(url_passwords(text, hidden)));
+    }
+    replace_spans(text, sources)
+}
+
 /// Build a [`Redactor`] replacing `workspace_root`, optional `home_dir`, and non-empty `fixture_values`.
+///
+/// The order of `fixture_values` does not matter: values that overlap in a text are hidden together.
 #[must_use]
 pub fn create_redactor(
     workspace_root: &str,
     home_dir: Option<&str>,
     fixture_values: &[String],
 ) -> Redactor {
-    let mut replacements: Vec<(String, &'static str)> = Vec::new();
+    let mut paths: Vec<(String, &'static str)> = Vec::new();
     if !workspace_root.is_empty() {
-        replacements.push((workspace_root.to_string(), "<workspace>"));
+        paths.push((workspace_root.to_string(), "<workspace>"));
     }
     if let Some(home) = home_dir
         && !home.is_empty()
     {
-        replacements.push((home.to_string(), "<home>"));
+        paths.push((home.to_string(), "<home>"));
     }
-    for value in fixture_values {
-        if !value.is_empty() {
-            replacements.push((value.clone(), "<redacted-fixture-value>"));
-        }
+    Redactor {
+        paths,
+        fixture_values: Literal::all(fixture_values.to_vec(), SpanKind::Fixture),
     }
-    Redactor { replacements }
 }
 
 /// Whether [`redact_json`] hides the value of a JSON object field with this name.
@@ -223,18 +505,35 @@ pub fn is_json_secret_key(key: &str) -> bool {
 /// Recursively redact strings and secret-named object fields in a JSON [`Value`].
 #[must_use]
 pub fn redact_json(value: &Value, redactor: &Redactor) -> Value {
+    redact_json_strings(value, &|text| redactor.redact(text))
+}
+
+/// [`redact_json`] with [`redact_combined`] for the strings.
+#[must_use]
+pub fn redact_json_combined(
+    value: &Value,
+    redactor: &Redactor,
+    provider: &ProviderKeyRedactor,
+) -> Value {
+    redact_json_strings(value, &|text| redact_combined(redactor, provider, text))
+}
+
+fn redact_json_strings(value: &Value, redact: &impl Fn(&str) -> String) -> Value {
     match value {
-        Value::String(s) => Value::String(redactor.redact(s)),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|v| redact_json(v, redactor)).collect())
-        }
+        Value::String(s) => Value::String(redact(s)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_strings(item, redact))
+                .collect(),
+        ),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (key, entry) in map {
                 if is_json_secret_key(key) && entry.is_string() {
                     out.insert(key.clone(), Value::String("<redacted>".to_string()));
                 } else {
-                    out.insert(key.clone(), redact_json(entry, redactor));
+                    out.insert(key.clone(), redact_json_strings(entry, redact));
                 }
             }
             Value::Object(out)
@@ -259,13 +558,13 @@ fn is_ascii_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Single-pass linear-time URL password redactor matching:
+/// The first URL password in `input` from `search_from` on, found in linear time. Matches:
 /// `/(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]{1,1024}(?=@)/g`
-fn redact_url_passwords(input: &str) -> Cow<'_, str> {
+///
+/// `hidden` is `input` or the same text with [`BLANK`]s. The limits for a scheme do not apply to one that
+/// is partly blank there, because a value can be glued to it.
+fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Option<Span> {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut last_emit = 0_usize;
-    let mut search_from = 0_usize;
 
     while let Some(rel_sep) = input[search_from..].find("://") {
         let sep = search_from + rel_sep;
@@ -276,15 +575,19 @@ fn redact_url_passwords(input: &str) -> Cow<'_, str> {
             scheme_start -= 1;
         }
         let scheme_len = sep - scheme_start;
-        if !(1..=32).contains(&scheme_len) || !bytes[scheme_start].is_ascii_alphabetic() {
+        let is_scheme = (1..=32).contains(&scheme_len) && bytes[scheme_start].is_ascii_alphabetic();
+        let is_hidden = input[..sep].ends_with(BLANK)
+            || hidden.as_bytes()[scheme_start..sep].contains(&(BLANK as u8));
+        if !is_scheme && !is_hidden {
             search_from = sep + 3;
             continue;
         }
 
-        // Scan up to 256 user characters stopping at whitespace or `:/?#@`.
+        // Scan up to 256 user characters stopping at whitespace or `:/?#@`. Hidden bytes do not count.
         let user_start = sep + 3;
         let mut colon_pos: Option<usize> = None;
-        for (user_chars, (rel_idx, ch)) in input[user_start..].char_indices().enumerate() {
+        let mut user_chars = 0_usize;
+        for (rel_idx, ch) in input[user_start..].char_indices() {
             if ch == ':' {
                 colon_pos = Some(user_start + rel_idx);
                 break;
@@ -292,6 +595,7 @@ fn redact_url_passwords(input: &str) -> Cow<'_, str> {
             if user_chars >= 256 || is_js_whitespace(ch) || matches!(ch, '/' | '?' | '#' | '@') {
                 break;
             }
+            user_chars += usize::from(ch != BLANK);
         }
 
         let Some(colon) = colon_pos else {
@@ -302,144 +606,105 @@ fn redact_url_passwords(input: &str) -> Cow<'_, str> {
         // Scan up to 1024 password characters for the last `@` before whitespace or `/?#`.
         let pw_start = colon + 1;
         let mut last_at: Option<usize> = None;
-        for (pw_chars, (rel_idx, ch)) in input[pw_start..].char_indices().enumerate() {
-            if ch == '@' && (1..=1024).contains(&pw_chars) {
+        let mut pw_chars = 0_usize;
+        for (rel_idx, ch) in input[pw_start..].char_indices() {
+            if ch == '@' && rel_idx > 0 && pw_chars <= 1024 {
                 last_at = Some(pw_start + rel_idx);
             }
             if pw_chars >= 1024 || is_js_whitespace(ch) || matches!(ch, '/' | '?' | '#') {
                 break;
             }
+            pw_chars += usize::from(ch != BLANK);
         }
 
         if let Some(at_pos) = last_at {
-            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-            buf.push_str(&input[last_emit..pw_start]);
-            buf.push_str("<redacted-secret>");
-            last_emit = at_pos;
-            search_from = at_pos;
-        } else {
-            search_from = sep + 3;
+            return Some(Span {
+                start: pw_start,
+                end: at_pos,
+                kind: SpanKind::Secret,
+            });
         }
+        search_from = sep + 3;
     }
-
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&input[last_emit..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
+    None
 }
 
-fn replace_with_boundaries<'a>(
-    input: &'a str,
-    regex: &Regex,
-    disallow_before: fn(u8) -> bool,
-    disallow_after: Option<fn(u8) -> bool>,
-    replacement: &str,
-) -> Cow<'a, str> {
-    let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
-    let mut last_emit = 0_usize;
+/// Looks for one kind of secret in a text.
+type Pattern = fn(&str) -> Spans<'_>;
 
-    for matched in regex.find_iter(input) {
-        let start = matched.start();
-        let end = matched.end();
+const PROVIDER_PATTERNS: [Pattern; 7] = [
+    |text| url_passwords(text, text),
+    |text| keys(text, sk_pk_rk_regex(), is_token_word_char, None),
+    |text| keys(text, gh_token_regex(), is_token_word_char, None),
+    |text| keys(text, github_pat_regex(), is_token_word_char, None),
+    |text| keys(text, aws_key_regex(), is_upper_alnum, Some(is_upper_alnum)),
+    |text| keys(text, slack_token_regex(), is_token_word_char, None),
+    |text| {
+        let bearers = bounded_matches(text, bearer_regex(), is_ascii_word_byte, None);
+        Box::new(bearers.map(|m| {
+            let token = m.as_str()["Bearer".len()..].trim_start_matches(is_js_whitespace);
+            Span {
+                start: m.end() - token.len(),
+                end: m.end(),
+                kind: SpanKind::Bearer {
+                    keyword_start: m.start(),
+                },
+            }
+        }))
+    },
+];
+
+fn url_passwords<'a>(text: &'a str, hidden: &'a str) -> Spans<'a> {
+    let first = next_url_password(text, hidden, 0);
+    Box::new(iter::successors(first, move |password| {
+        next_url_password(text, hidden, password.end)
+    }))
+}
+
+fn keys<'a>(
+    text: &'a str,
+    regex: &'static Regex,
+    disallow_before: BytePredicate,
+    disallow_after: Option<BytePredicate>,
+) -> Spans<'a> {
+    let matches = bounded_matches(text, regex, disallow_before, disallow_after);
+    Box::new(matches.map(|m| Span {
+        start: m.start(),
+        end: m.end(),
+        kind: SpanKind::Secret,
+    }))
+}
+
+type BytePredicate = fn(u8) -> bool;
+
+/// The matches of `regex` whose neighboring bytes are allowed.
+fn bounded_matches<'a>(
+    input: &'a str,
+    regex: &'static Regex,
+    disallow_before: BytePredicate,
+    disallow_after: Option<BytePredicate>,
+) -> impl Iterator<Item = Match<'a>> {
+    let bytes = input.as_bytes();
+    regex.find_iter(input).filter(move |matched| {
+        let (start, end) = (matched.start(), matched.end());
         let blocked_before = start > 0 && disallow_before(bytes[start - 1]);
         let blocked_after =
             disallow_after.is_some_and(|pred| end < bytes.len() && pred(bytes[end]));
-        if blocked_before || blocked_after {
-            continue;
-        }
-        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-        buf.push_str(&input[last_emit..start]);
-        buf.push_str(replacement);
-        last_emit = end;
-    }
-
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&input[last_emit..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
+        !blocked_before && !blocked_after
+    })
 }
 
 /// Redacts values of key-like environment variables plus URL passwords and provider token shapes.
 #[derive(Debug, Clone)]
 pub struct ProviderKeyRedactor {
-    env_values: Vec<String>,
+    env_values: Vec<Literal>,
 }
 
 impl ProviderKeyRedactor {
     /// Redact environment secret values, URL passwords, and provider key shapes in linear time.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        let mut redacted: Cow<'_, str> = Cow::Borrowed(text);
-        for value in &self.env_values {
-            if redacted.contains(value.as_str()) {
-                redacted = Cow::Owned(redacted.replace(value.as_str(), "<redacted-secret>"));
-            }
-        }
-        if let Cow::Owned(next) = redact_url_passwords(redacted.as_ref()) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            sk_pk_rk_regex(),
-            is_token_word_char,
-            None,
-            "<redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            gh_token_regex(),
-            is_token_word_char,
-            None,
-            "<redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            github_pat_regex(),
-            is_token_word_char,
-            None,
-            "<redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            aws_key_regex(),
-            is_upper_alnum,
-            Some(is_upper_alnum),
-            "<redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            slack_token_regex(),
-            is_token_word_char,
-            None,
-            "<redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        if let Cow::Owned(next) = replace_with_boundaries(
-            redacted.as_ref(),
-            bearer_regex(),
-            is_ascii_word_byte,
-            None,
-            "Bearer <redacted-secret>",
-        ) {
-            redacted = Cow::Owned(next);
-        }
-        redacted.into_owned()
+        replace_secrets(text, &[], &self.env_values).unwrap_or_else(|| text.to_string())
     }
 }
 
@@ -451,7 +716,7 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let mut env_values: Vec<String> = env
+    let env_values: Vec<String> = env
         .into_iter()
         .filter_map(|(name, value)| {
             let floor = secret_floor(name.as_ref())?;
@@ -463,6 +728,7 @@ where
             }
         })
         .collect();
-    env_values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    ProviderKeyRedactor { env_values }
+    ProviderKeyRedactor {
+        env_values: Literal::all(env_values, SpanKind::Secret),
+    }
 }

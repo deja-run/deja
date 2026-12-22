@@ -42,6 +42,8 @@ The native Rust CLI implements the commands below (`deja --help` lists them), ex
 | --- | --- |
 | `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: the prototype explored on a miss, and native exploration is DEJA-71; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
+| `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. |
+| `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
@@ -49,6 +51,7 @@ The native Rust CLI implements the commands below (`deja --help` lists them), ex
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
+| `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `mcp [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
@@ -57,6 +60,111 @@ Global options are `--config <file>` (default `./deja.config.json`), `--json`, a
 `remember`) and `--summary` (those three and `inspect`) are described in
 [JUnit and summary output](#junit-and-summary-output-for-ci-hosts). Goals may contain multiple words; quote them
 as one shell argument.
+
+`run -e KEY=VAL` (repeatable) sets a flow variable for that run. It wins over `env` in the config
+and in the flows. Such a run is ad hoc: it tests other values than your project's own, so neither a pass
+nor a failure is recorded as a validation. It cannot open or close `deja gate`, and with `--verify` it does
+not update the manifest. A note on stderr says so. `deja stats` still counts the run.
+
+### Run a Maestro suite: `deja test`
+
+`deja test` runs the flows you already have. It needs a `deja.config.json` for the platform, app,
+build and device, but no `deja.walks.json`:
+
+```sh
+deja test .maestro                              # a suite directory
+deja test .maestro/login.yaml                   # one flow
+deja test .maestro --include-tags smoke -e USER=qa@example.com
+deja test .maestro --devices "$UDID1,$UDID2"    # in parallel on both
+deja test .maestro --shard 1/2 --junit out/junit.xml --markdown-summary "$GITHUB_STEP_SUMMARY"
+```
+
+Each flow runs through the same engine as `deja run --all`: daemon, checkpoints, reruns, failure
+evidence, crash labels and redaction are the same, and `deja stats` counts the runs under the flow's
+path. No walk is stored, so `deja test` never satisfies `deja gate`.
+
+| Option | Meaning |
+| --- | --- |
+| `--config-yaml <file>` | Use this workspace config instead of the suite's own `config.yaml`. Its patterns still start at the suite directory. |
+| `--include-tags`, `--exclude-tags` | Repeatable or comma-separated. A flow runs if it has any included tag and no excluded one. Each option, when given, replaces the config's list. |
+| `-e`, `--env KEY=VAL` | Repeatable. Order of precedence, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, `env` in the flow, `-e`. |
+| `--platform`, `--app-id` | `--platform` must match the config's platform. `--app-id` replaces its `appId`. |
+| `--device`, `--devices` | Repeatable or comma-separated. Flows are spread over all of them, each with its own store. Without it, the configured device runs everything. |
+| `--shards <n>` | Use the first `n` of `--devices`. Fewer than `n` different devices is an error (exit `2`): Déjà never boots or picks a simulator itself. |
+| `--shard <k/n>` | Run part `k` of `n`, for splitting one suite over CI jobs. The parts never overlap and together cover the suite. A part with no flows passes. |
+| `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
+| `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
+| `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
+| `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
+| `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
+
+The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
+failed step (`file:line`), failure class and evidence directory of each flow. Like the other reports it
+is redacted: `secrets`, `redact` and `fixtureCredentials` values, and the value of any variable with a
+secret-like name (such as `PASSWORD` or `API_TOKEN`) from `-e` or an `env` block, also in subflows and hooks.
+
+If the suite cannot be run, for example because no flow matches the tags, the Markdown and JUnit files say
+why. They are not written when the problem comes before Déjà knows the suite's files, such as a bad option or
+`deja.config.json`: the path you gave could be one of those files. Go by the exit code, not by an old file.
+
+Déjà protects the files that flows use, such as `addMedia` images. If it cannot list them for every flow in the
+suite, for example because one is not valid YAML, it refuses (exit `2`) to write to any path in the suite
+directory and to any existing file in the workspace, even if tags leave that flow out. Fix the flow, or write to
+a new file outside the suite directory. Existing files outside the workspace, such as
+`$GITHUB_STEP_SUMMARY`, are fine.
+
+Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
+config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
+
+#### `config.yaml`
+
+A suite directory may have a Maestro workspace config, `config.yaml` or `config.yml`:
+
+```yaml
+flows:
+  - "smoke/**"
+  - "checkout/*.yaml"
+includeTags: [core]
+excludeTags: [wip]
+env:
+  LOCALE: en_US
+executionOrder:
+  continueOnFailure: false   # default true
+  flowsOrder:
+    - login
+    - checkout/pay
+onFlowStart:
+  - runFlow: setup/reset.yaml
+```
+
+- `flows` are glob patterns (`*`, `**`, `?`) from the suite directory. Directories that no pattern can match in are not
+  opened. Without them, only the `.yaml` and `.yml`
+  files directly in that directory run. A single flow file uses a workspace config only with
+  `--config-yaml`.
+- `flowsOrder` entries match a relative path, a file name or a flow `name`, with or without the
+  extension. They run first, in that order; the rest follow sorted by path. With several devices,
+  flows start in this order but overlap.
+- `appId` must be the app in `deja.config.json`. `onFlowStart` and `onFlowComplete` run around every flow.
+- Tags are read from the flow's header alone. A flow that tags leave out may have unfinished or invalid commands.
+- Other keys, such as Maestro Cloud settings, are ignored with a warning.
+- The suite, its config and its flows must be inside `workspaceRoot`. `..` patterns are refused, and symlinks that
+  lead out of the suite are skipped.
+
+### Build the iOS runner ahead of time
+
+The first iOS run after an Xcode or Déjà update builds `DejaXCTestRunner`. CI can do that in its own step
+and cache the result:
+
+```sh
+key="$(deja runner cache-key)"      # changes with Xcode, the SDK, the CPU type and the runner source
+# restore $DEJA_HOME/ios-runner/builds/$key from the CI cache
+deja runner warmup --json           # builds only when that directory is not complete
+```
+
+`warmup --json` prints `cache_hit`, `cache_key`, `build_dir` and `duration_ms`; `cache-key --json` adds
+the `cache_dir` and the Xcode version. `--device <udid>` also checks that the simulator exists. Neither
+command boots or changes a simulator. They exit `2` without Xcode and for `--platform android`, which has
+no runner to build yet; a failed build exits `1`.
 
 ### Engine
 
@@ -319,6 +427,13 @@ This proves local relevance/fallback plumbing only: **general semantic correctne
 coverage, non-English understanding, and complete adversarial detection are not claimed**. Review the
 deterministic WALK-016 lexical-embedding contract (`crates/deja-core`) before relying on a goal outside those examples.
 
+### Shared validation cache (interface only)
+
+`deja-store` defines `RemoteValidationCas`, a read-only lookup for validations that another machine
+already ran. The key is the SHA-256 of canonical JSON with the build fingerprint, runtime,
+`closureSha256` and `assertionsSha256`. The only implementation today is `NoopRemoteValidationCas`,
+which never finds anything. No command uses it yet, and Déjà sends nothing over the network for it.
+
 ### Rerun a failed walk: flaky and crash results
 
 `deja run <goal> --rerun-failed` is off by default. When a replay fails, Déjà replays the same stored
@@ -446,7 +561,7 @@ replace such a daemon yourself. If an executable cannot be read, only the versio
 
 ### Evidence of failed attempts
 
-Every failed attempt of `deja run`, `deja run --all` and `deja remember` saves what the device looked
+Every failed attempt of `deja run`, `deja run --all`, `deja test` and `deja remember` saves what the device looked
 like, with no flow changes. This includes the first attempt of a `flaky` run. A cancelled run deletes
 what it saved, and MCP runs save nothing. The files are in `.deja/reports/failures/<report name>/`:
 
@@ -466,7 +581,7 @@ files. Déjà does not delete old evidence.
 
 ### Run statistics
 
-Each finished `deja run`, `deja run --all` and `deja remember` adds its outcome, duration and failed
+Each finished `deja run`, `deja run --all`, `deja test` and `deja remember` adds its outcome, duration and failed
 steps to the store. `deja stats` reads them; it never touches a device or the network.
 
 ```sh
@@ -538,7 +653,7 @@ Checkpoints change speed, never outcomes:
 A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
 app more than once, takes screenshots, or adds media, since a hit could not reproduce those.
 
-Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
+Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their own or the workspace's), and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
 are unchanged.
 
@@ -813,9 +928,9 @@ directory, so give an absolute `--config` path unless the client starts in the p
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Successful `run`/`explore`/`remember`, `list`, `inspect` of a passing report, or help |
+| `0` | Successful `run`/`test`/`explore`/`remember`, `list`, `inspect` of a passing report, or help |
 | `1` | Product/unknown/runner failure (including a Maestro executable-launch failure), rejected candidate, rejected/failed bounded repair, or `deja doctor` not ready |
-| `2` | Usage, configuration, engine (not installed, checksum mismatch, untested version), report-inspection, or direct I/O error; also no command. Also `closure-error` (below) |
+| `2` | Usage, configuration, engine (not installed, checksum mismatch, untested version), report-inspection, or direct I/O error; also no command, or a `test` suite with no matching flow. Also `closure-error` (below) |
 | `3` | Cold exploration was rejected or failed to produce a verified reusable walk |
 | `4` | Invalid/corrupt local memory; quarantine it and recover through verified cold exploration |
 | `7` | Flaky (`--rerun-failed`): the replay failed, then passed or failed differently on a rerun of the same YAML. Not a pass; the first failure is recorded |

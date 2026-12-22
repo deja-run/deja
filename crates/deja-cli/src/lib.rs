@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod driver_factory;
 pub mod exit_codes;
 pub mod fs_safe;
+pub mod markdown_summary;
 pub mod output;
 pub mod repo_check;
 pub mod sim_lock;
@@ -120,6 +121,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         Some(Commands::Run(ref args)) => {
             commands::run::run(args, explicit_config, cli.json, effective_deps).await
         }
+        Some(Commands::Test(ref args)) => {
+            commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
+        }
         Some(Commands::Remember(ref args)) => {
             commands::remember::run(args, explicit_config, cli.json, effective_deps).await
         }
@@ -148,6 +152,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         Some(Commands::Engine(ref args)) => commands::engine::run(args, cli.json, effective_deps),
         Some(Commands::Mcp(ref args)) => {
             commands::mcp::run(args, explicit_config, cli.json, effective_deps).await
+        }
+        Some(Commands::Runner(ref args)) => {
+            commands::runner::run(args, cli.json, effective_deps).await
         }
         Some(Commands::Daemon(ref args)) => {
             commands::daemon::run(args, cli.json, effective_deps).await

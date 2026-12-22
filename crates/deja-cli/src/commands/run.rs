@@ -26,9 +26,10 @@ use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
     build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
     checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
-    finalize_run_report, make_walk_identity, parse_goal_tokens, record_run_event, run_artifacts,
-    to_execution_result, validate_closure_app_id_confinement, validate_early_output_path,
-    validate_explicit_output_path, validate_non_overlapping_outputs,
+    finalize_run_report, make_walk_identity, note_ad_hoc_run, parse_env_args, parse_goal_tokens,
+    parse_tag_filter, record_run_event, run_artifacts, to_execution_result,
+    validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
+    validate_run_app_id_confinement,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -168,6 +169,29 @@ pub async fn run(
             &early_redaction,
             "USAGE_ERROR",
             "`--flow` is only valid with `deja remember`",
+            EXIT_USAGE_OR_CONFIG,
+        );
+    }
+
+    let mut flag_error = parse_env_args(&args.env).err();
+    if flag_error.is_none() && !(args.include_tags.is_empty() && args.exclude_tags.is_empty()) {
+        flag_error = if args.all {
+            parse_tag_filter(&args.include_tags, &args.exclude_tags).err()
+        } else {
+            Some("`--include-tags` and `--exclude-tags` are only valid with `--all`".to_string())
+        };
+    }
+    if let Some(msg) = flag_error {
+        return emit_early_exec_error(
+            deps,
+            "run",
+            &raw_goal_fallback,
+            cli_junit.as_deref(),
+            json_mode,
+            args.summary,
+            &early_redaction,
+            "USAGE_ERROR",
+            &msg,
             EXIT_USAGE_OR_CONFIG,
         );
     }
@@ -356,7 +380,7 @@ pub async fn run(
         }
     };
 
-    let config = match load_config(&LoadConfigOptions {
+    let mut config = match load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
         capability: CommandCapability::Execute,
@@ -385,11 +409,14 @@ pub async fn run(
         deps.output.writeln_stderr(w);
     }
 
-    let redaction = RedactionContext::new(
+    config.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+    note_ad_hoc_run(&config, deps);
+    let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
+        &config.env_overrides,
     );
 
     let effective_junit: Option<PathBuf> = cli_junit.clone().or_else(|| config.junit.clone());
@@ -548,7 +575,6 @@ pub async fn run(
     let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
     let identity = make_walk_identity(&config, &goal, fp_res.digest);
     // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
-    let mut config = config;
     config.checkpoints =
         checkpoint_settings_for(&config, deps, args.checkpoints, &identity.build_fingerprint)
             .filter(|_| !args.verify);
@@ -701,7 +727,7 @@ pub async fn run(
         );
     }
 
-    if let Err(msg) = validate_closure_app_id_confinement(&closure, &config.app_id, &config.env) {
+    if let Err(msg) = validate_run_app_id_confinement(&closure, &config) {
         store.close();
         return emit_early_exec_error(
             deps,
@@ -1001,6 +1027,8 @@ pub async fn run(
     let mut manifest_written = false;
     let mut recorded_for_new_build = false;
     let persist_res: Result<(), StoreError> = (|| match &exec_plan.mode {
+        // Neither a pass nor a failure: `deja gate` and the manifest only know the default values.
+        _ if config.is_ad_hoc() => Ok(()),
         ExecMode::ManifestVerify { flow_rel } => {
             if final_passed {
                 let cf = consumer.as_ref().expect("manifest mode");
@@ -1059,6 +1087,8 @@ pub async fn run(
             }
             Ok(())
         }
+        // Only `deja test` plans these, and it runs them through the batch engine.
+        ExecMode::Suite => Ok(()),
         ExecMode::ClassicHit => {
             let _ = store.record_validation(&identity, &validation_input)?;
             Ok(())
@@ -1296,6 +1326,8 @@ pub(crate) enum ExecMode {
         stored_flow_sha256: String,
         stored_subflow_files: Option<Vec<deja_core::StoredFlowFile>>,
     },
+    /// A flow file run by `deja test`. It has no walk, so no validation is recorded.
+    Suite,
 }
 
 pub(crate) struct ExecutionPlan {
