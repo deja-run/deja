@@ -110,6 +110,14 @@ struct MockDriver {
     on_launch: Option<OnLaunchHook>,
     on_ensure_session: Option<OnEnsureSessionHook>,
     no_keyboard_focus: bool,
+    screenshot: MockScreenshot,
+}
+
+#[derive(Clone, Copy)]
+enum MockScreenshot {
+    Png,
+    Fails,
+    Hangs,
 }
 
 impl MockDriver {
@@ -130,6 +138,7 @@ impl MockDriver {
             on_launch: None,
             on_ensure_session: None,
             no_keyboard_focus: false,
+            screenshot: MockScreenshot::Png,
         }
     }
 
@@ -397,7 +406,17 @@ impl PlatformDriver for MockDriver {
         _app_id: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        Box::pin(async { Ok(b"\x89PNG\r\n\x1a\n".to_vec()) })
+        Box::pin(async {
+            match self.screenshot {
+                MockScreenshot::Png => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+                MockScreenshot::Fails => Err(DriverError::Transport {
+                    operation: "take_screenshot".to_string(),
+                    detail: "the app is not running".to_string(),
+                    transient: false,
+                }),
+                MockScreenshot::Hangs => std::future::pending().await,
+            }
+        })
     }
 
     fn check_app_crash<'a>(
@@ -8922,4 +8941,383 @@ async fn deja99_missing_keyboard_focus_reports_unknown_and_is_not_repairable() {
         "{}",
         out.stderr
     );
+}
+
+// ===========================================================================
+// Failure evidence and `deja stats`
+// ===========================================================================
+
+const CHECKOUT_FLOW: &str = "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn:\n    id: buy_btn\n- assertVisible:\n    text: Done\n    timeout: 40\n";
+
+/// What one launch of the app shows, in terms of [`CHECKOUT_FLOW`].
+#[derive(Clone, Copy)]
+enum Launch {
+    Passes,
+    /// Fails at step 1 (line 4), `tapOn`.
+    MissesButton,
+    /// Fails at step 2 (line 6), `assertVisible`.
+    MissesDone,
+}
+
+/// A driver whose successive launches show `launches`.
+fn scripted_driver(launches: &[Launch]) -> MockDriver {
+    let buy = node_with_label("buy_btn", "Buy");
+    let trees: Vec<UiHierarchy> = launches
+        .iter()
+        .map(|launch| match launch {
+            Launch::Passes => vec![buy.clone(), node_with_label("done", "Done")],
+            Launch::MissesButton => vec![node_with_label("other", "Signed in as hunter2-secret")],
+            Launch::MissesDone => vec![buy.clone()],
+        })
+        .map(|nodes| hierarchy_with_nodes(TEST_APP_ID, nodes))
+        .collect();
+    let driver = MockDriver::new(vec![trees[0].clone()]);
+    let script = driver.hierarchies.clone();
+    let next = AtomicUsize::new(0);
+    driver.with_on_launch(Arc::new(move |_| {
+        let tree = trees[next.fetch_add(1, Ordering::SeqCst)].clone();
+        *script.lock().unwrap() = vec![tree];
+    }))
+}
+
+fn write_evidence_ws(ws: &TempWs, extra: Value) {
+    write_diagnostics_ws(ws, CHECKOUT_FLOW);
+    let path = ws.path.join("deja.config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["secrets"] = json!(["hunter2-secret"]);
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    fs::write(path, config.to_string()).unwrap();
+}
+
+async fn run_json(ws: &TempWs, driver: &MockDriver, args: &[&str]) -> (u8, Value) {
+    let (code, out) = run_with(ws, driver, args).await;
+    let json = serde_json::from_str(&out.stdout).unwrap_or_else(|err| panic!("{err}: {out:?}"));
+    (code, json)
+}
+
+const REMEMBER: &[&str] = &[
+    "deja",
+    "remember",
+    "checkout",
+    "--flow",
+    "flows/checkout.yaml",
+    "--json",
+];
+
+/// Failure evidence in `artifacts` as `(kind, attempt)`, after checking that every file exists.
+fn evidence(ws: &TempWs, artifacts: &Value) -> Vec<(String, u64)> {
+    artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| !artifact["attempt"].is_null())
+        .map(|artifact| {
+            let path = artifact["path"].as_str().unwrap();
+            assert!(path.starts_with(".deja/reports/failures/"), "{path}");
+            assert!(ws.path.join(path).is_file(), "missing {path}");
+            (
+                artifact["kind"].as_str().unwrap().to_string(),
+                artifact["attempt"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn read_evidence(ws: &TempWs, artifacts: &Value, kind: &str) -> Vec<u8> {
+    let artifact = artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {artifacts}"));
+    fs::read(ws.path.join(artifact["path"].as_str().unwrap())).unwrap()
+}
+
+fn all_kinds(attempt: u64) -> Vec<(String, u64)> {
+    ["failure-screenshot", "failure-hierarchy", "failure-trace"]
+        .map(|kind| (kind.to_string(), attempt))
+        .to_vec()
+}
+
+#[tokio::test]
+async fn failed_flow_without_screenshot_steps_keeps_evidence() {
+    let ws = TempWs::new("evidence");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesButton, Launch::Passes]);
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 1, "{rep}");
+    let artifacts = &rep["artifacts"];
+    assert_eq!(evidence(&ws, artifacts), all_kinds(1));
+    assert!(read_evidence(&ws, artifacts, "failure-screenshot").starts_with(b"\x89PNG"));
+
+    let raw = read_evidence(&ws, artifacts, "failure-hierarchy");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let hierarchy: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(hierarchy["attempt"], 1);
+    assert_eq!(hierarchy["hierarchy"]["nodes"][0]["identifier"], "other");
+
+    let raw = read_evidence(&ws, artifacts, "failure-trace");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let trace: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(trace["attempt"], 1);
+    assert_eq!(trace["failedStep"], rep["failedStep"]);
+    assert_eq!(trace["failedStep"]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(trace["failedStep"]["flowLine"], 4);
+    assert_eq!(trace["command"], "tapOn");
+    assert_eq!(trace["failureCategory"], "selector");
+    assert_eq!(trace["errorCode"], "selector_not_found");
+    assert_eq!(trace["errorMessage"], rep["errors"][0]);
+    assert_eq!(trace["visibleContext"], rep["visibleContext"]);
+    assert!(trace["durationMs"].is_u64());
+    assert!(trace.get("crashReportPath").is_none());
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 0, "{rep}");
+    assert!(evidence(&ws, &rep["artifacts"]).is_empty());
+}
+
+#[tokio::test]
+async fn flaky_runs_keep_the_first_attempts_evidence() {
+    let ws = TempWs::new("evidence-flaky");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "batch\n");
+    let driver = scripted_driver(&[
+        Launch::Passes,
+        Launch::Passes,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::MissesDone,
+        Launch::MissesButton,
+        Launch::Passes,
+    ]);
+    // A failed walk is not replayed again, so every run below needs its own goal.
+    for goal in ["checkout", "both", "batch"] {
+        let mut remember = REMEMBER.to_vec();
+        remember[2] = goal;
+        assert_eq!(run_json(&ws, &driver, &remember).await.0, 0);
+    }
+
+    let mut single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    assert_eq!(rep["attempts"][1]["passed"], true);
+    assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1));
+    assert_eq!(
+        evidence(&ws, &rep["attempts"][0]["artifacts"]),
+        all_kinds(1)
+    );
+
+    // Both attempts failed, differently: both keep their evidence.
+    single[2] = "both";
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    let both = [all_kinds(1), all_kinds(2)].concat();
+    assert_eq!(evidence(&ws, &rep["artifacts"]), both);
+
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let (code, rep) = run_json(&ws, &driver, &batch).await;
+    assert_eq!(code, 7, "{rep}");
+    let goal = &rep["goals"][0]["report"];
+    assert_eq!(evidence(&ws, &goal["artifacts"]), all_kinds(1));
+}
+
+#[tokio::test]
+async fn crash_evidence_survives_a_failed_screenshot() {
+    // The second case finds the crash only in the probe that runs after the flow timed out.
+    for late_probe in [false, true] {
+        for screenshot in [MockScreenshot::Fails, MockScreenshot::Hangs] {
+            if late_probe && matches!(screenshot, MockScreenshot::Hangs) {
+                continue;
+            }
+            let ws = TempWs::new("evidence-crash");
+            write_evidence_ws(
+                &ws,
+                json!({"crashReportDirectory": "crashes", "verificationTimeoutMs": 1200}),
+            );
+            ws.write("crashes/App.ips", "{\"note\":\"hunter2-secret\"}\n{}\n");
+            let mut driver =
+                scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
+                    source: CrashSignalSource::CrashReport,
+                    report_file: Some("App.ips".to_string()),
+                    process: Some("App".to_string()),
+                    detail: None,
+                });
+            driver.screenshot = screenshot;
+            if late_probe {
+                driver = driver.with_crash_probe_delay_first(Duration::from_secs(5));
+            }
+
+            let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+            assert_eq!(code, 1, "{rep}");
+            assert_eq!(rep["failure"]["category"], "app_crash", "{rep}");
+            assert_eq!(rep["failure"]["crash"]["reportFile"], "App.ips");
+            let artifacts = &rep["artifacts"];
+            assert_eq!(
+                evidence(&ws, artifacts),
+                ["failure-hierarchy", "failure-trace", "crash-report"]
+                    .map(|kind| (kind.to_string(), 1))
+            );
+            let report = read_evidence(&ws, artifacts, "crash-report");
+            assert!(!String::from_utf8_lossy(&report).contains("hunter2"));
+            let trace: Value =
+                serde_json::from_slice(&read_evidence(&ws, artifacts, "failure-trace")).unwrap();
+            assert_eq!(trace["failureCategory"], "app_crash");
+            let copy = rep["failure"]["rawArtifactPath"].as_str().unwrap();
+            assert!(copy.ends_with("/failure-attempt-1-crash.ips"), "{copy}");
+            assert_eq!(trace["crashReportPath"], copy);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stats_aggregate_passed_flaky_and_failed_runs() {
+    let ws = TempWs::new("stats");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "checkout\n");
+    let driver = scripted_driver(&[
+        Launch::MissesDone, // remember: failed, stores no walk
+        Launch::Passes,     // remember: passed
+        Launch::Passes,     // run: passed
+        Launch::MissesButton,
+        Launch::Passes, // run: flaky
+        Launch::Passes, // remember: passed, so the walk can be replayed again
+        Launch::MissesButton,
+        Launch::MissesButton, // batch run: failed twice at the same step
+        Launch::MissesDone,   // remember another goal: failed
+    ]);
+
+    let stats = ["deja", "stats", "--json"];
+    let (code, empty) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0);
+    assert_eq!(empty["goals"], json!([]));
+
+    let rerun = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let mut other = REMEMBER.to_vec();
+    other[2] = "Buy as hunter2-secret";
+    for (args, expected) in [
+        (REMEMBER, 1),
+        (REMEMBER, 0),
+        (&rerun[..], 0),
+        (&rerun[..], 7),
+        (REMEMBER, 0),
+        (&batch[..], 1),
+    ] {
+        let (code, rep) = run_json(&ws, &driver, args).await;
+        assert_eq!(code, expected, "{args:?}: {rep}");
+    }
+
+    let (code, rep) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0, "{rep}");
+    assert_eq!(rep["schemaVersion"], 1);
+    assert_eq!(rep["days"], 30);
+    assert_eq!(rep["platform"], "ios");
+    let goal = &rep["goals"][0];
+    assert_eq!(rep["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(goal["goalKey"], "checkout");
+    for (field, expected) in [
+        ("runs", json!(6)),
+        ("passed", json!(3)),
+        ("flaky", json!(1)),
+        ("failed", json!(2)),
+        ("passRate", json!(0.5)),
+        ("flakeRate", json!(0.1667)),
+    ] {
+        assert_eq!(goal[field], expected, "{field}: {rep}");
+    }
+    let (median, p95) = (&goal["medianDurationMs"], &goal["p95DurationMs"]);
+    assert!(median.as_u64().unwrap() <= p95.as_u64().unwrap());
+
+    let steps = rep["topFailingSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{rep}");
+    let stored_flow = steps[0]["flowFile"].as_str().unwrap();
+    assert!(stored_flow.starts_with(".deja/flows/"), "{stored_flow}");
+    assert_eq!(
+        steps[0],
+        json!({
+            "goal": "checkout", "goalKey": "checkout", "flowFile": stored_flow, "flowLine": 4,
+            "stepIndex": 1, "command": "tapOn", "failures": 2, "flakyRuns": 1, "failedRuns": 1,
+            "failureCategory": "selector",
+        })
+    );
+    assert_eq!(steps[1]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(steps[1]["flowLine"], 6);
+    assert_eq!(steps[1]["failures"], 1);
+
+    // Filters, human output, and usage errors.
+    let limited = [
+        "deja",
+        "stats",
+        "--limit",
+        "1",
+        "--goal",
+        " Checkout ",
+        "--json",
+    ];
+    let (_, rep) = run_json(&ws, &driver, &limited).await;
+    assert_eq!(rep["goals"][0]["runs"], 6);
+    assert_eq!(rep["topFailingSteps"].as_array().unwrap().len(), 1);
+    let (_, rep) = run_json(&ws, &driver, &["deja", "stats", "--goal", "nope", "--json"]).await;
+    assert_eq!(rep["goals"], json!([]));
+    let (code, out) = run_with(&ws, &driver, &["deja", "stats"]).await;
+    assert_eq!(code, 0);
+    assert!(
+        out.stdout
+            .contains("checkout | 6 runs | 3 passed, 1 flaky, 2 failed | pass 50.0% | flake 16.7%"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains(&format!(
+            "{stored_flow}:4 | step 1 | tapOn | 2 runs (1 flaky, 1 failed) | selector"
+        )),
+        "{}",
+        out.stdout
+    );
+    for bad in [
+        ["deja", "stats", "--days", "0"],
+        ["deja", "stats", "--limit", "0"],
+        ["deja", "stats", "--store", "../x"],
+        ["deja", "stats", "--goal", " "],
+    ] {
+        assert_eq!(run_with(&ws, &driver, &bad).await.0, 2, "{bad:?}");
+    }
+
+    // Other stores are read only on request, and secrets in goals stay out of the output.
+    other.extend(["--store", "shard-b"]);
+    let (code, rep) = run_json(&ws, &driver, &other).await;
+    assert_eq!(
+        (code, &rep["outcome"]),
+        (1, &json!("product-regression")),
+        "{rep}"
+    );
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "stats", "--store", "shard-b", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out:?}");
+    assert!(!out.stdout.contains("hunter2"), "{}", out.stdout);
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["goals"][0]["failed"], 1);
 }

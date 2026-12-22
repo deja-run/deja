@@ -397,6 +397,10 @@ pub struct FlowExecutionOutcome {
     /// How the run used app-state checkpoints; `None` when checkpoints are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointReport>,
+    /// Last UI hierarchy seen before a failure. Not redacted, so it is never serialized with the
+    /// outcome; callers must redact it before saving it.
+    #[serde(skip)]
+    pub last_hierarchy: Option<UiHierarchy>,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -957,6 +961,7 @@ impl FlowExecutor {
                     crash_probe_completed: false,
                     checkpoint: None,
                     final_visible_context,
+                    last_hierarchy: None,
                 }
             }
             Ok(()) => {
@@ -991,6 +996,7 @@ impl FlowExecutor {
                     crash_probe_completed: false,
                     checkpoint: None,
                     final_visible_context: None,
+                    last_hierarchy: state.last_hierarchy,
                 }
             }
             Err(mut failed_step) => {
@@ -1090,6 +1096,7 @@ impl FlowExecutor {
                     crash_probe_completed,
                     checkpoint: None,
                     final_visible_context: None,
+                    last_hierarchy: state.last_hierarchy,
                 }
             }
         }
@@ -1142,6 +1149,7 @@ impl FlowExecutor {
             crash_probe_completed: false,
             checkpoint: None,
             final_visible_context: None,
+            last_hierarchy: None,
         }
     }
 

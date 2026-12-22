@@ -12,18 +12,20 @@ use deja_core::{
 };
 use deja_flow::{RunTimingBreakdown, count_assertions_in_closure};
 use deja_store::{
-    PersistVerifiedCandidateOptions, RecordValidationInput, SaveManifestWalkOptions,
-    SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601, validate_store_id,
+    PersistVerifiedCandidateOptions, RecordValidationInput, RunEventStatus,
+    SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601,
+    validate_store_id,
 };
 
 use crate::CliDeps;
 use crate::cli::RememberArgs;
 use crate::commands::exec_common::{
-    allocate_report_rel_path, build_base_report, build_consumer_flows, build_driver_context,
-    check_closure_forbidden_values, emit_early_exec_error, execute_single_attempt,
-    failure_run_outcome, finalize_run_report, make_walk_identity, parse_goal_tokens,
-    to_execution_result, validate_closure_app_id_confinement, validate_early_output_path,
-    validate_explicit_output_path, validate_non_overlapping_outputs,
+    AttemptOutput, allocate_report_rel_path, build_base_report, build_consumer_flows,
+    build_driver_context, check_closure_forbidden_values, emit_early_exec_error,
+    execute_single_attempt, failure_evidence_dir, failure_run_outcome, finalize_run_report,
+    make_walk_identity, parse_goal_tokens, record_run_event, to_execution_result,
+    validate_closure_app_id_confinement, validate_early_output_path, validate_explicit_output_path,
+    validate_non_overlapping_outputs,
 };
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::exit_codes::{EXIT_USAGE_OR_CONFIG, exit_code_for_store_error};
@@ -803,6 +805,11 @@ pub async fn run(
         &config,
         &closure,
         config.verification_timeout_ms,
+        AttemptOutput {
+            attempt: 1,
+            failure_dir: &failure_evidence_dir(&config.workspace_root, &immutable_report_rel),
+            screenshot_dir: None,
+        },
         &redaction,
         &deps.cancel,
     )
@@ -824,6 +831,18 @@ pub async fn run(
 
     // A failing or cancelled candidate is NEVER persisted.
     if !attempt.passed || deps.cancel.is_cancelled() {
+        if !deps.cancel.is_cancelled() {
+            record_run_event(
+                &store,
+                &identity,
+                RunEventStatus::Failed,
+                std::slice::from_ref(&attempt),
+                runtime.as_deref(),
+                cmd_t0.elapsed().as_millis() as u64,
+                &redaction,
+                deps,
+            );
+        }
         store.close();
         timing.total_ms = cmd_t0.elapsed().as_millis() as u64;
         let outcome = failure_run_outcome(attempt.failure.as_ref());
@@ -850,6 +869,7 @@ pub async fn run(
             kind: ArtifactKind::Yaml,
             path: candidate_rel,
             sha256: Some(main_sha256),
+            attempt: None,
         });
         report.core.artifacts.extend(attempt.artifacts.clone());
         report.timing = Some(timing);
@@ -915,6 +935,18 @@ pub async fn run(
             Ok((stored.flow_path, stored.flow_sha256, false))
         }
     })();
+    if persist_res.is_ok() {
+        record_run_event(
+            &store,
+            &identity,
+            RunEventStatus::Passed,
+            std::slice::from_ref(&attempt),
+            runtime.as_deref(),
+            cmd_t0.elapsed().as_millis() as u64,
+            &redaction,
+            deps,
+        );
+    }
     let store_ms = store_t0.elapsed().as_millis() as u64;
     store.close();
 
@@ -1009,12 +1041,14 @@ pub async fn run(
         kind: ArtifactKind::Yaml,
         path: stored_flow_path,
         sha256: Some(stored_flow_sha256),
+        attempt: None,
     });
     if manifest_changed && let Some(ref manifest_rel) = config.manifest {
         report.core.artifacts.push(RunArtifact {
             kind: ArtifactKind::Manifest,
             path: manifest_rel.clone(),
             sha256: None,
+            attempt: None,
         });
     }
     report.core.artifacts.extend(attempt.artifacts.clone());

@@ -48,6 +48,7 @@ The native Rust CLI implements the commands below (`deja --help` lists them), ex
 | `gate --goals <file>` | Read-only release gate: did every listed goal pass on this exact build? See [Release gate](#release-gate). |
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
+| `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `mcp [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
@@ -355,8 +356,9 @@ timeout or a runner error still wins over it. Two signals count:
    (`bundleID` or `CFBundleIdentifier`) and whose `procPath` is inside
    `CoreSimulator/Devices/<UDID>/` for the run's own simulator UDID (the config's `device`,
    compared case-insensitively). Déjà reads a bounded head of the file to match the app ID
-   and keeps only its file name and process name (`failure.crash.reportFile`, `.process`). It never
-   copies the contents, which can hold personal data.
+   and puts only its file name and process name in the report (`failure.crash.reportFile`,
+   `.process`). A redacted copy of the whole file is saved under `.deja/`; see
+   [Evidence of failed attempts](#evidence-of-failed-attempts).
 
 Limits of the labels, which stay advisory:
 
@@ -433,8 +435,48 @@ rest keep screen order. On-screen keyboards and system chrome are left out.
 down. With the warm daemon that is when the daemon drops the device or stops, not after each run. If
 Déjà is killed with `SIGKILL`, or cannot read the earlier value, the setting stays on.
 
-**Upgrading.** Run `deja daemon stop` after upgrading Déjà. The client does not reject a daemon
-started by another version, so an old one would keep serving the old behavior until it stops.
+**Upgrading.** You do not need to stop the warm daemon after upgrading Déjà. A client compares the
+SHA-256 of its own executable with the build the daemon runs. If they differ and the daemon is idle,
+the client stops it and starts its own. If the daemon is in use, the client waits up to 2 seconds and
+then leaves it alone: `deja daemon start` fails with `DAEMON_BUSY`, and a run prints a warning and
+uses the device directly.
+
+### Evidence of failed attempts
+
+Every failed attempt of `deja run`, `deja run --all` and `deja remember` saves what the device looked
+like, with no flow changes. This includes the first attempt of a `flaky` run. Cancelled runs save
+nothing, and neither do MCP runs. The files are in `.deja/reports/failures/<report name>/`:
+
+| File | Artifact `kind` | Content |
+| --- | --- | --- |
+| `failure-attempt-<n>.png` | `failure-screenshot` | The screen after the failure |
+| `failure-attempt-<n>-hierarchy.json` | `failure-hierarchy` | The last UI hierarchy the flow read (`null` if it read none) and `visibleContext` |
+| `failure-attempt-<n>-trace.json` | `failure-trace` | Failing step, command, error, `visibleContext`, duration and crash report path |
+| `failure-attempt-<n>-crash.ips` | `crash-report` | The app's crash report, if one was found; `failure.rawArtifactPath` points to it |
+
+Each file is listed in `artifacts` with its `attempt` number. Saving is best effort: a file that
+cannot be captured is left out, and the result of the run does not change. The JSON files and the
+crash report are redacted. **The screenshot is not**, so check it before you share it. Déjà does not
+delete old evidence.
+
+### Run statistics
+
+Each finished `deja run`, `deja run --all` and `deja remember` adds its outcome, duration and failed
+steps to the store. `deja stats` reads them; it never touches a device or the network.
+
+```sh
+deja stats                                  # all goals, last 30 days
+deja stats --goal checkout --days 7 --json
+deja stats --store shard-a --store shard-b  # combine device shards
+```
+
+- For each goal it shows the number of runs, pass rate, flake rate, and median and p95 duration. A
+  `flaky` run is not a pass. Below that are the steps that ended the most runs; `--limit` (default 10)
+  sets how many.
+- Only the configured app and platform are counted. Cancelled runs, runs that never started a replay
+  and MCP runs are not recorded.
+- Recording starts with the first run after you upgrade. The newest 1,000 runs of each goal and target
+  are kept.
 
 ### App-state checkpoints (iOS, opt-in)
 
@@ -811,6 +853,7 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
   reports/<command>-<timestamp>-<pid>.json    # immutable per-run result
   reports/latest.json                         # atomically replaced latest result
   reports/<run-id>/                           # runner stdout/stderr/combined output
+  reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
 ```
 
 `.deja/` is local state, not release evidence. Preserve it for diagnosis or move the whole

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+pub mod build_id;
 pub mod paths;
 pub mod pool;
 pub mod protocol;

@@ -16,14 +16,14 @@ use deja_core::{
     fingerprint_tree, serialize_walk_manifest,
 };
 use deja_store::{
-    ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan, ConsumerRunRequest,
+    ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan, ConsumerRunRequest, FailedStepEvent,
     GATE_INVALID_EXIT_CODE, LEGACY_JSON_MEMORY_PATH, LockHolder, PersistVerifiedCandidateOptions,
-    PostRunValidationOptions, RecordValidationInput, SQLITE_SCHEMA_VERSION,
-    SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore, StoreError, StoreGateOptions,
-    UpsertWalkInput, ValidationRunIntegrityFields, WriterLock, compute_validation_run_integrity,
-    current_hostname, evaluate_gate, import_legacy_walks_json, inspect_lock_holder, machine_id,
-    now_iso8601, parse_proc_start_ticks, parse_rfc3339_utc, process_start, store_gate_passed,
-    store_metadata_path, validate_store_id,
+    PostRunValidationOptions, RecordValidationInput, RunEvent, RunEventFilter, RunEventStatus,
+    SQLITE_SCHEMA_VERSION, SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore,
+    StoreError, StoreGateOptions, UpsertWalkInput, ValidationRunIntegrityFields, WriterLock,
+    compute_validation_run_integrity, current_hostname, evaluate_gate, import_legacy_walks_json,
+    inspect_lock_holder, machine_id, now_iso8601, parse_proc_start_ticks, parse_rfc3339_utc,
+    process_start, store_gate_passed, store_metadata_path, validate_store_id,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -1803,6 +1803,10 @@ fn legacy_sqlite_v3_upgrades_transactionally_to_v5_and_manifest_lock_and_gate_fl
             .lookup(&ios_identity("Upgrade Me", "v3-build"))
             .unwrap();
         assert!(matches!(hit, LookupResult::Hit(_)));
+        upgraded
+            .record_run_event(&ios_identity("Upgrade Me", "v3-build"), &flaky_event())
+            .unwrap();
+        assert_eq!(upgraded.list_run_events(&ios_events()).unwrap().len(), 1);
     }
 
     // 2. Manifest lock contention (exit 6), forbidden value refusal, and manifest-mode gate FlowChanged.
@@ -4069,4 +4073,197 @@ fn goal_duration_samples_ms_cancellable_aborts_cleanly_and_matches_parity() {
         Err(other) => panic!("unexpected error: {other:?}"),
     }
     assert!(!ws.path().join(".deja/memory/walks.sqlite.lock").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Run events (`deja stats`)
+
+fn flaky_event() -> RunEvent {
+    RunEvent {
+        status: RunEventStatus::Flaky,
+        failure_category: Some("selector".to_string()),
+        runtime: Some("ios-27.2".to_string()),
+        duration_ms: 4_200,
+        created_at: "2026-12-01T10:00:00.000Z".to_string(),
+        failed_steps: vec![FailedStepEvent {
+            attempt: 1,
+            failure_category: Some("selector".to_string()),
+            flow_file: Some("flows/checkout.yaml".to_string()),
+            flow_line: Some(12),
+            step_index: 3,
+            command: "tapOn".to_string(),
+            duration_ms: 1_900,
+        }],
+    }
+}
+
+fn ios_events() -> RunEventFilter<'static> {
+    RunEventFilter {
+        app_id: "com.example.app",
+        platform: "ios",
+        adapter: Some("ios-native"),
+        ..RunEventFilter::default()
+    }
+}
+
+/// Every row of the tables that existed before run events, as text.
+fn dump_v5_rows(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut rows = Vec::new();
+    for table in [
+        "walks",
+        "validation_runs",
+        "validation_history",
+        "walk_files",
+    ] {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = stmt.column_count();
+        let mut found = stmt.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..columns).map(|i| row.get(i).unwrap()).collect();
+            rows.push(format!("{table}: {values:?}"));
+        }
+    }
+    rows
+}
+
+#[test]
+fn v5_store_without_run_events_stays_readable_and_gains_them_without_losing_rows() {
+    let ws = TempWorkspace::new("run-events-upgrade");
+    let id = ios_identity("Checkout", "build-v1");
+    let (flow_path, flow_sha256) = write_classic_flow(
+        &ws,
+        ".deja/flows/checkout/main.yaml",
+        "appId: com.example.app\n---\n- assertVisible: Done\n",
+    );
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
+    store
+        .upsert_walk(&UpsertWalkInput {
+            identity: id.clone(),
+            flow_path,
+            flow_sha256,
+            subflow_files: Some(Vec::new()),
+            legacy_closure: false,
+            closure_sha256: None,
+            validation: RecordValidationInput::new(true, "2026-05-01T12:00:00Z")
+                .with_duration_ms(550),
+            exploration: None,
+            repair_history: None,
+        })
+        .unwrap();
+    store
+        .record_validation(
+            &id,
+            &RecordValidationInput::new(false, "2026-05-02T12:00:00Z"),
+        )
+        .unwrap();
+    let db = store.memory_path().to_path_buf();
+    store.close();
+
+    // Back to the schema written by versions without run events.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE failed_step_events; DROP TABLE run_events;")
+        .unwrap();
+    let before = dump_v5_rows(&db);
+    assert!(before.len() >= 4, "{before:?}");
+
+    let read_only = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(ws.path())).unwrap();
+    assert_eq!(read_only.list_walks().unwrap().len(), 1);
+    assert!(read_only.list_run_events(&ios_events()).unwrap().is_empty());
+    read_only.close();
+
+    let upgraded = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
+    upgraded.record_run_event(&id, &flaky_event()).unwrap();
+    assert_eq!(
+        upgraded.list_walks().unwrap()[0].validation_history.len(),
+        2
+    );
+    upgraded.close();
+    assert_eq!(dump_v5_rows(&db), before);
+    let version: u32 = Connection::open(&db)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 5, "older versions must still open the store");
+}
+
+#[test]
+fn run_events_round_trip_filter_and_detect_tampering() {
+    let ws = TempWorkspace::new("run-events");
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
+    // No walk is needed: a failed `remember` stores none.
+    store
+        .record_run_event(&ios_identity("Check  Out", "b1"), &flaky_event())
+        .unwrap();
+    let passed = RunEvent {
+        status: RunEventStatus::Passed,
+        failure_category: None,
+        runtime: None,
+        duration_ms: 900,
+        created_at: "2026-12-03T10:00:00.000Z".to_string(),
+        failed_steps: Vec::new(),
+    };
+    store
+        .record_run_event(&ios_identity("Login", "b1"), &passed)
+        .unwrap();
+    let mut other_app = ios_identity("Login", "b1");
+    other_app.app_id = "com.example.other".to_string();
+    store.record_run_event(&other_app, &passed).unwrap();
+
+    let all = store.list_run_events(&ios_events()).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].event, flaky_event());
+    assert_eq!(all[1].event, passed);
+
+    let by_goal = RunEventFilter {
+        goal: Some("CHECK out"),
+        ..ios_events()
+    };
+    assert_eq!(store.list_run_events(&by_goal).unwrap(), all[..1]);
+    let recent = RunEventFilter {
+        since_unix_secs: Some(parse_rfc3339_utc("2026-12-02T00:00:00Z").unwrap().0),
+        ..ios_events()
+    };
+    assert_eq!(store.list_run_events(&recent).unwrap(), all[1..]);
+
+    let invalid = RunEvent {
+        created_at: "yesterday".to_string(),
+        ..passed
+    };
+    assert!(matches!(
+        store.record_run_event(&ios_identity("Login", "b1"), &invalid),
+        Err(StoreError::InvalidTimestamp(_))
+    ));
+    let db = store.memory_path().to_path_buf();
+    store.close();
+
+    for (tamper, undo) in [
+        (
+            "UPDATE run_events SET status = 'passed' WHERE id = 1",
+            "UPDATE run_events SET status = 'flaky' WHERE id = 1",
+        ),
+        (
+            "UPDATE failed_step_events SET flow_line = 13",
+            "UPDATE failed_step_events SET flow_line = 12",
+        ),
+        (
+            "UPDATE failed_step_events SET duration_ms = -1900",
+            "UPDATE failed_step_events SET duration_ms = 1900",
+        ),
+    ] {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(tamper).unwrap();
+        let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(ws.path())).unwrap();
+        assert!(
+            matches!(
+                store.list_run_events(&ios_events()),
+                Err(StoreError::InvalidWalkMemory(_))
+            ),
+            "{tamper}"
+        );
+        store.close();
+        conn.execute_batch(undo).unwrap();
+    }
 }

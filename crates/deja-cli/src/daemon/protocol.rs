@@ -779,6 +779,19 @@ pub struct PooledSessionStatus {
     pub idle_ms: u64,
 }
 
+/// Reply to [`ClientMessage::Ping`]. Older daemons omit the optional fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingResponse {
+    pub version: String,
+    pub pid: u32,
+    /// SHA-256 of the daemon's executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    /// Sessions running or starting right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_leases: Option<u32>,
+}
+
 /// Full structured daemon status report emitted by `Status` RPC and `deja daemon status --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -804,6 +817,9 @@ pub enum ClientMessage {
     Ping,
     Status,
     Shutdown,
+    /// Shut down only if no lease is active, decided atomically so no session starts in between.
+    /// Send only to daemons whose [`PingResponse::active_leases`] is set; older ones cannot decode it.
+    ShutdownIfIdle,
     AcquireLease {
         ctx: WireDriverContext,
         session_key: String,
@@ -831,13 +847,14 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ServerMessage {
-    Pong {
-        version: String,
-        pid: u32,
-    },
+    Pong(PingResponse),
     StatusReport(DaemonStatusReport),
     ShutdownAck {
         stopped_sessions: usize,
+    },
+    /// Reply to [`ClientMessage::ShutdownIfIdle`] when the daemon is in use and keeps running.
+    ShutdownDeclined {
+        active_leases: usize,
     },
     LeaseAcquired {
         lease_id: u64,

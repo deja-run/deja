@@ -20,12 +20,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_cli::commands::daemon::run_stop_with_timeouts;
+use deja_cli::daemon::build_id::build_id_for_exe;
 use deja_cli::daemon::client::{
     DaemonClient, DaemonDriverFactory, ensure_background_daemon_started_with_exe,
 };
 use deja_cli::daemon::paths::{
-    DaemonMetadata, DaemonPaths, acquire_daemon_lock, connect_verified, current_uid,
-    probe_daemon_lock_held, read_daemon_metadata, write_daemon_metadata,
+    DaemonMetadata, DaemonPathError, DaemonPaths, acquire_daemon_lock, bind_daemon_socket,
+    connect_verified, current_uid, probe_daemon_lock_held, read_daemon_metadata,
+    write_daemon_metadata,
 };
 use deja_cli::daemon::pool::ReleaseIdleOutcome;
 use deja_cli::daemon::protocol::{ClientMessage, DriverOp, WireDriverContext};
@@ -851,6 +853,7 @@ fn cli_daemon_status_cleans_stale_socket_and_metadata_when_lock_unlocked() {
         started_at: "2026-01-01T00:00:00Z".to_string(),
         idle_timeout_secs: 300,
         proc_start_time: None,
+        build_id: None,
     };
     fs::write(
         dir.path().join("daemon.json"),
@@ -2227,6 +2230,7 @@ async fn regression_r1_f2_f3_uncooperative_lock_holder_refuses_unverified_sigter
         started_at: "2026-01-01T00:00:00Z".to_string(),
         idle_timeout_secs: 300,
         proc_start_time: Some("Mon Jan 01 00:00:00 1990".to_string()),
+        build_id: None,
     };
     write_daemon_metadata(&paths, &forged_meta).unwrap();
 
@@ -3145,4 +3149,242 @@ async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
 
     srv_cancel.cancel();
     srv_handle.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Daemons left over from another build
+// ---------------------------------------------------------------------------
+
+const OTHER_BUILD: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// An in-process daemon that claims to run another build, for `ios` leases.
+struct OtherBuildDaemon {
+    dir: ShortDaemonDir,
+    paths: DaemonPaths,
+    env: BTreeMap<String, String>,
+    factory: Arc<DaemonMockFactory>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl OtherBuildDaemon {
+    fn start(tag: &str, build_id: Option<&str>) -> Self {
+        let dir = ShortDaemonDir::new(tag);
+        let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+        let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+        let server = DaemonServer::bind_with_build_id(
+            paths.clone(),
+            Arc::clone(&factory) as Arc<dyn DriverFactory>,
+            Duration::from_secs(60),
+            build_id.map(str::to_string),
+        )
+        .unwrap();
+        let env = BTreeMap::from([(
+            "DEJA_DAEMON_DIR".to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        )]);
+        let task = tokio::spawn(server.run(CancellationToken::new()));
+        Self {
+            dir,
+            paths,
+            env,
+            factory,
+            task,
+        }
+    }
+
+    fn lessee(&self, auto_start: bool) -> DaemonDriverFactory {
+        DaemonDriverFactory::with_daemon_dir(
+            Arc::clone(&self.factory) as Arc<dyn DriverFactory>,
+            self.dir.path().to_path_buf(),
+            auto_start,
+        )
+    }
+}
+
+async fn start_deja_daemon(
+    paths: &DaemonPaths,
+    env: &BTreeMap<String, String>,
+) -> Result<deja_cli::daemon::client::StartedDaemonInfo, DaemonPathError> {
+    ensure_background_daemon_started_with_exe(
+        paths,
+        env,
+        60,
+        Path::new(env!("CARGO_BIN_EXE_deja")),
+        Duration::from_secs(10),
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn daemon_of_the_same_build_is_reused() {
+    let dir = ShortDaemonDir::new("bid-same");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let env = BTreeMap::new();
+    let first = start_deja_daemon(&paths, &env).await.unwrap();
+    assert!(first.started);
+    let second = start_deja_daemon(&paths, &env).await.unwrap();
+    assert!(second.already_running);
+    assert_eq!(second.pid, first.pid);
+
+    let expected = build_id_for_exe(Path::new(env!("CARGO_BIN_EXE_deja")));
+    assert!(expected.is_some());
+    let client = DaemonClient::connect(&paths).await.unwrap();
+    assert_eq!(client.metadata().build_id, expected);
+    let ping = client.ping(&CancellationToken::new()).await.unwrap();
+    assert_eq!(ping.build_id, expected);
+    assert_eq!(ping.active_leases, Some(0));
+}
+
+#[tokio::test]
+async fn idle_daemon_of_another_build_is_replaced() {
+    for build_id in [Some(OTHER_BUILD), None] {
+        let old = OtherBuildDaemon::start("bid-idle", build_id);
+        // Leave a warm driver behind: replacing the daemon must shut it down.
+        let cancel = CancellationToken::new();
+        let ctx = sample_ctx(
+            "ios",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "dev.deja.app",
+        );
+        let driver = old.lessee(false).create(&ctx, &cancel).await.unwrap();
+        driver.shutdown().await.unwrap();
+        drop(driver);
+
+        let info = start_deja_daemon(&old.paths, &old.env).await.unwrap();
+        assert!(info.started, "{info:?}");
+        assert_ne!(info.pid, std::process::id());
+        old.task.await.unwrap();
+        assert_eq!(old.factory.total_shutdowns(), 1);
+
+        let client = DaemonClient::connect(&old.paths).await.unwrap();
+        let ping = client.ping(&cancel).await.unwrap();
+        assert_eq!(ping.pid, info.pid);
+        assert_eq!(
+            ping.build_id,
+            build_id_for_exe(Path::new(env!("CARGO_BIN_EXE_deja")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn busy_daemon_of_another_build_is_left_alone() {
+    let old = OtherBuildDaemon::start("bid-busy", Some(OTHER_BUILD));
+    let cancel = CancellationToken::new();
+    let ctx = sample_ctx(
+        "ios",
+        "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+        "dev.deja.app",
+    );
+    let in_flight = old.lessee(false).create(&ctx, &cancel).await.unwrap();
+
+    let err = start_deja_daemon(&old.paths, &old.env).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonPathError::StaleDaemonBusy { pid, active_leases: 1, .. } if pid == std::process::id()
+        ),
+        "{err:?}"
+    );
+
+    // Another caller runs without the daemon instead of failing or queueing behind it.
+    let other = sample_ctx(
+        "ios",
+        "11111111-2222-3333-4444-555555555555",
+        "dev.deja.app",
+    );
+    let direct = old.lessee(true).create(&other, &cancel).await.unwrap();
+    assert!(!direct.is_daemon_backed());
+
+    assert!(in_flight.is_daemon_backed());
+    in_flight
+        .stop_app("dev.deja.app", &cancel)
+        .await
+        .expect("the running session is undisturbed");
+    assert_eq!(old.factory.total_shutdowns(), 0);
+
+    // Once the session ends, the daemon is replaced.
+    in_flight.shutdown().await.unwrap();
+    drop(in_flight);
+    let info = start_deja_daemon(&old.paths, &old.env).await.unwrap();
+    assert_ne!(info.pid, std::process::id());
+    old.task.await.unwrap();
+}
+
+/// Speaks only the messages of daemons that predate build IDs: `Pong` has no lease count and
+/// `shutdownIfIdle` is a protocol error.
+async fn serve_legacy_daemon(
+    listener: tokio::net::UnixListener,
+    lease_counts: Vec<u64>,
+    paths: DaemonPaths,
+) -> usize {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut counts = lease_counts.into_iter();
+    let mut statuses = 0;
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let mut stopping = false;
+            let reply = match msg["type"].as_str().unwrap() {
+                "ping" => json!({"type": "pong", "version": "0.1.0", "pid": std::process::id()}),
+                "status" => {
+                    statuses += 1;
+                    json!({
+                        "type": "statusReport", "running": true, "version": "0.1.0",
+                        "pid": std::process::id(), "uid": 0, "socketPath": "", "startedAt": "",
+                        "uptimeMs": 0, "idleMs": 0, "idleTimeoutSecs": 60,
+                        "activeLeases": counts.next().unwrap_or(0), "pooledSessions": 0,
+                        "sessions": [],
+                    })
+                }
+                "shutdown" => {
+                    stopping = true;
+                    fs::remove_file(&paths.socket).unwrap();
+                    fs::remove_file(&paths.metadata).unwrap();
+                    json!({"type": "shutdownAck", "stopped_sessions": 0})
+                }
+                other => panic!("a legacy daemon cannot decode `{other}`"),
+            };
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            if stopping {
+                return statuses;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn daemon_that_predates_build_ids_is_replaced_only_once_its_status_is_idle() {
+    let dir = ShortDaemonDir::new("bid-old");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let lock = acquire_daemon_lock(&paths).unwrap().expect("lock");
+    let listener = bind_daemon_socket(&paths).unwrap();
+    fs::write(
+        &paths.metadata,
+        json!({
+            "version": "0.1.0", "pid": std::process::id(), "uid": current_uid().unwrap(),
+            "socketPath": paths.socket.to_string_lossy(), "startedAt": "2026-01-01T00:00:00Z",
+            "idleTimeoutSecs": 60,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&paths.metadata, Permissions::from_mode(0o600)).unwrap();
+    let serve_paths = paths.clone();
+    let legacy = tokio::spawn(async move {
+        let statuses = serve_legacy_daemon(listener, vec![1, 1, 0], serve_paths).await;
+        drop(lock);
+        statuses
+    });
+
+    let info = start_deja_daemon(&paths, &BTreeMap::new()).await.unwrap();
+    assert_ne!(info.pid, std::process::id());
+    assert_eq!(legacy.await.unwrap(), 3, "stopped only at zero leases");
 }
