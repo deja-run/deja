@@ -42,6 +42,8 @@ demo/film/device.mp4
 .claude/worktrees/
 .claude/settings.local.json
 dist-bin/
+# Cross-review receipts from pr-review-plumb (e.g. build/cross-review-pr-<N>.sha)
+/build/
 
 # Rust / Cargo build output (Cargo.lock is intentionally tracked)
 /target/
