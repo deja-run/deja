@@ -2,7 +2,8 @@ use crate::cache::{self, RunnerBuildArtifact};
 use crate::client::AgentClient;
 use crate::error::{IosDriverError, Result};
 use crate::process::{
-    ManagedXcodebuild, acquire_simulator_lock, configure_process_group, validate_udid,
+    ManagedXcodebuild, SimulatorLockGuard, acquire_simulator_lock, configure_process_group,
+    validate_udid,
 };
 use crate::simctl::SimctlEnv;
 use serde::Deserialize;
@@ -132,10 +133,31 @@ impl IosRunnerSession {
             return Err(IosDriverError::Cancelled);
         }
 
-        let deja_home = cache::resolve_deja_home(config.deja_home.as_deref())?;
         // Acquire exclusive per-user simulator ownership (independent of DEJA_HOME) before
         // touching runner state or spawning.
         let sim_lock = acquire_simulator_lock(&udid)?;
+        Self::start_with_lock(config, sim_lock, cancel).await
+    }
+
+    /// Like [`Self::start`], but takes over a simulator lock the caller already holds, so simulator
+    /// setup and the runner session share one uninterrupted ownership.
+    pub async fn start_with_lock(
+        config: IosRunnerConfig,
+        sim_lock: SimulatorLockGuard,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        let udid = validate_udid(&config.udid)?;
+        if sim_lock.udid() != udid {
+            return Err(IosDriverError::InvalidArgument(format!(
+                "simulator lock is for `{}`, not `{udid}`",
+                sim_lock.udid()
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err(IosDriverError::Cancelled);
+        }
+
+        let deja_home = cache::resolve_deja_home(config.deja_home.as_deref())?;
         let build_artifact = cache::ensure_runner_built(&deja_home, &config.env, &cancel).await?;
 
         let attach_started = Instant::now();

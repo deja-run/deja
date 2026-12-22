@@ -586,6 +586,14 @@ impl AgentClient {
     }
 }
 
+/// Error body of an agent response that carries a machine-readable `errorCode`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentErrorBody {
+    error: String,
+    error_code: String,
+}
+
 async fn parse_response<T: for<'de> Deserialize<'de>>(
     endpoint: &str,
     resp: reqwest::Response,
@@ -595,6 +603,15 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
         endpoint: endpoint.to_string(),
         source,
     })?;
+    if status == 422
+        && let Ok(body) = serde_json::from_slice::<AgentErrorBody>(&bytes)
+        && body.error_code == "no_keyboard_focus"
+    {
+        return Err(IosDriverError::NoKeyboardFocus {
+            endpoint: endpoint.to_string(),
+            message: body.error,
+        });
+    }
     if !(200..300).contains(&status) {
         return Err(IosDriverError::AgentHttpStatus {
             endpoint: endpoint.to_string(),
@@ -988,5 +1005,45 @@ mod tests {
         assert_eq!(wait_resp.polls, 4);
         assert_eq!(wait_resp.visible_sample, vec!["Log in", "username_input"]);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn only_422_with_the_focus_error_code_is_no_keyboard_focus() {
+        let focus = r#"{"error":"no element has keyboard focus","errorCode":"no_keyboard_focus"}"#;
+        for (status, body, is_focus) in [
+            (422, focus, true),
+            (500, focus, false),
+            (422, r#"{"error":"x","errorCode":"other"}"#, false),
+            (422, r#"{"error":"no_keyboard_focus"}"#, false),
+            (422, "not json", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let port = listener.local_addr().expect("addr").port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+            let client =
+                AgentClient::new(port, "tok".into(), Duration::from_secs(2)).expect("client");
+            match client.health().await {
+                Err(IosDriverError::NoKeyboardFocus { endpoint, message }) if is_focus => {
+                    assert_eq!(endpoint, "/health");
+                    assert_eq!(message, "no element has keyboard focus");
+                }
+                Err(IosDriverError::AgentHttpStatus {
+                    status: got,
+                    body: got_body,
+                    ..
+                }) if !is_focus => assert_eq!((got, got_body.as_str()), (status, body)),
+                other => panic!("HTTP {status} {body}: {other:?}"),
+            }
+            server.await.expect("server");
+        }
     }
 }
