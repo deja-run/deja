@@ -10635,6 +10635,87 @@ async fn test_redacts_a_secret_made_from_a_variable_its_header_shadows() {
     assert_hidden(&out, &["junit.xml", "summary.md"]);
 }
 
+/// Two flows set `API_TOKEN` to different values, and one value starts with the other.
+#[tokio::test]
+async fn test_redacts_a_secret_that_starts_with_another_one() {
+    let ws = TempWs::new("suite-prefix-secret");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(
+        &ws,
+        "suite/a.yaml",
+        "env:\n  API_TOKEN: tok_abcd\n",
+        "a ${API_TOKEN}",
+    );
+    ws.write(
+        "suite/b.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok_abcd_longer_suffix\n---\n- assertVisible: \"Token ${{API_TOKEN}}\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let files = ["report.json", "junit.xml", "summary.md"]
+        .map(|file| fs::read_to_string(ws.path.join(file)).unwrap());
+    assert!(files[2].contains("Token <"), "{}", files[2]);
+    for text in files.iter().chain([&out.stdout, &out.stderr]) {
+        assert!(!text.contains("tok_abcd"), "{text}");
+        assert!(!text.contains("longer_suffix"), "{text}");
+    }
+}
+
+/// The error for a missing file quotes its path, which can hold a secret that redaction does not know.
+#[tokio::test]
+async fn test_output_refusal_does_not_quote_why_a_flow_could_not_be_read() {
+    const CREDENTIAL: &str = "cred-9f8e7d6c5b";
+    let ws = TempWs::new("suite-refusal-secret");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\ntags: [wip]\n---\n- addMedia:\n    - \"fixtures/{CREDENTIAL}.png\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let plain = [
+        "deja",
+        "test",
+        "suite",
+        "--exclude-tags",
+        "wip",
+        "--report",
+        "suite/report.json",
+    ];
+    let json = [&plain[..], &["--json"]].concat();
+    for argv in [&plain[..], &json] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(code, 2, "{text}");
+        let has_code = text.contains("OUTPUT_PATH_REFUSED");
+        assert_eq!(has_code, argv.contains(&"--json"), "{text}");
+        assert!(text.contains("refusing to write --report"), "{text}");
+        assert!(text.contains("suite/wip.yaml"), "{text}");
+        assert!(text.contains("could not enumerate flow inputs"), "{text}");
+        assert!(!text.contains(CREDENTIAL), "{text}");
+        assert!(!ws.path.join("suite/report.json").exists());
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
 #[tokio::test]
 async fn run_with_env_overrides_never_counts_for_the_gate() {
     let ws = TempWs::new("run-env-gate");

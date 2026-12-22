@@ -1,6 +1,7 @@
 //! Linear-time path, fixture, JSON-field, environment secret, URL password, and provider key redaction.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -191,6 +192,9 @@ impl Redactor {
 }
 
 /// Build a [`Redactor`] replacing `workspace_root`, optional `home_dir`, and non-empty `fixture_values`.
+///
+/// Longer values are replaced first. Otherwise a value inside a longer one would split it, and the rest
+/// of the longer value would stay visible.
 #[must_use]
 pub fn create_redactor(
     workspace_root: &str,
@@ -206,11 +210,14 @@ pub fn create_redactor(
     {
         replacements.push((home.to_string(), "<home>"));
     }
-    for value in fixture_values {
-        if !value.is_empty() {
-            replacements.push((value.clone(), "<redacted-fixture-value>"));
-        }
-    }
+    let mut values: Vec<&String> = fixture_values.iter().filter(|v| !v.is_empty()).collect();
+    values.sort_by_key(|value| (Reverse(value.len()), *value));
+    values.dedup();
+    replacements.extend(
+        values
+            .into_iter()
+            .map(|value| (value.clone(), "<redacted-fixture-value>")),
+    );
     Redactor { replacements }
 }
 
@@ -463,6 +470,6 @@ where
             }
         })
         .collect();
-    env_values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    env_values.sort_by_key(|value| Reverse(value.len()));
     ProviderKeyRedactor { env_values }
 }

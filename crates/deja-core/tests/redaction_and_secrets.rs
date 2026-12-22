@@ -127,6 +127,22 @@ fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
     assert_eq!(redacted["items"][0], "<workspace>/x");
 }
 
+#[test]
+fn redactor_hides_a_longer_value_before_the_values_inside_it() {
+    let mut values: Vec<String> = ["tok_abc", "suffix", "tok_abc_longer_suffix", "", "tok_abc"]
+        .map(String::from)
+        .to_vec();
+    for _ in 0..2 {
+        let redactor = create_redactor("/work/repo", None, &values);
+        assert_eq!(
+            redactor.redact("a tok_abc_longer_suffix b tok_abc c suffix"),
+            "a <redacted-fixture-value> b <redacted-fixture-value> c <redacted-fixture-value>",
+            "{values:?}"
+        );
+        values.reverse();
+    }
+}
+
 // =============================================================================================
 // secret_floor, is_key_like_name, provider_key_redactor (100% of apps/cli/test/mcp.test.ts)
 

@@ -504,8 +504,9 @@ struct SuiteInputs {
     protected: BTreeSet<PathBuf>,
     /// Every variable the suite may set, for redaction.
     env: BTreeSet<(String, String)>,
-    /// The first flow whose files could not all be listed, and why. `protected` is incomplete then.
-    incomplete: Option<(PathBuf, String)>,
+    /// The first flow whose files could not all be listed. `protected` is incomplete then. The error is
+    /// not kept: it can quote a secret from a flow that was not loaded, which redaction does not know.
+    incomplete: Option<PathBuf>,
 }
 
 impl SuiteInputs {
@@ -538,10 +539,8 @@ impl SuiteInputs {
                     inputs.env.extend(closure_env(closure, base, overrides));
                 }
                 // The flow fails on its own later, if it is selected.
-                Err(err) => {
-                    inputs
-                        .incomplete
-                        .get_or_insert_with(|| (flow.path.clone(), err.to_string()));
+                Err(_) => {
+                    inputs.incomplete.get_or_insert_with(|| flow.path.clone());
                 }
             }
         }
@@ -563,7 +562,7 @@ impl SuiteInputs {
         suite_root: &Path,
         workspace_root: &Path,
     ) -> Result<(), Refusal> {
-        let Some((ref flow, ref err)) = self.incomplete else {
+        let Some(ref flow) = self.incomplete else {
             return Ok(());
         };
         let resolved = resolve_with_nearest_ancestor(path).unwrap_or_else(|_| path.to_path_buf());
@@ -578,7 +577,7 @@ impl SuiteInputs {
         Err((
             "OUTPUT_PATH_REFUSED",
             format!(
-                "refusing to write {flag} to {}: it {reason} and could be a file that {} uses, which Déjà cannot tell ({err}); fix that flow, or use a new file outside the suite",
+                "refusing to write {flag} to {}: it {reason} and could be a file that {} uses (could not enumerate flow inputs); fix that flow, or use a new file outside the suite",
                 path.display(),
                 workspace_relative_display(workspace_root, flow),
             ),
