@@ -23,10 +23,38 @@ pub enum StepFailureKind {
     ParseOrConfinement,
     LimitExceeded,
     AppCrash,
+    /// Text input had no focused element. Classified as `unknown`; a crash signal still wins.
+    #[serde(rename = "no_keyboard_focus")]
+    NoKeyboardFocus,
     AssertionFailed,
     SelectorNotFound,
     NavigationFailed,
     Other,
+}
+
+/// Where the failing step is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepSource {
+    /// Workspace-relative `/` path of the flow file; `None` for flows run from a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_file: Option<String>,
+    /// 1-based line of the step in that file; `None` when the step has no line of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_line: Option<u32>,
+}
+
+/// Compact, message-free summary of a failing step for machine-readable reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedStepReport {
+    pub step_index: usize,
+    pub command: String,
+    pub kind: StepFailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_line: Option<u32>,
 }
 
 /// Structured context captured for the first failing step in a flow execution.
@@ -44,6 +72,22 @@ pub struct FailedStepContext {
     pub visible_context: Option<VisibleContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_signal: Option<DriverCrashSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StepSource>,
+}
+
+impl FailedStepContext {
+    #[must_use]
+    pub fn to_report(&self) -> FailedStepReport {
+        let source = self.source.clone().unwrap_or_default();
+        FailedStepReport {
+            step_index: self.step_index,
+            command: self.command.clone(),
+            kind: self.kind,
+            flow_file: source.flow_file,
+            flow_line: source.flow_line,
+        }
+    }
 }
 
 /// Input to [`FailureClassifier::classify`].
@@ -71,7 +115,7 @@ impl FailureClassifier {
     /// 6. `extendedWaitUntil` -> `FailureCategory::Timeout` (`repair_eligible: false`)
     /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`) -> `FailureCategory::Selector` (`repair_eligible: true`)
     /// 8. `launchApp` / `openLink` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
-    /// 9. anything else -> `FailureCategory::Unknown` (`repair_eligible: false`)
+    /// 9. anything else, including `NoKeyboardFocus` -> `FailureCategory::Unknown` (`repair_eligible: false`)
     ///
     /// Always sets `advisory: true`.
     #[must_use]

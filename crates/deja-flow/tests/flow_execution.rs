@@ -148,6 +148,8 @@ struct MockState {
     crash_signal: Option<DriverCrashSignal>,
     crash_signals_by_app: BTreeMap<String, DriverCrashSignal>,
     crash_check_delay: Option<Duration>,
+    /// `inputText` fails with `NoKeyboardFocus`.
+    no_keyboard_focus: bool,
     hierarchy_delay: Option<Duration>,
     hierarchy_delays: VecDeque<Duration>,
     fail_hierarchy_once: bool,
@@ -517,11 +519,13 @@ impl PlatformDriver for MockDriver {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .events
-                .push(DriverEvent::InputText(text.to_string()));
+            let mut st = self.state.lock().unwrap();
+            st.events.push(DriverEvent::InputText(text.to_string()));
+            if st.no_keyboard_focus {
+                return Err(DriverError::NoKeyboardFocus {
+                    detail: "no focused text field".to_string(),
+                });
+            }
             Ok(())
         })
     }
@@ -1971,6 +1975,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         };
         let f = FailureClassifier::classify(&ClassificationInput {
             passed: false,
@@ -1995,6 +2000,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let crash_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -2038,6 +2044,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let nav_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -2061,6 +2068,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let wait_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -5484,4 +5492,226 @@ async fn deja98_late_target_keeps_its_full_settle() {
         .await;
     assert!(out.passed, "{:#?}", out.failed_step);
     assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+/// Writes `files` to a workspace, runs `root.yaml` from disk and from a closure snapshot, checks
+/// that both agree on the failing step's source, and returns the outcome.
+async fn deja100_run(
+    files: &[(&str, &str)],
+    driver: &MockDriver,
+) -> deja_flow::FlowExecutionOutcome {
+    let ws = TempDir::new("deja100");
+    for (path, text) in files {
+        let path = ws.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        fs::write(path, text).expect("flow");
+    }
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    let root = ws.path().join("root.yaml");
+    let cancel = CancellationToken::new();
+    let from_disk = FlowExecutor::new(config.clone())
+        .execute_file(driver, &root, &cancel)
+        .await;
+    let closure = collect_flow_closure(
+        &fs::canonicalize(ws.path()).expect("workspace"),
+        &fs::canonicalize(&root).expect("root"),
+    )
+    .expect("closure");
+    let from_snapshot = FlowExecutor::new(config.with_closure_snapshot(&closure))
+        .execute_file(driver, &root, &cancel)
+        .await;
+    assert_eq!(
+        from_disk.failed_step.as_ref().map(|f| &f.source),
+        from_snapshot.failed_step.as_ref().map(|f| &f.source),
+    );
+    from_disk
+}
+
+fn deja100_source(out: &deja_flow::FlowExecutionOutcome) -> (Option<&str>, Option<u32>) {
+    let source = out
+        .failed_step
+        .as_ref()
+        .expect("failed step")
+        .source
+        .as_ref()
+        .expect("source");
+    (source.flow_file.as_deref(), source.flow_line)
+}
+
+#[tokio::test]
+async fn deja100_innermost_failing_step_owns_the_source() {
+    let driver = MockDriver::full();
+    let missing = "- assertVisible: Missing\n";
+    let child_ok = "appId: dev.deja.checkout\n---\n- back\n";
+    let child_fails = format!("appId: dev.deja.checkout\n---\n- back\n\n{missing}");
+    let cases: Vec<(String, String, (&str, u32))> = vec![
+        // Parent step after a passing subflow: the child was popped.
+        (
+            format!("appId: dev.deja.checkout\n---\n- runFlow: sub/child.yaml\n{missing}"),
+            child_ok.to_string(),
+            ("root.yaml", 4),
+        ),
+        // Child step.
+        (
+            "appId: dev.deja.checkout\n---\n- runFlow: sub/child.yaml\n".to_string(),
+            child_fails.clone(),
+            ("sub/child.yaml", 5),
+        ),
+        // Child step reached through retry.
+        (
+            "appId: dev.deja.checkout\n---\n- retry:\n    maxRetries: 1\n    file: sub/child.yaml\n"
+                .to_string(),
+            child_fails,
+            ("sub/child.yaml", 5),
+        ),
+        // Inline blocks.
+        (
+            "appId: dev.deja.checkout\n---\n- repeat:\n    times: 1\n    commands:\n      - runFlow:\n          commands:\n            - back\n            - assertVisible: Missing\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 9),
+        ),
+        // Hooks.
+        (
+            "appId: dev.deja.checkout\nonFlowStart:\n  - assertVisible: Missing\n---\n- back\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 3),
+        ),
+        (
+            "appId: dev.deja.checkout\nonFlowComplete:\n  - back\n  - assertVisible: Missing\n---\n- back\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 4),
+        ),
+        // A subflow that cannot be parsed is blamed on the step that references it.
+        (
+            "appId: dev.deja.checkout\n---\n- back\n- runFlow: sub/child.yaml\n".to_string(),
+            "appId: dev.deja.checkout\n---\n- noSuchCommand: 1\n".to_string(),
+            ("root.yaml", 4),
+        ),
+    ];
+    for (root, child, (file, line)) in &cases {
+        let out = deja100_run(&[("root.yaml", root), ("sub/child.yaml", child)], &driver).await;
+        assert!(!out.passed);
+        assert_eq!(deja100_source(&out), (Some(*file), Some(*line)), "{root}");
+    }
+}
+
+#[tokio::test]
+async fn deja100_string_flows_have_a_line_but_no_file_and_early_errors_have_neither() {
+    let ws = TempDir::new("deja100-string");
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    let executor = FlowExecutor::new(config);
+    let driver = MockDriver::full();
+    let cancel = CancellationToken::new();
+    let out = executor
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- back\n- assertVisible: Missing\n",
+            &cancel,
+        )
+        .await;
+    assert_eq!(deja100_source(&out), (None, Some(4)));
+
+    let out = executor.execute_yaml(&driver, "- nope: 1\n", &cancel).await;
+    assert_eq!(out.failed_step.expect("failed step").source, None);
+}
+
+#[tokio::test]
+async fn deja100_flow_file_is_redacted() {
+    let ws = TempDir::new("deja100-secret");
+    fs::write(
+        ws.path().join("hunter2-secret.yaml"),
+        "appId: dev.deja.checkout\n---\n- assertVisible: Missing\n",
+    )
+    .expect("flow");
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    config.redactor = create_redactor(
+        &ws.path().to_string_lossy(),
+        None,
+        &["hunter2-secret".to_string()],
+    );
+    let out = FlowExecutor::new(config)
+        .execute_file(
+            &MockDriver::full(),
+            Path::new("hunter2-secret.yaml"),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        deja100_source(&out),
+        (Some("<redacted-fixture-value>.yaml"), Some(3))
+    );
+    assert!(
+        !serde_json::to_string(&out)
+            .expect("json")
+            .contains("hunter2")
+    );
+}
+
+#[tokio::test]
+async fn deja99_no_keyboard_focus_is_unknown_unless_the_app_crashed() {
+    let flow = [(
+        "root.yaml",
+        "appId: dev.deja.checkout\n---\n- inputText: hi\n",
+    )];
+    let driver = MockDriver::full();
+    driver.state.lock().unwrap().no_keyboard_focus = true;
+
+    let out = deja100_run(&flow, &driver).await;
+    let step = out.failed_step.as_ref().expect("failed step");
+    assert_eq!(step.kind, StepFailureKind::NoKeyboardFocus);
+    assert_eq!(step.message, "no keyboard focus: no focused text field");
+    let failure = out.failure.expect("failure");
+    assert_eq!(failure.category, FailureCategory::Unknown);
+    assert!(!failure.repair_eligible);
+    assert!(out.crash_probe_completed, "the crash probe must still run");
+
+    driver.state.lock().unwrap().crash_signal = Some(DriverCrashSignal {
+        source: CrashSignalSource::CrashReport,
+        report_file: Some("app.ips".to_string()),
+        process: None,
+        detail: None,
+    });
+    let out = deja100_run(&flow, &driver).await;
+    let failure = out.failure.expect("failure");
+    assert_eq!(failure.category, FailureCategory::AppCrash);
+    assert!(!failure.repair_eligible);
+}
+
+#[tokio::test]
+async fn deja83_missed_waits_and_scrolls_list_similar_ids_first() {
+    let mut nodes: Vec<UiNode> = (0..56)
+        .map(|i| {
+            let frame = UiRect::new(0.0, 10.0 * i as f64, 390.0, 10.0);
+            node(i, None, &format!("post.{i}"), &format!("Post {i}"), frame)
+        })
+        .collect();
+    for (i, name) in ["home", "search", "inbox", "profile"].iter().enumerate() {
+        let frame = UiRect::new(90.0 * i as f64, 800.0, 90.0, 40.0);
+        nodes.push(node(56 + i, None, &format!("tab.{name}"), "", frame));
+    }
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(nodes));
+    for step in [
+        "- assertVisible:\n    id: tab.feed\n",
+        "- scrollUntilVisible:\n    element:\n      id: tab.feed\n    timeout: 3000\n",
+    ] {
+        let root = format!("appId: dev.deja.checkout\n---\n{step}");
+        let out = deja100_run(&[("root.yaml", &root)], &driver).await;
+        let context = out
+            .failed_step
+            .expect("failed step")
+            .visible_context
+            .expect("visible context");
+        assert_eq!(
+            context.items()[..4],
+            ["tab.home", "tab.search", "tab.inbox", "tab.profile"],
+            "{step}"
+        );
+    }
 }

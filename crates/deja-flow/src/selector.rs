@@ -1,6 +1,8 @@
 //! Maestro selector matching engine, spatial ranking, anchored ReDoS-bounded regex compilation,
 //! scrubbed [`VisibleContext`] synthesis, and adaptive local wait loop (`wait_local`).
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -899,11 +901,18 @@ impl TreeIndex {
 
 /// Identifies all volatile system chrome nodes and their descendants in `O(n)` memoized time.
 fn volatile_chrome_node_ids(nodes: &[UiNode]) -> HashSet<usize> {
+    subtree_node_ids(nodes, |node| {
+        is_volatile_system_chrome(&node.source, &node.element_type, &node.identifier)
+    })
+}
+
+/// Indices of every node matching `is_root` plus all their descendants, in `O(n)` memoized time.
+fn subtree_node_ids(nodes: &[UiNode], is_root: impl Fn(&UiNode) -> bool) -> HashSet<usize> {
     let mut parent_by_id = HashMap::with_capacity(nodes.len());
     let mut status: HashMap<usize, bool> = HashMap::with_capacity(nodes.len());
     for node in nodes {
         parent_by_id.insert(node.index, node.parent_index);
-        if is_volatile_system_chrome(&node.source, &node.element_type, &node.identifier) {
+        if is_root(node) {
             status.insert(node.index, true);
         }
     }
@@ -916,7 +925,7 @@ fn volatile_chrome_node_ids(nodes: &[UiNode]) -> HashSet<usize> {
         chain.clear();
         visiting.clear();
         let mut cursor = Some(node.index);
-        let is_chrome = loop {
+        let in_subtree = loop {
             let Some(idx) = cursor else {
                 break false;
             };
@@ -930,13 +939,60 @@ fn volatile_chrome_node_ids(nodes: &[UiNode]) -> HashSet<usize> {
             cursor = parent_by_id.get(&idx).copied().flatten();
         };
         for idx in &chain {
-            status.insert(*idx, is_chrome);
+            status.insert(*idx, in_subtree);
         }
     }
     status
         .into_iter()
-        .filter_map(|(idx, chrome)| chrome.then_some(idx))
+        .filter_map(|(idx, inside)| inside.then_some(idx))
         .collect()
+}
+
+/// Applies fixture and provider-key redaction to raw node text.
+struct Scrubber<'a> {
+    redactor: Option<&'a Redactor>,
+    provider: Cow<'a, ProviderKeyRedactor>,
+}
+
+impl<'a> Scrubber<'a> {
+    fn new(
+        redactor: Option<&'a Redactor>,
+        provider_redactor: Option<&'a ProviderKeyRedactor>,
+    ) -> Self {
+        let provider = provider_redactor.map_or_else(
+            || Cow::Owned(provider_key_redactor(std::iter::empty::<(&str, &str)>())),
+            Cow::Borrowed,
+        );
+        Self { redactor, provider }
+    }
+
+    fn scrub(&self, raw: &str) -> String {
+        match self.redactor {
+            Some(r) => self.provider.redact(&r.redact(raw)),
+            None => self.provider.redact(raw),
+        }
+    }
+
+    /// Redacted non-blank descriptors of `node`, in display order.
+    fn descriptors(&self, node: &UiNode) -> Vec<String> {
+        node_texts(node)
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| self.scrub(raw))
+            .collect()
+    }
+}
+
+/// Selector-visible text fields of `node`, in display order.
+fn node_texts(node: &UiNode) -> impl Iterator<Item = &str> {
+    [
+        Some(node.label.as_str()),
+        Some(node.title.as_str()),
+        node.value.as_deref(),
+        Some(node.identifier.as_str()),
+        node.placeholder_value.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Builds a bounded, redacted [`VisibleContext`] excluding volatile system chrome (and its
@@ -947,40 +1003,229 @@ pub fn build_visible_context(
     provider_redactor: Option<&ProviderKeyRedactor>,
     limit: usize,
 ) -> VisibleContext {
-    let default_provider = provider_key_redactor(std::iter::empty::<(&str, &str)>());
-    let provider = provider_redactor.unwrap_or(&default_provider);
+    let scrubber = Scrubber::new(redactor, provider_redactor);
     let chrome = volatile_chrome_node_ids(nodes);
+    let scrubbed: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.is_on_screen && !chrome.contains(&node.index))
+        .flat_map(|node| scrubber.descriptors(node))
+        .collect();
+    VisibleContext::from_candidates(scrubbed.iter().map(String::as_str), limit)
+}
 
-    let scrub = |raw: &str| -> String {
-        let step1 = match redactor {
-            Some(r) => r.redact(raw),
-            None => raw.to_string(),
+/// Most descriptors [`build_visible_context_for_target`] takes from nodes resembling the target,
+/// leaving room for headings and error labels in document order.
+const MAX_RANKED_DESCRIPTORS: usize = 20;
+
+/// Like [`build_visible_context`], but lists what most resembles a missed `selector` first.
+///
+/// Descriptors of nodes similar to `selector.id` / `selector.text` come first (best match first,
+/// at most [`MAX_RANKED_DESCRIPTORS`]); the remaining slots keep document order. On-screen
+/// keyboards are always left out, since their keys would crowd out the app's own content.
+pub fn build_visible_context_for_target(
+    nodes: &[UiNode],
+    selector: &Selector,
+    redactor: Option<&Redactor>,
+    provider_redactor: Option<&ProviderKeyRedactor>,
+    limit: usize,
+) -> VisibleContext {
+    let scrubber = Scrubber::new(redactor, provider_redactor);
+    let excluded = subtree_node_ids(nodes, |node| {
+        is_volatile_system_chrome(&node.source, &node.element_type, &node.identifier)
+            || element_type_leaf(&node.element_type).eq_ignore_ascii_case("Keyboard")
+    });
+    let profile = TargetProfile::new(selector);
+    // Scores read raw text, but only redacted text ever reaches the output.
+    let eligible: Vec<(u32, Vec<String>)> = nodes
+        .iter()
+        .filter(|node| node.is_on_screen && !excluded.contains(&node.index))
+        .map(|node| (profile.score(node), scrubber.descriptors(node)))
+        .collect();
+
+    let mut ranked: Vec<&(u32, Vec<String>)> =
+        eligible.iter().filter(|(score, _)| *score > 0).collect();
+    // Stable, so equal scores keep document order.
+    ranked.sort_by_key(|(score, _)| Reverse(*score));
+    let best = VisibleContext::from_candidates(
+        ranked
+            .iter()
+            .flat_map(|(_, texts)| texts.iter().map(String::as_str)),
+        MAX_RANKED_DESCRIPTORS,
+    );
+
+    let document_order = eligible
+        .iter()
+        .flat_map(|(_, texts)| texts.iter().map(String::as_str));
+    VisibleContext::from_candidates(
+        best.items()
+            .iter()
+            .map(String::as_str)
+            .chain(document_order),
+        limit,
+    )
+}
+
+/// Last `.`-separated segment of an element type without the `XCUIElementType` prefix.
+fn element_type_leaf(element_type: &str) -> &str {
+    let leaf = element_type.rsplit('.').next().unwrap_or(element_type);
+    leaf.strip_prefix("XCUIElementType").unwrap_or(leaf)
+}
+
+fn is_interactive_type(element_type: &str) -> bool {
+    const INTERACTIVE: &[&str] = &[
+        "Button",
+        "Link",
+        "TextField",
+        "SecureTextField",
+        "SearchField",
+        "TextView",
+        "Switch",
+        "Toggle",
+        "CheckBox",
+        "RadioButton",
+        "Slider",
+        "MenuItem",
+        "Tab",
+        "Cell",
+    ];
+    let leaf = element_type_leaf(element_type);
+    INTERACTIVE.iter().any(|t| leaf.eq_ignore_ascii_case(t))
+}
+
+/// What a selector's `id` and `text` say about the element it was looking for.
+struct TargetProfile {
+    /// Lowercase leading literals, without surrounding whitespace.
+    literals: Vec<String>,
+    /// Lowercase namespace prefixes such as `tab.`.
+    namespaces: Vec<String>,
+    tokens: HashSet<String>,
+}
+
+impl TargetProfile {
+    fn new(selector: &Selector) -> Self {
+        let mut profile = Self {
+            literals: Vec::new(),
+            namespaces: Vec::new(),
+            tokens: HashSet::new(),
         };
-        provider.redact(&step1)
-    };
-
-    let mut scrubbed: Vec<String> = Vec::new();
-    for node in nodes {
-        if !node.is_on_screen || chrome.contains(&node.index) {
-            continue;
+        for pattern in [&selector.id, &selector.text].into_iter().flatten() {
+            let body = strip_anchors(pattern);
+            let literal = leading_literal(body).trim().to_lowercase();
+            if let Some(end) = literal.rfind(['.', ':', '/', '_', '-']) {
+                // Every separator is one ASCII byte.
+                let namespace = &literal[..=end];
+                if namespace.chars().any(char::is_alphanumeric) {
+                    profile.namespaces.push(namespace.to_string());
+                }
+            }
+            if !literal.is_empty() {
+                profile.literals.push(literal);
+            }
+            collect_tokens(&strip_escapes(body), &mut profile.tokens);
         }
-        for raw in [
-            Some(node.label.as_str()),
-            Some(node.title.as_str()),
-            node.value.as_deref(),
-            Some(node.identifier.as_str()),
-            node.placeholder_value.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+        profile
+    }
+
+    fn score(&self, node: &UiNode) -> u32 {
+        if self.literals.is_empty() && self.tokens.is_empty() {
+            return 0;
+        }
+        let mut score = 0;
+        if node_texts(node).any(|raw| self.literals.contains(&raw.trim().to_lowercase())) {
+            score += 1000;
+        }
+        let identifier = node.identifier.to_lowercase();
+        if self
+            .namespaces
+            .iter()
+            .any(|ns| identifier.starts_with(ns.as_str()))
         {
-            if !raw.trim().is_empty() {
-                scrubbed.push(scrub(raw));
+            score += 400;
+        }
+        let mut node_tokens = HashSet::new();
+        for raw in node_texts(node) {
+            collect_tokens(raw, &mut node_tokens);
+        }
+        score += match self.tokens.intersection(&node_tokens).count() {
+            0 => 0,
+            1 => 100,
+            2 => 200,
+            _ => 300,
+        };
+        if score > 0 && is_interactive_type(&node.element_type) {
+            score += 40;
+        }
+        score
+    }
+}
+
+/// Removes a leading `^` and an unescaped trailing `$`.
+fn strip_anchors(pattern: &str) -> &str {
+    let body = pattern.strip_prefix('^').unwrap_or(pattern);
+    match body.strip_suffix('$') {
+        Some(rest) if (rest.len() - rest.trim_end_matches('\\').len()) % 2 == 0 => rest,
+        _ => body,
+    }
+}
+
+/// Literal text a pattern starts with, up to its first unescaped regex metacharacter.
+///
+/// A bare `.` without a quantifier counts as a literal dot: ids such as `tab.feed` are usually
+/// written unescaped, and stopping there would lose their namespace.
+fn leading_literal(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(escaped) if escaped.is_ascii_punctuation() => out.push(escaped),
+                _ => break,
+            },
+            '.' if !matches!(chars.peek(), Some('*' | '+' | '?' | '{')) => out.push('.'),
+            '.' | '*' | '+' | '?' | '[' | '(' | '{' | '|' => break,
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Replaces `\d`-style classes with a space and unescapes everything else.
+fn strip_escapes(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+        } else if let Some(escaped) = chars.next() {
+            out.push(if escaped.is_alphanumeric() {
+                ' '
+            } else {
+                escaped
+            });
+        }
+    }
+    out
+}
+
+/// Adds the lowercase words of `text` (split on non-alphanumerics and camelCase boundaries) that
+/// are at least two characters long.
+fn collect_tokens(text: &str, out: &mut HashSet<String>) {
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = word.chars().collect();
+        let mut start = 0;
+        for i in 1..=chars.len() {
+            let boundary = i == chars.len()
+                || (chars[i].is_uppercase()
+                    && (!chars[i - 1].is_uppercase()
+                        || chars.get(i + 1).is_some_and(|c| c.is_lowercase())));
+            if boundary {
+                if i - start >= 2 {
+                    out.insert(chars[start..i].iter().collect::<String>().to_lowercase());
+                }
+                start = i;
             }
         }
     }
-
-    VisibleContext::from_candidates(scrubbed.iter().map(String::as_str), limit)
 }
 
 /// Adaptive local selector polling loop using [`PollSchedule`], [`SettleTracker`],
@@ -1243,8 +1488,9 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
         .as_ref()
         .map(|h| h.nodes.as_slice())
         .unwrap_or(&[]);
-    let visible_context = build_visible_context(
+    let visible_context = build_visible_context_for_target(
         nodes,
+        &req.selector,
         req.redactor.as_ref(),
         req.provider_redactor.as_ref(),
         VisibleContext::DEFAULT_LIMIT,

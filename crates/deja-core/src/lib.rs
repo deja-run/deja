@@ -75,7 +75,10 @@ pub use semantic::{
     LocalLexicalEmbeddingProvider, canonical_goal_tokens, cosine_similarity,
     goals_are_contradictory, has_adversarial_goal_marker,
 };
-pub use yaml::{MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlValue, parse_yaml_documents};
+pub use yaml::{
+    LocatedDocument, MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlCursor, YamlValue,
+    parse_yaml_documents, parse_yaml_documents_located,
+};
 
 #[cfg(test)]
 mod tests {

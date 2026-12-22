@@ -1,4 +1,4 @@
-//! `maestro/v1` YAML flow parser built on `deja_core::parse_yaml_documents`.
+//! `maestro/v1` YAML flow parser built on `deja_core::parse_yaml_documents_located`.
 //!
 //! Enforces strict fail-closed rejection of unsupported script/AI/screenshot commands,
 //! JavaScript expression conditions (`assertTrue`, `when.true`, `while.true`), and unknown
@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use deja_core::{
-    CoreError, FlowClosure, FlowReferenceKind, LaunchArgumentValue, YamlValue, js_number_to_string,
-    parse_yaml_documents, trim_es_whitespace,
+    CoreError, FlowClosure, FlowReferenceKind, LaunchArgumentValue, YamlCursor, YamlValue,
+    js_number_to_string, parse_yaml_documents_located, trim_es_whitespace,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -142,6 +142,26 @@ pub struct FlowHeader {
 pub struct ParsedFlow {
     pub header: FlowHeader,
     pub steps: Vec<FlowStep>,
+    /// Source lines parallel to the steps. Kept out of [`FlowStep`] and never serialized, so
+    /// moving a step to another line cannot change a checkpoint key.
+    #[serde(skip)]
+    pub lines: FlowLines,
+}
+
+/// Source line of one step, and of the steps in its inline `commands` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepLines {
+    /// 1-based line, or `None` when the step arrived through a `<<` merge or is synthetic.
+    pub line: Option<u32>,
+    pub children: Vec<StepLines>,
+}
+
+/// Source lines of every step in a [`ParsedFlow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowLines {
+    pub on_flow_start: Vec<StepLines>,
+    pub on_flow_complete: Vec<StepLines>,
+    pub steps: Vec<StepLines>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,21 +526,21 @@ impl FlowStep {
 
 /// Parses a `maestro/v1` YAML flow document stream (1-doc commands or 2-doc header + commands).
 pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
-    let docs = parse_yaml_documents(yaml)?;
-    match docs.as_slice() {
+    let docs = parse_yaml_documents_located(yaml)?;
+    let mut flow = match docs.as_slice() {
         [] => Ok(ParsedFlow::default()),
-        [doc] => match doc {
+        [doc] => match &doc.value {
             YamlValue::Null => Ok(ParsedFlow::default()),
             YamlValue::Seq(items) => Ok(ParsedFlow {
-                header: FlowHeader::default(),
                 steps: parse_steps(items, 0)?,
+                ..ParsedFlow::default()
             }),
             _ => Err(FlowParseError::InvalidStructure(
                 "single-document flow must be a sequence of commands".to_string(),
             )),
         },
         [header_doc, commands_doc] => {
-            let header = match header_doc {
+            let header = match &header_doc.value {
                 YamlValue::Null => FlowHeader::default(),
                 YamlValue::Map(entries) => parse_header(entries)?,
                 _ => {
@@ -529,7 +549,7 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
                     ));
                 }
             };
-            let steps = match commands_doc {
+            let steps = match &commands_doc.value {
                 YamlValue::Null => Vec::new(),
                 YamlValue::Seq(items) => parse_steps(items, 0)?,
                 _ => {
@@ -538,9 +558,58 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
                     ));
                 }
             };
-            Ok(ParsedFlow { header, steps })
+            Ok(ParsedFlow {
+                header,
+                steps,
+                ..ParsedFlow::default()
+            })
         }
         many => Err(FlowParseError::TooManyDocuments(many.len())),
+    }?;
+
+    let header = match docs.as_slice() {
+        [header, _] => Some(header.cursor()),
+        _ => None,
+    };
+    let hook = |key: &str| header.and_then(|h| h.get(key));
+    flow.lines = FlowLines {
+        on_flow_start: locate_steps(&flow.header.on_flow_start, hook("onFlowStart")),
+        on_flow_complete: locate_steps(&flow.header.on_flow_complete, hook("onFlowComplete")),
+        steps: locate_steps(&flow.steps, docs.last().map(|doc| doc.cursor())),
+    };
+    Ok(flow)
+}
+
+/// Builds the line table for `steps`, which were parsed one-to-one from the sequence at `seq`.
+fn locate_steps(steps: &[FlowStep], seq: Option<YamlCursor<'_>>) -> Vec<StepLines> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| StepLines {
+            line: seq.and_then(|s| s.item_line(i)),
+            children: inline_commands(step).map_or_else(Vec::new, |commands| {
+                let block = seq
+                    .and_then(|s| s.item(i))
+                    .and_then(|s| s.get(step.command_name()))
+                    .and_then(|s| s.get("commands"));
+                locate_steps(commands, block)
+            }),
+        })
+        .collect()
+}
+
+fn inline_commands(step: &FlowStep) -> Option<&[FlowStep]> {
+    match step {
+        FlowStep::RunFlow(RunFlowStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        })
+        | FlowStep::Retry(RetryStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        })
+        | FlowStep::Repeat(RepeatStep { commands, .. }) => Some(commands),
+        _ => None,
     }
 }
 
