@@ -1,17 +1,19 @@
 //! `deja test <PATH>` — runs a Maestro flow or suite directory as is, with no `deja.walks.json` and
 //! nothing remembered first. This plans the suite; the batch engine of `deja run --all` runs it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Borrow;
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deja_core::{FlowClosure, MAX_FILE_BYTES, collect_flow_closure};
+use deja_core::{CoreError, FlowClosure, collect_flow_closure};
 use deja_driver_ios::validate_udid;
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
     EnvStack, Suite, SuiteOptions, WorkspaceConfigError, closure_env,
-    validate_workspace_hooks_app_id_confinement,
+    validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
 };
 
 use crate::CliDeps;
@@ -26,7 +28,7 @@ use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
-    lexical_normalize, path_inside, read_to_string_nofollow_bounded, write_atomic_nofollow_excl,
+    lexical_normalize, path_inside, resolve_with_nearest_ancestor, write_atomic_nofollow_excl,
 };
 use crate::markdown_summary::render_error_markdown;
 use crate::output::{
@@ -307,18 +309,24 @@ fn plan(
     config.env_overrides = env_overrides;
 
     // Every flow counts here, also those that tags or `--shard` leave out below.
-    let (closures, unreadable) = suite_closures(&suite, &config);
-    let flow_env = suite_env(&suite, &closures, &config);
+    let inputs = SuiteInputs::collect(&suite, &config, |flow| {
+        collect_flow_closure(&config.workspace_root, flow)
+    });
     let redaction = Arc::new(RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
-        flow_env.iter().map(|(name, value)| (name, value)),
+        inputs.env.iter().map(|(name, value)| (name, value)),
     ));
     reporting.redaction = Arc::clone(&redaction);
-    let protected = protected_files(&suite, &closures, &unreadable, &config);
-    check_outputs(outputs, &config, &protected, &mut reporting.outputs)?;
+    check_outputs(
+        outputs,
+        &config,
+        &suite.root,
+        &inputs,
+        &mut reporting.outputs,
+    )?;
 
     for warning in &suite.warnings {
         deps.output
@@ -411,7 +419,7 @@ fn plan(
         config: Arc::new(config),
         redaction,
         flows,
-        protected,
+        protected: inputs.protected.into_iter().collect(),
         continue_on_failure,
         markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
@@ -489,113 +497,93 @@ fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// The files of every flow in the suite and of its hooks, and the flows whose files cannot all be
-/// read. Such a flow fails on its own later, if it is selected.
-fn suite_closures(suite: &Suite, config: &LoadedConfig) -> (Vec<FlowClosure>, Vec<PathBuf>) {
-    let mut closures: Vec<FlowClosure> = suite
-        .hooks
-        .iter()
-        .map(|hooks| hooks.closure.clone())
-        .collect();
-    let mut unreadable = Vec::new();
-    for flow in &suite.flows {
-        match collect_flow_closure(&config.workspace_root, &flow.path) {
-            Ok(closure) => closures.push(closure),
-            Err(_) => unreadable.push(flow.path.clone()),
-        }
-    }
-    (closures, unreadable)
+/// What has to be known about the suite's files before anything is written or printed.
+#[derive(Default)]
+struct SuiteInputs {
+    /// Every file the suite is known to read.
+    protected: BTreeSet<PathBuf>,
+    /// Every variable the suite may set, for redaction.
+    env: BTreeSet<(String, String)>,
+    /// The first flow whose files could not all be listed, and why. `protected` is incomplete then.
+    incomplete: Option<(PathBuf, String)>,
 }
 
-/// Every existing file that the text of `flow`, or of a flow it names, seems to refer to. For flows
-/// that do not parse, such as unfinished ones, whose files must not be overwritten either.
-fn mentioned_files(root: &Path, flow: &Path) -> BTreeSet<PathBuf> {
-    let mut found = BTreeSet::new();
-    let mut pending = vec![flow.to_path_buf()];
-    while let Some(flow) = pending.pop() {
-        let Ok(text) = read_to_string_nofollow_bounded(&flow, MAX_FILE_BYTES) else {
-            continue;
+impl SuiteInputs {
+    /// Looks at all flows of `suite` and its hooks. `load` lists the files of one flow; they come with
+    /// their contents, so each result is dropped before the next flow is loaded.
+    fn collect<C: Borrow<FlowClosure>>(
+        suite: &Suite,
+        config: &LoadedConfig,
+        mut load: impl FnMut(&Path) -> Result<C, CoreError>,
+    ) -> Self {
+        let mut inputs = Self::default();
+        let (base, overrides) = (&config.env, &config.env_overrides);
+        for env in [&suite.config.env, base, overrides] {
+            inputs.env.extend(env.clone());
+        }
+        inputs.protected.extend(suite.config_path.clone());
+        if let Some(ref hooks) = suite.hooks {
+            inputs.protect(&hooks.closure, config);
+            inputs
+                .env
+                .extend(workspace_hooks_env(hooks, base, overrides));
+        }
+        for flow in &suite.flows {
+            inputs.protected.insert(flow.path.clone());
+            inputs.env.extend(flow.frontmatter.env.clone());
+            match load(&flow.path) {
+                Ok(closure) => {
+                    let closure = closure.borrow();
+                    inputs.protect(closure, config);
+                    inputs.env.extend(closure_env(closure, base, overrides));
+                }
+                // The flow fails on its own later, if it is selected.
+                Err(err) => {
+                    inputs
+                        .incomplete
+                        .get_or_insert_with(|| (flow.path.clone(), err.to_string()));
+                }
+            }
+        }
+        inputs
+    }
+
+    fn protect(&mut self, closure: &FlowClosure, config: &LoadedConfig) {
+        let sources = closure.files.iter().map(|file| &file.source);
+        self.protected
+            .extend(sources.map(|source| lexical_normalize(&config.workspace_root.join(source))));
+    }
+
+    /// If a flow's files are not all known, refuses every path that could be one of them: any in the
+    /// suite, and any existing file in the workspace. Flows cannot use files outside the workspace.
+    fn refuse_unknown_file(
+        &self,
+        flag: &str,
+        path: &Path,
+        suite_root: &Path,
+        workspace_root: &Path,
+    ) -> Result<(), Refusal> {
+        let Some((ref flow, ref err)) = self.incomplete else {
+            return Ok(());
         };
-        let dir = flow.parent().unwrap_or(root);
-        for line in text.lines() {
-            let words = line.split(|c: char| c.is_whitespace() || "\"'[]{},".contains(c));
-            // A name may have spaces, so also the whole value after a `- ` or `key: `.
-            let values = line
-                .match_indices(": ")
-                .chain(line.match_indices("- "))
-                .map(|(at, _)| line[at + 2..].trim().trim_matches(['"', '\'']));
-            for name in words.chain(values).filter(|name| !name.is_empty()) {
-                let path = lexical_normalize(&dir.join(name));
-                if path_inside(root, &path) && path.is_file() && found.insert(path.clone()) {
-                    let extension = path.extension().and_then(|ext| ext.to_str());
-                    if matches!(extension, Some("yaml" | "yml")) {
-                        pending.push(path);
-                    }
-                }
-            }
-        }
+        let resolved = resolve_with_nearest_ancestor(path).unwrap_or_else(|_| path.to_path_buf());
+        let is_inside = |root: &Path| path_inside(root, path) || path_inside(root, &resolved);
+        let reason = if is_inside(suite_root) {
+            "is in the suite"
+        } else if is_inside(workspace_root) && fs::symlink_metadata(path).is_ok() {
+            "already exists"
+        } else {
+            return Ok(());
+        };
+        Err((
+            "OUTPUT_PATH_REFUSED",
+            format!(
+                "refusing to write {flag} to {}: it {reason} and could be a file that {} uses, which Déjà cannot tell ({err}); fix that flow, or use a new file outside the suite",
+                path.display(),
+                workspace_relative_display(workspace_root, flow),
+            ),
+        ))
     }
-    found
-}
-
-/// Every variable the suite may set, for redaction: from the configs, the command line, and all `env`
-/// blocks of flows, subflows and hooks. A value that refers to others is also listed resolved.
-fn suite_env(
-    suite: &Suite,
-    closures: &[FlowClosure],
-    config: &LoadedConfig,
-) -> Vec<(String, String)> {
-    /// Longest chain of variables that refer to each other.
-    const MAX_REFERENCES: usize = 8;
-
-    let owned = |env: &BTreeMap<String, String>| -> Vec<(String, String)> {
-        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    };
-    let headers = suite.flows.iter().map(|flow| owned(&flow.frontmatter.env));
-    let mut all = Vec::new();
-    for vars in closures.iter().map(closure_env).chain(headers) {
-        let mut base = config.env.clone();
-        base.extend(vars.iter().cloned());
-        let env = EnvStack::with_overrides(base, config.env_overrides.clone());
-        for (name, value) in vars {
-            let mut resolved = value.clone();
-            for _ in 0..MAX_REFERENCES {
-                match env.interpolate(&resolved) {
-                    Ok(next) if next != resolved => {
-                        all.push((name.clone(), next.clone()));
-                        resolved = next;
-                    }
-                    _ => break,
-                }
-            }
-            all.push((name, value));
-        }
-    }
-    for env in [&suite.config.env, &config.env, &config.env_overrides] {
-        all.extend(owned(env));
-    }
-    all
-}
-
-/// Every file the suite reads.
-fn protected_files(
-    suite: &Suite,
-    closures: &[FlowClosure],
-    unreadable: &[PathBuf],
-    config: &LoadedConfig,
-) -> Vec<PathBuf> {
-    let root = &config.workspace_root;
-    let mut files: BTreeSet<PathBuf> = suite.config_path.iter().cloned().collect();
-    for file in closures.iter().flat_map(|closure| &closure.files) {
-        files.insert(lexical_normalize(&root.join(&file.source)));
-    }
-    files.extend(
-        unreadable
-            .iter()
-            .flat_map(|flow| mentioned_files(root, flow)),
-    );
-    files.extend(suite.flows.iter().map(|flow| flow.path.clone()));
-    files.into_iter().collect()
 }
 
 /// Checks the outputs against every file of the project and the suite, and moves those that are safe to
@@ -603,7 +591,8 @@ fn protected_files(
 fn check_outputs(
     outputs: Outputs,
     config: &LoadedConfig,
-    protected: &[PathBuf],
+    suite_root: &Path,
+    inputs: &SuiteInputs,
     accepted: &mut Outputs,
 ) -> Result<(), Refusal> {
     // `junit` in deja.config.json applies here too, when `--junit` is not given.
@@ -620,13 +609,14 @@ fn check_outputs(
     }
 
     let manifest = collect_config_manifest_protected_paths(config);
-    let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
+    let protected: Vec<&Path> = inputs.protected.iter().map(PathBuf::as_path).collect();
     let check = |flag: &str, path: &Path| {
         refuse_source_file(flag, path)?;
         validate_explicit_output_path_with_precomputed_manifest(
             path, flag, config, None, &manifest, &protected,
         )
-        .map_err(|msg| ("OUTPUT_PATH_REFUSED", msg))
+        .map_err(|msg| ("OUTPUT_PATH_REFUSED", msg))?;
+        inputs.refuse_unknown_file(flag, path, suite_root, &config.workspace_root)
     };
     // All are checked, so that one refused path does not keep the error out of the others.
     let mut refusals = Vec::new();
@@ -654,6 +644,8 @@ fn check_outputs(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     #[test]
@@ -663,6 +655,72 @@ mod tests {
         for bad in ["", "1", "0/2", "3/2", "1/0", "a/b", "1/2/3", "-1/2"] {
             assert!(parse_shard(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Closures hold the contents of flows and media, so a large suite must not keep them all.
+    #[test]
+    fn closures_are_loaded_one_at_a_time() {
+        struct Loaded<'a>(FlowClosure, &'a Cell<usize>);
+        impl Borrow<FlowClosure> for Loaded<'_> {
+            fn borrow(&self) -> &FlowClosure {
+                &self.0
+            }
+        }
+        impl Drop for Loaded<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() - 1);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("deja-one-closure-{}", std::process::id()));
+        fs::create_dir_all(root.join("suite")).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            let flow = format!(
+                "appId: com.example.app\nenv:\n  {name}_TOKEN: tok-{name}\n---\n- addMedia:\n    - {name}.png\n"
+            );
+            fs::write(root.join(format!("suite/{name}.yaml")), flow).unwrap();
+            fs::write(root.join(format!("suite/{name}.png")), "png").unwrap();
+        }
+        fs::write(root.join("app.bin"), "app").unwrap();
+        fs::write(
+            root.join("deja.config.json"),
+            r#"{"workspaceRoot":".","platform":"android","appId":"com.example.app","buildPath":"app.bin","device":"d1"}"#,
+        )
+        .unwrap();
+        let config = load_config(&LoadConfigOptions {
+            cwd: &root,
+            explicit_config: None,
+            capability: CommandCapability::Execute,
+            device_override: None,
+            build_override: None,
+            env: &std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+        let suite = Suite::discover(&SuiteOptions {
+            workspace_root: &root,
+            path: &root.join("suite"),
+            config_file: None,
+        })
+        .unwrap();
+
+        let alive = Cell::new(0);
+        let mut loads = 0;
+        let inputs = SuiteInputs::collect(&suite, &config, |flow| {
+            assert_eq!(alive.get(), 0, "the previous closure is still in memory");
+            alive.set(1);
+            loads += 1;
+            Ok(Loaded(collect_flow_closure(&root, flow)?, &alive))
+        });
+        assert_eq!((loads, alive.get()), (3, 0));
+        for name in ["a", "b", "c"] {
+            let png = root.join(format!("suite/{name}.png"));
+            assert!(inputs.protected.contains(&png), "{name}");
+            let token = (format!("{name}_TOKEN"), format!("tok-{name}"));
+            assert!(inputs.env.contains(&token), "{name}");
+        }
+        assert!(inputs.incomplete.is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

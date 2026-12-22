@@ -984,6 +984,70 @@ async fn env_overrides_win_over_every_env_block() {
     assert_eq!(typed, ["cli header", "cli header"]);
 }
 
+/// Redaction relies on `closure_env` listing exactly what the executor makes of each `env` block.
+#[tokio::test]
+async fn closure_env_lists_the_values_the_executor_uses() {
+    let ws = TempDir::new("closure-env");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write(
+        "main.yaml",
+        "appId: dev.deja.checkout\nenv:\n  A: main-${BASE}\n  BASE: shadow\nonFlowStart:\n  - runFlow:\n      file: child.yaml\n      env:\n        A: start\n---\n- inputText: A=${A}\n- repeat:\n    times: 1\n    commands:\n      - retry:\n          maxRetries: 1\n          env:\n            A: retry-${A}\n            B: ${A}\n          commands:\n            - inputText: A=${A}\n            - inputText: B=${B}\n            - runFlow: child.yaml\n- runFlow: child.yaml\n",
+    );
+    write(
+        "child.yaml",
+        "appId: dev.deja.checkout\nenv:\n  C: ${A}/${CLI}\n  A: child\n  CLI: ignored\n---\n- inputText: C=${C}\n- inputText: A=${A}\n",
+    );
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    let mut cfg = FlowExecutionConfig::new(root.clone());
+    cfg.env.insert("BASE".to_string(), "base".to_string());
+    cfg.env_overrides
+        .insert("CLI".to_string(), "cli".to_string());
+    let closure = deja_core::collect_flow_closure(&root, &root.join("main.yaml")).unwrap();
+    let found = deja_flow::closure_env(&closure, &cfg.env, &cfg.env_overrides);
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &root.join("main.yaml"), &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+
+    let typed: Vec<String> = driver
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DriverEvent::InputText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            "C=start/cli",
+            "A=child",
+            "A=main-base",
+            "A=retry-main-base",
+            "B=main-base",
+            "C=retry-main-base/cli",
+            "A=child",
+            "C=main-base/cli",
+            "A=child",
+        ]
+    );
+    for text in typed {
+        let (name, value) = text.split_once('=').unwrap();
+        let pair = (name.to_string(), value.to_string());
+        assert!(found.contains(&pair), "{pair:?} not in {found:?}");
+    }
+    // As written, too.
+    assert!(found.contains(&("C".to_string(), "${A}/${CLI}".to_string())));
+}
+
 #[tokio::test]
 async fn a_failing_workspace_hook_points_at_the_workspace_config() {
     let ws = TempDir::new("workspace-hooks");

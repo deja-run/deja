@@ -10391,7 +10391,44 @@ async fn test_protects_flows_it_does_not_select_from_the_configured_junit() {
     }
     assert_eq!(factory.total_create_calls(), 0);
 
-    // A safe path works as before, on its own and for an early error.
+    // Any path in the suite could be one of its files, and so could an existing file next to it.
+    ws.write("assets/clip.mp4", "video bytes");
+    for junit in ["suite/new.xml", "assets/clip.mp4"] {
+        write_suite_config(&ws, json!({ "junit": junit }));
+        let argv = ["deja", "test", "suite", "--include-tags", "core"];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{junit}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("suite/wip.yaml"), "{}", out.stderr);
+    }
+    assert!(!ws.path.join("suite/new.xml").exists());
+    assert_eq!(
+        fs::read_to_string(ws.path.join("assets/clip.mp4")).unwrap(),
+        "video bytes"
+    );
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // A new file elsewhere is safe. Outside the workspace, so is an existing one, such as the file
+    // behind `$GITHUB_STEP_SUMMARY`.
+    let outside = TempWs::new("suite-step-summary");
+    let summary = outside.write("summary.md", "");
+    write_suite_config(&ws, json!({"junit": "out/junit.xml"}));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--include-tags",
+        "core",
+        "--markdown-summary",
+        summary.to_str().unwrap(),
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(ws.path.join("out/junit.xml").is_file());
+    let summary = fs::read_to_string(&summary).unwrap();
+    assert!(summary.contains("1 passed"), "{summary}");
+
+    // Once all flows can be read, an old report is replaced, also by an early error.
+    write_suite_flow(&ws, "suite/wip.yaml", "tags: [wip]\n", "wip");
     write_suite_config(&ws, json!({"junit": "out/junit.xml"}));
     for (tag, expected) in [("core", 0), ("nope", 2)] {
         let argv = ["deja", "test", "suite", "--include-tags", tag];
@@ -10494,6 +10531,105 @@ async fn test_redacts_secrets_of_subflows_and_hooks() {
     );
     ws.write("suite/shared/nested.yaml", &nested);
     let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("com.example.<"), "{}", out.stderr);
+    assert_hidden(&out, &["junit.xml", "summary.md"]);
+}
+
+/// A quoted name with spaces and a comment after it cannot be found by looking at the text.
+#[tokio::test]
+async fn test_keeps_media_of_a_malformed_flow_when_no_flow_matches() {
+    let ws = TempWs::new("suite-malformed-media");
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\ntags: [wip]\n---\n- addMedia:\n    - \"my photo.png\" # the avatar\n- tapOn: [unclosed\n"
+        ),
+    );
+    ws.write("suite/my photo.png", "png bytes");
+    let photo = || fs::read_to_string(ws.path.join("suite/my photo.png")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let no_match = ["deja", "test", "suite", "--include-tags", "nope", "--json"];
+    let error_code = |out: &deja_cli::output::CapturedOutput| {
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        error["error"]["code"].as_str().unwrap().to_string()
+    };
+
+    write_suite_config(&ws, json!({}));
+    let (code, out) = run_deja(&ws, &factory, &no_match).await;
+    assert_eq!((code, &*error_code(&out)), (2, "NO_MATCHING_FLOWS"));
+
+    write_suite_config(&ws, json!({"junit": "suite/my photo.png"}));
+    let (code, out) = run_deja(&ws, &factory, &no_match).await;
+    assert_eq!((code, &*error_code(&out)), (2, "OUTPUT_PATH_REFUSED"));
+    assert_eq!(photo(), "png bytes");
+
+    write_suite_config(&ws, json!({}));
+    for flag in ["--junit", "--report", "--markdown-summary"] {
+        let argv: Vec<&str> = no_match
+            .into_iter()
+            .chain([flag, "suite/my photo.png"])
+            .collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!((code, &*error_code(&out)), (2, "OUTPUT_PATH_REFUSED"));
+        assert_eq!(photo(), "png bytes", "{flag}");
+    }
+}
+
+/// A header is resolved in the scope around the flow, so `API_TOKEN` gets the outer `SUFFIX` even
+/// though the same header sets another one.
+#[tokio::test]
+async fn test_redacts_a_secret_made_from_a_variable_its_header_shadows() {
+    const OUTER: &str = "outer-1a2b3c4d5e";
+    let ws = TempWs::new("suite-shadowed-secret");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/config.yaml",
+        "onFlowStart:\n  - runFlow:\n      file: shared/start.yaml\n      env:\n        SUFFIX: outer-1a2b3c4d5e\n",
+    );
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    let hook = |step: &str| {
+        ws.write(
+            "suite/shared/start.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: \"${{SUFFIX}}\"\n  SUFFIX: inner\n---\n- inputText: hook\n- {step}\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let assert_hidden = |out: &deja_cli::output::CapturedOutput, files: &[&str]| {
+        let files = files
+            .iter()
+            .map(|file| fs::read_to_string(ws.path.join(file)).unwrap());
+        for text in files.chain([out.stdout.clone(), out.stderr.clone()]) {
+            assert!(!text.contains(OUTER), "{text}");
+        }
+    };
+
+    hook("assertVisible: \"Token ${API_TOKEN} ${SUFFIX}\"");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Token <"), "{summary}");
+    assert!(summary.contains("> inner"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    hook("launchApp: \"com.example.${API_TOKEN}\"");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
     assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("com.example.<"), "{}", out.stderr);
     assert_hidden(&out, &["junit.xml", "summary.md"]);

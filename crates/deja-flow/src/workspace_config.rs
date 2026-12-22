@@ -10,8 +10,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use deja_core::{
-    FlowClosure, FlowReferenceKind, MAX_FILE_BYTES, YamlValue, collect_flow_closure,
-    parse_yaml_documents,
+    FlowClosure, MAX_FILE_BYTES, YamlValue, collect_flow_closure, parse_yaml_documents,
 };
 use regex::Regex;
 use thiserror::Error;
@@ -19,7 +18,7 @@ use thiserror::Error;
 use crate::executor::read_bounded_file;
 use crate::parser::{
     FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_flow,
-    parse_string_list, yaml_scalar_to_string, yaml_to_bool,
+    parse_string_list, yaml_to_bool,
 };
 
 /// Names Maestro reserves for the workspace config; never treated as flows.
@@ -256,40 +255,6 @@ fn header_document(yaml: &str) -> Option<&str> {
         offset += line.len();
     }
     None
-}
-
-/// Every variable that an `env` block sets anywhere in the flows of `closure`: in headers, on
-/// `runFlow` and `retry` steps, and in hooks. A name can come up more than once.
-#[must_use]
-pub fn closure_env(closure: &FlowClosure) -> Vec<(String, String)> {
-    fn collect(value: &YamlValue, out: &mut Vec<(String, String)>) {
-        match value {
-            YamlValue::Seq(items) => items.iter().for_each(|item| collect(item, out)),
-            YamlValue::Map(entries) => {
-                for (key, value) in entries {
-                    if key == "env"
-                        && let YamlValue::Map(vars) = value
-                    {
-                        out.extend(vars.iter().filter_map(|(name, value)| {
-                            Some((name.clone(), yaml_scalar_to_string(value, "env").ok()?))
-                        }));
-                    }
-                    collect(value, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for file in &closure.files {
-        if file.kind == FlowReferenceKind::Flow
-            && let Ok(text) = std::str::from_utf8(&file.bytes)
-            && let Ok(docs) = parse_yaml_documents(text)
-        {
-            docs.iter().for_each(|doc| collect(doc, &mut out));
-        }
-    }
-    out
 }
 
 /// One selected flow.

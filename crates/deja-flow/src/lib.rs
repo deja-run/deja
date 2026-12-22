@@ -55,9 +55,10 @@ pub use parser::{
     ExtendedWaitUntilStep, FlowHeader, FlowLines, FlowParseError, FlowStep, InputTextStep,
     LaunchAppStep, MAX_PREFLIGHT_VISITS, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep,
     RetryStep, RunFlowStep, RunFlowTarget, ScrollDirection, ScrollUntilVisibleStep, StepLines,
-    SwipeStep, TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, parse_flow,
+    SwipeStep, TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, closure_env, parse_flow,
     validate_closure_app_id_confinement, validate_closure_app_id_confinement_with_overrides,
     validate_flow_app_id_confinement, validate_workspace_hooks_app_id_confinement,
+    workspace_hooks_env,
 };
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
@@ -67,7 +68,7 @@ pub use selector::{
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
-    WorkspaceConfigError, WorkspaceHooks, closure_env,
+    WorkspaceConfigError, WorkspaceHooks,
 };
 
 #[cfg(test)]

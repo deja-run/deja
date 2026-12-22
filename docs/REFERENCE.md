@@ -107,6 +107,12 @@ If the suite cannot be run, for example because no flow matches the tags, the Ma
 why. They are not written when the problem comes before Déjà knows the suite's files, such as a bad option or
 `deja.config.json`: the path you gave could be one of those files. Go by the exit code, not by an old file.
 
+Déjà protects the files that flows use, such as `addMedia` images. If it cannot list them for every flow in the
+suite, for example because one is not valid YAML, it refuses (exit `2`) to write to any path in the suite
+directory and to any existing file in the workspace, even if tags leave that flow out. Fix the flow, or write to
+a new file outside the suite directory. Existing files outside the workspace, such as
+`$GITHUB_STEP_SUMMARY`, are fine.
+
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
 

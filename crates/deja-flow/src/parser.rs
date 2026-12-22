@@ -4,16 +4,18 @@
 //! JavaScript expression conditions (`assertTrue`, `when.true`, `while.true`), and unknown
 //! commands so unsupported flows never silently succeed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use deja_core::{
     CoreError, FlowClosure, FlowReferenceKind, LaunchArgumentValue, YamlCursor, YamlValue,
-    js_number_to_string, parse_yaml_documents_located, trim_es_whitespace,
+    js_number_to_string, parse_yaml_documents, parse_yaml_documents_located, trim_es_whitespace,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::executor::EnvStack;
 use crate::selector::{PointSpec, Selector, SelectorError};
 use crate::workspace_config::WorkspaceHooks;
 
@@ -808,10 +810,7 @@ fn ensure_null_or_empty_map(value: &YamlValue, command: &str) -> Result<(), Flow
     }
 }
 
-pub(crate) fn yaml_scalar_to_string(
-    value: &YamlValue,
-    context: &str,
-) -> Result<String, FlowParseError> {
+fn yaml_scalar_to_string(value: &YamlValue, context: &str) -> Result<String, FlowParseError> {
     match value {
         YamlValue::String(s) => Ok(s.clone()),
         YamlValue::Bool(b) => Ok(b.to_string()),
@@ -1966,7 +1965,7 @@ fn check_flow_app_id_confinement(
     env: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut env_stack = crate::executor::EnvStack::with_overrides(env.clone(), overrides.clone());
+    let mut env_stack = EnvStack::with_overrides(env.clone(), overrides.clone());
 
     let mut header_frame = BTreeMap::new();
     for (k, v) in &flow.header.env {
@@ -2017,11 +2016,7 @@ fn check_flow_app_id_confinement(
     result
 }
 
-fn resolve_static_app_id(
-    raw: &str,
-    env: &crate::executor::EnvStack,
-    location: &str,
-) -> Result<String, String> {
+fn resolve_static_app_id(raw: &str, env: &EnvStack, location: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -2077,7 +2072,7 @@ fn resolve_static_app_id(
 fn check_confined_app_id(
     raw: &str,
     expected_app_id: &str,
-    env: &crate::executor::EnvStack,
+    env: &EnvStack,
     location: &str,
 ) -> Result<(), String> {
     let resolved = resolve_static_app_id(raw, env, location)?;
@@ -2092,7 +2087,7 @@ fn check_confined_app_id(
 fn check_steps_app_id_confinement(
     steps: &[FlowStep],
     expected_app_id: &str,
-    env: &mut crate::executor::EnvStack,
+    env: &mut EnvStack,
     depth: usize,
     scope: &str,
 ) -> Result<(), String> {
@@ -2314,6 +2309,162 @@ fn validate_parsed_closure(
     Ok(())
 }
 
+/// Every variable that an `env` block of `closure` sets, as `(name, value)`: as written, and as it is at
+/// runtime, for each scope the block runs in. `base_env` and `env_overrides` are those of the run.
+#[must_use]
+pub fn closure_env(
+    closure: &FlowClosure,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    parsed_closure_env(closure, None, base_env, env_overrides)
+}
+
+/// [`closure_env`] for the hooks of a workspace `config.yaml`.
+#[must_use]
+pub fn workspace_hooks_env(
+    hooks: &WorkspaceHooks,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    parsed_closure_env(&hooks.closure, Some(&hooks.flow), base_env, env_overrides)
+}
+
+/// `parsed_main` stands in for a main file that is not itself a flow.
+fn parsed_closure_env(
+    closure: &FlowClosure,
+    parsed_main: Option<&ParsedFlow>,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    let mut walk = EnvWalk::default();
+    for file in &closure.files {
+        if file.kind != FlowReferenceKind::Flow {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.bytes) else {
+            continue;
+        };
+        if let Ok(docs) = parse_yaml_documents(text) {
+            docs.iter()
+                .for_each(|doc| written_env(doc, &mut walk.found));
+        }
+        // A flow that does not parse never runs, so it has no runtime values.
+        let parsed = match parsed_main {
+            Some(parsed) if file.path == closure.main => Some(parsed.clone()),
+            _ => parse_flow(text).ok(),
+        };
+        if let Some(parsed) = parsed {
+            walk.flows.insert(file.path.clone(), Rc::new(parsed));
+        }
+    }
+    let base = || EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
+    walk.flow(&closure.main, &mut base());
+    // Like the confinement check, also look at a flow file that no step seems to reach.
+    let paths: Vec<String> = walk.flows.keys().cloned().collect();
+    for path in paths {
+        if !walk.reached.contains(&path) {
+            walk.flow(&path, &mut base());
+        }
+    }
+    walk.found
+}
+
+/// Adds the values of all `env` blocks in `value` as they are written.
+fn written_env(value: &YamlValue, found: &mut BTreeSet<(String, String)>) {
+    match value {
+        YamlValue::Seq(items) => items.iter().for_each(|item| written_env(item, found)),
+        YamlValue::Map(entries) => {
+            for (key, value) in entries {
+                if key == "env"
+                    && let YamlValue::Map(vars) = value
+                {
+                    found.extend(vars.iter().filter_map(|(name, value)| {
+                        Some((name.clone(), yaml_scalar_to_string(value, "env").ok()?))
+                    }));
+                }
+                written_env(value, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Follows the flows of a closure with the scopes of [`crate::executor::FlowExecutor`]: the values of an
+/// `env` block are resolved in the scope around it, and only then become visible, all at once.
+#[derive(Default)]
+struct EnvWalk {
+    flows: BTreeMap<String, Rc<ParsedFlow>>,
+    found: BTreeSet<(String, String)>,
+    reached: HashSet<String>,
+    visited: HashSet<(String, BTreeMap<String, String>)>,
+    call_stack: Vec<String>,
+}
+
+impl EnvWalk {
+    fn flow(&mut self, path: &str, scope: &mut EnvStack) {
+        // The confinement check has the same limits, and refuses to run a closure that exceeds them.
+        if self.call_stack.iter().any(|caller| caller == path)
+            || self.visited.len() >= MAX_PREFLIGHT_VISITS
+            || !self.visited.insert((path.to_string(), scope.merged()))
+        {
+            return;
+        }
+        let Some(flow) = self.flows.get(path).map(Rc::clone) else {
+            return;
+        };
+        self.reached.insert(path.to_string());
+        self.call_stack.push(path.to_string());
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        self.in_child_scope(&flow.header.env, scope, |walk, scope| {
+            for steps in [
+                &flow.header.on_flow_start,
+                &flow.steps,
+                &flow.header.on_flow_complete,
+            ] {
+                walk.steps(dir, steps, scope);
+            }
+        });
+        self.call_stack.pop();
+    }
+
+    fn steps(&mut self, dir: &Path, steps: &[FlowStep], scope: &mut EnvStack) {
+        for step in steps {
+            let (env, target) = match step {
+                FlowStep::RunFlow(step) => (&step.env, &step.target),
+                FlowStep::Retry(step) => (&step.env, &step.target),
+                FlowStep::Repeat(step) => {
+                    self.steps(dir, &step.commands, scope);
+                    continue;
+                }
+                _ => continue,
+            };
+            self.in_child_scope(env, scope, |walk, scope| match target {
+                RunFlowTarget::File(file) => {
+                    walk.flow(&resolve_closure_rel_path(dir, file), scope);
+                }
+                RunFlowTarget::Commands(commands) => walk.steps(dir, commands, scope),
+            });
+        }
+    }
+
+    fn in_child_scope(
+        &mut self,
+        env: &BTreeMap<String, String>,
+        scope: &mut EnvStack,
+        run: impl FnOnce(&mut Self, &mut EnvStack),
+    ) {
+        let frame: BTreeMap<String, String> = env
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), scope.interpolate(value).ok()?)))
+            .collect();
+        self.found.extend(frame.clone());
+        scope.push(frame);
+        run(self, scope);
+        scope.pop();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_flow_tree(
     rel_path: &str,
@@ -2346,7 +2497,7 @@ fn validate_flow_tree(
         .map_err(|err| format!("flow `{rel_path}` violates appId confinement: {err}"))?;
     validated.insert(rel_path.to_string());
 
-    let mut stack = crate::executor::EnvStack::with_overrides(env.clone(), overrides.clone());
+    let mut stack = EnvStack::with_overrides(env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = stack
@@ -2391,7 +2542,7 @@ fn validate_referenced_subflows(
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
     overrides: &BTreeMap<String, String>,
-    stack: &mut crate::executor::EnvStack,
+    stack: &mut EnvStack,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
