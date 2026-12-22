@@ -7,6 +7,7 @@ pub mod error;
 pub mod gate;
 pub mod lock;
 pub mod migrate;
+pub mod run_events;
 pub mod schema;
 pub mod store;
 
@@ -31,6 +32,7 @@ pub use lock::{
     validate_store_id,
 };
 pub use migrate::{LegacyImportReport, import_legacy_walks_json, parse_legacy_walks_json};
+pub use run_events::{FailedStepEvent, RunEvent, RunEventFilter, RunEventStatus, StoredRunEvent};
 pub use schema::{
     BuildFingerprintCacheIntegrityFields, MIN_SQLITE_SCHEMA_VERSION, SQLITE_SCHEMA_VERSION,
     ValidationHistoryIntegrityFields, ValidationRunIntegrityFields, WalkIntegrityFields,

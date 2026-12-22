@@ -394,6 +394,14 @@ pub enum ArtifactKind {
     ModelMetrics,
     Junit,
     Manifest,
+    /// Screen when a failed attempt ended (PNG).
+    FailureScreenshot,
+    /// Last UI hierarchy seen in a failed attempt (JSON).
+    FailureHierarchy,
+    /// What failed in an attempt, and where (JSON).
+    FailureTrace,
+    /// Copy of the `.ips` report of a crash that failed an attempt.
+    CrashReport,
 }
 
 /// Artifact path (and optional checksum) recorded on a run report.
@@ -404,6 +412,9 @@ pub struct RunArtifact {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 1-based failed attempt this belongs to; set only on failure evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 /// Non-auto-committed source diff produced by a bounded selector repair.

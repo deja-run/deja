@@ -19,13 +19,14 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon::build_id::{BuildMatch, compare_daemon_with_exe};
 use crate::daemon::paths::{
     DaemonMetadata, DaemonPathError, DaemonPaths, connect_verified, ensure_daemon_dir_secure,
     probe_daemon_lock_held,
 };
 use crate::daemon::pool::compute_session_key;
 use crate::daemon::protocol::{
-    BoundedNdjsonReader, ClientMessage, DaemonStatusReport, DriverOp, ServerMessage,
+    BoundedNdjsonReader, ClientMessage, DaemonStatusReport, DriverOp, PingResponse, ServerMessage,
     WireDriverContext, WireDriverResult, WireDriverValue, WireWaitSelectorRequest,
     write_ndjson_frame,
 };
@@ -43,6 +44,11 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 /// Budget for `ReleaseIdleDevice`, which waits for one pooled driver's bounded shutdown.
 const RELEASE_IDLE_DEVICE_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for a daemon from another build to finish its sessions before leaving it alone.
+const STALE_DAEMON_BUSY_WAIT: Duration = Duration::from_secs(2);
+const STALE_DAEMON_BUSY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a daemon that agreed to stop may take to release `daemon.lock`.
+const STALE_DAEMON_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Result returned when starting or connecting to a background daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +59,19 @@ pub struct StartedDaemonInfo {
     pub version: String,
     pub socket_path: String,
     pub idle_timeout_secs: u64,
+}
+
+impl StartedDaemonInfo {
+    fn new(started: bool, ping: PingResponse, meta: &DaemonMetadata) -> Self {
+        Self {
+            started,
+            already_running: !started,
+            pid: ping.pid,
+            version: ping.version,
+            socket_path: meta.socket_path.clone(),
+            idle_timeout_secs: meta.idle_timeout_secs,
+        }
+    }
 }
 
 /// Shared connection dispatch state protected by a SINGLE mutex so `closed` checks and
@@ -281,13 +300,13 @@ impl DaemonClient {
         })
     }
 
-    /// Send `Ping` and return `(version, pid)`.
-    pub async fn ping(&self, cancel: &CancellationToken) -> Result<(String, u32), DriverError> {
+    /// Ask the daemon which build it runs and whether it is in use.
+    pub async fn ping(&self, cancel: &CancellationToken) -> Result<PingResponse, DriverError> {
         match self
             .send_control(ClientMessage::Ping, cancel, Some(CONTROL_RPC_TIMEOUT))
             .await?
         {
-            ServerMessage::Pong { version, pid } => Ok((version, pid)),
+            ServerMessage::Pong(pong) => Ok(pong),
             ServerMessage::ProtocolError { message } => Err(DriverError::Transport {
                 operation: "daemon_ping".to_string(),
                 detail: message,
@@ -366,6 +385,30 @@ impl DaemonClient {
                 detail: message,
                 transient: false,
             }),
+            other => Err(DriverError::Transport {
+                operation: "daemon_shutdown".to_string(),
+                detail: format!("unexpected daemon response: {other:?}"),
+                transient: false,
+            }),
+        }
+    }
+
+    /// Shut the daemon down unless it is in use. Returns the number of active leases that kept it
+    /// running, or `None` once it stopped. See [`ClientMessage::ShutdownIfIdle`] for older daemons.
+    async fn shutdown_daemon_if_idle(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>, DriverError> {
+        match self
+            .send_control(
+                ClientMessage::ShutdownIfIdle,
+                cancel,
+                Some(CONTROL_RPC_TIMEOUT),
+            )
+            .await?
+        {
+            ServerMessage::ShutdownAck { .. } => Ok(None),
+            ServerMessage::ShutdownDeclined { active_leases } => Ok(Some(active_leases)),
             other => Err(DriverError::Transport {
                 operation: "daemon_shutdown".to_string(),
                 detail: format!("unexpected daemon response: {other:?}"),
@@ -1148,8 +1191,148 @@ impl PlatformDriver for DaemonDriver {
     }
 }
 
+async fn compare_build(
+    version: &str,
+    build_id: Option<&str>,
+    reports_build_ids: bool,
+    exe: &Path,
+) -> BuildMatch {
+    let (version, build_id, exe) = (
+        version.to_string(),
+        build_id.map(str::to_string),
+        exe.to_path_buf(),
+    );
+    // Hashing the executable reads the whole file.
+    tokio::task::spawn_blocking(move || {
+        compare_daemon_with_exe(&version, build_id.as_deref(), reports_build_ids, &exe)
+    })
+    .await
+    .unwrap_or(BuildMatch::Unknown)
+}
+
+async fn is_other_build(ping: &PingResponse, exe: &Path) -> bool {
+    let reports_build_ids = ping.active_leases.is_some();
+    compare_build(
+        &ping.version,
+        ping.build_id.as_deref(),
+        reports_build_ids,
+        exe,
+    )
+    .await
+        == BuildMatch::Different
+}
+
+/// Whether the daemon that published `meta` certainly runs the same build as this process.
+async fn runs_own_build(meta: &DaemonMetadata) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    compare_build(&meta.version, meta.build_id.as_deref(), true, &exe).await == BuildMatch::Same
+}
+
+/// Accepts a daemon that answered during startup, unless it runs another build.
+async fn accept_daemon(
+    started: bool,
+    ping: PingResponse,
+    meta: &DaemonMetadata,
+    exe: &Path,
+) -> Result<StartedDaemonInfo, DaemonPathError> {
+    if is_other_build(&ping, exe).await {
+        return Err(DaemonPathError::OtherBuildDaemon {
+            version: ping.version,
+            pid: ping.pid,
+        });
+    }
+    Ok(StartedDaemonInfo::new(started, ping, meta))
+}
+
+fn interrupted_startup() -> DaemonPathError {
+    DaemonPathError::Io(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "cancelled while waiting for Déjà daemon startup",
+    ))
+}
+
+/// Stops a daemon that runs another build and waits until it releases `daemon.lock`.
+///
+/// Never interrupts a session: if the daemon is still in use after [`STALE_DAEMON_BUSY_WAIT`], it
+/// keeps running and this returns [`DaemonPathError::StaleDaemonBusy`]. A daemon that predates
+/// [`ClientMessage::ShutdownIfIdle`] is never stopped, because a session could start between asking
+/// whether it is idle and stopping it.
+async fn retire_stale_daemon(
+    paths: &DaemonPaths,
+    client: DaemonClient,
+    stale: PingResponse,
+    cancel: &CancellationToken,
+) -> Result<(), DaemonPathError> {
+    if stale.active_leases.is_none() {
+        return Err(DaemonPathError::OtherBuildDaemon {
+            version: stale.version,
+            pid: stale.pid,
+        });
+    }
+    let busy_deadline = Instant::now() + STALE_DAEMON_BUSY_WAIT;
+    loop {
+        let asked = client.shutdown_daemon_if_idle(cancel).await;
+        if cancel.is_cancelled() {
+            return Err(interrupted_startup());
+        }
+        let active_leases = match asked {
+            Ok(None) => break,
+            Ok(Some(active_leases)) => active_leases,
+            // Usually another client stopped it first; the lock wait below tells.
+            Err(err) => {
+                tracing::debug!(pid = stale.pid, error = %err, "old Déjà daemon did not confirm its shutdown");
+                break;
+            }
+        };
+        if Instant::now() >= busy_deadline {
+            return Err(DaemonPathError::StaleDaemonBusy {
+                version: stale.version,
+                pid: stale.pid,
+                active_leases,
+            });
+        }
+        tokio::time::sleep(STALE_DAEMON_BUSY_POLL_INTERVAL).await;
+    }
+    drop(client);
+
+    // The old daemon unlinks its socket first and releases its lock last. A new socket means another
+    // client already started a replacement.
+    let exit_deadline = Instant::now() + STALE_DAEMON_EXIT_WAIT;
+    while probe_daemon_lock_held(paths)? {
+        if cancel.is_cancelled() {
+            return Err(interrupted_startup());
+        }
+        if let Ok(other) = DaemonClient::connect(paths).await
+            && other.metadata().pid != stale.pid
+        {
+            break;
+        }
+        if Instant::now() >= exit_deadline {
+            return Err(DaemonPathError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the Déjà daemon from another build (v{}, pid {}) did not stop; run `deja daemon stop`",
+                    stale.version, stale.pid
+                ),
+            )));
+        }
+        tokio::time::sleep(AUTO_START_POLL_INTERVAL).await;
+    }
+    tracing::info!(
+        old_pid = stale.pid,
+        old_version = %stale.version,
+        "replacing a Déjà daemon that runs another build"
+    );
+    Ok(())
+}
+
 /// Start the background warm daemon (or attach to an already-running one) and poll up to 5s until
 /// `Ping` succeeds. Fails closed immediately on any security/permission error.
+///
+/// A running daemon from another build is replaced if idle; see [`retire_stale_daemon`]. The daemon
+/// this returns never runs a build known to be another one.
 pub async fn ensure_background_daemon_started(
     paths: &DaemonPaths,
     env: &BTreeMap<String, String>,
@@ -1182,23 +1365,25 @@ pub async fn ensure_background_daemon_started_with_exe(
     // never inherits a short-lived caller's ephemeral `TMPDIR`.
     ensure_daemon_dir_secure(&paths.dir)?;
 
-    // Fast path: already running.
-    match DaemonClient::connect(paths).await {
-        Ok(client) => {
-            if let Ok((version, pid)) = client.ping(cancel).await {
-                let meta = client.metadata().clone();
-                return Ok(StartedDaemonInfo {
-                    started: false,
-                    already_running: true,
-                    pid,
-                    version,
-                    socket_path: meta.socket_path,
-                    idle_timeout_secs: meta.idle_timeout_secs,
-                });
+    // Fast path: already running. Replace at most one daemon, so clients of two different builds
+    // cannot keep replacing each other's.
+    let mut may_replace = true;
+    loop {
+        match DaemonClient::connect(paths).await {
+            Ok(client) => {
+                if let Ok(ping) = client.ping(cancel).await {
+                    if may_replace && is_other_build(&ping, exe).await {
+                        may_replace = false;
+                        retire_stale_daemon(paths, client, ping, cancel).await?;
+                        continue;
+                    }
+                    return accept_daemon(false, ping, client.metadata(), exe).await;
+                }
             }
+            Err(err) if err.is_security_violation() => return Err(err),
+            Err(_) => {}
         }
-        Err(err) if err.is_security_violation() => return Err(err),
-        Err(_) => {}
+        break;
     }
 
     let spawn_child = || -> Result<tokio::process::Child, DaemonPathError> {
@@ -1243,25 +1428,14 @@ pub async fn ensure_background_daemon_started_with_exe(
 
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
-            return Err(DaemonPathError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled while waiting for Déjà daemon startup",
-            )));
+            return Err(interrupted_startup());
         }
 
         match DaemonClient::connect(paths).await {
             Ok(client) => {
-                if let Ok((version, pid)) = client.ping(cancel).await {
-                    let meta = client.metadata().clone();
-                    let already_running = spawned_pid.is_some_and(|sp| sp != pid);
-                    return Ok(StartedDaemonInfo {
-                        started: !already_running,
-                        already_running,
-                        pid,
-                        version,
-                        socket_path: meta.socket_path,
-                        idle_timeout_secs: meta.idle_timeout_secs,
-                    });
+                if let Ok(ping) = client.ping(cancel).await {
+                    let started = spawned_pid.is_none_or(|spawned| spawned == ping.pid);
+                    return accept_daemon(started, ping, client.metadata(), exe).await;
                 }
             }
             Err(err) if err.is_security_violation() => return Err(err),
@@ -1284,17 +1458,9 @@ pub async fn ensure_background_daemon_started_with_exe(
                     // One final connect check in case the winner already finished publishing &
                     // something transient happened.
                     if let Ok(client) = DaemonClient::connect(paths).await
-                        && let Ok((version, pid)) = client.ping(cancel).await
+                        && let Ok(ping) = client.ping(cancel).await
                     {
-                        let meta = client.metadata().clone();
-                        return Ok(StartedDaemonInfo {
-                            started: false,
-                            already_running: true,
-                            pid,
-                            version,
-                            socket_path: meta.socket_path,
-                            idle_timeout_secs: meta.idle_timeout_secs,
-                        });
+                        return accept_daemon(false, ping, client.metadata(), exe).await;
                     }
                     // The lock holder went away without serving: an old daemon finished its
                     // shutdown drain. Our child exited only because that lock was held, so start
@@ -1320,10 +1486,7 @@ pub async fn ensure_background_daemon_started_with_exe(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return Err(DaemonPathError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "cancelled while waiting for Déjà daemon startup",
-                )));
+                return Err(interrupted_startup());
             }
             _ = tokio::time::sleep(AUTO_START_POLL_INTERVAL) => {}
         }
@@ -1416,14 +1579,21 @@ impl DaemonDriverFactory {
         paths_res.map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))
     }
 
+    /// Connects to a daemon running this build, starting or replacing one if allowed. Returns `None`
+    /// when a daemon from another build has to be left alone; the caller should run without it.
     async fn connect_client(
         &self,
         paths: &DaemonPaths,
         ctx: &DriverContext,
         cancel: &CancellationToken,
-    ) -> Result<DaemonClient, DriverFactoryError> {
+    ) -> Result<Option<DaemonClient>, DriverFactoryError> {
         match DaemonClient::connect(paths).await {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                // Anything but the same build is decided below, where the daemon is asked directly.
+                if !self.auto_start || runs_own_build(client.metadata()).await {
+                    return Ok(Some(client));
+                }
+            }
             Err(err) if err.is_security_violation() => {
                 return Err(DriverFactoryError::Runtime(err.to_string()));
             }
@@ -1441,13 +1611,40 @@ impl DaemonDriverFactory {
         } else {
             &ctx.env
         };
-        ensure_background_daemon_started(paths, effective_env, self.idle_timeout_secs, cancel)
+        match ensure_background_daemon_started(paths, effective_env, self.idle_timeout_secs, cancel)
+            .await
+        {
+            Ok(_) => {}
+            Err(
+                err @ (DaemonPathError::StaleDaemonBusy { .. }
+                | DaemonPathError::OtherBuildDaemon { .. }),
+            ) => {
+                tracing::warn!("{err}; running without the daemon this time");
+                return Ok(None);
+            }
+            Err(err) => return Err(DriverFactoryError::Runtime(err.to_string())),
+        }
+
+        // This is a new connection, so another daemon may have taken over since the check above.
+        let client = DaemonClient::connect(paths)
             .await
             .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
-
-        DaemonClient::connect(paths)
-            .await
-            .map_err(|err| DriverFactoryError::Runtime(err.to_string()))
+        if !runs_own_build(client.metadata()).await {
+            let ping = client
+                .ping(cancel)
+                .await
+                .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
+            let exe = std::env::current_exe()
+                .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
+            if is_other_build(&ping, &exe).await {
+                tracing::warn!(
+                    pid = ping.pid,
+                    "a Déjà daemon from another build took over; running without the daemon this time"
+                );
+                return Ok(None);
+            }
+        }
+        Ok(Some(client))
     }
 }
 
@@ -1496,7 +1693,10 @@ impl DriverFactory for DaemonDriverFactory {
 
             let paths = self.resolve_paths(&effective_ctx)?;
             for attempt in 0..2 {
-                let client = self.connect_client(&paths, &effective_ctx, cancel).await?;
+                let Some(client) = self.connect_client(&paths, &effective_ctx, cancel).await?
+                else {
+                    return self.inner.create(&effective_ctx, cancel).await;
+                };
                 match client.acquire_lease(&effective_ctx, cancel).await {
                     Ok((lease_id, platform, capabilities, session_key, warm_hit, checkpoints)) => {
                         return Ok(Box::new(
@@ -1575,6 +1775,7 @@ mod tests {
             started_at: "2026-01-01T00:00:00Z".to_string(),
             idle_timeout_secs: 60,
             proc_start_time: None,
+            build_id: None,
         }
     }
 

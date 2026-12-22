@@ -20,9 +20,9 @@ use deja_flow::{
     RunTimingBreakdown, count_assertions_in_closure,
 };
 use deja_store::{
-    ConsumerFlows, PostRunValidationOptions, RecordValidationInput, SaveManifestWalkOptions,
-    SqliteStoreOptions, SqliteWalkStore, StoreError, UpsertWalkInput, now_iso8601,
-    validate_store_id,
+    ConsumerFlows, PostRunValidationOptions, RecordValidationInput, RunEventStatus,
+    SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore, StoreError, UpsertWalkInput,
+    now_iso8601, validate_store_id,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OnceCell, watch};
@@ -31,12 +31,12 @@ use tokio_util::sync::CancellationToken;
 use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::exec_common::{
-    ExecutedAttempt, GoalTargetFilter, allocate_batch_id, allocate_batch_report_rel_path_for_id,
-    allocate_report_rel_path, build_base_report, build_consumer_flows, build_driver_context,
-    check_closure_forbidden_values, checkpoint_settings_for,
-    collect_config_manifest_protected_paths, emit_early_exec_error,
-    execute_single_attempt_with_screenshot_dir, failure_run_outcome, make_walk_identity,
-    parse_goals_file_for_target, to_execution_result, validate_closure_app_id_confinement,
+    AttemptOutput, ExecutedAttempt, GoalTargetFilter, RunEvidence, allocate_batch_id,
+    allocate_batch_report_rel_path_for_id, allocate_report_rel_path, build_base_report,
+    build_consumer_flows, build_driver_context, check_closure_forbidden_values,
+    checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
+    execute_single_attempt, failure_run_outcome, make_walk_identity, parse_goals_file_for_target,
+    record_run_event, run_artifacts, to_execution_result, validate_closure_app_id_confinement,
     validate_explicit_output_path_with_precomputed_manifest, validate_no_implicit_report_collision,
     validate_non_overlapping_outputs, write_internal_batch_reports, write_internal_reports,
 };
@@ -1141,6 +1141,7 @@ async fn run_batch_inner(
                 kind: ArtifactKind::Junit,
                 path: workspace_relative_display(&config.workspace_root, jpath),
                 sha256: None,
+                attempt: None,
             });
         }
     }
@@ -1884,15 +1885,20 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
         let mut mid_retry_drift: Option<String> = None;
 
+        let mut evidence = RunEvidence::new(&ctx.config.workspace_root, &immutable_report_rel);
         let first_shot_dir = ctx
             .batch_screenshot_root
             .join(format!("goal-{}-attempt-1", bg.index));
-        let first_attempt = execute_single_attempt_with_screenshot_dir(
+        let first_attempt = execute_single_attempt(
             driver_ref,
             &ctx.config,
             &closure,
             timeout_ms,
-            Some(&first_shot_dir),
+            AttemptOutput {
+                attempt: 1,
+                evidence: &evidence,
+                screenshot_dir: Some(&first_shot_dir),
+            },
             &ctx.redaction,
             &ctx.deps.cancel,
         )
@@ -1920,7 +1926,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let mut cancelled_in_retry = false;
         if !first_passed && ctx.max_extra_retries > 0 && !ctx.deps.cancel.is_cancelled() {
             let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-            for retry_idx in 0..ctx.max_extra_retries {
+            for attempt in (2u32..).take(ctx.max_extra_retries) {
                 if ctx.deps.cancel.is_cancelled() {
                     cancelled_in_retry = true;
                     break;
@@ -1937,17 +1943,19 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         break;
                     }
                 }
-                let retry_shot_dir = ctx.batch_screenshot_root.join(format!(
-                    "goal-{}-attempt-{}",
-                    bg.index,
-                    retry_idx + 2
-                ));
-                let retry_attempt = execute_single_attempt_with_screenshot_dir(
+                let retry_shot_dir = ctx
+                    .batch_screenshot_root
+                    .join(format!("goal-{}-attempt-{attempt}", bg.index));
+                let retry_attempt = execute_single_attempt(
                     driver_ref,
                     &ctx.config,
                     &closure,
                     timeout_ms,
-                    Some(&retry_shot_dir),
+                    AttemptOutput {
+                        attempt,
+                        evidence: &evidence,
+                        screenshot_dir: Some(&retry_shot_dir),
+                    },
                     &ctx.redaction,
                     &ctx.deps.cancel,
                 )
@@ -1984,6 +1992,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
 
         // Mid-retry closure drift -> `flow-changed` (exit 6), zero SQLite writes.
         if let Some(drift_msg) = mid_retry_drift {
+            evidence.settle(&mut attempts_raw, &ctx.deps.cancel);
             let total_ms = goal_t0.elapsed().as_millis() as u64;
             let mut report = build_base_report(
                 RunCommand::Run,
@@ -2005,6 +2014,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 .core
                 .errors
                 .push(ctx.redaction.redact_str(&drift_msg));
+            report.core.artifacts = run_artifacts(&attempts_raw);
             report.timing = Some(RunTimingBreakdown {
                 build_fingerprint_ms: ctx.build_fingerprint_ms,
                 driver_attach_ms,
@@ -2225,6 +2235,24 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             }
         };
 
+        if persist_res.is_ok() {
+            record_run_event(
+                &shard.store,
+                &identity,
+                if final_passed {
+                    RunEventStatus::Passed
+                } else if is_flaky {
+                    RunEventStatus::Flaky
+                } else {
+                    RunEventStatus::Failed
+                },
+                &attempts_raw,
+                shard.runtime.as_deref(),
+                goal_t0.elapsed().as_millis() as u64,
+                &ctx.redaction,
+                &ctx.deps,
+            );
+        }
         let store_ms = store_t0.elapsed().as_millis() as u64;
         timing.store_ms = store_ms;
         timing.total_ms = goal_t0.elapsed().as_millis() as u64;
@@ -2256,6 +2284,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     continue;
                 }
             };
+            evidence.settle(&mut attempts_raw, &ctx.deps.cancel);
             let mut report = build_base_report(
                 RunCommand::Run,
                 identity,
@@ -2276,6 +2305,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 .core
                 .errors
                 .push(ctx.redaction.redact_str(&err.to_string()));
+            report.core.artifacts = run_artifacts(&attempts_raw);
             report.timing = Some(timing);
             persist_per_goal_internal_report(
                 &ctx.config.workspace_root,
@@ -2297,6 +2327,9 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
+
+        evidence.settle(&mut attempts_raw, &ctx.deps.cancel);
+        let first = &attempts_raw[0];
 
         // Build full per-goal schema-1 `CliRunReport`.
         let mut report = build_base_report(
@@ -2326,15 +2359,17 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             kind: ArtifactKind::Yaml,
             path: exec_plan.display_flow_path,
             sha256: Some(main_sha256),
+            attempt: None,
         });
         if manifest_written && let Some(ref manifest_rel) = ctx.config.manifest {
             report.core.artifacts.push(RunArtifact {
                 kind: ArtifactKind::Manifest,
                 path: manifest_rel.clone(),
                 sha256: None,
+                attempt: None,
             });
         }
-        report.core.artifacts.extend(first.artifacts.clone());
+        report.core.artifacts.extend(run_artifacts(&attempts_raw));
 
         if attempts_raw.len() >= 2 {
             report.core.attempts = Some(

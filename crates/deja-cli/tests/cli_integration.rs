@@ -110,6 +110,16 @@ struct MockDriver {
     on_launch: Option<OnLaunchHook>,
     on_ensure_session: Option<OnEnsureSessionHook>,
     no_keyboard_focus: bool,
+    screenshot: MockScreenshot,
+}
+
+#[derive(Clone)]
+enum MockScreenshot {
+    Png,
+    Fails,
+    Hangs,
+    /// The user cancels the run while the screenshot is being taken.
+    Cancels(CancellationToken),
 }
 
 impl MockDriver {
@@ -130,6 +140,7 @@ impl MockDriver {
             on_launch: None,
             on_ensure_session: None,
             no_keyboard_focus: false,
+            screenshot: MockScreenshot::Png,
         }
     }
 
@@ -397,7 +408,21 @@ impl PlatformDriver for MockDriver {
         _app_id: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        Box::pin(async { Ok(b"\x89PNG\r\n\x1a\n".to_vec()) })
+        Box::pin(async {
+            match &self.screenshot {
+                MockScreenshot::Png => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+                MockScreenshot::Fails => Err(DriverError::Transport {
+                    operation: "take_screenshot".to_string(),
+                    detail: "the app is not running".to_string(),
+                    transient: false,
+                }),
+                MockScreenshot::Hangs => std::future::pending().await,
+                MockScreenshot::Cancels(run) => {
+                    run.cancel();
+                    std::future::pending().await
+                }
+            }
+        })
     }
 
     fn check_app_crash<'a>(
@@ -8733,11 +8758,20 @@ async fn run_with(
     driver: &MockDriver,
     args: &[&str],
 ) -> (u8, deja_cli::output::CapturedOutput) {
+    run_cancellable(ws, driver, args, CancellationToken::new()).await
+}
+
+async fn run_cancellable(
+    ws: &TempWs,
+    driver: &MockDriver,
+    args: &[&str],
+    cancel: CancellationToken,
+) -> (u8, deja_cli::output::CapturedOutput) {
     let (mut deps, cap) = make_deps(
         &ws.path,
         Arc::new(MockFactory::new(Some("ios-27.2"), driver.clone())),
         default_probes(),
-        CancellationToken::new(),
+        cancel,
     );
     deps.env.insert(
         "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
@@ -8922,4 +8956,687 @@ async fn deja99_missing_keyboard_focus_reports_unknown_and_is_not_repairable() {
         "{}",
         out.stderr
     );
+}
+
+// ===========================================================================
+// Failure evidence and `deja stats`
+// ===========================================================================
+
+const CHECKOUT_FLOW: &str = "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn:\n    id: buy_btn\n- assertVisible:\n    text: Done\n    timeout: 40\n";
+
+/// What one launch of the app shows, in terms of [`CHECKOUT_FLOW`].
+#[derive(Clone, Copy)]
+enum Launch {
+    Passes,
+    /// Fails at step 1 (line 4), `tapOn`.
+    MissesButton,
+    /// Fails at step 2 (line 6), `assertVisible`.
+    MissesDone,
+}
+
+/// A driver whose successive launches show `launches`.
+fn scripted_driver(launches: &[Launch]) -> MockDriver {
+    let buy = node_with_label("buy_btn", "Buy");
+    let trees: Vec<UiHierarchy> = launches
+        .iter()
+        .map(|launch| match launch {
+            Launch::Passes => vec![buy.clone(), node_with_label("done", "Done")],
+            Launch::MissesButton => vec![node_with_label("other", "Signed in as hunter2-secret")],
+            Launch::MissesDone => vec![buy.clone()],
+        })
+        .map(|nodes| hierarchy_with_nodes(TEST_APP_ID, nodes))
+        .collect();
+    let driver = MockDriver::new(vec![trees[0].clone()]);
+    let script = driver.hierarchies.clone();
+    let next = AtomicUsize::new(0);
+    driver.with_on_launch(Arc::new(move |_| {
+        let tree = trees[next.fetch_add(1, Ordering::SeqCst)].clone();
+        *script.lock().unwrap() = vec![tree];
+    }))
+}
+
+fn write_evidence_ws(ws: &TempWs, extra: Value) {
+    write_diagnostics_ws(ws, CHECKOUT_FLOW);
+    let path = ws.path.join("deja.config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["secrets"] = json!(["hunter2-secret"]);
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    fs::write(path, config.to_string()).unwrap();
+}
+
+async fn run_json(ws: &TempWs, driver: &MockDriver, args: &[&str]) -> (u8, Value) {
+    let (code, out) = run_with(ws, driver, args).await;
+    let json = serde_json::from_str(&out.stdout).unwrap_or_else(|err| panic!("{err}: {out:?}"));
+    (code, json)
+}
+
+const REMEMBER: &[&str] = &[
+    "deja",
+    "remember",
+    "checkout",
+    "--flow",
+    "flows/checkout.yaml",
+    "--json",
+];
+
+/// Failure evidence in `artifacts` as `(kind, attempt)`, after checking that every file exists.
+fn evidence(ws: &TempWs, artifacts: &Value) -> Vec<(String, u64)> {
+    artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| !artifact["attempt"].is_null())
+        .map(|artifact| {
+            let path = artifact["path"].as_str().unwrap();
+            assert!(path.starts_with(".deja/reports/failures/"), "{path}");
+            assert!(ws.path.join(path).is_file(), "missing {path}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                let file = ws.path.join(path);
+                let run = file.parent().unwrap();
+                assert_eq!(mode(&file), 0o600, "{path}");
+                assert_eq!(mode(run), 0o700, "{path}");
+                assert_eq!(mode(run.parent().unwrap()), 0o700, "{path}");
+            }
+            (
+                artifact["kind"].as_str().unwrap().to_string(),
+                artifact["attempt"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn read_evidence(ws: &TempWs, artifacts: &Value, kind: &str) -> Vec<u8> {
+    let artifact = artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {artifacts}"));
+    fs::read(ws.path.join(artifact["path"].as_str().unwrap())).unwrap()
+}
+
+fn all_kinds(attempt: u64) -> Vec<(String, u64)> {
+    ["failure-screenshot", "failure-hierarchy", "failure-trace"]
+        .map(|kind| (kind.to_string(), attempt))
+        .to_vec()
+}
+
+#[tokio::test]
+async fn failed_flow_without_screenshot_steps_keeps_evidence() {
+    let ws = TempWs::new("evidence");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesButton, Launch::Passes]);
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 1, "{rep}");
+    let artifacts = &rep["artifacts"];
+    assert_eq!(evidence(&ws, artifacts), all_kinds(1));
+    assert!(read_evidence(&ws, artifacts, "failure-screenshot").starts_with(b"\x89PNG"));
+
+    let raw = read_evidence(&ws, artifacts, "failure-hierarchy");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let hierarchy: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(hierarchy["attempt"], 1);
+    assert_eq!(hierarchy["hierarchy"]["nodes"][0]["identifier"], "other");
+
+    let raw = read_evidence(&ws, artifacts, "failure-trace");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let trace: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(trace["attempt"], 1);
+    assert_eq!(trace["failedStep"], rep["failedStep"]);
+    assert_eq!(trace["failedStep"]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(trace["failedStep"]["flowLine"], 4);
+    assert_eq!(trace["command"], "tapOn");
+    assert_eq!(trace["failureCategory"], "selector");
+    assert_eq!(trace["errorCode"], "selector_not_found");
+    assert_eq!(trace["errorMessage"], rep["errors"][0]);
+    assert_eq!(trace["visibleContext"], rep["visibleContext"]);
+    assert!(trace["durationMs"].is_u64());
+    assert!(trace.get("crashReportPath").is_none());
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 0, "{rep}");
+    assert!(evidence(&ws, &rep["artifacts"]).is_empty());
+}
+
+#[tokio::test]
+async fn flaky_runs_keep_the_first_attempts_evidence() {
+    let ws = TempWs::new("evidence-flaky");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "batch\n");
+    let driver = scripted_driver(&[
+        Launch::Passes,
+        Launch::Passes,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::MissesDone,
+        Launch::MissesButton,
+        Launch::Passes,
+    ]);
+    // A failed walk is not replayed again, so every run below needs its own goal.
+    for goal in ["checkout", "both", "batch"] {
+        let mut remember = REMEMBER.to_vec();
+        remember[2] = goal;
+        assert_eq!(run_json(&ws, &driver, &remember).await.0, 0);
+    }
+
+    let mut single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    assert_eq!(rep["attempts"][1]["passed"], true);
+    assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1));
+    assert_eq!(
+        evidence(&ws, &rep["attempts"][0]["artifacts"]),
+        all_kinds(1)
+    );
+
+    // Both attempts failed, differently: both keep their evidence.
+    single[2] = "both";
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    let both = [all_kinds(1), all_kinds(2)].concat();
+    assert_eq!(evidence(&ws, &rep["artifacts"]), both);
+
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let (code, rep) = run_json(&ws, &driver, &batch).await;
+    assert_eq!(code, 7, "{rep}");
+    let goal = &rep["goals"][0]["report"];
+    assert_eq!(evidence(&ws, &goal["artifacts"]), all_kinds(1));
+}
+
+#[tokio::test]
+async fn crash_evidence_survives_a_failed_screenshot() {
+    // The second case finds the crash only in the probe that runs after the flow timed out.
+    for late_probe in [false, true] {
+        for screenshot in [MockScreenshot::Fails, MockScreenshot::Hangs] {
+            if late_probe && matches!(screenshot, MockScreenshot::Hangs) {
+                continue;
+            }
+            let ws = TempWs::new("evidence-crash");
+            write_evidence_ws(
+                &ws,
+                json!({
+                    "crashReportDirectory": "crashes", "verificationTimeoutMs": 1200,
+                    "secrets": ["hunter2-secret", "4815162342"],
+                }),
+            );
+            // The escapes hide the secret from anything that reads the raw text.
+            ws.write(
+                "crashes/App.ips",
+                "{\"app_name\":\"App\"}\n{\n  \"note\": \"as \\u0068unter2\\u002dsecret\",\n  \"nested\": [{\"authToken\": \"abc123\"}],\n  \"hunter2-secret\": 1,\n  \"pin\": 4815162342\n}\n",
+            );
+            let mut driver =
+                scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
+                    source: CrashSignalSource::CrashReport,
+                    report_file: Some("App.ips".to_string()),
+                    process: Some("App".to_string()),
+                    detail: None,
+                });
+            driver.screenshot = screenshot.clone();
+            if late_probe {
+                driver = driver.with_crash_probe_delay_first(Duration::from_secs(5));
+            }
+
+            let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+            assert_eq!(code, 1, "{rep}");
+            assert_eq!(rep["failure"]["category"], "app_crash", "{rep}");
+            assert_eq!(rep["failure"]["crash"]["reportFile"], "App.ips");
+            let artifacts = &rep["artifacts"];
+            assert_eq!(
+                evidence(&ws, artifacts),
+                ["failure-hierarchy", "failure-trace", "crash-report"]
+                    .map(|kind| (kind.to_string(), 1))
+            );
+            let report = read_evidence(&ws, artifacts, "crash-report");
+            let report = String::from_utf8(report).unwrap();
+            let (header, payload) = report.split_once('\n').unwrap();
+            assert_eq!(header, r#"{"app_name":"App"}"#);
+            let payload: Value = serde_json::from_str(payload).unwrap();
+            assert!(!payload.to_string().contains("hunter2"), "{payload}");
+            assert!(payload["note"].as_str().unwrap().starts_with("as "));
+            assert_eq!(payload["nested"][0]["authToken"], "<redacted>");
+            assert_eq!(payload["<redacted-fixture-value>"], "<redacted>");
+            assert_eq!(payload["pin"], "[REDACTED]");
+            assert!(!payload.to_string().contains("4815162342"), "{payload}");
+            let trace: Value =
+                serde_json::from_slice(&read_evidence(&ws, artifacts, "failure-trace")).unwrap();
+            assert_eq!(trace["failureCategory"], "app_crash");
+            let copy = rep["failure"]["rawArtifactPath"].as_str().unwrap();
+            assert!(copy.ends_with("/failure-attempt-1-crash.ips"), "{copy}");
+            assert_eq!(trace["crashReportPath"], copy);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_crash_reports_are_not_copied() {
+    for ips in [
+        "Process: App\nnote: hunter2-secret\n",
+        "{\"app_name\":\"App\"}\nThread 0: hunter2-secret\n",
+        "{}\n{}\n{}\n",
+        "\"hunter2-secret\"\n",
+        "",
+    ] {
+        let ws = TempWs::new("evidence-ips");
+        write_evidence_ws(&ws, json!({"crashReportDirectory": "crashes"}));
+        ws.write("crashes/App.ips", ips);
+        let driver = scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
+            source: CrashSignalSource::CrashReport,
+            report_file: Some("App.ips".to_string()),
+            process: Some("App".to_string()),
+            detail: None,
+        });
+        let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+        assert_eq!(code, 1, "{rep}");
+        assert_eq!(rep["failure"]["category"], "app_crash", "{rep}");
+        assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1), "{ips:?}");
+        assert!(rep["failure"]["rawArtifactPath"].is_null(), "{rep}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn evidence_directories_with_open_permissions_are_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TempWs::new("evidence-mode");
+    write_evidence_ws(&ws, json!({}));
+    let dir = ws.path.join(".deja/reports/failures");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let driver = scripted_driver(&[Launch::MissesButton]);
+    let (_, rep) = run_json(&ws, &driver, REMEMBER).await;
+    // `evidence` checks the modes.
+    assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1));
+}
+
+/// Every evidence file or directory on disk, listed in a report or not.
+fn evidence_on_disk(ws: &TempWs) -> Vec<PathBuf> {
+    fs::read_dir(ws.path.join(".deja/reports/failures"))
+        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn cancelled_runs_leave_no_evidence() {
+    let single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    for args in [&single[..], &batch[..]] {
+        // Cancelled by the second attempt's launch, after the first attempt saved its evidence.
+        for in_retry in [true, false] {
+            let ws = TempWs::new("evidence-cancel");
+            write_evidence_ws(&ws, json!({"crashReportDirectory": "crashes"}));
+            ws.write("goals.txt", "checkout\n");
+            ws.write("crashes/App.ips", "{}\n{}\n");
+            let mut driver =
+                scripted_driver(&[Launch::Passes, Launch::MissesButton, Launch::MissesButton]);
+            assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+            driver = driver.with_crash(DriverCrashSignal {
+                source: CrashSignalSource::CrashReport,
+                report_file: Some("App.ips".to_string()),
+                process: Some("App".to_string()),
+                detail: None,
+            });
+
+            let cancel = CancellationToken::new();
+            let saved_before_cancel = Arc::new(AtomicUsize::new(0));
+            if in_retry {
+                let show = driver.on_launch.clone().unwrap();
+                let (cancel, saved) = (cancel.clone(), saved_before_cancel.clone());
+                let (failures, launches) =
+                    (ws.path.join(".deja/reports/failures"), AtomicUsize::new(0));
+                driver = driver.with_on_launch(Arc::new(move |app| {
+                    show(app);
+                    if launches.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let run = fs::read_dir(&failures).unwrap().next().unwrap().unwrap();
+                        let files = fs::read_dir(run.path()).unwrap().count();
+                        saved.store(files, Ordering::SeqCst);
+                        cancel.cancel();
+                    }
+                }));
+            } else {
+                driver.screenshot = MockScreenshot::Cancels(cancel.clone());
+            }
+
+            let started = std::time::Instant::now();
+            let (code, out) = run_cancellable(&ws, &driver, args, cancel.clone()).await;
+            assert_ne!(code, 0, "{out:?}");
+            assert!(cancel.is_cancelled());
+            assert!(started.elapsed() < Duration::from_secs(3), "stops at once");
+            assert_eq!(
+                saved_before_cancel.load(Ordering::SeqCst),
+                if in_retry { 4 } else { 0 }
+            );
+            assert_eq!(evidence_on_disk(&ws), Vec::<PathBuf>::new(), "{args:?}");
+            assert!(!out.stdout.contains("reports/failures"), "{}", out.stdout);
+        }
+    }
+}
+
+/// Everything in the run's evidence directory that the run did not create stays there.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_deletes_only_files_the_run_created() {
+    let ws = TempWs::new("evidence-siblings");
+    write_evidence_ws(&ws, json!({}));
+    let mut driver = scripted_driver(&[Launch::Passes, Launch::MissesButton, Launch::MissesButton]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+
+    let siblings = [
+        "failure-attempt-1-notes.txt",
+        "failure-attempt-9.png",
+        ".failure-attempt-1.png.tmp",
+        "notes.txt",
+    ];
+    // Same name as a file of this run, but no longer the file it wrote.
+    let replaced = "failure-attempt-1-trace.json";
+    let cancel = CancellationToken::new();
+    let show = driver.on_launch.clone().unwrap();
+    let launches = AtomicUsize::new(0);
+    let (stop, failures) = (cancel.clone(), ws.path.join(".deja/reports/failures"));
+    driver = driver.with_on_launch(Arc::new(move |app| {
+        show(app);
+        if launches.fetch_add(1, Ordering::SeqCst) == 1 {
+            let run = fs::read_dir(&failures).unwrap().next().unwrap().unwrap();
+            assert_eq!(fs::read_dir(run.path()).unwrap().count(), 3);
+            for name in siblings {
+                fs::write(run.path().join(name), "theirs").unwrap();
+            }
+            let incoming = run.path().join("incoming");
+            fs::write(&incoming, "theirs").unwrap();
+            fs::rename(&incoming, run.path().join(replaced)).unwrap();
+            stop.cancel();
+        }
+    }));
+    let args = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (_, out) = run_cancellable(&ws, &driver, &args, cancel.clone()).await;
+    assert!(cancel.is_cancelled(), "{out:?}");
+
+    let runs = evidence_on_disk(&ws);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let mut left: Vec<String> = fs::read_dir(&runs[0])
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert_eq!(fs::read(entry.path()).unwrap(), b"theirs");
+            entry.file_name().into_string().unwrap()
+        })
+        .collect();
+    left.sort();
+    let mut expected = [&siblings[..], &[replaced]].concat();
+    expected.sort_unstable();
+    assert_eq!(left, expected);
+}
+
+/// SQLite finds a write-ahead log by path, so a hard link to a database does not see runs that are
+/// only in the log.
+#[cfg(unix)]
+#[tokio::test]
+async fn stats_prefer_the_hard_link_that_has_the_write_ahead_log() {
+    let ws = TempWs::new("stats-wal");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesDone]);
+    let in_store = [REMEMBER, &["--store", "live"]].concat();
+    assert_eq!(run_json(&ws, &driver, &in_store).await.0, 1);
+
+    let stores = ws.path.join(".deja/memory/stores");
+    let db = |id: &str| stores.join(id).join("walks.sqlite");
+    let wal = |id: &str| stores.join(id).join("walks.sqlite-wal");
+    let link = |from: &str, to: &str| {
+        fs::create_dir(stores.join(to)).unwrap();
+        fs::hard_link(db(from), db(to)).unwrap();
+    };
+    // One sorts before the store and one after it.
+    link("live", "alias");
+    link("live", "zalias");
+
+    // An open writer keeps its commit in the log.
+    let writer =
+        SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path).with_store_id("live"))
+            .unwrap();
+    let identity = WalkIdentity {
+        goal: "checkout".to_string(),
+        app_id: TEST_APP_ID.to_string(),
+        platform: "ios".to_string(),
+        flow_schema_version: "maestro/v1".to_string(),
+        build_fingerprint: "a".repeat(64),
+        adapter: Some("maestro-ios/v1".to_string()),
+        browser: None,
+    };
+    let event = deja_store::RunEvent {
+        status: deja_store::RunEventStatus::Passed,
+        failure_category: None,
+        runtime: None,
+        duration_ms: 5,
+        created_at: deja_store::now_iso8601(),
+        failed_steps: Vec::new(),
+    };
+    writer.record_run_event(&identity, &event).unwrap();
+    assert!(fs::metadata(wal("live")).unwrap().len() > 0);
+
+    let runs = |ids: &'static [&'static str]| {
+        let (ws, driver) = (&ws, &driver);
+        async move {
+            let mut args = vec!["deja", "stats", "--json"];
+            args.extend(ids.iter().flat_map(|id| ["--store", id]));
+            run_json(ws, driver, &args).await
+        }
+    };
+    let check = async |ids: &'static [&'static str], store: &str| {
+        let (code, rep) = runs(ids).await;
+        assert_eq!(code, 0, "{ids:?}: {rep}");
+        assert_eq!(rep["goals"][0]["runs"], 2, "{ids:?}: {rep}");
+        assert_eq!(rep["stores"], json!([store]), "{ids:?}");
+    };
+    check(&["live"], "live").await;
+    check(&["live", "alias"], "live").await;
+    check(&["alias", "live"], "live").await;
+    check(&["zalias", "live", "alias"], "live").await;
+
+    // The same after a crash, which leaves the log without a `-shm` file.
+    fs::create_dir(stores.join("crashed")).unwrap();
+    fs::copy(db("live"), db("crashed")).unwrap();
+    fs::copy(wal("live"), wal("crashed")).unwrap();
+    link("crashed", "before");
+    check(&["before", "crashed"], "crashed").await;
+    check(&["crashed", "before"], "crashed").await;
+
+    // Links to one log are fine; two different logs are ambiguous.
+    fs::hard_link(wal("crashed"), wal("before")).unwrap();
+    check(&["crashed", "before"], "before").await;
+    fs::remove_file(wal("before")).unwrap();
+    fs::copy(wal("crashed"), wal("before")).unwrap();
+    for ids in [&["crashed", "before"], &["before", "crashed"]] {
+        let (code, rep) = runs(ids).await;
+        assert_ne!(code, 0, "{rep}");
+        let message = rep["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`before` and `crashed` are links to one database"),
+            "{message}"
+        );
+    }
+    writer.close();
+    // Closing moved the commit into the database, so every link has it.
+    check(&["live", "alias"], "alias").await;
+}
+
+#[tokio::test]
+async fn stats_aggregate_passed_flaky_and_failed_runs() {
+    let ws = TempWs::new("stats");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "checkout\n");
+    let driver = scripted_driver(&[
+        Launch::MissesDone, // remember: failed, stores no walk
+        Launch::Passes,     // remember: passed
+        Launch::Passes,     // run: passed
+        Launch::MissesButton,
+        Launch::Passes, // run: flaky
+        Launch::Passes, // remember: passed, so the walk can be replayed again
+        Launch::MissesButton,
+        Launch::MissesButton, // batch run: failed twice at the same step
+        Launch::MissesDone,   // remember another goal: failed
+    ]);
+
+    let stats = ["deja", "stats", "--json"];
+    let (code, empty) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0);
+    assert_eq!(empty["goals"], json!([]));
+
+    let rerun = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let mut other = REMEMBER.to_vec();
+    other[2] = "Buy as hunter2-secret";
+    for (args, expected) in [
+        (REMEMBER, 1),
+        (REMEMBER, 0),
+        (&rerun[..], 0),
+        (&rerun[..], 7),
+        (REMEMBER, 0),
+        (&batch[..], 1),
+    ] {
+        let (code, rep) = run_json(&ws, &driver, args).await;
+        assert_eq!(code, expected, "{args:?}: {rep}");
+    }
+
+    let (code, rep) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0, "{rep}");
+    assert_eq!(rep["schemaVersion"], 1);
+    assert_eq!(rep["days"], 30);
+    assert_eq!(rep["platform"], "ios");
+    let goal = &rep["goals"][0];
+    assert_eq!(rep["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(goal["goalKey"], "checkout");
+    for (field, expected) in [
+        ("runs", json!(6)),
+        ("passed", json!(3)),
+        ("flaky", json!(1)),
+        ("failed", json!(2)),
+        ("passRate", json!(0.5)),
+        ("flakeRate", json!(0.1667)),
+    ] {
+        assert_eq!(goal[field], expected, "{field}: {rep}");
+    }
+    let (median, p95) = (&goal["medianDurationMs"], &goal["p95DurationMs"]);
+    assert!(median.as_u64().unwrap() <= p95.as_u64().unwrap());
+
+    let steps = rep["topFailingSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{rep}");
+    let stored_flow = steps[0]["flowFile"].as_str().unwrap();
+    assert!(stored_flow.starts_with(".deja/flows/"), "{stored_flow}");
+    assert_eq!(
+        steps[0],
+        json!({
+            "goal": "checkout", "goalKey": "checkout", "flowFile": stored_flow, "flowLine": 4,
+            "stepIndex": 1, "command": "tapOn", "failures": 2, "flakyRuns": 1, "failedRuns": 1,
+            "failureCategory": "selector",
+        })
+    );
+    assert_eq!(steps[1]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(steps[1]["flowLine"], 6);
+    assert_eq!(steps[1]["failures"], 1);
+
+    // Filters, human output, and usage errors.
+    let limited = [
+        "deja",
+        "stats",
+        "--limit",
+        "1",
+        "--goal",
+        " Checkout ",
+        "--json",
+    ];
+    let (_, rep) = run_json(&ws, &driver, &limited).await;
+    assert_eq!(rep["goals"][0]["runs"], 6);
+    assert_eq!(rep["topFailingSteps"].as_array().unwrap().len(), 1);
+    let (_, rep) = run_json(&ws, &driver, &["deja", "stats", "--goal", "nope", "--json"]).await;
+    assert_eq!(rep["goals"], json!([]));
+    let (code, out) = run_with(&ws, &driver, &["deja", "stats"]).await;
+    assert_eq!(code, 0);
+    assert!(
+        out.stdout
+            .contains("checkout | 6 runs | 3 passed, 1 flaky, 2 failed | pass 50.0% | flake 16.7%"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains(&format!(
+            "{stored_flow}:4 | step 1 | tapOn | 2 runs (1 flaky, 1 failed) | selector"
+        )),
+        "{}",
+        out.stdout
+    );
+    for bad in [
+        ["deja", "stats", "--days", "0"],
+        ["deja", "stats", "--limit", "0"],
+        ["deja", "stats", "--store", "../x"],
+        ["deja", "stats", "--goal", " "],
+    ] {
+        assert_eq!(run_with(&ws, &driver, &bad).await.0, 2, "{bad:?}");
+    }
+
+    // Other stores are read only on request, and secrets in goals stay out of the output.
+    other.extend(["--store", "shard-b"]);
+    let (code, rep) = run_json(&ws, &driver, &other).await;
+    assert_eq!(
+        (code, &rep["outcome"]),
+        (1, &json!("product-regression")),
+        "{rep}"
+    );
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "stats", "--store", "shard-b", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out:?}");
+    assert!(!out.stdout.contains("hunter2"), "{}", out.stdout);
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["goals"][0]["failed"], 1);
+
+    // Two ids for one database count its runs once.
+    let stores = ws.path.join(".deja/memory/stores");
+    fs::create_dir(stores.join("alias")).unwrap();
+    fs::hard_link(
+        stores.join("shard-b/walks.sqlite"),
+        stores.join("alias/walks.sqlite"),
+    )
+    .unwrap();
+    // Names this store only where file names ignore case; elsewhere it has no runs.
+    let aliases = ["shard-b", "alias", "SHARD-B"];
+    for alias in aliases {
+        let args = [
+            "deja", "stats", "--store", "shard-b", "--store", alias, "--json",
+        ];
+        let (code, rep) = run_json(&ws, &driver, &args).await;
+        assert_eq!(code, 0, "{rep}");
+        assert_eq!(rep["goals"][0]["runs"], 1, "{alias}: {rep}");
+        assert_eq!(rep["topFailingSteps"][0]["failures"], 1, "{alias}: {rep}");
+    }
 }

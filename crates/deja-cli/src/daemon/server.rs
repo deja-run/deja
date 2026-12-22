@@ -17,6 +17,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::daemon::build_id::current_build_id;
 use crate::daemon::daemon_lock_owner_note;
 use crate::daemon::paths::{
     DaemonLock, DaemonMetadata, DaemonPathError, DaemonPaths, acquire_daemon_lock,
@@ -25,8 +26,9 @@ use crate::daemon::paths::{
 };
 use crate::daemon::pool::{DriverPool, LeaseGuard};
 use crate::daemon::protocol::{
-    BoundedNdjsonReader, ClientMessage, DriverOp, ProtocolError, ServerMessage, WireDriverError,
-    WireDriverResult, WireDriverValue, WireWaitSelectorOutcome, write_ndjson_frame,
+    BoundedNdjsonReader, ClientMessage, DriverOp, PingResponse, ProtocolError, ServerMessage,
+    WireDriverError, WireDriverResult, WireDriverValue, WireWaitSelectorOutcome,
+    write_ndjson_frame,
 };
 use crate::driver_factory::DriverFactory;
 
@@ -82,6 +84,16 @@ impl DaemonServer {
         direct_factory: Arc<dyn DriverFactory>,
         idle_timeout: Duration,
     ) -> Result<Self, DaemonStartError> {
+        Self::bind_with_build_id(paths, direct_factory, idle_timeout, current_build_id())
+    }
+
+    /// [`Self::bind`] reporting an explicit build ID, so tests can act as another build.
+    pub fn bind_with_build_id(
+        paths: DaemonPaths,
+        direct_factory: Arc<dyn DriverFactory>,
+        idle_timeout: Duration,
+        build_id: Option<String>,
+    ) -> Result<Self, DaemonStartError> {
         let Some(lock) = acquire_daemon_lock(&paths)? else {
             return Err(DaemonStartError::AlreadyRunning);
         };
@@ -103,6 +115,7 @@ impl DaemonServer {
             started_at: now_iso8601(),
             idle_timeout_secs: idle_timeout.as_secs(),
             proc_start_time: current_proc_start_time(),
+            build_id,
         };
         if let Err(err) = write_daemon_metadata(&paths, &metadata) {
             let _ = remove_if_not_symlink(&paths.socket);
@@ -290,6 +303,20 @@ async fn write_rpc_result(
     write_ndjson_frame(writer, &ServerMessage::RpcResult { id, result }).await
 }
 
+/// Asks the accept loop to stop the daemon and replies once every pooled driver is down.
+async fn shut_down_and_ack(
+    shutdown_tx: &mpsc::Sender<oneshot::Sender<usize>>,
+    writer: &mut OwnedWriteHalf,
+) {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let stopped_sessions = if shutdown_tx.send(reply_tx).await.is_ok() {
+        reply_rx.await.unwrap_or(0)
+    } else {
+        0
+    };
+    let _ = write_ndjson_frame(writer, &ServerMessage::ShutdownAck { stopped_sessions }).await;
+}
+
 async fn handle_connection(
     stream: UnixStream,
     pool: Arc<DriverPool>,
@@ -358,10 +385,14 @@ async fn handle_connection(
                         match msg {
                             ClientMessage::Ping => {
                                 pool.touch_activity();
-                                let pong = ServerMessage::Pong {
+                                let pong = ServerMessage::Pong(PingResponse {
                                     version: metadata.version.clone(),
                                     pid: metadata.pid,
-                                };
+                                    build_id: metadata.build_id.clone(),
+                                    active_leases: Some(
+                                        u32::try_from(pool.active_leases()).unwrap_or(u32::MAX),
+                                    ),
+                                });
                                 if write_ndjson_frame(&mut writer, &pong).await.is_err() {
                                     break;
                                 }
@@ -394,18 +425,20 @@ async fn handle_connection(
                                 // Release any lease held on this connection first to avoid blocking
                                 // our own shutdown sequence.
                                 cleanup_connection_state(&mut active_rpc, &mut lease, false).await;
-                                let (reply_tx, reply_rx) = oneshot::channel();
-                                let stopped_sessions = if shutdown_tx.send(reply_tx).await.is_ok() {
-                                    reply_rx.await.unwrap_or(0)
-                                } else {
-                                    0
-                                };
-                                let _ = write_ndjson_frame(
-                                    &mut writer,
-                                    &ServerMessage::ShutdownAck { stopped_sessions },
-                                )
-                                .await;
+                                shut_down_and_ack(&shutdown_tx, &mut writer).await;
                                 return;
+                            }
+                            ClientMessage::ShutdownIfIdle => {
+                                if pool.try_begin_shutdown_if_unused() {
+                                    shut_down_and_ack(&shutdown_tx, &mut writer).await;
+                                    return;
+                                }
+                                let declined = ServerMessage::ShutdownDeclined {
+                                    active_leases: pool.active_leases(),
+                                };
+                                if write_ndjson_frame(&mut writer, &declined).await.is_err() {
+                                    break;
+                                }
                             }
                             ClientMessage::AcquireLease {
                                 ctx,

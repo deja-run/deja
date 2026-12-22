@@ -43,6 +43,9 @@ pub enum Commands {
     /// Inspect a saved JSON report file or a goal's validation history from the store.
     Inspect(InspectArgs),
 
+    /// Show pass and flake rates, durations, and the steps that fail most, from recorded runs.
+    Stats(StatsArgs),
+
     /// Static checks on consumer-owned flow manifests (`deja.walks.json`).
     Manifest(ManifestArgs),
 
@@ -175,6 +178,26 @@ pub struct ListArgs {
     /// Isolated store identifier under `.deja/memory/stores/<id>/`.
     #[arg(long, value_name = "ID")]
     pub store: Option<String>,
+}
+
+/// Arguments for `deja stats`.
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Only this goal.
+    #[arg(long, value_name = "NAME")]
+    pub goal: Option<String>,
+
+    /// Only runs from the last N days.
+    #[arg(long, value_name = "N", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=36_500))]
+    pub days: u32,
+
+    /// Number of failing steps to show.
+    #[arg(long, value_name = "N", default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: u32,
+
+    /// Store id(s) to read (repeatable, to combine device shards).
+    #[arg(long = "store", value_name = "ID")]
+    pub stores: Vec<String>,
 }
 
 /// Arguments for `deja inspect <target>`.

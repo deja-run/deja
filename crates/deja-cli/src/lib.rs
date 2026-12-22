@@ -129,6 +129,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         Some(Commands::Inspect(ref args)) => {
             commands::inspect::run(args, explicit_config, cli.json, effective_deps)
         }
+        Some(Commands::Stats(ref args)) => {
+            commands::stats::run(args, explicit_config, cli.json, effective_deps)
+        }
         Some(Commands::Manifest(ref args)) => {
             commands::manifest::run(args, explicit_config, cli.json, effective_deps)
         }

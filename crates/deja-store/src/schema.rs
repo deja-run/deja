@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
 use crate::lock::is_valid_iso8601;
+use crate::run_events::ensure_run_event_tables;
 
 /// Unified SQLite schema version (`PRAGMA user_version = 5`).
 pub const SQLITE_SCHEMA_VERSION: u32 = 5;
@@ -206,7 +207,14 @@ pub fn verify_readonly_schema(conn: &Connection) -> Result<(), StoreError> {
 
 /// Initialize a brand-new database (`user_version = 0`) to v5, reject `< 2` or `> 5`,
 /// or upgrade a valid SQLite v2/v3/v4 database to v5 inside a single `BEGIN IMMEDIATE` transaction.
+///
+/// Also adds the run event tables to a v5 store created before they existed.
 pub fn ensure_writable_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    ensure_v5_schema(conn)?;
+    ensure_run_event_tables(conn)
+}
+
+fn ensure_v5_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let version = read_user_version(conn)?;
     match version {
         0 => {
@@ -311,7 +319,7 @@ pub fn canonical_json_value(value: &Value) -> String {
     }
 }
 
-fn domain_sha256(domain: &str, payload: &Value) -> String {
+pub(crate) fn domain_sha256(domain: &str, payload: &Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
     hasher.update(canonical_json_value(payload).as_bytes());

@@ -19,11 +19,16 @@ use deja_flow::{
     FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown,
     VisibleContext, count_assertions_in_closure,
 };
-use deja_store::{ConsumerFlows, ConsumerFlowsOptions, now_iso8601};
+use deja_store::{
+    ConsumerFlows, ConsumerFlowsOptions, FailedStepEvent, RunEvent, RunEventStatus,
+    SqliteWalkStore, now_iso8601,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
+use crate::commands::failure_evidence::FailureEvidence;
+pub use crate::commands::failure_evidence::RunEvidence;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{DEFAULT_CONFIG_PATH, LoadedConfig};
 use crate::driver_factory::DriverContext;
@@ -33,8 +38,8 @@ use crate::fs_safe::{
     write_atomic_confined, write_atomic_nofollow_excl,
 };
 use crate::output::{
-    CliRunReport, RedactionContext, emit_summary, format_error_summary_line, format_summary_line,
-    native_engine_report, print_human_run_report, workspace_relative_display,
+    CliRunReport, RedactionContext, emit_summary, failure_category_wire, format_error_summary_line,
+    format_summary_line, native_engine_report, print_human_run_report, workspace_relative_display,
     write_early_error_junit, write_report_junit,
 };
 
@@ -717,32 +722,29 @@ pub struct ExecutedAttempt {
     pub checkpoint: Option<deja_flow::CheckpointReport>,
 }
 
+/// Where one attempt writes its files.
+#[derive(Clone, Copy)]
+pub struct AttemptOutput<'a> {
+    /// 1-based.
+    pub attempt: u32,
+    pub evidence: &'a RunEvidence,
+    /// Isolates `takeScreenshot` paths per goal and attempt in batch runs, via
+    /// [`FlowExecutionConfig::screenshot_dir_override`].
+    pub screenshot_dir: Option<&'a Path>,
+}
+
 /// Execute a single flow closure on an already-attached `driver` exclusively from the
 /// preflight-validated in-memory `closure` bytes (never reopening flow/subflow files from disk),
 /// and run the post-executor `.ips` crash-report fallback ONLY when [`FlowExecutor`] did not
 /// already complete a full crash probe (`DEJA-46`, `DEJA-52`).
+///
+/// A failed attempt also saves [`FailureEvidence`], unless `cancel` fired.
 pub async fn execute_single_attempt(
     driver: &dyn PlatformDriver,
     config: &LoadedConfig,
     closure: &FlowClosure,
     timeout_ms: u64,
-    redaction: &RedactionContext,
-    cancel: &CancellationToken,
-) -> ExecutedAttempt {
-    execute_single_attempt_with_screenshot_dir(
-        driver, config, closure, timeout_ms, None, redaction, cancel,
-    )
-    .await
-}
-
-/// Variant of [`execute_single_attempt`] allowing batch runs to isolate `takeScreenshot` paths
-/// per goal and attempt via [`FlowExecutionConfig::screenshot_dir_override`].
-pub async fn execute_single_attempt_with_screenshot_dir(
-    driver: &dyn PlatformDriver,
-    config: &LoadedConfig,
-    closure: &FlowClosure,
-    timeout_ms: u64,
-    screenshot_dir_override: Option<&Path>,
+    output: AttemptOutput<'_>,
     redaction: &RedactionContext,
     cancel: &CancellationToken,
 ) -> ExecutedAttempt {
@@ -761,7 +763,7 @@ pub async fn execute_single_attempt_with_screenshot_dir(
     if let Some(ms) = config.action_fail_fast_min_wait_ms {
         exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
     }
-    exec_cfg.screenshot_dir_override = screenshot_dir_override.map(Path::to_path_buf);
+    exec_cfg.screenshot_dir_override = output.screenshot_dir.map(Path::to_path_buf);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();
@@ -829,7 +831,18 @@ pub async fn execute_single_attempt_with_screenshot_dir(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.workspace_root, shot),
             sha256: None,
+            attempt: None,
         });
+    }
+    if !outcome.passed && !cancel.is_cancelled() {
+        let evidence = FailureEvidence {
+            config,
+            redaction,
+            run: output.evidence,
+            attempt: output.attempt,
+            cancel,
+        };
+        artifacts.extend(evidence.save(driver, &mut outcome, duration_ms).await);
     }
 
     ExecutedAttempt {
@@ -845,6 +858,72 @@ pub async fn execute_single_attempt_with_screenshot_dir(
         errors,
         artifacts,
         checkpoint: outcome.checkpoint.clone(),
+    }
+}
+
+/// Artifacts of a whole run: everything from the first attempt, whose failure the run reports, plus
+/// the failure evidence of any later attempt. A flaky run therefore keeps attempt 1's evidence.
+#[must_use]
+pub fn run_artifacts(attempts: &[ExecutedAttempt]) -> Vec<RunArtifact> {
+    attempts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, attempt)| {
+            attempt
+                .artifacts
+                .iter()
+                .filter(move |artifact| i == 0 || artifact.attempt.is_some())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Records a finished run and its failed attempts for `deja stats`. A failure here only warns: it must
+/// not change the result of the run.
+#[allow(clippy::too_many_arguments)]
+pub fn record_run_event(
+    store: &SqliteWalkStore,
+    identity: &WalkIdentity,
+    status: RunEventStatus,
+    attempts: &[ExecutedAttempt],
+    runtime: Option<&str>,
+    duration_ms: u64,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) {
+    let category = |attempt: &ExecutedAttempt| {
+        attempt
+            .failure
+            .as_ref()
+            .map(|failure| failure_category_wire(failure.category).to_string())
+    };
+    let failed_steps = (1u32..)
+        .zip(attempts)
+        .filter_map(|(number, attempt)| {
+            let step = redaction.redact_failed_step(attempt.failed_step.as_ref()?);
+            Some(FailedStepEvent {
+                attempt: number,
+                failure_category: category(attempt),
+                flow_file: step.flow_file,
+                flow_line: step.flow_line,
+                step_index: u32::try_from(step.step_index).unwrap_or(u32::MAX),
+                command: step.command,
+                duration_ms: attempt.duration_ms,
+            })
+        })
+        .collect();
+    let event = RunEvent {
+        status,
+        failure_category: attempts.first().and_then(category),
+        runtime: runtime.map(str::to_string),
+        duration_ms,
+        created_at: now_iso8601(),
+        failed_steps,
+    };
+    if let Err(err) = store.record_run_event(identity, &event) {
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja warning: could not record this run for `deja stats`: {err}"
+        )));
     }
 }
 

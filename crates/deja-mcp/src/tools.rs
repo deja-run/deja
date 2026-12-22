@@ -995,6 +995,7 @@ async fn execute_single_closure_attempt(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.canonical_workspace_root, shot),
             sha256: None,
+            attempt: None,
         });
     }
 
@@ -2450,6 +2451,7 @@ fn build_core_run_result(
                 kind: ArtifactKind::Yaml,
                 path: p.clone(),
                 sha256: yaml_sha256.clone(),
+                attempt: None,
             }]
         })
         .unwrap_or_default();

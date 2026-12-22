@@ -550,6 +550,20 @@ impl DriverPool {
         }
     }
 
+    /// Atomically marks the pool as shutting down unless it is in use. Returns `false`, changing
+    /// nothing, while a lease is held or starting or an idle device is being released.
+    pub fn try_begin_shutdown_if_unused(&self) -> bool {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        if self.active_leases.load(Ordering::SeqCst) > 0
+            || self.in_flight_releases.load(Ordering::SeqCst) > 0
+        {
+            return false;
+        }
+        lc.shutting_down = true;
+        self.shutdown_token.cancel();
+        true
+    }
+
     /// Unconditionally mark the pool as shutting down (e.g. `Shutdown` RPC or `SIGTERM`/`SIGINT`).
     pub fn mark_shutting_down(&self) {
         let mut lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());

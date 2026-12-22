@@ -34,6 +34,21 @@ pub enum DaemonPathError {
     NotFound(String),
     #[error("daemon peer credential mismatch: {0}")]
     PeerPidMismatch(String),
+    /// A daemon running another build is still in use, so it was left alone.
+    #[error(
+        "a Déjà daemon from another build (v{version}, pid {pid}) is still running {active_leases} session(s); retry once they finish, or run `deja daemon stop` to end them now"
+    )]
+    StaleDaemonBusy {
+        version: String,
+        pid: u32,
+        active_leases: usize,
+    },
+    /// A daemon running another build cannot be replaced: it predates the atomic "stop if idle"
+    /// request, or it started while this client was starting its own.
+    #[error(
+        "a Déjà daemon from another build (v{version}, pid {pid}) is running and was left alone; run `deja daemon stop`, then try again"
+    )]
+    OtherBuildDaemon { version: String, pid: u32 },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -160,6 +175,9 @@ pub struct DaemonMetadata {
     /// process identity against PID reuse before any fallback `SIGTERM`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_start_time: Option<String>,
+    /// SHA-256 of the daemon's executable. Daemons older than this field omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 /// Pure validator verifying a candidate process's UID, command-line args, and OS `lstart`

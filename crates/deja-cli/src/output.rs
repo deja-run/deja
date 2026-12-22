@@ -531,6 +531,7 @@ pub fn write_report_junit(
         kind: ArtifactKind::Junit,
         path: workspace_relative_display(workspace_root, path),
         sha256: None,
+        attempt: None,
     });
     Ok(())
 }

@@ -660,6 +660,15 @@ impl SqliteWalkStore {
         Ok(guard.conn.as_ref())
     }
 
+    /// Runs `read` on an up-to-date read connection, or returns `None` if no database exists yet.
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let mut guard = self.lock_inner()?;
+        self.ensure_read_conn(&mut guard)?.map(read).transpose()
+    }
+
     /// Verify that the underlying database (if present) is a readable, untampered SQLite v5 handle.
     pub(crate) fn verify_readonly_connection(&self) -> Result<(), StoreError> {
         let mut guard = self.lock_inner()?;

@@ -15,19 +15,20 @@ use deja_core::{
 use deja_flow::{RunTimingBreakdown, count_assertions_in_closure};
 use deja_store::{
     ConsumerFlows, ConsumerRunPlan, ConsumerRunRequest, InspectedConsumerEntry,
-    PostRunValidationOptions, RecordValidationInput, SaveManifestWalkOptions, SqliteStoreOptions,
-    SqliteWalkStore, StoreError, UpsertWalkInput, now_iso8601, validate_store_id,
+    PostRunValidationOptions, RecordValidationInput, RunEventStatus, SaveManifestWalkOptions,
+    SqliteStoreOptions, SqliteWalkStore, StoreError, UpsertWalkInput, now_iso8601,
+    validate_store_id,
 };
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::exec_common::{
-    ExecutedAttempt, allocate_report_rel_path, build_base_report, build_consumer_flows,
-    build_driver_context, check_closure_forbidden_values, checkpoint_note, checkpoint_settings_for,
-    emit_early_exec_error, execute_single_attempt, failure_run_outcome, finalize_run_report,
-    make_walk_identity, parse_goal_tokens, to_execution_result,
-    validate_closure_app_id_confinement, validate_early_output_path, validate_explicit_output_path,
-    validate_non_overlapping_outputs,
+    AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
+    build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
+    checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
+    finalize_run_report, make_walk_identity, parse_goal_tokens, record_run_event, run_artifacts,
+    to_execution_result, validate_closure_app_id_confinement, validate_early_output_path,
+    validate_explicit_output_path, validate_non_overlapping_outputs,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -831,11 +832,18 @@ pub async fn run(
     let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
     let mut mid_retry_drift: Option<String> = None;
 
+    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel);
+
     let first_attempt = execute_single_attempt(
         driver.as_ref(),
         &config,
         &closure,
         timeout_ms,
+        AttemptOutput {
+            attempt: 1,
+            evidence: &evidence,
+            screenshot_dir: None,
+        },
         &redaction,
         &deps.cancel,
     )
@@ -848,7 +856,7 @@ pub async fn run(
 
     if !first_passed && max_extra_retries > 0 && !deps.cancel.is_cancelled() {
         let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-        for _ in 0..max_extra_retries {
+        for attempt in (2u32..).take(max_extra_retries) {
             if deps.cancel.is_cancelled() {
                 break;
             }
@@ -870,6 +878,11 @@ pub async fn run(
                 &config,
                 &closure,
                 timeout_ms,
+                AttemptOutput {
+                    attempt,
+                    evidence: &evidence,
+                    screenshot_dir: None,
+                },
                 &redaction,
                 &deps.cancel,
             )
@@ -890,6 +903,7 @@ pub async fn run(
 
     // If files drifted between retry attempts, refuse with `flow-changed` (exit 6), zero writes.
     if let Some(drift_msg) = mid_retry_drift {
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         store.close();
         let total_ms = cmd_t0.elapsed().as_millis() as u64;
         let mut report = build_base_report(
@@ -909,6 +923,7 @@ pub async fn run(
         report.core.yaml_sha256 = Some(main_sha256);
         report.core.assertions = assertion_count;
         report.core.errors.push(redaction.redact_str(&drift_msg));
+        report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(RunTimingBreakdown {
             build_fingerprint_ms,
             driver_attach_ms,
@@ -1078,6 +1093,24 @@ pub async fn run(
             Ok(())
         }
     })();
+    if persist_res.is_ok() && !deps.cancel.is_cancelled() {
+        record_run_event(
+            &store,
+            &identity,
+            if final_passed {
+                RunEventStatus::Passed
+            } else if is_flaky {
+                RunEventStatus::Flaky
+            } else {
+                RunEventStatus::Failed
+            },
+            &attempts_raw,
+            runtime.as_deref(),
+            cmd_t0.elapsed().as_millis() as u64,
+            &redaction,
+            deps,
+        );
+    }
     let store_ms = store_t0.elapsed().as_millis() as u64;
     store.close();
 
@@ -1109,6 +1142,7 @@ pub async fn run(
                 );
             }
         };
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         let mut report = build_base_report(
             RunCommand::Run,
             identity,
@@ -1129,6 +1163,7 @@ pub async fn run(
             .core
             .errors
             .push(redaction.redact_str(&err.to_string()));
+        report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(timing);
         return finalize_run_report(
             deps,
@@ -1143,6 +1178,9 @@ pub async fn run(
             &mut report,
         );
     }
+
+    evidence.settle(&mut attempts_raw, &deps.cancel);
+    let first = &attempts_raw[0];
 
     // Build full schema-1 report.
     let mut report = build_base_report(
@@ -1172,15 +1210,17 @@ pub async fn run(
         kind: ArtifactKind::Yaml,
         path: exec_plan.display_flow_path,
         sha256: Some(main_sha256),
+        attempt: None,
     });
     if manifest_written && let Some(ref manifest_rel) = config.manifest {
         report.core.artifacts.push(RunArtifact {
             kind: ArtifactKind::Manifest,
             path: manifest_rel.clone(),
             sha256: None,
+            attempt: None,
         });
     }
-    report.core.artifacts.extend(first.artifacts.clone());
+    report.core.artifacts.extend(run_artifacts(&attempts_raw));
 
     if attempts_raw.len() >= 2 {
         report.core.attempts = Some(
