@@ -174,51 +174,92 @@ pub fn is_key_like_name(name: &str) -> bool {
 /// Deterministic substring redactor for workspace roots, home directories, and fixture values.
 #[derive(Debug, Clone)]
 pub struct Redactor {
-    replacements: Vec<(String, &'static str)>,
+    /// Workspace and home paths with their placeholders, replaced in order.
+    paths: Vec<(String, &'static str)>,
+    /// Non-empty values to hide, without duplicates.
+    fixture_values: Vec<String>,
 }
 
 impl Redactor {
-    /// Apply every replacement in order to `text`.
+    /// Replace the paths in `text`, then every part of it that belongs to a fixture value.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for (search, replacement) in &self.replacements {
-            if !search.is_empty() {
-                out = out.replace(search.as_str(), replacement);
-            }
+        for (search, replacement) in &self.paths {
+            out = out.replace(search.as_str(), replacement);
         }
-        out
+        let ranges = covered_ranges(&out, &self.fixture_values);
+        if ranges.is_empty() {
+            return out;
+        }
+        let mut redacted = String::with_capacity(out.len());
+        let mut last_emit = 0_usize;
+        for (start, end) in ranges {
+            redacted.push_str(&out[last_emit..start]);
+            redacted.push_str("<redacted-fixture-value>");
+            last_emit = end;
+        }
+        redacted.push_str(&out[last_emit..]);
+        redacted
     }
+}
+
+/// The byte ranges of `text` covered by any of the non-empty `values`, in order. All values are looked
+/// up in the same text and overlapping matches are merged, so replacing one value cannot break up
+/// another and leave a part of it visible. Ranges that only touch stay separate.
+fn covered_ranges(text: &str, values: &[String]) -> Vec<(usize, usize)> {
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    for value in values {
+        // Matches of one value can overlap too, so the search goes on after the first character.
+        let first_char = value.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0_usize;
+        while let Some(offset) = text[from..].find(value.as_str()) {
+            let start = from + offset;
+            matches.push((start, start + value.len()));
+            from = start + first_char;
+        }
+    }
+    matches.sort_unstable_by_key(|&(start, end)| (start, Reverse(end)));
+
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in matches {
+        match merged.last_mut() {
+            Some(current) if start < current.1 => current.1 = current.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 /// Build a [`Redactor`] replacing `workspace_root`, optional `home_dir`, and non-empty `fixture_values`.
 ///
-/// Longer values are replaced first. Otherwise a value inside a longer one would split it, and the rest
-/// of the longer value would stay visible.
+/// The order of `fixture_values` does not matter: values that overlap in a text are hidden together.
 #[must_use]
 pub fn create_redactor(
     workspace_root: &str,
     home_dir: Option<&str>,
     fixture_values: &[String],
 ) -> Redactor {
-    let mut replacements: Vec<(String, &'static str)> = Vec::new();
+    let mut paths: Vec<(String, &'static str)> = Vec::new();
     if !workspace_root.is_empty() {
-        replacements.push((workspace_root.to_string(), "<workspace>"));
+        paths.push((workspace_root.to_string(), "<workspace>"));
     }
     if let Some(home) = home_dir
         && !home.is_empty()
     {
-        replacements.push((home.to_string(), "<home>"));
+        paths.push((home.to_string(), "<home>"));
     }
-    let mut values: Vec<&String> = fixture_values.iter().filter(|v| !v.is_empty()).collect();
-    values.sort_by_key(|value| (Reverse(value.len()), *value));
-    values.dedup();
-    replacements.extend(
-        values
-            .into_iter()
-            .map(|value| (value.clone(), "<redacted-fixture-value>")),
-    );
-    Redactor { replacements }
+    let mut fixture_values: Vec<String> = fixture_values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect();
+    fixture_values.sort_unstable();
+    fixture_values.dedup();
+    Redactor {
+        paths,
+        fixture_values,
+    }
 }
 
 /// Whether [`redact_json`] hides the value of a JSON object field with this name.

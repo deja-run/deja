@@ -128,18 +128,44 @@ fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
 }
 
 #[test]
-fn redactor_hides_a_longer_value_before_the_values_inside_it() {
-    let mut values: Vec<String> = ["tok_abc", "suffix", "tok_abc_longer_suffix", "", "tok_abc"]
-        .map(String::from)
-        .to_vec();
-    for _ in 0..2 {
-        let redactor = create_redactor("/work/repo", None, &values);
-        assert_eq!(
-            redactor.redact("a tok_abc_longer_suffix b tok_abc c suffix"),
-            "a <redacted-fixture-value> b <redacted-fixture-value> c <redacted-fixture-value>",
-            "{values:?}"
-        );
-        values.reverse();
+fn redactor_hides_overlapping_values_completely() {
+    const HIDDEN: &str = "<redacted-fixture-value>";
+    let cases: &[(&[&str], &str, &str)] = &[
+        // Overlapping values: the longest one covers only a part of the first one.
+        (
+            &["blue-sample", "green-sample", "sample green-sample"],
+            "blue-sample green-sample",
+            "#",
+        ),
+        (
+            &["blue-sample", "green-sample", "sample green-sample"],
+            "a blue-sample b green-sample c",
+            "a # b # c",
+        ),
+        // A value that starts with, or contains, another one.
+        (
+            &["tok_abc", "suffix", "tok_abc_longer_suffix", "", "tok_abc"],
+            "a tok_abc_longer_suffix b tok_abc c suffix",
+            "a # b # c #",
+        ),
+        // Adjacent values do not overlap, so each one gets its own placeholder.
+        (&["left-one", "right-two"], "left-oneright-two.", "##."),
+        (&["left-one"], "left-oneleft-one", "##"),
+        // Matches of one value that overlap each other, also with multi-byte characters.
+        (&["abcab"], "x abcabcab y", "x # y"),
+        (&["éaé"], "ü éaéaé ü", "ü # ü"),
+        // Paths are replaced first.
+        (&["blue-sample"], "/work/repo/blue-sample", "<workspace>/#"),
+        (&["blue-sample"], "nothing to hide", "nothing to hide"),
+    ];
+    for (values, text, expected) in cases {
+        let mut values: Vec<String> = values.iter().map(ToString::to_string).collect();
+        for _ in 0..2 {
+            let redacted = create_redactor("/work/repo", None, &values).redact(text);
+            assert_eq!(redacted, expected.replace('#', HIDDEN), "{values:?}");
+            assert!(!redacted.contains("blue-"), "{redacted}");
+            values.reverse();
+        }
     }
 }
 
