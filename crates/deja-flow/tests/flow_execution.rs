@@ -1007,12 +1007,14 @@ async fn a_failing_workspace_hook_points_at_the_workspace_config() {
         "appId: dev.deja.checkout\n---\n- inputText: never typed\n",
     )
     .unwrap();
-    let suite = deja_flow::Suite::plan(&deja_flow::SuiteOptions {
-        workspace_root: &root,
-        path: &root,
-        config_file: None,
-        tags: deja_flow::TagFilter::default(),
-    })
+    let suite = deja_flow::Suite::plan(
+        &deja_flow::SuiteOptions {
+            workspace_root: &root,
+            path: &root,
+            config_file: None,
+        },
+        &deja_flow::TagFilter::default(),
+    )
     .unwrap();
 
     let mut cfg = FlowExecutionConfig::new(root.clone())

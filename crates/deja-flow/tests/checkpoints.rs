@@ -663,12 +663,14 @@ async fn a_workspace_on_flow_start_hook_makes_every_flow_ineligible() {
     )
     .expect("config");
     let root = fs::canonicalize(&fx.ws.0).expect("root");
-    let suite = deja_flow::Suite::plan(&deja_flow::SuiteOptions {
-        workspace_root: &root,
-        path: &root,
-        config_file: None,
-        tags: deja_flow::TagFilter::default(),
-    })
+    let suite = deja_flow::Suite::plan(
+        &deja_flow::SuiteOptions {
+            workspace_root: &root,
+            path: &root,
+            config_file: None,
+        },
+        &deja_flow::TagFilter::default(),
+    )
     .expect("plan");
     let hooks = std::sync::Arc::new(suite.hooks.expect("hooks"));
 

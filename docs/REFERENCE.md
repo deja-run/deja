@@ -62,7 +62,9 @@ Global options are `--config <file>` (default `./deja.config.json`), `--json`, a
 as one shell argument.
 
 `run -e KEY=VAL` (repeatable) sets a flow variable for that run. It wins over `env` in the config
-and in the flows.
+and in the flows. Such a run is ad hoc: it tests other values than your project's own, so neither a pass
+nor a failure is recorded as a validation. It cannot open or close `deja gate`, and with `--verify` it does
+not update the manifest. A note on stderr says so. `deja stats` still counts the run.
 
 ### Run a Maestro suite: `deja test`
 
@@ -94,12 +96,16 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
-| `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite. Existing files are replaced. |
+| `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
 failed step (`file:line`), failure class and evidence directory of each flow. Like the other reports it
 is redacted: `secrets`, `redact` and `fixtureCredentials` values, and the value of any variable with a
-secret-like name (such as `PASSWORD` or `API_TOKEN`) from `-e` or an `env` block.
+secret-like name (such as `PASSWORD` or `API_TOKEN`) from `-e` or an `env` block, also in subflows and hooks.
+
+If the suite cannot be run, for example because no flow matches the tags, the Markdown and JUnit files say
+why. They are not written when the problem comes before Déjà knows the suite's files, such as a bad option or
+`deja.config.json`: the path you gave could be one of those files. Go by the exit code, not by an old file.
 
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
@@ -125,13 +131,15 @@ onFlowStart:
   - runFlow: setup/reset.yaml
 ```
 
-- `flows` are glob patterns (`*`, `**`, `?`) from the suite directory. Without them, only the `.yaml` and `.yml`
+- `flows` are glob patterns (`*`, `**`, `?`) from the suite directory. Directories that no pattern can match in are not
+  opened. Without them, only the `.yaml` and `.yml`
   files directly in that directory run. A single flow file uses a workspace config only with
   `--config-yaml`.
 - `flowsOrder` entries match a relative path, a file name or a flow `name`, with or without the
   extension. They run first, in that order; the rest follow sorted by path. With several devices,
   flows start in this order but overlap.
 - `appId` must be the app in `deja.config.json`. `onFlowStart` and `onFlowComplete` run around every flow.
+- Tags are read from the flow's header alone. A flow that tags leave out may have unfinished or invalid commands.
 - Other keys, such as Maestro Cloud settings, are ignored with a warning.
 - The suite, its config and its flows must be inside `workspaceRoot`. `..` patterns are refused, and symlinks that
   lead out of the suite are skipped.

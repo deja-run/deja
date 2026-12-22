@@ -1,16 +1,16 @@
 //! `deja test <PATH>` — runs a Maestro flow or suite directory as is, with no `deja.walks.json` and
 //! nothing remembered first. This plans the suite; the batch engine of `deja run --all` runs it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deja_core::collect_flow_closure;
+use deja_core::{FlowClosure, MAX_FILE_BYTES, collect_flow_closure};
 use deja_driver_ios::validate_udid;
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
-    EnvStack, Suite, SuiteOptions, WorkspaceConfigError,
+    EnvStack, Suite, SuiteOptions, WorkspaceConfigError, closure_env,
     validate_workspace_hooks_app_id_confinement,
 };
 
@@ -25,7 +25,9 @@ use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
-use crate::fs_safe::{lexical_normalize, write_atomic_nofollow_excl};
+use crate::fs_safe::{
+    lexical_normalize, path_inside, read_to_string_nofollow_bounded, write_atomic_nofollow_excl,
+};
 use crate::markdown_summary::render_error_markdown;
 use crate::output::{
     RedactionContext, SuiteReport, prepare_safe_junit, workspace_relative_display,
@@ -34,7 +36,9 @@ use crate::output::{
 /// A refusal before any flow runs: error code and message.
 type Refusal = (&'static str, String);
 
+#[derive(Default)]
 struct Outputs {
+    /// `--junit`, or once the config is loaded, also its `junit`.
     junit: Option<PathBuf>,
     report: Option<PathBuf>,
     markdown: Option<PathBuf>,
@@ -48,6 +52,14 @@ impl Outputs {
             ("--markdown-summary", self.markdown.as_deref()),
         ]
     }
+}
+
+/// What an error report may use, as far as planning got.
+struct ErrorReporting {
+    /// Only paths that [`check_outputs`] accepted. Any other may be a file the suite needs, so not
+    /// even an error is written there.
+    outputs: Outputs,
+    redaction: Arc<RedactionContext>,
 }
 
 pub async fn run(
@@ -91,19 +103,25 @@ pub async fn run(
         );
     }
 
+    let mut reporting = ErrorReporting {
+        outputs: Outputs::default(),
+        redaction: Arc::new(early_redaction),
+    };
     let planned = plan(
         args,
         explicit_config,
         &suite_path,
         config_yaml.as_deref(),
-        &outputs,
+        outputs,
+        &mut reporting,
         deps,
     );
+    let ErrorReporting { outputs, redaction } = reporting;
     let (suite, run_args) = match planned {
         Ok(planned) => planned,
         Err((code, msg)) => {
             if let Some(ref path) = outputs.markdown {
-                write_error_markdown(path, &msg, &early_redaction, deps);
+                write_error_markdown(path, &msg, &redaction, deps);
             }
             return emit_early_exec_error(
                 deps,
@@ -112,7 +130,7 @@ pub async fn run(
                 outputs.junit.as_deref(),
                 json_mode,
                 false,
-                &early_redaction,
+                &redaction,
                 code,
                 &msg,
                 EXIT_USAGE_OR_CONFIG,
@@ -133,7 +151,7 @@ pub async fn run(
         && !suite.markdown_handled.load(Ordering::SeqCst)
     {
         let msg = format!("see the log for the error (exit code {exit_code})");
-        write_error_markdown(path, &msg, &suite.redaction, deps);
+        write_error_markdown(path, &msg, &redaction, deps);
     }
     exit_code
 }
@@ -148,7 +166,26 @@ fn write_error_markdown(path: &Path, msg: &str, redaction: &RedactionContext, de
     }
 }
 
-/// Checks that need no config, so that a refused output is never written to, not even with an error.
+/// Refuses a source file by its extension. This also covers flows that the suite does not select or
+/// cannot read.
+fn refuse_source_file(flag: &str, path: &Path) -> Result<(), Refusal> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if ["yaml", "yml", "js", "ts"]
+        .iter()
+        .any(|source| extension.eq_ignore_ascii_case(source))
+    {
+        return Err((
+            "OUTPUT_PATH_REFUSED",
+            format!(
+                "refusing to write {flag} to a flow or script file: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that need no config. They do not make a path safe to write to; [`check_outputs`] does.
 fn check_outputs_early(
     outputs: &Outputs,
     explicit_config: Option<&Path>,
@@ -161,20 +198,7 @@ fn check_outputs_early(
     }
     for (flag, path) in outputs.labelled() {
         let Some(path) = path else { continue };
-        // The suite's files are not known yet, but these can only be sources.
-        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        if ["yaml", "yml", "js", "ts"]
-            .iter()
-            .any(|source| extension.eq_ignore_ascii_case(source))
-        {
-            return Err((
-                "OUTPUT_PATH_REFUSED",
-                format!(
-                    "refusing to write {flag} to a flow or script file: {}",
-                    path.display()
-                ),
-            ));
-        }
+        refuse_source_file(flag, path)?;
         validate_early_output_path(path, flag, &deps.cwd, explicit_config, None, inputs)
             .map_err(|msg| ("OUTPUT_PATH_REFUSED", msg))?;
     }
@@ -190,7 +214,8 @@ fn plan(
     explicit_config: Option<&Path>,
     suite_path: &Path,
     config_yaml: Option<&Path>,
-    outputs: &Outputs,
+    outputs: Outputs,
+    reporting: &mut ErrorReporting,
     deps: &CliDeps,
 ) -> Result<(Arc<SuiteBatch>, RunArgs), Refusal> {
     let env_overrides = parse_env_args(&args.env).map_err(usage)?;
@@ -261,46 +286,47 @@ fn plan(
         config.checkpoints_requested = false;
     }
 
-    let mut suite = Suite::plan(&SuiteOptions {
-        workspace_root: &config.workspace_root,
-        path: suite_path,
-        config_file: config_yaml,
-        tags,
-    })
-    .map_err(|err| {
+    let suite_error = |err: WorkspaceConfigError| {
         let code = match err {
             WorkspaceConfigError::Invalid(_) => "INVALID_SUITE",
             WorkspaceConfigError::NoMatchingFlows(_) => "NO_MATCHING_FLOWS",
         };
         (code, err.to_string())
-    })?;
+    };
+    let mut suite = Suite::discover(&SuiteOptions {
+        workspace_root: &config.workspace_root,
+        path: suite_path,
+        config_file: config_yaml,
+    })
+    .map_err(suite_error)?;
 
     // The project's own config wins over the suite's.
     let mut env = suite.config.env.clone();
     env.extend(std::mem::take(&mut config.env));
     config.env = env;
     config.env_overrides = env_overrides;
-    let flow_env = suite
-        .flows
-        .iter()
-        .flat_map(|flow| &flow.frontmatter.env)
-        .chain(&suite.config.env)
-        .chain(&config.env)
-        .chain(&config.env_overrides);
+
+    // Every flow counts here, also those that tags or `--shard` leave out below.
+    let (closures, unreadable) = suite_closures(&suite, &config);
+    let flow_env = suite_env(&suite, &closures, &config);
     let redaction = Arc::new(RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
-        flow_env,
+        flow_env.iter().map(|(name, value)| (name, value)),
     ));
+    reporting.redaction = Arc::clone(&redaction);
+    let protected = protected_files(&suite, &closures, &unreadable, &config);
+    check_outputs(outputs, &config, &protected, &mut reporting.outputs)?;
+
     for warning in &suite.warnings {
         deps.output
             .writeln_stderr(&redaction.redact_str(&format!("deja warning: {warning}")));
     }
+    suite.select(&tags).map_err(suite_error)?;
 
-    check_suite_app(&suite, &config)
-        .map_err(|msg| ("APP_ID_CONFINEMENT", redaction.redact_str(&msg)))?;
+    check_suite_app(&suite, &config).map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
 
     let mut flows = Vec::with_capacity(suite.flows.len());
     for flow in &suite.flows {
@@ -317,17 +343,6 @@ fn plan(
             name,
             path: flow.path.clone(),
         });
-    }
-
-    let protected = protected_files(&suite, &config);
-    check_outputs(outputs, &config, &protected)?;
-    if let Some(ref junit) = outputs.junit {
-        prepare_safe_junit(junit).map_err(|err| {
-            (
-                "JUNIT_ERROR",
-                format!("cannot prepare JUnit path {}: {err}", junit.display()),
-            )
-        })?;
     }
 
     let selected_flows = flows.len();
@@ -398,7 +413,7 @@ fn plan(
         flows,
         protected,
         continue_on_failure,
-        markdown: outputs.markdown.clone(),
+        markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
         report,
     };
@@ -474,49 +489,167 @@ fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Every file the suite reads. Flows that cannot be read fully fail on their own later.
-fn protected_files(suite: &Suite, config: &LoadedConfig) -> Vec<PathBuf> {
-    let root = &config.workspace_root;
-    let mut files: BTreeSet<PathBuf> = suite.config_path.iter().cloned().collect();
-    let hooks = suite.hooks.as_ref().map(|hooks| hooks.closure.clone());
-    let closures = suite
-        .flows
+/// The files of every flow in the suite and of its hooks, and the flows whose files cannot all be
+/// read. Such a flow fails on its own later, if it is selected.
+fn suite_closures(suite: &Suite, config: &LoadedConfig) -> (Vec<FlowClosure>, Vec<PathBuf>) {
+    let mut closures: Vec<FlowClosure> = suite
+        .hooks
         .iter()
-        .filter_map(|flow| collect_flow_closure(root, &flow.path).ok())
-        .chain(hooks);
-    for closure in closures {
-        for file in closure.files {
-            files.insert(lexical_normalize(&root.join(file.source)));
+        .map(|hooks| hooks.closure.clone())
+        .collect();
+    let mut unreadable = Vec::new();
+    for flow in &suite.flows {
+        match collect_flow_closure(&config.workspace_root, &flow.path) {
+            Ok(closure) => closures.push(closure),
+            Err(_) => unreadable.push(flow.path.clone()),
         }
     }
+    (closures, unreadable)
+}
+
+/// Every existing file that the text of `flow`, or of a flow it names, seems to refer to. For flows
+/// that do not parse, such as unfinished ones, whose files must not be overwritten either.
+fn mentioned_files(root: &Path, flow: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![flow.to_path_buf()];
+    while let Some(flow) = pending.pop() {
+        let Ok(text) = read_to_string_nofollow_bounded(&flow, MAX_FILE_BYTES) else {
+            continue;
+        };
+        let dir = flow.parent().unwrap_or(root);
+        for line in text.lines() {
+            let words = line.split(|c: char| c.is_whitespace() || "\"'[]{},".contains(c));
+            // A name may have spaces, so also the whole value after a `- ` or `key: `.
+            let values = line
+                .match_indices(": ")
+                .chain(line.match_indices("- "))
+                .map(|(at, _)| line[at + 2..].trim().trim_matches(['"', '\'']));
+            for name in words.chain(values).filter(|name| !name.is_empty()) {
+                let path = lexical_normalize(&dir.join(name));
+                if path_inside(root, &path) && path.is_file() && found.insert(path.clone()) {
+                    let extension = path.extension().and_then(|ext| ext.to_str());
+                    if matches!(extension, Some("yaml" | "yml")) {
+                        pending.push(path);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every variable the suite may set, for redaction: from the configs, the command line, and all `env`
+/// blocks of flows, subflows and hooks. A value that refers to others is also listed resolved.
+fn suite_env(
+    suite: &Suite,
+    closures: &[FlowClosure],
+    config: &LoadedConfig,
+) -> Vec<(String, String)> {
+    /// Longest chain of variables that refer to each other.
+    const MAX_REFERENCES: usize = 8;
+
+    let owned = |env: &BTreeMap<String, String>| -> Vec<(String, String)> {
+        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let headers = suite.flows.iter().map(|flow| owned(&flow.frontmatter.env));
+    let mut all = Vec::new();
+    for vars in closures.iter().map(closure_env).chain(headers) {
+        let mut base = config.env.clone();
+        base.extend(vars.iter().cloned());
+        let env = EnvStack::with_overrides(base, config.env_overrides.clone());
+        for (name, value) in vars {
+            let mut resolved = value.clone();
+            for _ in 0..MAX_REFERENCES {
+                match env.interpolate(&resolved) {
+                    Ok(next) if next != resolved => {
+                        all.push((name.clone(), next.clone()));
+                        resolved = next;
+                    }
+                    _ => break,
+                }
+            }
+            all.push((name, value));
+        }
+    }
+    for env in [&suite.config.env, &config.env, &config.env_overrides] {
+        all.extend(owned(env));
+    }
+    all
+}
+
+/// Every file the suite reads.
+fn protected_files(
+    suite: &Suite,
+    closures: &[FlowClosure],
+    unreadable: &[PathBuf],
+    config: &LoadedConfig,
+) -> Vec<PathBuf> {
+    let root = &config.workspace_root;
+    let mut files: BTreeSet<PathBuf> = suite.config_path.iter().cloned().collect();
+    for file in closures.iter().flat_map(|closure| &closure.files) {
+        files.insert(lexical_normalize(&root.join(&file.source)));
+    }
+    files.extend(
+        unreadable
+            .iter()
+            .flat_map(|flow| mentioned_files(root, flow)),
+    );
     files.extend(suite.flows.iter().map(|flow| flow.path.clone()));
     files.into_iter().collect()
 }
 
+/// Checks the outputs against every file of the project and the suite, and moves those that are safe to
+/// write into `accepted`. The JUnit file is also made ready, which removes a stale one.
 fn check_outputs(
-    outputs: &Outputs,
+    outputs: Outputs,
     config: &LoadedConfig,
     protected: &[PathBuf],
+    accepted: &mut Outputs,
 ) -> Result<(), Refusal> {
     // `junit` in deja.config.json applies here too, when `--junit` is not given.
-    if outputs.junit.is_none() {
-        validate_distinct_outputs(
-            ("config `junit`", config.junit.as_deref()),
-            ("--markdown-summary", outputs.markdown.as_deref()),
-        )
-        .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
+    let (junit_flag, junit) = match outputs.junit {
+        Some(path) => ("--junit", Some(path)),
+        None => ("config `junit`", config.junit.clone()),
+    };
+    for (flag, other) in [
+        ("--report", &outputs.report),
+        ("--markdown-summary", &outputs.markdown),
+    ] {
+        validate_distinct_outputs((junit_flag, junit.as_deref()), (flag, other.as_deref()))
+            .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
     }
+
     let manifest = collect_config_manifest_protected_paths(config);
     let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
-    for (flag, path) in outputs.labelled() {
-        if let Some(path) = path {
-            validate_explicit_output_path_with_precomputed_manifest(
-                path, flag, config, None, &manifest, &protected,
-            )
-            .map_err(|msg| ("OUTPUT_PATH_REFUSED", msg))?;
-        }
+    let check = |flag: &str, path: &Path| {
+        refuse_source_file(flag, path)?;
+        validate_explicit_output_path_with_precomputed_manifest(
+            path, flag, config, None, &manifest, &protected,
+        )
+        .map_err(|msg| ("OUTPUT_PATH_REFUSED", msg))
+    };
+    // All are checked, so that one refused path does not keep the error out of the others.
+    let mut refusals = Vec::new();
+    let mut accept = |flag: &str, path: Option<PathBuf>| {
+        let path = path?;
+        check(flag, &path)
+            .map_err(|refusal| refusals.push(refusal))
+            .ok()
+            .map(|()| path)
+    };
+    accepted.markdown = accept("--markdown-summary", outputs.markdown);
+    accepted.report = accept("--report", outputs.report);
+    accepted.junit = accept(junit_flag, junit);
+    if let Some(path) = accepted.junit.as_deref()
+        && let Err(err) = prepare_safe_junit(path)
+    {
+        refusals.push((
+            "JUNIT_ERROR",
+            format!("cannot prepare JUnit path {}: {err}", path.display()),
+        ));
+        accepted.junit = None;
     }
-    Ok(())
+    refusals.into_iter().next().map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

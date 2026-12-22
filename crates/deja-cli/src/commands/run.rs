@@ -26,9 +26,9 @@ use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
     build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
     checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
-    finalize_run_report, make_walk_identity, parse_env_args, parse_goal_tokens, parse_tag_filter,
-    record_run_event, run_artifacts, to_execution_result, validate_early_output_path,
-    validate_explicit_output_path, validate_non_overlapping_outputs,
+    finalize_run_report, make_walk_identity, note_ad_hoc_run, parse_env_args, parse_goal_tokens,
+    parse_tag_filter, record_run_event, run_artifacts, to_execution_result,
+    validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
     validate_run_app_id_confinement,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
@@ -410,6 +410,7 @@ pub async fn run(
     }
 
     config.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+    note_ad_hoc_run(&config, deps);
     let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
@@ -1026,6 +1027,8 @@ pub async fn run(
     let mut manifest_written = false;
     let mut recorded_for_new_build = false;
     let persist_res: Result<(), StoreError> = (|| match &exec_plan.mode {
+        // Neither a pass nor a failure: `deja gate` and the manifest only know the default values.
+        _ if config.is_ad_hoc() => Ok(()),
         ExecMode::ManifestVerify { flow_rel } => {
             if final_passed {
                 let cf = consumer.as_ref().expect("manifest mode");

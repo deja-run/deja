@@ -808,7 +808,10 @@ fn ensure_null_or_empty_map(value: &YamlValue, command: &str) -> Result<(), Flow
     }
 }
 
-fn yaml_scalar_to_string(value: &YamlValue, context: &str) -> Result<String, FlowParseError> {
+pub(crate) fn yaml_scalar_to_string(
+    value: &YamlValue,
+    context: &str,
+) -> Result<String, FlowParseError> {
     match value {
         YamlValue::String(s) => Ok(s.clone()),
         YamlValue::Bool(b) => Ok(b.to_string()),

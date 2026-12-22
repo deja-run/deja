@@ -283,9 +283,13 @@ impl RedactionContext {
     ) -> Self {
         let mut hidden = forbidden_values.to_vec();
         for (name, value) in flow_env {
-            // `${NAME}` only refers to a value.
+            // `${NAME}` on its own only refers to a value.
+            let is_reference = value
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .is_some_and(|name| !name.contains(['$', '{', '}']));
             if secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
-                && !value.contains("${")
+                && !is_reference
                 && !hidden.contains(value)
             {
                 hidden.push(value.clone());

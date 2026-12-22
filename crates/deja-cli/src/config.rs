@@ -147,6 +147,15 @@ pub struct LoadedConfig {
     pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
 }
 
+impl LoadedConfig {
+    /// Whether `-e` values change what the flows do. Such a run says nothing about the project's own
+    /// configuration, so it must not count as a validation.
+    #[must_use]
+    pub fn is_ad_hoc(&self) -> bool {
+        !self.env_overrides.is_empty()
+    }
+}
+
 /// Configuration loading/validation error (always maps to CLI exit `2`).
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

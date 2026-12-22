@@ -10274,3 +10274,351 @@ async fn runner_commands_refuse_platforms_without_a_runner() {
         assert_eq!(error["error"]["code"], "UNSUPPORTED_PLATFORM");
     }
 }
+
+#[tokio::test]
+async fn test_never_writes_an_error_report_to_a_refused_path() {
+    let ws = TempWs::new("suite-refused-output");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- addMedia:\n    - photo.png\n- assertVisible: Done\n"
+        ),
+    );
+    ws.write("suite/photo.png", "png bytes");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for flag in ["--markdown-summary", "--junit", "--report"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "test", "suite", flag, "suite/photo.png", "--json"],
+        )
+        .await;
+        assert_eq!(code, 2, "{flag}: {}", out.stderr);
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "OUTPUT_PATH_REFUSED", "{flag}");
+        assert_eq!(
+            fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+            "png bytes",
+            "{flag}"
+        );
+    }
+
+    // The other outputs still say what went wrong.
+    let args = [
+        "deja",
+        "test",
+        "suite",
+        "--markdown-summary",
+        "suite/photo.png",
+        "--junit",
+        "junit.xml",
+    ];
+    let (code, _) = run_deja(&ws, &factory, &args).await;
+    assert_eq!(code, 2);
+    let junit = fs::read_to_string(ws.path.join("junit.xml")).unwrap();
+    assert!(junit.contains("photo.png"), "{junit}");
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+        "png bytes"
+    );
+
+    // An error before the suite's files are known leaves every output alone.
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "-e",
+            "NOVALUE",
+            "--markdown-summary",
+            "suite/photo.png",
+        ],
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+        "png bytes"
+    );
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+#[tokio::test]
+async fn test_protects_flows_it_does_not_select_from_the_configured_junit() {
+    let ws = TempWs::new("suite-configured-junit");
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        // Not finished, so its files cannot be listed by parsing it.
+        &format!("appId: {TEST_APP_ID}\ntags: [wip]\n---\n- runFlow: shared/wip.yaml\n- tapOn: [unclosed\n"),
+    );
+    ws.write(
+        "suite/shared/wip.yaml",
+        "---\n- addMedia:\n    - \"../my photo.png\"\n- {bad\n",
+    );
+    ws.write("suite/my photo.png", "png bytes");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let wip = fs::read_to_string(ws.path.join("suite/wip.yaml")).unwrap();
+
+    for junit in ["suite/wip.yaml", "suite/my photo.png"] {
+        write_suite_config(&ws, json!({ "junit": junit }));
+        for extra in [
+            &["--exclude-tags", "wip"][..],
+            &["--exclude-tags", "wip", "--shard", "2/2"], // nothing to run
+            &["--include-tags", "nope"],
+        ] {
+            let argv: Vec<&str> = ["deja", "test", "suite"]
+                .iter()
+                .chain(extra)
+                .copied()
+                .collect();
+            let (code, out) = run_deja(&ws, &factory, &argv).await;
+            assert_eq!(code, 2, "{junit} {extra:?}: {}{}", out.stdout, out.stderr);
+            assert!(out.stderr.contains("refusing"), "{}", out.stderr);
+            assert_eq!(
+                fs::read_to_string(ws.path.join("suite/wip.yaml")).unwrap(),
+                wip
+            );
+            assert_eq!(
+                fs::read_to_string(ws.path.join("suite/my photo.png")).unwrap(),
+                "png bytes"
+            );
+        }
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // A safe path works as before, on its own and for an early error.
+    write_suite_config(&ws, json!({"junit": "out/junit.xml"}));
+    for (tag, expected) in [("core", 0), ("nope", 2)] {
+        let argv = ["deja", "test", "suite", "--include-tags", tag];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, expected, "{}{}", out.stdout, out.stderr);
+        let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+        assert_eq!(junit.contains("match the tags"), expected == 2, "{junit}");
+    }
+}
+
+#[tokio::test]
+async fn test_redacts_secrets_of_subflows_and_hooks() {
+    const SECRETS: [&str; 4] = [
+        "tok-hook-1a2b3c4d",
+        "tok-sub-5e6f7a8b",
+        "tok-step-9c0d1e2f",
+        "tok-live-suffix42",
+    ];
+    let ws = TempWs::new("suite-nested-secrets");
+    write_suite_config(&ws, json!({}));
+    let hooks = "env:\n  SUFFIX: suffix42\nonFlowStart:\n  - runFlow: shared/start.yaml\n";
+    ws.write("suite/config.yaml", hooks);
+    ws.write(
+        "suite/shared/start.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- runFlow: nested.yaml\n"),
+    );
+    ws.write(
+        "suite/shared/nested.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- inputText: hook\n- assertVisible:\n    text: \"${{API_TOKEN}}\"\n    optional: true\n"
+        ),
+    );
+    let flow = |step: &str| {
+        ws.write(
+            "suite/a.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- runFlow:\n    file: shared/sub.yaml\n    env:\n      STEP_TOKEN: tok-step-9c0d1e2f\n{step}"
+            ),
+        );
+    };
+    flow("");
+    let sub = |assertion: &str| {
+        ws.write(
+            "suite/shared/sub.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\nenv:\n  SUB_TOKEN: tok-sub-5e6f7a8b\n  LIVE_TOKEN: tok-live-${{SUFFIX}}\n---\n- inputText: sub\n- assertVisible: \"{assertion}\"\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let outputs = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let assert_hidden = |out: &deja_cli::output::CapturedOutput, files: &[&str]| {
+        let mut texts = vec![out.stdout.clone(), out.stderr.clone()];
+        texts.extend(
+            files
+                .iter()
+                .map(|file| fs::read_to_string(ws.path.join(file)).unwrap()),
+        );
+        for text in texts {
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret} in: {text}");
+            }
+        }
+    };
+
+    // A failing selector that contains the flow's secrets.
+    sub("Missing ${SUB_TOKEN} ${STEP_TOKEN} ${LIVE_TOKEN}");
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Missing <"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    // A failing selector in the hook's subflow.
+    let nested = format!(
+        "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- inputText: hook\n- assertVisible: \"Hook ${{API_TOKEN}}\"\n"
+    );
+    ws.write("suite/shared/nested.yaml", &nested);
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Hook <"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    // An app id built from the secret is refused before the run, and shown in the error.
+    let nested = format!(
+        "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- launchApp: \"com.example.${{API_TOKEN}}\"\n"
+    );
+    ws.write("suite/shared/nested.yaml", &nested);
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("com.example.<"), "{}", out.stderr);
+    assert_hidden(&out, &["junit.xml", "summary.md"]);
+}
+
+#[tokio::test]
+async fn run_with_env_overrides_never_counts_for_the_gate() {
+    let ws = TempWs::new("run-env-gate");
+    write_suite_config(
+        &ws,
+        json!({"manifest": "deja.walks.json", "env": {"WHO": "default"}, "timeoutMs": 2000}),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "", "a ${WHO}");
+    seed_manifest_walk(
+        &ws,
+        &[(
+            "goal a",
+            TEST_APP_ID,
+            "ios",
+            "maestro-ios/v1",
+            "flows/a.yaml",
+        )],
+    );
+    ws.write("goals.txt", "goal a\n");
+    let manifest = || fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let gate = ["deja", "gate", "--goals", "goals.txt"];
+    let single = ["deja", "run", "goal a"];
+    let all = ["deja", "run", "--all"];
+    let with = |base: &[&'static str], extra: &[&'static str]| -> Vec<&'static str> {
+        base.iter().chain(extra).copied().collect()
+    };
+
+    // The flow changed since it was recorded, so a plain `--verify` would update the manifest.
+    write_suite_flow(&ws, "flows/a.yaml", "", "a  ${WHO}");
+    let before = manifest();
+    for base in [&single[..], &all[..]] {
+        let argv = with(base, &["--verify", "-e", "WHO=cli"]);
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), ["a  cli"]);
+        assert!(
+            out.stderr.contains("does not count for `deja gate`"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(manifest(), before, "{argv:?}");
+        let (code, out) = run_deja(&ws, &factory, &gate).await;
+        assert_eq!(code, 10, "{argv:?}: {}{}", out.stdout, out.stderr);
+    }
+
+    // The default values do count, and an override that fails takes nothing back.
+    let (code, out) = run_deja(&ws, &factory, &with(&single, &["--verify"])).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_ne!(manifest(), before);
+    assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0);
+    factory.add_failing_goal("a  broken");
+    for base in [&single[..], &all[..]] {
+        let (code, _) = run_deja(&ws, &factory, &with(base, &["-e", "WHO=broken"])).await;
+        assert_eq!(code, 1);
+        assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0, "{base:?}");
+    }
+
+    // The other way round: a default failure is not covered up by a passing override.
+    factory.add_failing_goal("a  default");
+    assert_eq!(run_deja(&ws, &factory, &single).await.0, 1);
+    for base in [&single[..], &all[..]] {
+        let argv = with(base, &["--verify", "-e", "WHO=cli"]);
+        assert_eq!(run_deja(&ws, &factory, &argv).await.0, 0);
+        assert_eq!(run_deja(&ws, &factory, &gate).await.0, 10, "{base:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_out_flow_may_have_invalid_commands() {
+    let ws = TempWs::new("broken-wip");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "tags: [smoke]\n", "a");
+    write_suite_flow(&ws, "flows/wip.yaml", "tags: [wip]\n", "wip");
+    let entry = |goal, flow| (goal, TEST_APP_ID, "ios", "maestro-ios/v1", flow);
+    seed_manifest_walk(
+        &ws,
+        &[
+            entry("goal a", "flows/a.yaml"),
+            entry("goal wip", "flows/wip.yaml"),
+        ],
+    );
+    ws.write(
+        "flows/wip.yaml",
+        &format!("appId: {TEST_APP_ID}\ntags: [wip]\n---\n- tapOn: [unclosed\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for argv in [
+        &["deja", "test", "flows", "--include-tags", "smoke"][..],
+        &[
+            "deja",
+            "run",
+            "--all",
+            "--verify",
+            "--include-tags",
+            "smoke",
+        ],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), ["a"], "{argv:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_does_not_open_directories_no_pattern_matches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWs::new("suite-unreadable-sibling");
+    write_suite_config(&ws, json!({}));
+    ws.write("suite/config.yaml", "flows: ['smoke/*.yaml']\n");
+    write_suite_flow(&ws, "suite/smoke/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/private/b.yaml", "", "b");
+    let private = ws.path.join("suite/private");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+}

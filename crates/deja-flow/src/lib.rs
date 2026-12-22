@@ -67,7 +67,7 @@ pub use selector::{
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
-    WorkspaceConfigError, WorkspaceHooks,
+    WorkspaceConfigError, WorkspaceHooks, closure_env,
 };
 
 #[cfg(test)]

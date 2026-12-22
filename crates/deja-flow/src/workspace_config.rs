@@ -10,7 +10,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use deja_core::{
-    FlowClosure, MAX_FILE_BYTES, YamlValue, collect_flow_closure, parse_yaml_documents,
+    FlowClosure, FlowReferenceKind, MAX_FILE_BYTES, YamlValue, collect_flow_closure,
+    parse_yaml_documents,
 };
 use regex::Regex;
 use thiserror::Error;
@@ -18,7 +19,7 @@ use thiserror::Error;
 use crate::executor::read_bounded_file;
 use crate::parser::{
     FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_flow,
-    parse_string_list, yaml_to_bool,
+    parse_string_list, yaml_scalar_to_string, yaml_to_bool,
 };
 
 /// Names Maestro reserves for the workspace config; never treated as flows.
@@ -198,9 +199,13 @@ pub struct FlowFrontmatter {
 }
 
 impl FlowFrontmatter {
+    /// Parses only the header document, so the commands need not even be valid YAML.
     pub fn parse(yaml: &str) -> std::result::Result<Self, String> {
-        let docs = parse_yaml_documents(yaml).map_err(|err| err.to_string())?;
-        let [YamlValue::Map(entries), _, ..] = docs.as_slice() else {
+        let Some(header) = header_document(yaml) else {
+            return Ok(Self::default());
+        };
+        let docs = parse_yaml_documents(header).map_err(|err| err.to_string())?;
+        let [YamlValue::Map(entries), ..] = docs.as_slice() else {
             return Ok(Self::default());
         };
         let mut out = Self::default();
@@ -230,6 +235,63 @@ impl FlowFrontmatter {
     }
 }
 
+/// The part of a flow before the `---` (or `...`) that ends its header, or `None` without one. Such a
+/// line at the left margin always ends a YAML document, even inside a quoted or block string.
+fn header_document(yaml: &str) -> Option<&str> {
+    let mut started = false;
+    let mut offset = 0;
+    for line in yaml.split_inclusive('\n') {
+        let text = line.trim_start_matches('\u{feff}').trim_end();
+        let is_marker = ["---", "..."].iter().any(|marker| {
+            text.strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        });
+        if is_marker && started {
+            return Some(&yaml[..offset]);
+        }
+        let ignored = text.trim_start();
+        if is_marker || !(ignored.is_empty() || ignored.starts_with('#') || text.starts_with('%')) {
+            started = true;
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Every variable that an `env` block sets anywhere in the flows of `closure`: in headers, on
+/// `runFlow` and `retry` steps, and in hooks. A name can come up more than once.
+#[must_use]
+pub fn closure_env(closure: &FlowClosure) -> Vec<(String, String)> {
+    fn collect(value: &YamlValue, out: &mut Vec<(String, String)>) {
+        match value {
+            YamlValue::Seq(items) => items.iter().for_each(|item| collect(item, out)),
+            YamlValue::Map(entries) => {
+                for (key, value) in entries {
+                    if key == "env"
+                        && let YamlValue::Map(vars) = value
+                    {
+                        out.extend(vars.iter().filter_map(|(name, value)| {
+                            Some((name.clone(), yaml_scalar_to_string(value, "env").ok()?))
+                        }));
+                    }
+                    collect(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for file in &closure.files {
+        if file.kind == FlowReferenceKind::Flow
+            && let Ok(text) = std::str::from_utf8(&file.bytes)
+            && let Ok(docs) = parse_yaml_documents(text)
+        {
+            docs.iter().for_each(|doc| collect(doc, &mut out));
+        }
+    }
+    out
+}
+
 /// One selected flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuiteFlow {
@@ -250,8 +312,6 @@ pub struct SuiteOptions<'a> {
     pub path: &'a Path,
     /// Absolute path of a workspace config to use instead of the suite's own `config.yaml`.
     pub config_file: Option<&'a Path>,
-    /// Replaces the config's `includeTags` and `excludeTags`, each only if not empty.
-    pub tags: TagFilter,
 }
 
 /// The flows of a suite in the order they run.
@@ -267,13 +327,20 @@ pub struct Suite {
 }
 
 impl Suite {
-    /// Finds, filters and orders the flows of a suite.
+    /// [`Suite::discover`] and [`Suite::select`] in one step.
+    pub fn plan(options: &SuiteOptions<'_>, tags: &TagFilter) -> Result<Self> {
+        let mut suite = Self::discover(options)?;
+        suite.select(tags)?;
+        Ok(suite)
+    }
+
+    /// Finds and orders all flows of a suite, whatever their tags. It may find none.
     ///
     /// - A flow file selects itself, and uses a workspace config only if one is given explicitly.
     /// - A directory uses its `config.yaml` or `config.yml`, if any. Its `flows` patterns select the
     ///   flows; without them, the flow files directly in the directory do.
     /// - `executionOrder.flowsOrder` runs first, then the rest sorted by path.
-    pub fn plan(options: &SuiteOptions<'_>) -> Result<Self> {
+    pub fn discover(options: &SuiteOptions<'_>) -> Result<Self> {
         let shown = options.path.display();
         let canonical = fs::canonicalize(options.path)
             .map_err(|err| invalid(format!("cannot open {shown}: {err}")))?;
@@ -355,31 +422,9 @@ impl Suite {
                 frontmatter,
             });
         }
-        if flows.is_empty() {
-            return Err(WorkspaceConfigError::NoMatchingFlows(format!(
-                "no flow files found in {shown}"
-            )));
-        }
 
         for entry in order_flows(&mut flows, &config.execution_order.flows_order) {
             warnings.push(format!("`flowsOrder` entry `{entry}` matches no flow"));
-        }
-
-        let or_config = |cli: &Vec<String>, config: &Vec<String>| {
-            if cli.is_empty() { config } else { cli }.clone()
-        };
-        let tags = TagFilter {
-            include: or_config(&options.tags.include, &config.include_tags),
-            exclude: or_config(&options.tags.exclude, &config.exclude_tags),
-        };
-        let found = flows.len();
-        flows.retain(|flow| tags.matches(&flow.frontmatter.tags));
-        if flows.is_empty() {
-            return Err(WorkspaceConfigError::NoMatchingFlows(format!(
-                "none of the {found} flows in {shown} match the tags (include: [{}], exclude: [{}])",
-                tags.include.join(", "),
-                tags.exclude.join(", ")
-            )));
         }
 
         let hooks = match &config_path {
@@ -399,6 +444,34 @@ impl Suite {
             flows,
             warnings,
         })
+    }
+
+    /// Keeps the flows that match the tags. `tags` replaces the config's `includeTags` and
+    /// `excludeTags`, each only if not empty. Having no flow left is an error.
+    pub fn select(&mut self, tags: &TagFilter) -> Result<()> {
+        let or_config = |cli: &Vec<String>, config: &Vec<String>| {
+            if cli.is_empty() { config } else { cli }.clone()
+        };
+        let tags = TagFilter {
+            include: or_config(&tags.include, &self.config.include_tags),
+            exclude: or_config(&tags.exclude, &self.config.exclude_tags),
+        };
+        let found = self.flows.len();
+        self.flows
+            .retain(|flow| tags.matches(&flow.frontmatter.tags));
+        if !self.flows.is_empty() {
+            return Ok(());
+        }
+        let shown = self.root.display();
+        Err(WorkspaceConfigError::NoMatchingFlows(if found == 0 {
+            format!("no flow files found in {shown}")
+        } else {
+            format!(
+                "none of the {found} flows in {shown} match the tags (include: [{}], exclude: [{}])",
+                tags.include.join(", "),
+                tags.exclude.join(", ")
+            )
+        }))
     }
 }
 
@@ -464,6 +537,11 @@ fn discover(
             .collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
     };
+    let dir_filters: Vec<DirFilter> = patterns
+        .unwrap_or_default()
+        .iter()
+        .map(|pattern| DirFilter::new(pattern))
+        .collect();
     let max_depth = if patterns.is_some() {
         MAX_SEARCH_DEPTH
     } else {
@@ -498,15 +576,17 @@ fn discover(
                 format!("{dir}/{name}")
             };
             let file_type = entry.file_type().map_err(unreadable)?;
+            let is_searched =
+                || depth < max_depth && dir_filters.iter().any(|filter| filter.may_match_in(&rel));
             if file_type.is_dir() {
-                if depth < max_depth {
+                if is_searched() {
                     pending.push((rel, depth + 1));
                 }
                 continue;
             }
             // A linked directory is not searched, so links cannot loop or leave the suite.
             if file_type.is_symlink() && entry.path().is_dir() {
-                if depth < max_depth {
+                if is_searched() {
                     warnings.push(format!("skipped the linked directory `{rel}`"));
                 }
                 continue;
@@ -540,6 +620,121 @@ fn discover(
         }
     }
     Ok(found.into_iter().collect())
+}
+
+/// Tells which directories a `flows` glob could match a file in, so that no others are opened.
+struct DirFilter {
+    /// The directory part of each `{a,b}` alternative, or `None` if there are too many to list.
+    alternatives: Option<Vec<Vec<DirSegment>>>,
+}
+
+enum DirSegment {
+    /// One directory level.
+    Level(Regex),
+    /// A level with `**` in it, which also covers everything below.
+    Below(Regex),
+    /// Not understood on its own, so nothing is ruled out from here on.
+    Anything,
+}
+
+impl DirFilter {
+    /// `pattern` must be one that [`compile_glob`] accepts.
+    fn new(pattern: &str) -> Self {
+        let segments = |glob: &String| {
+            let mut segments = Vec::new();
+            let mut levels = glob.split('/').peekable();
+            while let Some(level) = levels.next() {
+                let (glob, below) = match level.split_once("**") {
+                    Some((start, _)) => (format!("{start}*"), true),
+                    // The last level names files.
+                    None if levels.peek().is_none() => break,
+                    None => (level.to_string(), false),
+                };
+                let segment = match compile_glob(&glob) {
+                    Ok(regex) if below => DirSegment::Below(regex),
+                    Ok(regex) => DirSegment::Level(regex),
+                    Err(_) => DirSegment::Anything,
+                };
+                let is_last = !matches!(segment, DirSegment::Level(_));
+                segments.push(segment);
+                if is_last {
+                    break;
+                }
+            }
+            segments
+        };
+        let alternatives = expand_braces(pattern.trim_start_matches("./"));
+        Self {
+            alternatives: alternatives.map(|globs| globs.iter().map(segments).collect()),
+        }
+    }
+
+    /// Whether a file somewhere below `dir` (a relative `/` path) could match.
+    fn may_match_in(&self, dir: &str) -> bool {
+        let Some(alternatives) = &self.alternatives else {
+            return true;
+        };
+        alternatives.iter().any(|segments| {
+            let mut segments = segments.iter();
+            for level in dir.split('/') {
+                match segments.next() {
+                    Some(DirSegment::Level(regex)) if regex.is_match(level) => {}
+                    Some(DirSegment::Below(regex)) => return regex.is_match(level),
+                    Some(DirSegment::Anything) => return true,
+                    Some(DirSegment::Level(_)) | None => return false,
+                }
+            }
+            true
+        })
+    }
+}
+
+/// Most `{a,b}` alternatives a glob is split into.
+const MAX_BRACE_ALTERNATIVES: usize = 256;
+
+/// Splits a valid glob into one glob for each combination of its `{a,b}` alternatives.
+fn expand_braces(glob: &str) -> Option<Vec<String>> {
+    let mut done = Vec::new();
+    let mut pending = vec![glob.to_string()];
+    while let Some(glob) = pending.pop() {
+        // Byte offsets of the first `{`, the `,` directly in it, and its `}`.
+        let mut cuts = Vec::new();
+        let (mut depth, mut in_class) = (0usize, false);
+        for (i, ch) in glob.char_indices() {
+            match ch {
+                ']' => in_class = false,
+                _ if in_class => {}
+                '[' => in_class = true,
+                '{' => {
+                    depth += 1;
+                    if depth == 1 {
+                        cuts.push(i);
+                    }
+                }
+                ',' if depth == 1 => cuts.push(i),
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        cuts.push(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(&open), Some(&close)) = (cuts.first(), cuts.last()) {
+            for pair in cuts.windows(2) {
+                let choice = &glob[pair[0] + 1..pair[1]];
+                pending.push(format!("{}{choice}{}", &glob[..open], &glob[close + 1..]));
+            }
+        } else {
+            done.push(glob);
+        }
+        if done.len() + pending.len() > MAX_BRACE_ALTERNATIVES {
+            return None;
+        }
+    }
+    Some(done)
 }
 
 /// Translates a `flows` glob: `*` and `?` stay within one directory, `**/` spans any number of them
@@ -696,15 +891,17 @@ mod tests {
 
         fn plan(&self, path: &str, include: &[&str], exclude: &[&str]) -> Result<Suite> {
             let owned = |tags: &[&str]| tags.iter().map(ToString::to_string).collect();
-            Suite::plan(&SuiteOptions {
-                workspace_root: &self.0,
-                path: &self.0.join(path),
-                config_file: None,
-                tags: TagFilter {
+            Suite::plan(
+                &SuiteOptions {
+                    workspace_root: &self.0,
+                    path: &self.0.join(path),
+                    config_file: None,
+                },
+                &TagFilter {
                     include: owned(include),
                     exclude: owned(exclude),
                 },
-            })
+            )
         }
     }
 
@@ -804,6 +1001,13 @@ mod tests {
         for (pattern, path, expected) in cases {
             let glob = compile_glob(pattern).unwrap();
             assert_eq!(glob.is_match(path), expected, "{pattern} vs {path}");
+            // Pruning must never lose a match.
+            if expected && let Some((dir, _)) = path.rsplit_once('/') {
+                let filter = DirFilter::new(pattern);
+                for (end, _) in dir.match_indices('/').chain([(dir.len(), "")]) {
+                    assert!(filter.may_match_in(&dir[..end]), "{pattern} in {dir}");
+                }
+            }
         }
         for bad in [
             "",
@@ -817,6 +1021,90 @@ mod tests {
             "[]",
         ] {
             assert!(compile_glob(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_directories_a_glob_can_match_in_are_searched() {
+        for (pattern, dir, expected) in [
+            ("smoke/*.yaml", "smoke", true),
+            ("smoke/*.yaml", "smoke/sub", false),
+            ("./smoke/*.yaml", "smoke", true),
+            ("smoke/*.yaml", "other", false),
+            ("*.yaml", "smoke", false),
+            ("a/b*/c.yaml", "a", true),
+            ("a/b*/c.yaml", "a/bx", true),
+            ("a/b*/c.yaml", "a/x", false),
+            ("smoke/**", "smoke/x/y", true),
+            ("smoke/**", "other", false),
+            ("smoke/**/a.yaml", "smoke/x/y", true),
+            ("**/a.yaml", "x/y", true),
+            ("sm**/a.yaml", "smoke/x", true),
+            ("sm**/a.yaml", "other", false),
+            ("{smoke/{a,b},core}/*.yaml", "smoke/b", true),
+            ("{smoke/{a,b},core}/*.yaml", "smoke/c", false),
+            ("{smoke/{a,b},core}/*.yaml", "core", true),
+            ("{smoke/{a,b},core}/*.yaml", "other", false),
+            ("[!{]x/*.yaml", "ax", true),
+            ("[!{]x/*.yaml", "ay", false),
+        ] {
+            assert!(compile_glob(pattern).is_ok(), "{pattern}");
+            assert_eq!(
+                DirFilter::new(pattern).may_match_in(dir),
+                expected,
+                "{pattern} in {dir}"
+            );
+        }
+        // Too many combinations to list: everything is searched.
+        assert!(DirFilter::new(&format!("{}/x.yaml", "{a,b}".repeat(12))).may_match_in("other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_no_glob_matches_is_never_opened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new(&[
+            ("s/config.yaml", "flows: ['smoke/*.yaml']\n"),
+            ("s/smoke/a.yaml", &flow("")),
+            ("s/private/b.yaml", &flow("")),
+        ]);
+        let private = dir.0.join("s/private");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let suite = dir.plan("s", &[], &[]);
+        // Before any assertion, so that the directory can always be cleaned up.
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        let suite = suite.unwrap();
+        assert_eq!(paths(&suite), ["smoke/a.yaml"]);
+        assert!(suite.warnings.is_empty(), "{:?}", suite.warnings);
+    }
+
+    #[test]
+    fn the_header_is_read_without_parsing_the_commands() {
+        for yaml in [
+            "tags: [wip]\n---\n- tapOn: [unclosed\n",
+            "tags: [wip]\n--- # commands\n- \"unclosed\n",
+            "# note\n\n---\ntags: [wip]\r\n---\r\n\t{bad\n",
+            "\u{feff}tags: [wip]\n---\n{bad\n",
+            "tags: [wip]\n...\n---\n{bad\n",
+        ] {
+            assert_eq!(
+                FlowFrontmatter::parse(yaml).map(|header| header.tags),
+                Ok(vec!["wip".to_string()]),
+                "{yaml:?}"
+            );
+        }
+        for yaml in [
+            "- launchApp\n",
+            "---\n- launchApp\n",
+            "---\n---\n- [x\n",
+            "",
+        ] {
+            assert_eq!(
+                FlowFrontmatter::parse(yaml),
+                Ok(FlowFrontmatter::default()),
+                "{yaml:?}"
+            );
         }
     }
 
@@ -910,12 +1198,14 @@ mod tests {
         assert!(dir.plan("s/a.yaml", &["smoke"], &[]).is_err());
         assert!(dir.plan("s/config.yaml", &[], &[]).is_err());
 
-        let explicit = Suite::plan(&SuiteOptions {
-            workspace_root: &dir.0,
-            path: &dir.0.join("s/a.yaml"),
-            config_file: Some(&dir.0.join("s/config.yaml")),
-            tags: TagFilter::default(),
-        });
+        let explicit = Suite::plan(
+            &SuiteOptions {
+                workspace_root: &dir.0,
+                path: &dir.0.join("s/a.yaml"),
+                config_file: Some(&dir.0.join("s/config.yaml")),
+            },
+            &TagFilter::default(),
+        );
         assert!(matches!(
             explicit,
             Err(WorkspaceConfigError::NoMatchingFlows(_))
@@ -928,12 +1218,14 @@ mod tests {
             ("s/ci/smoke.yaml", "flows: ['**/*.yaml']\n"),
             ("s/a.yaml", &flow("")),
         ]);
-        let suite = Suite::plan(&SuiteOptions {
-            workspace_root: &dir.0,
-            path: &dir.0.join("s"),
-            config_file: Some(&dir.0.join("s/ci/smoke.yaml")),
-            tags: TagFilter::default(),
-        })
+        let suite = Suite::plan(
+            &SuiteOptions {
+                workspace_root: &dir.0,
+                path: &dir.0.join("s"),
+                config_file: Some(&dir.0.join("s/ci/smoke.yaml")),
+            },
+            &TagFilter::default(),
+        )
         .unwrap();
         assert_eq!(paths(&suite), ["a.yaml"]);
     }
@@ -942,7 +1234,7 @@ mod tests {
     fn a_broken_flow_can_be_filtered_out_but_a_broken_header_cannot_be_ignored() {
         let dir = TempDir::new(&[
             ("s/a.yaml", &flow("core")),
-            ("s/b.yaml", "tags: [wip]\n---\n- notACommand\n"),
+            ("s/b.yaml", "tags: [wip]\n---\n- tapOn: [unclosed\n"),
         ]);
         assert_eq!(paths(&dir.plan("s", &["core"], &[]).unwrap()), ["a.yaml"]);
         dir.write("s/c.yaml", "tags: [core\n---\n- launchApp\n");
@@ -1001,12 +1293,14 @@ mod tests {
         fs::remove_file(suite.join("config.yaml")).unwrap();
         symlink(dir.0.join("outside.yaml"), suite.join("config.yaml")).unwrap();
         assert!(dir.plan("s", &[], &[]).is_err());
-        let err = Suite::plan(&SuiteOptions {
-            workspace_root: &suite,
-            path: &suite.join("escape.yaml"),
-            config_file: None,
-            tags: TagFilter::default(),
-        })
+        let err = Suite::plan(
+            &SuiteOptions {
+                workspace_root: &suite,
+                path: &suite.join("escape.yaml"),
+                config_file: None,
+            },
+            &TagFilter::default(),
+        )
         .unwrap_err();
         assert!(err.to_string().contains("outside the workspace"), "{err}");
     }

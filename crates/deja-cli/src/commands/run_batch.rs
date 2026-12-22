@@ -36,8 +36,8 @@ use crate::commands::exec_common::{
     allocate_batch_report_rel_path_for_id, allocate_report_rel_path, build_base_report,
     build_consumer_flows, build_driver_context, check_closure_forbidden_values,
     checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
-    execute_single_attempt, failure_run_outcome, make_walk_identity, parse_env_args,
-    parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
+    execute_single_attempt, failure_run_outcome, make_walk_identity, note_ad_hoc_run,
+    parse_env_args, parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
     to_execution_result, validate_explicit_output_path_with_precomputed_manifest,
     validate_no_implicit_report_collision, validate_non_overlapping_outputs,
     validate_run_app_id_confinement, write_internal_batch_reports, write_internal_reports,
@@ -398,6 +398,7 @@ async fn run_batch_inner(
                 }
                 // `run` already refused values that do not parse.
                 cfg.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+                note_ad_hoc_run(&cfg, deps);
                 Arc::new(cfg)
             }
             Err(err) => {
@@ -2297,6 +2298,8 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let mut manifest_written = false;
         let mut recorded_for_new_build = false;
         let persist_res: Result<(), StoreError> = match &exec_plan.mode {
+            // Neither a pass nor a failure: `deja gate` and the manifest only know the default values.
+            _ if ctx.config.is_ad_hoc() => Ok(()),
             ExecMode::ManifestVerify { flow_rel } => {
                 if final_passed {
                     let Some(_manifest_guard) =

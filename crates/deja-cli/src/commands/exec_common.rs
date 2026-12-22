@@ -752,6 +752,15 @@ pub fn parse_env_args(raw: &[String]) -> Result<BTreeMap<String, String>, String
     Ok(env)
 }
 
+/// Says that a `deja run` with `-e` is not recorded as a validation.
+pub fn note_ad_hoc_run(config: &LoadedConfig, deps: &CliDeps) {
+    if config.is_ad_hoc() {
+        deps.output.writeln_stderr(
+            "deja note: a run with `-e` does not count for `deja gate` and does not update the manifest",
+        );
+    }
+}
+
 /// Builds the tag filter of `--include-tags` and `--exclude-tags`.
 pub fn parse_tag_filter(include: &[String], exclude: &[String]) -> Result<TagFilter, String> {
     let parse = |flag: &str, raw: &[String]| {
