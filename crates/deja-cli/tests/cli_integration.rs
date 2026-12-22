@@ -9169,12 +9169,15 @@ async fn crash_evidence_survives_a_failed_screenshot() {
             let ws = TempWs::new("evidence-crash");
             write_evidence_ws(
                 &ws,
-                json!({"crashReportDirectory": "crashes", "verificationTimeoutMs": 1200}),
+                json!({
+                    "crashReportDirectory": "crashes", "verificationTimeoutMs": 1200,
+                    "secrets": ["hunter2-secret", "4815162342"],
+                }),
             );
             // The escapes hide the secret from anything that reads the raw text.
             ws.write(
                 "crashes/App.ips",
-                "{\"app_name\":\"App\"}\n{\n  \"note\": \"as \\u0068unter2\\u002dsecret\",\n  \"nested\": [{\"authToken\": \"abc123\"}]\n}\n",
+                "{\"app_name\":\"App\"}\n{\n  \"note\": \"as \\u0068unter2\\u002dsecret\",\n  \"nested\": [{\"authToken\": \"abc123\"}],\n  \"hunter2-secret\": 1,\n  \"pin\": 4815162342\n}\n",
             );
             let mut driver =
                 scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
@@ -9206,6 +9209,9 @@ async fn crash_evidence_survives_a_failed_screenshot() {
             assert!(!payload.to_string().contains("hunter2"), "{payload}");
             assert!(payload["note"].as_str().unwrap().starts_with("as "));
             assert_eq!(payload["nested"][0]["authToken"], "<redacted>");
+            assert_eq!(payload["<redacted-fixture-value>"], "<redacted>");
+            assert_eq!(payload["pin"], "[REDACTED]");
+            assert!(!payload.to_string().contains("4815162342"), "{payload}");
             let trace: Value =
                 serde_json::from_slice(&read_evidence(&ws, artifacts, "failure-trace")).unwrap();
             assert_eq!(trace["failureCategory"], "app_crash");
@@ -9325,6 +9331,153 @@ async fn cancelled_runs_leave_no_evidence() {
             assert!(!out.stdout.contains("reports/failures"), "{}", out.stdout);
         }
     }
+}
+
+/// Everything in the run's evidence directory that the run did not create stays there.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_deletes_only_files_the_run_created() {
+    let ws = TempWs::new("evidence-siblings");
+    write_evidence_ws(&ws, json!({}));
+    let mut driver = scripted_driver(&[Launch::Passes, Launch::MissesButton, Launch::MissesButton]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+
+    let siblings = [
+        "failure-attempt-1-notes.txt",
+        "failure-attempt-9.png",
+        ".failure-attempt-1.png.tmp",
+        "notes.txt",
+    ];
+    // Same name as a file of this run, but no longer the file it wrote.
+    let replaced = "failure-attempt-1-trace.json";
+    let cancel = CancellationToken::new();
+    let show = driver.on_launch.clone().unwrap();
+    let launches = AtomicUsize::new(0);
+    let (stop, failures) = (cancel.clone(), ws.path.join(".deja/reports/failures"));
+    driver = driver.with_on_launch(Arc::new(move |app| {
+        show(app);
+        if launches.fetch_add(1, Ordering::SeqCst) == 1 {
+            let run = fs::read_dir(&failures).unwrap().next().unwrap().unwrap();
+            assert_eq!(fs::read_dir(run.path()).unwrap().count(), 3);
+            for name in siblings {
+                fs::write(run.path().join(name), "theirs").unwrap();
+            }
+            let incoming = run.path().join("incoming");
+            fs::write(&incoming, "theirs").unwrap();
+            fs::rename(&incoming, run.path().join(replaced)).unwrap();
+            stop.cancel();
+        }
+    }));
+    let args = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (_, out) = run_cancellable(&ws, &driver, &args, cancel.clone()).await;
+    assert!(cancel.is_cancelled(), "{out:?}");
+
+    let runs = evidence_on_disk(&ws);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let mut left: Vec<String> = fs::read_dir(&runs[0])
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert_eq!(fs::read(entry.path()).unwrap(), b"theirs");
+            entry.file_name().into_string().unwrap()
+        })
+        .collect();
+    left.sort();
+    let mut expected = [&siblings[..], &[replaced]].concat();
+    expected.sort_unstable();
+    assert_eq!(left, expected);
+}
+
+/// SQLite finds a write-ahead log by path, so a hard link to a database does not see runs that are
+/// only in the log.
+#[cfg(unix)]
+#[tokio::test]
+async fn stats_prefer_the_hard_link_that_has_the_write_ahead_log() {
+    let ws = TempWs::new("stats-wal");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesDone]);
+    let in_store = [REMEMBER, &["--store", "live"]].concat();
+    assert_eq!(run_json(&ws, &driver, &in_store).await.0, 1);
+
+    let stores = ws.path.join(".deja/memory/stores");
+    let db = |id: &str| stores.join(id).join("walks.sqlite");
+    let wal = |id: &str| stores.join(id).join("walks.sqlite-wal");
+    let link = |from: &str, to: &str| {
+        fs::create_dir(stores.join(to)).unwrap();
+        fs::hard_link(db(from), db(to)).unwrap();
+    };
+    // One sorts before the store and one after it.
+    link("live", "alias");
+    link("live", "zalias");
+
+    // An open writer keeps its commit in the log.
+    let writer =
+        SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path).with_store_id("live"))
+            .unwrap();
+    let identity = WalkIdentity {
+        goal: "checkout".to_string(),
+        app_id: TEST_APP_ID.to_string(),
+        platform: "ios".to_string(),
+        flow_schema_version: "maestro/v1".to_string(),
+        build_fingerprint: "a".repeat(64),
+        adapter: Some("maestro-ios/v1".to_string()),
+        browser: None,
+    };
+    let event = deja_store::RunEvent {
+        status: deja_store::RunEventStatus::Passed,
+        failure_category: None,
+        runtime: None,
+        duration_ms: 5,
+        created_at: deja_store::now_iso8601(),
+        failed_steps: Vec::new(),
+    };
+    writer.record_run_event(&identity, &event).unwrap();
+    assert!(fs::metadata(wal("live")).unwrap().len() > 0);
+
+    let runs = |ids: &'static [&'static str]| {
+        let (ws, driver) = (&ws, &driver);
+        async move {
+            let mut args = vec!["deja", "stats", "--json"];
+            args.extend(ids.iter().flat_map(|id| ["--store", id]));
+            run_json(ws, driver, &args).await
+        }
+    };
+    let check = async |ids: &'static [&'static str], store: &str| {
+        let (code, rep) = runs(ids).await;
+        assert_eq!(code, 0, "{ids:?}: {rep}");
+        assert_eq!(rep["goals"][0]["runs"], 2, "{ids:?}: {rep}");
+        assert_eq!(rep["stores"], json!([store]), "{ids:?}");
+    };
+    check(&["live"], "live").await;
+    check(&["live", "alias"], "live").await;
+    check(&["alias", "live"], "live").await;
+    check(&["zalias", "live", "alias"], "live").await;
+
+    // The same after a crash, which leaves the log without a `-shm` file.
+    fs::create_dir(stores.join("crashed")).unwrap();
+    fs::copy(db("live"), db("crashed")).unwrap();
+    fs::copy(wal("live"), wal("crashed")).unwrap();
+    link("crashed", "before");
+    check(&["before", "crashed"], "crashed").await;
+    check(&["crashed", "before"], "crashed").await;
+
+    // Links to one log are fine; two different logs are ambiguous.
+    fs::hard_link(wal("crashed"), wal("before")).unwrap();
+    check(&["crashed", "before"], "before").await;
+    fs::remove_file(wal("before")).unwrap();
+    fs::copy(wal("crashed"), wal("before")).unwrap();
+    for ids in [&["crashed", "before"], &["before", "crashed"]] {
+        let (code, rep) = runs(ids).await;
+        assert_ne!(code, 0, "{rep}");
+        let message = rep["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`before` and `crashed` are links to one database"),
+            "{message}"
+        );
+    }
+    writer.close();
+    // Closing moved the commit into the database, so every link has it.
+    check(&["live", "alias"], "alias").await;
 }
 
 #[tokio::test]

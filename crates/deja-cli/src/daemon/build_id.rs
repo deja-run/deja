@@ -1,12 +1,18 @@
 //! Identifies which `deja` build a daemon runs, so clients can replace one left over from before an
 //! upgrade or rebuild.
 
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
-use deja_core::fingerprint_file;
+use sha2::{Digest, Sha256};
+
+/// Executables up to this size are hashed completely.
+const FULL_HASH_LIMIT: u64 = 1024 * 1024;
+const SAMPLE_LEN: u64 = 64 * 1024;
+const SAMPLE_DOMAIN: &[u8] = b"deja/build-id/sampled/v1\0";
 
 /// What makes a cached build ID stale: a rebuild or upgrade replaces or rewrites the file.
 #[derive(Clone, PartialEq, Eq)]
@@ -26,7 +32,7 @@ impl ExeStamp {
     }
 }
 
-/// SHA-256 (hex) of the executable at `exe`, or `None` if it cannot be read.
+/// Digest (hex) of the executable at `exe`, or `None` if it cannot be read. See [`hash_exe`].
 ///
 /// Cached until the file changes. A long-lived client such as `deja mcp` therefore compares daemons
 /// with the binary it would start now, not with the one it was started from; otherwise, after an
@@ -42,9 +48,36 @@ pub fn build_id_for_exe(exe: &Path) -> Option<String> {
     {
         return Some(id.clone());
     }
-    let id = fingerprint_file(Path::new(""), exe).ok()?;
+    let id = hash_exe(exe).ok()?;
     *cache = Some((stamp, id.clone()));
     Some(id)
+}
+
+/// SHA-256 of a small file's bytes. For a large one, SHA-256 of its length and five 64 KiB samples:
+/// the start, the end, and at one, two and three quarters.
+///
+/// Every `deja` process computes this, and hashing all of an unoptimized binary takes seconds. The
+/// first sample holds the headers, where linkers put an ID of the whole build (`LC_UUID` in Mach-O,
+/// `.note.gnu.build-id` in ELF).
+fn hash_exe(exe: &Path) -> io::Result<String> {
+    let mut file = File::open(exe)?;
+    let len = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    let mut bytes = Vec::new();
+    if len <= FULL_HASH_LIMIT {
+        file.take(FULL_HASH_LIMIT).read_to_end(&mut bytes)?;
+        hasher.update(&bytes);
+    } else {
+        hasher.update(SAMPLE_DOMAIN);
+        hasher.update(len.to_le_bytes());
+        bytes.resize(SAMPLE_LEN as usize, 0);
+        for offset in [0, len / 4, len / 2, len / 4 * 3, len - SAMPLE_LEN] {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+            hasher.update(&bytes);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Build ID of the running process, computed once.
@@ -147,10 +180,47 @@ mod tests {
     }
 
     #[test]
-    fn current_build_id_is_stable() {
+    fn large_executables_are_identified_by_samples() {
+        use std::io::Write;
+
+        const LEN: u64 = 300 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!("deja-build-id-large-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("deja");
+        // Sparse, so it takes no disk space.
+        let mut file = File::create(&exe).unwrap();
+        file.set_len(LEN).unwrap();
+
         let started = std::time::Instant::now();
+        let mut ids = vec![hash_exe(&exe).unwrap()];
+        // Hashing all of it takes several seconds in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+
+        for offset in [0, LEN / 4, LEN / 2, LEN / 4 * 3, LEN - 1] {
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(b"x").unwrap();
+            ids.push(hash_exe(&exe).unwrap());
+        }
+        file.set_len(LEN + 1).unwrap();
+        ids.push(hash_exe(&exe).unwrap());
+        assert_eq!(hash_exe(&exe).unwrap(), ids[6], "deterministic");
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 7, "every sample and the length count");
+
+        // The limit itself is still hashed completely; one more byte is not.
+        for (len, complete) in [(FULL_HASH_LIMIT, true), (FULL_HASH_LIMIT + 1, false)] {
+            let bytes = vec![7; len as usize];
+            fs::write(&exe, &bytes).unwrap();
+            let digest = hex::encode(Sha256::digest(&bytes));
+            assert_eq!(hash_exe(&exe).unwrap() == digest, complete, "{len}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn current_build_id_is_stable() {
         let id = current_build_id().expect("own executable is readable");
-        eprintln!("hashed own executable in {:?}", started.elapsed());
         assert_eq!(id.len(), 64);
         assert_eq!(current_build_id(), Some(id));
     }

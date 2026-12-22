@@ -214,6 +214,12 @@ pub fn create_redactor(
     Redactor { replacements }
 }
 
+/// Whether [`redact_json`] hides the value of a JSON object field with this name.
+#[must_use]
+pub fn is_json_secret_key(key: &str) -> bool {
+    json_secret_key_regex().is_match(key)
+}
+
 /// Recursively redact strings and secret-named object fields in a JSON [`Value`].
 #[must_use]
 pub fn redact_json(value: &Value, redactor: &Redactor) -> Value {
@@ -225,7 +231,7 @@ pub fn redact_json(value: &Value, redactor: &Redactor) -> Value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (key, entry) in map {
-                if json_secret_key_regex().is_match(key) && entry.is_string() {
+                if is_json_secret_key(key) && entry.is_string() {
                     out.insert(key.clone(), Value::String("<redacted>".to_string()));
                 } else {
                     out.insert(key.clone(), redact_json(entry, redactor));

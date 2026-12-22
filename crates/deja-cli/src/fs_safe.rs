@@ -509,6 +509,38 @@ impl FileIdentity {
     }
 }
 
+/// Deletes a file this process created at `path`, a canonical path inside `canonical_root`.
+///
+/// Refuses if a directory on the way became a symlink, or if the file is no longer the one recorded
+/// as `created`. A file that is already gone is fine.
+pub fn remove_created_file(
+    canonical_root: &Path,
+    path: &Path,
+    created: FileIdentity,
+) -> io::Result<()> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("not deleting {}: {why}", path.display()),
+        ))
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let Some(parent) = path.parent() else {
+        return refuse("it has no parent directory");
+    };
+    if !path_inside(canonical_root, path) || fs::canonicalize(parent)? != parent {
+        return refuse("its directory moved or leaves the workspace");
+    }
+    if !meta.file_type().is_file() || FileIdentity::from_metadata(&meta) != created {
+        return refuse("it was replaced by another file");
+    }
+    fs::remove_file(path)
+}
+
 /// Error returned when validating or removing gate evidence paths.
 #[derive(Debug, thiserror::Error)]
 pub enum GateEvidenceError {

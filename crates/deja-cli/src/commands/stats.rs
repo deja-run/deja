@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::normalize_goal;
 use deja_store::{
-    RunEventFilter, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, StoreError,
-    StoredRunEvent, validate_store_id,
+    RunEventFilter, RunEventStatus, SQLITE_MEMORY_PATH, SqliteStoreOptions, SqliteWalkStore,
+    StoreError, StoredRunEvent, canonical_metadata_target, store_metadata_path, validate_store_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -18,7 +18,6 @@ use crate::CliDeps;
 use crate::cli::StatsArgs;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_store_error};
-#[cfg(unix)]
 use crate::fs_safe::FileIdentity;
 use crate::output::RedactionContext;
 
@@ -150,33 +149,69 @@ pub fn run(
     EXIT_OK
 }
 
-/// Tells whether two store paths are the same database.
-struct DatabaseId {
+/// A store to read, and what tells whether another store id names the same database.
+struct StoreFile {
+    id: String,
+    options: SqliteStoreOptions,
     path: PathBuf,
-    #[cfg(unix)]
+    /// Equal for hard links. `None` where the platform cannot tell.
     file: Option<FileIdentity>,
+    /// The write-ahead log, if it holds anything. SQLite finds it by the database's path, so each
+    /// hard link has its own.
+    wal: Option<FileIdentity>,
 }
 
-impl DatabaseId {
-    fn of(path: &Path) -> Self {
-        Self {
-            path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-            #[cfg(unix)]
-            file: fs::metadata(path)
-                .ok()
-                .map(|meta| FileIdentity::from_metadata(&meta)),
-        }
+impl StoreFile {
+    fn new(base: &SqliteStoreOptions, id: String) -> Result<Self, StoreError> {
+        let relative = store_metadata_path(SQLITE_MEMORY_PATH, Some(&id))?;
+        let path = canonical_metadata_target(&base.workspace_root, Path::new(&relative))?.path;
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let identity = |path: &Path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            (meta.is_file() && meta.len() > 0).then(|| FileIdentity::from_metadata(&meta))
+        };
+        Ok(Self {
+            options: base.clone().with_store_id(&id),
+            id,
+            file: identity(&path).filter(|_| cfg!(unix)),
+            wal: identity(Path::new(&wal)),
+            path,
+        })
+    }
+
+    fn is_same_database(&self, other: &Self) -> bool {
+        self.path == other.path || (self.file.is_some() && self.file == other.file)
     }
 }
 
-impl PartialEq for DatabaseId {
-    fn eq(&self, other: &Self) -> bool {
-        #[cfg(unix)]
-        if self.file.is_some() && self.file == other.file {
-            return true;
+/// The stores named by `ids`, each database once: ids can differ only by case or lead to hard links.
+/// Of two hard links, keeps the one whose write-ahead log can hold runs the database does not.
+fn distinct_stores(
+    base: &SqliteStoreOptions,
+    ids: Vec<String>,
+) -> Result<Vec<SqliteStoreOptions>, StoreError> {
+    let mut stores: Vec<StoreFile> = Vec::new();
+    for id in ids {
+        let store = StoreFile::new(base, id)?;
+        let Some(kept) = stores.iter_mut().find(|kept| kept.is_same_database(&store)) else {
+            stores.push(store);
+            continue;
+        };
+        if store.wal.is_none() || store.wal == kept.wal {
+            continue;
         }
-        self.path == other.path
+        if kept.wal.is_some() {
+            return Err(StoreError::InvalidWalkMemory(format!(
+                "stores `{}` and `{}` are links to one database, but each has its own `-wal` file \
+                 with changes; read them one at a time",
+                kept.id, store.id
+            )));
+        }
+        *kept = store;
     }
+    Ok(stores.into_iter().map(|store| store.options).collect())
 }
 
 fn read_events(
@@ -202,21 +237,12 @@ fn read_events(
     let options = if ids.is_empty() {
         vec![base]
     } else {
-        ids.into_iter()
-            .map(|id| base.clone().with_store_id(id))
-            .collect()
+        distinct_stores(&base, ids)?
     };
     let mut labels = Vec::new();
     let mut events = Vec::new();
-    let mut seen: Vec<DatabaseId> = Vec::new();
     for option in options {
         let store = SqliteWalkStore::open_readonly(option)?;
-        // Different ids can name one database, for example by case or through a link.
-        let id = DatabaseId::of(store.memory_path());
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
         labels.push(store.store_label());
         events.extend(store.list_run_events(&filter)?);
     }

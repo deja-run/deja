@@ -435,8 +435,9 @@ rest keep screen order. On-screen keyboards and system chrome are left out.
 down. With the warm daemon that is when the daemon drops the device or stops, not after each run. If
 Déjà is killed with `SIGKILL`, or cannot read the earlier value, the setting stays on.
 
-**Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares the
-SHA-256 of its own executable with the build the daemon runs. If they differ and the daemon is idle,
+**Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares a
+digest of its own executable with that of the daemon: SHA-256 of the whole file up to 1 MiB, and of its
+size and five 64 KiB samples above that. If they differ and the daemon is idle,
 the client stops it and starts its own. It leaves the daemon alone if it is still in use after
 2 seconds, if it is too old to stop safely (it does not report a build), or if it started at the same
 moment as the client's own. Then a run prints a warning and uses the device directly, and
@@ -458,7 +459,8 @@ what it saved, and MCP runs save nothing. The files are in `.deja/reports/failur
 
 Each file is listed in `artifacts` with its `attempt` number. Saving is best effort: a file that
 cannot be captured is left out, and the result of the run does not change. The JSON files and the
-crash report are redacted; a crash report that is not valid JSON is not copied. **The screenshot is
+crash report are redacted, including the keys and numbers of a crash report; one that is not valid
+JSON is not copied. **The screenshot is
 not redacted**, so check it before you share it. On macOS and Linux only your user can read these
 files. Déjà does not delete old evidence.
 

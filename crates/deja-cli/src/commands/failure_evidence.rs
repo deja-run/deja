@@ -3,26 +3,27 @@
 //!
 //! Saving is best effort. Nothing here changes how the attempt failed or how it is classified.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
-use deja_core::{ArtifactKind, FailureCategory, RunArtifact};
+use deja_core::{ArtifactKind, FailureCategory, RunArtifact, is_json_secret_key};
 use deja_driver_ios::default_crash_report_dir;
 use deja_flow::{
     FailedStepReport, FlowExecutionOutcome, PlatformDriver, StepFailureKind, UiHierarchy,
     VisibleContext,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Number, Value};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::commands::exec_common::ExecutedAttempt;
 use crate::config::LoadedConfig;
 use crate::fs_safe::{
-    create_private_dir_confined, is_symlink_or_escapes, read_to_string_nofollow_bounded,
-    write_atomic_nofollow_excl_with_mode,
+    FileIdentity, create_private_dir_confined, read_to_string_nofollow_bounded,
+    remove_created_file, write_atomic_nofollow_excl_with_mode,
 };
 use crate::output::{RedactionContext, workspace_relative_display};
 
@@ -33,7 +34,6 @@ const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const EVIDENCE_SCHEMA_VERSION: u32 = 1;
 
 const EVIDENCE_ROOT: &str = ".deja/reports/failures";
-const EVIDENCE_FILE_PREFIX: &str = "failure-attempt-";
 
 /// The evidence files of one run, over all its attempts.
 ///
@@ -42,6 +42,7 @@ const EVIDENCE_FILE_PREFIX: &str = "failure-attempt-";
 pub struct RunEvidence {
     workspace_root: PathBuf,
     dir: PathBuf,
+    created: Mutex<Vec<(PathBuf, FileIdentity)>>,
     keep: bool,
 }
 
@@ -53,6 +54,7 @@ impl RunEvidence {
         Self {
             workspace_root: workspace_root.to_path_buf(),
             dir: workspace_root.join(EVIDENCE_ROOT).join(run),
+            created: Mutex::default(),
             keep: false,
         }
     }
@@ -80,30 +82,38 @@ impl RunEvidence {
         self.discard();
     }
 
-    fn discard(&self) {
-        // Never delete through a symlink that leaves the workspace.
-        if !matches!(
-            is_symlink_or_escapes(&self.workspace_root, &self.dir),
-            Ok(false)
-        ) {
-            return;
+    /// Writes a new file into this run's directory, readable only by the current user, and records it
+    /// for deletion.
+    fn create(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let root = &self.workspace_root;
+        create_private_dir_confined(root, &root.join(EVIDENCE_ROOT))?;
+        let path = create_private_dir_confined(root, &self.dir)?.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            // Not ours, so neither replace it now nor delete it later.
+            return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            // A leading dot marks a file that was still being written.
-            let ours = name.to_str().is_some_and(|name| {
-                name.trim_start_matches('.')
-                    .starts_with(EVIDENCE_FILE_PREFIX)
-            });
-            if ours && let Err(err) = fs::remove_file(entry.path()) {
+        write_atomic_nofollow_excl_with_mode(&path, bytes, Some(0o600))?;
+        let file = FileIdentity::from_metadata(&fs::symlink_metadata(&path)?);
+        self.lock_created().push((path, file));
+        Ok(())
+    }
+
+    fn lock_created(&self) -> MutexGuard<'_, Vec<(PathBuf, FileIdentity)>> {
+        self.created.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Deletes exactly the files this run created, and its directory if nothing else is in there.
+    fn discard(&self) {
+        let created = std::mem::take(&mut *self.lock_created());
+        for (path, file) in &created {
+            if let Err(err) = remove_created_file(&self.workspace_root, path, *file) {
                 warn!(error = %err, "could not delete the failure evidence of a cancelled run");
             }
         }
-        // Fails if anything else is in there, which then stays.
-        let _ = fs::remove_dir(&self.dir);
+        if let Some(dir) = created.first().and_then(|(path, _)| path.parent()) {
+            // Fails if the directory is not empty.
+            let _ = fs::remove_dir(dir);
+        }
     }
 }
 
@@ -285,27 +295,24 @@ impl FailureEvidence<'_> {
         if self.cancel.is_cancelled() {
             return None;
         }
-        let name = format!("{EVIDENCE_FILE_PREFIX}{}{suffix}", self.attempt);
-        let root = &self.config.workspace_root;
-        let written = create_private_dir_confined(root, &root.join(EVIDENCE_ROOT))
-            .and_then(|_| create_private_dir_confined(root, &self.run.dir))
-            .and_then(|dir| {
-                write_atomic_nofollow_excl_with_mode(&dir.join(&name), bytes, Some(0o600))
-            });
-        if let Err(err) = written {
+        let name = format!("failure-attempt-{}{suffix}", self.attempt);
+        if let Err(err) = self.run.create(&name, bytes) {
             debug!(error = %err, ?kind, "could not write failure evidence");
             return None;
         }
         Some(RunArtifact {
             kind,
-            path: workspace_relative_display(root, &self.run.dir.join(&name)),
+            path: workspace_relative_display(
+                &self.config.workspace_root,
+                &self.run.dir.join(&name),
+            ),
             sha256: None,
             attempt: Some(self.attempt),
         })
     }
 }
 
-/// Redacts the decoded values of an `.ips` report, so JSON escapes cannot hide a secret. The report
+/// Redacts the decoded contents of an `.ips` report, so JSON escapes cannot hide a secret. The report
 /// is a header object followed by a payload object, or a single object; anything else gives `None`.
 fn redact_crash_report(text: &str, redaction: &RedactionContext) -> Option<String> {
     let records = serde_json::Deserializer::from_str(text)
@@ -319,9 +326,54 @@ fn redact_crash_report(text: &str, redaction: &RedactionContext) -> Option<Strin
     Some(
         records
             .iter()
-            .map(|record| format!("{}\n", redaction.redact_json(record)))
+            .map(|record| format!("{}\n", redact_crash_json(record, redaction)))
             .collect(),
     )
+}
+
+/// Like [`RedactionContext::redact_json`], and also redacts object keys and numbers. Déjà's own
+/// reports have fixed keys and numeric fields, but other programs decide what a crash report holds.
+fn redact_crash_json(value: &Value, redaction: &RedactionContext) -> Value {
+    match value {
+        Value::String(text) => redaction.redact_str(text).into(),
+        Value::Number(number) if number_may_hold_secret(number, redaction) => "[REDACTED]".into(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| redact_crash_json(item, redaction))
+            .collect(),
+        Value::Object(fields) => {
+            let mut redacted = Map::with_capacity(fields.len());
+            for (key, field) in fields {
+                let field = if is_json_secret_key(key) && (field.is_string() || field.is_number()) {
+                    "<redacted>".into()
+                } else {
+                    redact_crash_json(field, redaction)
+                };
+                // Keys that differ only in the secret become equal; number them to keep every field.
+                let key = redaction.redact_str(key);
+                let mut unique = key.clone();
+                let mut copy = 2;
+                while redacted.contains_key(&unique) {
+                    unique = format!("{key} ({copy})");
+                    copy += 1;
+                }
+                redacted.insert(unique, field);
+            }
+            Value::Object(redacted)
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
+    }
+}
+
+fn number_may_hold_secret(number: &Number, redaction: &RedactionContext) -> bool {
+    /// From 2^53 on, `f64` skips integers, so the original digits are lost and cannot be compared.
+    const FIRST_INEXACT: f64 = 9_007_199_254_740_992.0;
+    let text = number.to_string();
+    redaction.redact_str(&text) != text
+        || (number.is_f64()
+            && number
+                .as_f64()
+                .is_none_or(|value| value.abs() >= FIRST_INEXACT))
 }
 
 /// Runs one device call within [`CAPTURE_TIMEOUT`], telling the driver to stop when time is up or
@@ -350,5 +402,61 @@ where
             debug!("timed out capturing failure evidence");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn redact(text: &str) -> Value {
+        let secrets = ["hunter2-horse", "4815162342"].map(str::to_string);
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "99887766".to_string())]);
+        let redaction = RedactionContext::new(Path::new("/work/app"), None, &secrets, &env);
+        let redacted = redact_crash_report(text, &redaction).expect("valid report");
+        for secret in ["hunter2-horse", "4815162342", "99887766"] {
+            assert!(!redacted.contains(secret), "{secret} in {redacted}");
+        }
+        serde_json::from_str(&redacted).expect("valid JSON")
+    }
+
+    #[test]
+    fn crash_report_keys_are_redacted_without_losing_fields() {
+        let mask = "<redacted-fixture-value>";
+        let report = redact(
+            r#"{"as hunter2-horse": 1, "as hunter2\u002dhorse!": {"4815162342": true},
+                "hunter2-horse": "a", "4815162342": "b", "<redacted-fixture-value>": "c",
+                "authToken": "abc", "tokenId": 7, "hunter2-horse password": "abc"}"#,
+        );
+        assert_eq!(report[format!("as {mask}")], 1);
+        assert_eq!(report[format!("as {mask}!")], json!({mask: true}));
+        let mut collided = [mask, &format!("{mask} (2)"), &format!("{mask} (3)")]
+            .map(|key| report[key].as_str().unwrap().to_string());
+        collided.sort();
+        assert_eq!(collided, ["a", "b", "c"]);
+        assert_eq!(report["authToken"], "<redacted>");
+        assert_eq!(report["tokenId"], "<redacted>");
+        assert_eq!(report[format!("{mask} password")], "<redacted>");
+        assert_eq!(report.as_object().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn crash_report_numbers_are_redacted() {
+        let report = redact(
+            r#"{"secret numbers": [4815162342, -4815162342, 4815162342.0, 4.815162342e9, 14815162342, 99887766],
+                "too large to compare": [48151623424815162342481516234200, -1e300],
+                "harmless": [0, 42, -7, 1.5, 18446744073709551615, true, null]}"#,
+        );
+        for (key, count) in [("secret numbers", 6), ("too large to compare", 2)] {
+            assert_eq!(report[key], json!(vec!["[REDACTED]"; count]), "{key}");
+        }
+        assert_eq!(
+            report["harmless"],
+            json!([0, 42, -7, 1.5, u64::MAX, true, null])
+        );
     }
 }
