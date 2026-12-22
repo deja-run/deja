@@ -6,7 +6,9 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use deja_core::{CrashSignalSource, FailureCategory, ProviderKeyRedactor, Redactor, RunAttempt};
+use deja_core::{
+    CrashSignalSource, FailureCategory, ProviderKeyRedactor, Redactor, RunAttempt, redact_combined,
+};
 
 /// Attributes whose numeric/status values must never be altered by redaction so CI parsers
 /// always read intact test counts and statuses.
@@ -741,7 +743,7 @@ where
     out
 }
 
-/// Convenience helper chaining `deja_core::Redactor` + `deja_core::ProviderKeyRedactor`
+/// Convenience helper applying `deja_core::Redactor` and `deja_core::ProviderKeyRedactor` together
 /// over a JUnit XML document via [`redact_junit`].
 #[must_use]
 pub fn redact_junit_with_redactors(
@@ -749,7 +751,7 @@ pub fn redact_junit_with_redactors(
     redactor: &Redactor,
     provider: &ProviderKeyRedactor,
 ) -> String {
-    redact_junit(xml, |text| provider.redact(&redactor.redact(text)))
+    redact_junit(xml, |text| redact_combined(redactor, provider, text))
 }
 
 fn extract_tag_attr<'a>(tag: &'a str, target_name: &str) -> Option<&'a str> {

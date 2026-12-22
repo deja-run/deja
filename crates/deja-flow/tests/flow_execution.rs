@@ -5877,3 +5877,19 @@ async fn deja83_missed_waits_and_scrolls_list_similar_ids_first() {
         );
     }
 }
+
+#[test]
+fn junit_redaction_hides_a_url_password_when_a_fixture_value_covers_the_scheme() {
+    let redactor = create_redactor(
+        "/tmp/ws",
+        None,
+        &["blue-sample", "sample postgres"].map(String::from),
+    );
+    let provider = provider_key_redactor(std::iter::empty::<(&str, &str)>());
+    let xml = "<testsuite><testcase name=\"a\"><failure message=\"blue-sample postgres://user:supersecretpw@db.example.com\"/></testcase></testsuite>";
+    let redacted = redact_junit_with_redactors(xml, &redactor, &provider);
+    assert!(redacted.contains("@db.example.com"), "{redacted}");
+    for secret in ["supersecretpw", "blue-", "postgres"] {
+        assert!(!redacted.contains(secret), "{redacted}");
+    }
+}

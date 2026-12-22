@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
-    WalkFailure, create_redactor, provider_key_redactor,
+    WalkFailure, create_redactor, provider_key_redactor, redact_combined,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1189,9 +1189,7 @@ impl FlowExecutor {
     }
 
     fn scrub(&self, text: &str) -> String {
-        self.config
-            .provider_redactor
-            .redact(&self.config.redactor.redact(text))
+        redact_combined(&self.config.redactor, &self.config.provider_redactor, text)
     }
 
     fn scrub_failed_step(&self, ctx: &mut FailedStepContext) {

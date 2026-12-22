@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deja_core::{LaunchArgumentValue, provider_key_redactor};
+use deja_core::{LaunchArgumentValue, provider_key_redactor, redact_combined};
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, DriverCapabilities, DriverCapability, DriverCrashSignal,
     DriverError, DriverFuture, KeyPress, LaunchOptions, ObservationSource, OpenLinkOptions,
@@ -2967,12 +2967,9 @@ fn scrub_visible_sample(
 
     let scrubbed: Vec<String> = sample
         .iter()
-        .map(|item| {
-            let step1 = match redactor {
-                Some(r) => r.redact(item),
-                None => item.clone(),
-            };
-            provider.redact(&step1)
+        .map(|item| match redactor {
+            Some(redactor) => redact_combined(redactor, provider, item),
+            None => provider.redact(item),
         })
         .collect();
 

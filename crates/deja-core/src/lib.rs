@@ -63,7 +63,8 @@ pub use manifest::{
 };
 pub use redaction::{
     KEY_FLOOR, PASSWORD_FLOOR, ProviderKeyRedactor, Redactor, create_redactor, is_json_secret_key,
-    is_key_like_name, provider_key_redactor, redact_json, secret_floor,
+    is_key_like_name, provider_key_redactor, redact_combined, redact_json, redact_json_combined,
+    secret_floor,
 };
 pub use secret_scan::{
     MIN_FORBIDDEN_VALUE_LENGTH, bytes_hold_forbidden_value, holds_forbidden_value,

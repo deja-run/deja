@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-use deja_core::{ProviderKeyRedactor, Redactor, provider_key_redactor};
+use deja_core::{ProviderKeyRedactor, Redactor, provider_key_redactor, redact_combined};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -968,7 +968,7 @@ impl<'a> Scrubber<'a> {
 
     fn scrub(&self, raw: &str) -> String {
         match self.redactor {
-            Some(r) => self.provider.redact(&r.redact(raw)),
+            Some(r) => redact_combined(r, &self.provider, raw),
             None => self.provider.redact(raw),
         }
     }

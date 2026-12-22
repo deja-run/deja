@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use deja_core::{
     ArtifactKind, CacheStatus, EngineReport, EngineSource, FailureCategory, ProviderKeyRedactor,
     Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, create_redactor,
-    normalize_goal, provider_key_redactor, redact_json, secret_floor,
+    normalize_goal, provider_key_redactor, redact_combined, redact_json_combined, secret_floor,
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
@@ -301,7 +301,7 @@ impl RedactionContext {
     /// Redact an arbitrary text string through both configured and provider-key redactors.
     #[must_use]
     pub fn redact_str(&self, text: &str) -> String {
-        self.provider.redact(&self.redactor.redact(text))
+        redact_combined(&self.redactor, &self.provider, text)
     }
 
     /// Derive a safe display/export `goalKey` by redacting `raw_goal` BEFORE normalizing/lowercasing,
@@ -332,8 +332,7 @@ impl RedactionContext {
     /// Recursively redact a JSON value (secret key names + workspace/home/fixture + provider patterns).
     #[must_use]
     pub fn redact_json(&self, value: &Value) -> Value {
-        let first = redact_json(value, &self.redactor);
-        redact_json_provider_pass(&first, &self.provider)
+        redact_json_combined(value, &self.redactor, &self.provider)
     }
 
     /// Serialize and redact a [`CliRunReport`] to a JSON value.
@@ -393,26 +392,6 @@ fn slugify_for_redaction(lower: &str) -> String {
         slug.pop();
     }
     slug
-}
-
-fn redact_json_provider_pass(value: &Value, provider: &ProviderKeyRedactor) -> Value {
-    match value {
-        Value::String(s) => Value::String(provider.redact(s)),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| redact_json_provider_pass(item, provider))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), redact_json_provider_pass(v, provider));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
 }
 
 /// Convert a path inside `workspace_root` to a clean workspace-relative `/` string when possible.
@@ -1260,5 +1239,29 @@ mod tests {
         };
         let json = redaction.redact_batch_report(&batch).unwrap();
         assert_eq!(json["goals"][0]["report"]["failedStep"], failed_step);
+    }
+
+    /// A fixture value covers the scheme of a URL with a password, and a fixture value overlaps an
+    /// environment secret.
+    #[test]
+    fn redaction_hides_secrets_that_overlap_fixture_values() {
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "shared-right-part".to_string())]);
+        let redaction = RedactionContext::new(
+            Path::new("/tmp/ws"),
+            None,
+            &["blue-sample", "sample postgres", "left-part-shared"].map(String::from),
+            &env,
+        );
+        for (text, expected) in [
+            (
+                "blue-sample postgres://user:supersecretpw@db.example.com",
+                "<redacted-fixture-value>://user:<redacted-secret>@db.example.com",
+            ),
+            ("a left-part-shared-right-part b", "a <redacted-secret> b"),
+        ] {
+            assert_eq!(redaction.redact_str(text), expected);
+            let json = redaction.redact_json(&serde_json::json!({"steps": [{"text": text}]}));
+            assert_eq!(json, serde_json::json!({"steps": [{"text": expected}]}));
+        }
     }
 }
