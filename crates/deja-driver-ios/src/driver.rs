@@ -157,6 +157,7 @@ enum SessionState {
         dirty: Arc<AtomicBool>,
         teardown_delay: Duration,
         teardown_done: Option<Arc<AtomicBool>>,
+        sim_lock: Option<Arc<SimulatorLockGuard>>,
     },
 }
 
@@ -193,6 +194,17 @@ impl Drop for ResetStoppingGuard<'_> {
         if matches!(*guard, SessionState::Stopping) {
             *guard = SessionState::Detached;
         }
+    }
+}
+
+/// The simulator lock a live session holds. Clone it before [`teardown_session`] to keep the simulator
+/// owned while its settings are restored.
+fn session_sim_lock(state: &SessionState) -> Option<Arc<SimulatorLockGuard>> {
+    match state {
+        SessionState::Runner { session, .. } => session.sim_lock(),
+        SessionState::Detached | SessionState::Stopping => None,
+        #[cfg(test)]
+        SessionState::Mock { sim_lock, .. } => sim_lock.clone(),
     }
 }
 
@@ -397,6 +409,7 @@ impl IosDriver {
             dirty: Arc::new(AtomicBool::new(false)),
             teardown_delay,
             teardown_done,
+            sim_lock: None,
         };
         drop(guard);
         Ok(driver)
@@ -752,7 +765,7 @@ impl IosDriver {
 
     /// Puts Reduce Motion back to its recorded value, keeping the record if that fails so a later
     /// attach, invalidation, or `shutdown` can retry. Never fails the caller. Call with `lifecycle`
-    /// held; `lock_held` says whether the caller or a live session already holds the simulator lock.
+    /// held, after any runner is stopped; `lock_held` says whether the caller holds the simulator lock.
     async fn restore_prior_reduce_motion_locked(&self, lock_held: bool) {
         let Some(prior) = *self.lock_prior_reduce_motion() else {
             return;
@@ -829,9 +842,12 @@ impl IosDriver {
             }
         };
         if let Some(old) = taken {
-            // Restore while the runner still holds the simulator lock.
-            self.restore_prior_reduce_motion_locked(true).await;
+            // Stop the runner first, so an interrupted action cannot keep typing during the restore,
+            // but keep the simulator locked until the restore ends.
+            let held_lock = session_sim_lock(&old);
             let _ = teardown_session(old).await;
+            self.restore_prior_reduce_motion_locked(held_lock.is_some())
+                .await;
         }
     }
 
@@ -2244,13 +2260,13 @@ impl PlatformDriver for IosDriver {
                     std::mem::replace(&mut *guard, SessionState::Stopping)
                 }
             };
-            // Restore while the runner still holds the simulator lock.
-            let runner_owns_lock = !matches!(taken, SessionState::Detached);
-            self.restore_prior_reduce_motion_locked(runner_owns_lock)
+            // Same order as `invalidate_session_locked`: stop the runner, then restore while the
+            // simulator is still locked.
+            let held_lock = session_sim_lock(&taken);
+            let teardown_res = teardown_session(taken).await;
+            self.restore_prior_reduce_motion_locked(held_lock.is_some())
                 .await;
-            teardown_session(taken)
-                .await
-                .map_err(|err| map_ios_err("shutdown", err))
+            teardown_res.map_err(|err| map_ios_err("shutdown", err))
         })
     }
 
@@ -5930,8 +5946,8 @@ esac
             assert!(res.is_err(), "attach must fail without xcodebuild");
         }
 
-        /// Turns Reduce Motion on the way an attach does, then installs a mock live session. The
-        /// flag is set once that session's teardown ends.
+        /// Turns Reduce Motion on the way an attach does, then installs a mock live session that
+        /// holds the simulator lock. The flag is set once that session's teardown ends.
         async fn attach_live(&self, driver: &IosDriver) -> (MockAgent, Arc<AtomicBool>) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             driver
@@ -5950,6 +5966,7 @@ esac
                 dirty: Arc::default(),
                 teardown_delay: Duration::ZERO,
                 teardown_done: Some(Arc::clone(&teardown_done)),
+                sim_lock: Some(Arc::new(self.lock())),
             };
             (mock, teardown_done)
         }
@@ -6150,35 +6167,44 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn reduce_motion_is_restored_before_a_live_runner_is_torn_down() {
-        for invalidate in [false, true] {
-            let sim = MotionSim::new("motion-order", None);
-            let driver = sim.driver(true);
-            let (mock, teardown_done) = sim.attach_live(&driver).await;
-            // Stands in for the lock a real runner session holds until its teardown ends.
-            let runner_lock = sim.lock();
+    async fn live_runner_is_torn_down_before_reduce_motion_is_restored_and_unlocked() {
+        for (initial, restore, pause) in [
+            (None, "delete", "pause-delete"),
+            (Some("0"), "write 0", "pause-write"),
+        ] {
+            for invalidate in [false, true] {
+                let sim = MotionSim::new("motion-order", initial);
+                let driver = sim.driver(true);
+                let (mock, teardown_done) = sim.attach_live(&driver).await;
 
-            // Delaying the restore shows that teardown waits for it.
-            sim.set("pause-delete", true);
-            let end_session = async {
-                if invalidate {
-                    let client = mock.client();
-                    driver
-                        .invalidate_session_if_matching(client.base_url())
-                        .await;
-                } else {
-                    driver.shutdown().await.expect("shutdown");
-                }
-            };
-            tokio::join!(end_session, async {
-                sim.wait_for_log("delete").await;
-                assert!(!teardown_done.load(Ordering::SeqCst));
-            });
-            assert!(teardown_done.load(Ordering::SeqCst));
-            assert!(driver.is_detached());
-            assert_eq!(sim.value(), None);
-            assert!(driver.lock_prior_reduce_motion().is_none());
-            drop(runner_lock);
+                // The slow restore leaves time to look at the state while it runs.
+                sim.set(pause, true);
+                let end_session = async {
+                    if invalidate {
+                        let client = mock.client();
+                        driver
+                            .invalidate_session_if_matching(client.base_url())
+                            .await;
+                    } else {
+                        driver.shutdown().await.expect("shutdown");
+                    }
+                };
+                tokio::join!(end_session, async {
+                    sim.wait_for_log(restore).await;
+                    assert!(
+                        teardown_done.load(Ordering::SeqCst),
+                        "`{restore}` ran before the runner stopped (invalidate: {invalidate})"
+                    );
+                    assert!(
+                        sim.try_lock().is_err(),
+                        "unlocked before `{restore}` ended (invalidate: {invalidate})"
+                    );
+                });
+                assert!(driver.is_detached());
+                assert_eq!(sim.value().as_deref(), initial);
+                assert!(driver.lock_prior_reduce_motion().is_none());
+                drop(sim.lock());
+            }
         }
     }
 

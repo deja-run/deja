@@ -857,27 +857,37 @@ final class XcuiActions {
         var hasSnapshotFocus = false
         var lastSnapshot: XCUIElementSnapshot?
 
+        // `hasKeyboardFocus` is the attribute `typeText` itself checks.
+        func hasKeyboardFocusPredicateExists() -> Bool {
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "hasKeyboardFocus == true"))
+                .firstMatch
+                .exists
+        }
+
         func waitForFocus(_ seconds: TimeInterval) {
             let focusDeadline = Date().addingTimeInterval(seconds)
             while Date() < focusDeadline {
                 if let snap = try? app.snapshot() {
                     lastSnapshot = snap
                     let info = inspectSnapshotFocusAndKeyboard(snap)
-                    if info.hasFocus {
-                        hasSnapshotFocus = true
-                    }
                     if info.keyboardHeight > 0 {
                         hadSoftwareKeyboard = true
                         keyboardVisibleInSnapshot = true
-                        focused = true
-                        return
                     }
                     if info.hasFocus {
+                        hasSnapshotFocus = true
+                        focused = true
                         // Check once for out-of-process software keyboard (e.g. InputUI on simulator).
-                        checkedOutOfProcessKeyboard = true
-                        if app.keyboards.firstMatch.exists {
-                            hadSoftwareKeyboard = true
+                        if !hadSoftwareKeyboard && !checkedOutOfProcessKeyboard {
+                            checkedOutOfProcessKeyboard = true
+                            hadSoftwareKeyboard = app.keyboards.firstMatch.exists
                         }
+                        return
+                    }
+                    // A keyboard can stay up while focus moves between fields, so it is only a hint
+                    // that the snapshot may have missed the focused one. Keep polling without focus.
+                    if info.keyboardHeight > 0 && hasKeyboardFocusPredicateExists() {
                         focused = true
                         return
                     }
@@ -908,15 +918,9 @@ final class XcuiActions {
 
         // DEJA-99: `typeText` without keyboard focus records an XCTest failure and drops the text, so
         // report it instead. Snapshot `hasFocus` can miss a focused field, and a keyboard can stay
-        // visible while its field resigns focus; `hasKeyboardFocus` is the attribute `typeText` itself
-        // checks.
-        if !hasSnapshotFocus {
-            let focusedElement = app.descendants(matching: .any)
-                .matching(NSPredicate(format: "hasKeyboardFocus == true"))
-                .firstMatch
-            if !focusedElement.exists {
-                return .noKeyboardFocus
-            }
+        // visible while its field resigns focus.
+        if !hasSnapshotFocus && !hasKeyboardFocusPredicateExists() {
+            return .noKeyboardFocus
         }
 
         app.typeText(text)

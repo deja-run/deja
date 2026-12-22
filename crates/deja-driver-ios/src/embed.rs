@@ -120,7 +120,8 @@ mod tests {
     }
 
     /// The runner has no unit-test target, so this pins the guard in the source: only observed focus,
-    /// never a visible keyboard, may skip the `hasKeyboardFocus` check before typing.
+    /// never a visible keyboard, may end the focus wait or skip the `hasKeyboardFocus` check before
+    /// typing.
     #[test]
     fn typing_checks_keyboard_focus_even_when_a_keyboard_is_visible() {
         let file = EMBEDDED_FILES
@@ -143,19 +144,49 @@ mod tests {
             .join("\n");
         assert!(
             code.trim_end().ends_with(
-                "if !hasSnapshotFocus {\n\
-                 let focusedElement = app.descendants(matching: .any)\n\
-                 .matching(NSPredicate(format: \"hasKeyboardFocus == true\"))\n\
-                 .firstMatch\n\
-                 if !focusedElement.exists {\n\
+                "if !hasSnapshotFocus && !hasKeyboardFocusPredicateExists() {\n\
                  return .noKeyboardFocus\n\
-                 }\n\
                  }"
             ),
             "{code}"
         );
+        assert!(
+            code.contains(
+                "func hasKeyboardFocusPredicateExists() -> Bool {\n\
+                 app.descendants(matching: .any)\n\
+                 .matching(NSPredicate(format: \"hasKeyboardFocus == true\"))\n\
+                 .firstMatch\n\
+                 .exists\n\
+                 }"
+            ),
+            "{code}"
+        );
+
+        // A visible keyboard alone must not end the focus wait: `focused` is set only after a
+        // focused snapshot or a passing `hasKeyboardFocus` check.
+        let wait = code
+            .split_once("func waitForFocus(")
+            .expect("waitForFocus")
+            .1
+            .split_once("waitForFocus(Self.typeFocusWait)")
+            .expect("first focus wait")
+            .0;
+        for guarded in [
+            "if info.keyboardHeight > 0 {\n\
+             hadSoftwareKeyboard = true\n\
+             keyboardVisibleInSnapshot = true\n\
+             }",
+            "if info.hasFocus {\nhasSnapshotFocus = true\nfocused = true\n",
+            "if info.keyboardHeight > 0 && hasKeyboardFocusPredicateExists() {\n\
+             focused = true\n\
+             return\n\
+             }",
+        ] {
+            assert!(wait.contains(guarded), "missing {guarded:?} in:\n{wait}");
+        }
         assert_eq!(code.matches("hasSnapshotFocus = true").count(), 1);
-        assert!(code.contains("if info.hasFocus {\nhasSnapshotFocus = true\n}"));
+        assert_eq!(code.matches("focused = true").count(), 2);
+        assert_eq!(wait.lines().filter(|line| *line == "return").count(), 2);
     }
 
     #[test]

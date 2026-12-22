@@ -289,6 +289,11 @@ impl IosRunnerSession {
         &self.udid
     }
 
+    /// See [`ManagedXcodebuild::sim_lock`].
+    pub fn sim_lock(&self) -> Option<Arc<SimulatorLockGuard>> {
+        self.managed.sim_lock()
+    }
+
     pub fn build_artifact(&self) -> &RunnerBuildArtifact {
         &self.build_artifact
     }
