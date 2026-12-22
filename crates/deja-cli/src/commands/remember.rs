@@ -854,6 +854,7 @@ pub async fn run(
         report.core.artifacts.extend(attempt.artifacts.clone());
         report.timing = Some(timing);
         report.visible_context = attempt.visible_context;
+        report.failed_step = attempt.failed_step;
         return finalize_run_report(
             deps,
             &config.workspace_root,

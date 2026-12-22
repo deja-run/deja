@@ -3769,3 +3769,174 @@ async fn regression_r2_f2_cancelled_queued_request_does_not_wait_for_lock_holder
     assert_eq!(first["id"], 1);
     client.close_and_join().await;
 }
+
+#[tokio::test]
+async fn deja100_run_remember_and_inline_payloads_locate_the_failing_step() {
+    let ws = TempWs::new("deja100");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/two.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible:\n    text: One\n    timeout: 40\n- assertVisible:\n    text: Two\n    timeout: 40\n",
+    );
+    let tree = |labels: &[&str]| {
+        let nodes = labels.iter().enumerate();
+        make_hierarchy(
+            TEST_APP_ID,
+            nodes.map(|(i, l)| make_node(i, l, l)).collect(),
+        )
+    };
+    // Launch 1 (remember) passes. Launches 2 and 3 (run) and 4 and 5 (remember) miss `One` first
+    // and `Two` second, so the two attempts of each call fail at different steps.
+    let trees = [
+        tree(&["One", "Two"]),
+        tree(&["Nothing"]),
+        tree(&["One", "Nothing"]),
+    ];
+    let mut driver = MockDriver::new(vec![trees[0].clone()]);
+    let script = driver.hierarchies.clone();
+    driver = driver.with_on_launch(Arc::new(move |n| {
+        let tree = match n {
+            1 => &trees[0],
+            n if n % 2 == 0 => &trees[1],
+            _ => &trees[2],
+        };
+        *script.lock().unwrap() = vec![tree.clone()];
+    }));
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let at = |file: &str, index: usize, line: usize| {
+        json!({
+            "stepIndex": index,
+            "command": "assertVisible",
+            "kind": "assertion_failed",
+            "flowFile": file,
+            "flowLine": line
+        })
+    };
+    let latest = || -> Value {
+        let text = fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let ok = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Two", "flow": "flows/two.yaml"}),
+        )
+        .await;
+    assert_eq!(ok["result"]["isError"], false, "{ok}");
+    assert!(
+        ok["result"]["structuredContent"]
+            .get("failedStep")
+            .is_none()
+    );
+    assert!(latest().get("failedStep").is_none());
+    // Without a manifest a replay runs the stored copy, so that is the file it names.
+    let stored = latest()["yamlPath"].as_str().unwrap().to_string();
+
+    // `deja_run` reports attempt 1, which also supplies `failure`.
+    let run = client
+        .call_tool(
+            json!(2),
+            "deja_run",
+            json!({"goal": "Two", "rerunFailed": true}),
+        )
+        .await;
+    let sc = &run["result"]["structuredContent"];
+    assert_eq!(sc["outcome"], "flaky", "{run}");
+    assert_eq!(sc["failure"], sc["attempts"][0]["failure"]);
+    assert_eq!(sc["failedStep"], at(&stored, 1, 4));
+    assert_eq!(latest()["failedStep"], at(&stored, 1, 4));
+
+    // `deja_remember` reports the last attempt, which also supplies `failure`.
+    let rem = client
+        .call_tool(
+            json!(3),
+            "deja_remember",
+            json!({"goal": "Other", "flow": "flows/two.yaml", "retries": 1}),
+        )
+        .await;
+    let sc = &rem["result"]["structuredContent"];
+    assert_eq!(sc["passed"], false, "{rem}");
+    assert_eq!(sc["failure"], sc["attempts"][1]["failure"]);
+    assert_eq!(sc["failedStep"], at("flows/two.yaml", 2, 7));
+    assert_eq!(latest()["failedStep"], at("flows/two.yaml", 2, 7));
+
+    // Inline YAML has lines but no file; array steps have neither.
+    let inline = json!({
+        "stepIndex": 1,
+        "command": "assertVisible",
+        "kind": "assertion_failed",
+        "flowLine": 2
+    });
+    let mut array = inline.clone();
+    array.as_object_mut().unwrap().remove("flowLine");
+    let steps = [
+        (
+            json!("- scroll\n- assertVisible:\n    text: Absent\n    timeout: 40\n"),
+            inline,
+        ),
+        (
+            json!(["scroll", {"assertVisible": {"text": "Absent", "timeout": 40}}]),
+            array,
+        ),
+    ];
+    for (i, (steps, expected)) in steps.into_iter().enumerate() {
+        let batch = client
+            .call_tool(json!(10 + i), "deja_exec_batch", json!({"steps": steps}))
+            .await;
+        let sc = &batch["result"]["structuredContent"];
+        assert_eq!(sc["passed"], false, "{batch}");
+        assert_eq!(sc["failedStep"], expected, "{batch}");
+    }
+    let pass = client
+        .call_tool(json!(20), "deja_exec_batch", json!({"steps": "- scroll\n"}))
+        .await;
+    let sc = &pass["result"]["structuredContent"];
+    assert_eq!(sc["passed"], true, "{pass}");
+    assert!(sc.get("failedStep").is_none());
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn deja100_failed_step_flow_file_is_redacted() {
+    let ws = TempWs::new("deja100-secret");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/hunter2-secret.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible:\n    text: Absent\n    timeout: 40\n",
+    );
+    let driver = MockDriver::new(vec![make_hierarchy(
+        TEST_APP_ID,
+        vec![make_node(0, "a", "A")],
+    )]);
+    let mut cfg = default_config(&ws, Some(build_file));
+    cfg.forbidden_values = vec!["hunter2-secret".to_string()];
+    let mut client = McpTestClient::spawn(
+        cfg,
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let rem = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Secret", "flow": "flows/hunter2-secret.yaml"}),
+        )
+        .await;
+    let sc = &rem["result"]["structuredContent"];
+    assert_eq!(
+        sc["failedStep"]["flowFile"], "flows/<redacted-fixture-value>.yaml",
+        "{rem}"
+    );
+    assert!(!rem.to_string().contains("hunter2"), "{rem}");
+    let latest = fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap();
+    assert!(latest.contains("failedStep") && !latest.contains("hunter2"));
+    client.close_and_join().await;
+}

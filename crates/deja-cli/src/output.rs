@@ -14,9 +14,9 @@ use deja_core::{
     normalize_goal, provider_key_redactor, redact_json,
 };
 use deja_flow::{
-    BatchJunitCase, RunTimingBreakdown, SynthesizedAttemptsJunitInput, SynthesizedJunitInput,
-    VisibleContext, prepare_junit, synthesized_attempts_junit, synthesized_batch_junit,
-    synthesized_junit, write_redacted_junit,
+    BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
+    SynthesizedJunitInput, VisibleContext, prepare_junit, synthesized_attempts_junit,
+    synthesized_batch_junit, synthesized_junit, write_redacted_junit,
 };
 use deja_store::validate_store_id;
 use serde::{Deserialize, Serialize};
@@ -97,7 +97,7 @@ impl OutputSink {
 }
 
 /// Additive schema-1 CLI run report wrapping [`RunResult`] with runtime, timing breakdown,
-/// and bounded visible error context (`DEJA-83`).
+/// bounded visible error context (`DEJA-83`), and the failing step's location (`DEJA-100`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliRunReport {
@@ -109,6 +109,9 @@ pub struct CliRunReport {
     pub timing: Option<RunTimingBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_context: Option<VisibleContext>,
+    /// Failing step of the same attempt that supplies `failure`; absent when the run passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<FailedStepReport>,
 }
 
 /// Summary of one execution shard (device + isolated store) in a batch run.
@@ -271,6 +274,15 @@ impl RedactionContext {
         vc.map_items(|item| self.redact_str(item))
     }
 
+    /// Redact the flow path of a [`FailedStepReport`]; its other fields never hold user text.
+    #[must_use]
+    pub fn redact_failed_step(&self, step: &FailedStepReport) -> FailedStepReport {
+        FailedStepReport {
+            flow_file: step.flow_file.as_deref().map(|f| self.redact_str(f)),
+            ..step.clone()
+        }
+    }
+
     /// Recursively redact a JSON value (secret key names + workspace/home/fixture + provider patterns).
     #[must_use]
     pub fn redact_json(&self, value: &Value) -> Value {
@@ -284,6 +296,12 @@ impl RedactionContext {
         if let Some(obj) = raw.as_object_mut() {
             let safe_key = self.redact_goal_key(&report.core.identity.goal);
             obj.insert("goalKey".to_string(), Value::String(safe_key));
+            if let Some(ref step) = report.failed_step {
+                obj.insert(
+                    "failedStep".to_string(),
+                    serde_json::to_value(self.redact_failed_step(step))?,
+                );
+            }
         }
         Ok(self.redact_json(&raw))
     }
@@ -305,6 +323,10 @@ impl RedactionContext {
             entry.goal_key = self.redact_goal_key(&entry.goal);
             if let Some(ref mut inner) = entry.report {
                 inner.core.goal_key = self.redact_goal_key(&inner.core.identity.goal);
+                inner.failed_step = inner
+                    .failed_step
+                    .as_ref()
+                    .map(|step| self.redact_failed_step(step));
             }
         }
         let raw = serde_json::to_value(&scrubbed)?;
@@ -828,6 +850,27 @@ pub fn emit_summary(out: &OutputSink, json_mode: bool, summary_line: &str) {
     }
 }
 
+/// Human `  at: ...` line locating a failing step, or `None` when the run failed before any step
+/// started (attach, parse, or timeout), where step index 0 would point at an innocent step.
+fn format_failed_step_location(
+    step: &FailedStepReport,
+    redaction: &RedactionContext,
+) -> Option<String> {
+    let idx = step.step_index;
+    let file = step.flow_file.as_deref().map(|f| redaction.redact_str(f));
+    Some(match (file, step.flow_line) {
+        (Some(file), Some(line)) => format!("  at: {file}:{line} (step index {idx})"),
+        (Some(file), None) => format!("  at: {file} (step index {idx})"),
+        (None, Some(line)) => format!("  at: line {line} (step index {idx})"),
+        (None, None)
+            if idx == 0 && matches!(step.command.as_str(), "ensureSession" | "parse" | "flow") =>
+        {
+            return None;
+        }
+        (None, None) => format!("  at: step index {idx}"),
+    })
+}
+
 /// Print a human-readable summary of a [`CliRunReport`] (already redacted).
 pub fn print_human_run_report(
     out: &OutputSink,
@@ -881,6 +924,13 @@ pub fn print_human_run_report(
                 .map(|s| redaction.redact_str(s))
                 .unwrap_or_else(|| "unknown".to_string())
         ));
+        if let Some(line) = report
+            .failed_step
+            .as_ref()
+            .and_then(|step| format_failed_step_location(step, redaction))
+        {
+            out.writeln_stdout(&line);
+        }
         if let Some(ref crash) = failure.crash {
             out.writeln_stdout(&format!(
                 "  crash: {:?} (process={}, report={})",
@@ -912,11 +962,8 @@ mod tests {
     use super::*;
     use deja_core::{WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity};
 
-    #[test]
-    fn summary_line_matches_v1_grammar_and_escapes_goal() {
-        let env = BTreeMap::new();
-        let redaction = RedactionContext::new(Path::new("/tmp/ws"), None, &[], &env);
-        let result = RunResult {
+    fn passed_result() -> RunResult {
+        RunResult {
             schema_version: WALK_RESULT_SCHEMA_VERSION,
             command: RunCommand::Run,
             identity: WalkIdentity {
@@ -953,7 +1000,14 @@ mod tests {
             replayed_on_new_build: None,
             engine: Some(native_engine_report()),
             attempts: None,
-        };
+        }
+    }
+
+    #[test]
+    fn summary_line_matches_v1_grammar_and_escapes_goal() {
+        let env = BTreeMap::new();
+        let redaction = RedactionContext::new(Path::new("/tmp/ws"), None, &[], &env);
+        let result = passed_result();
         let line = format_summary_line(&result, &redaction);
         assert_eq!(
             line,
@@ -1000,5 +1054,149 @@ mod tests {
         assert!(flaky_line.contains("attempts=2 attempt1=selector attempt2=none"));
         assert!(flaky_line.contains("attempt1_step=Tap%20on%20Checkout"));
         assert!(flaky_line.ends_with(" goal=complete%20checkout%21"));
+    }
+
+    fn step(file: Option<&str>, line: Option<u32>, idx: usize, command: &str) -> FailedStepReport {
+        FailedStepReport {
+            step_index: idx,
+            command: command.to_string(),
+            kind: deja_flow::StepFailureKind::SelectorNotFound,
+            flow_file: file.map(ToString::to_string),
+            flow_line: line,
+        }
+    }
+
+    fn failed_report(failed_step: Option<FailedStepReport>) -> CliRunReport {
+        let mut core = passed_result();
+        core.outcome = RunOutcome::Failed;
+        core.passed = false;
+        core.failure = Some(WalkFailure {
+            category: FailureCategory::Selector,
+            advisory: true,
+            repair_eligible: true,
+            failing_step: Some("Tap on Checkout".to_string()),
+            raw_artifact_path: None,
+            crash: None,
+        });
+        CliRunReport {
+            core,
+            runtime: None,
+            timing: None,
+            visible_context: None,
+            failed_step,
+        }
+    }
+
+    #[test]
+    fn human_report_locates_the_failing_step_unless_no_step_started() {
+        let env = BTreeMap::new();
+        let redaction =
+            RedactionContext::new(Path::new("/tmp/ws"), None, &["hunter2".to_string()], &env);
+        let cases = [
+            (
+                step(Some("flows/hunter2.yaml"), Some(4), 1, "tapOn"),
+                Some("  at: flows/<redacted-fixture-value>.yaml:4 (step index 1)"),
+            ),
+            (
+                step(Some("flows/a.yaml"), None, 2, "tapOn"),
+                Some("  at: flows/a.yaml (step index 2)"),
+            ),
+            (
+                step(None, Some(3), 0, "tapOn"),
+                Some("  at: line 3 (step index 0)"),
+            ),
+            (step(None, None, 0, "tapOn"), Some("  at: step index 0")),
+            (step(None, None, 5, "flow"), Some("  at: step index 5")),
+            (step(None, None, 0, "ensureSession"), None),
+            (step(None, None, 0, "parse"), None),
+            (step(None, None, 0, "flow"), None),
+        ];
+        for (failed_step, expected) in cases {
+            let (sink, captured) = OutputSink::captured();
+            print_human_run_report(&sink, &failed_report(Some(failed_step)), &redaction);
+            let stdout = captured.lock().unwrap().stdout.clone();
+            let mut lines = stdout
+                .lines()
+                .skip_while(|line| !line.starts_with("  failure: "));
+            assert!(lines.next().is_some());
+            assert_eq!(lines.next(), expected, "{stdout}");
+        }
+    }
+
+    #[test]
+    fn failed_step_is_additive_redacted_and_absent_from_the_summary() {
+        let env = BTreeMap::new();
+        let redaction =
+            RedactionContext::new(Path::new("/tmp/ws"), None, &["hunter2".to_string()], &env);
+        let without = failed_report(None);
+        let with = failed_report(Some(step(
+            Some("/tmp/ws/flows/hunter2.yaml"),
+            Some(4),
+            1,
+            "tapOn",
+        )));
+        assert_eq!(
+            format_summary_line(&with.core, &redaction),
+            format!(
+                "deja-summary v=1 outcome=failed cache=hit fingerprint=aaaaaaaaaaaa engine={} model_calls=0 failure=selector goal=complete%20checkout%21",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+
+        let mut json = redaction.redact_report(&with).unwrap();
+        let failed_step = json.as_object_mut().unwrap().remove("failedStep").unwrap();
+        assert_eq!(failed_step["stepIndex"], 1);
+        assert_eq!(failed_step["flowLine"], 4);
+        let file = failed_step["flowFile"].as_str().unwrap();
+        assert!(file.ends_with("flows/<redacted-fixture-value>.yaml"));
+        assert!(!file.contains("/tmp/ws"), "{file}");
+        // Nothing else in the report changes, and older reports still load.
+        assert_eq!(json, redaction.redact_report(&without).unwrap());
+        let old: CliRunReport = serde_json::from_value(json).unwrap();
+        assert_eq!(old.failed_step, None);
+
+        let batch = CliBatchRunReport {
+            schema_version: 1,
+            kind: "deja-batch-run".to_string(),
+            command: "run".to_string(),
+            mode: "goals".to_string(),
+            outcome: "failed".to_string(),
+            passed: false,
+            cancelled: false,
+            exit_code: 1,
+            started_at: String::new(),
+            ended_at: String::new(),
+            duration_ms: 0,
+            build_fingerprint: String::new(),
+            build_fingerprint_ms: 0,
+            app_id: String::new(),
+            platform: "ios".to_string(),
+            adapter: None,
+            browser: None,
+            devices: Vec::new(),
+            shards: Vec::new(),
+            scheduled_order: Vec::new(),
+            counts: BatchCounts::default(),
+            goals: vec![BatchGoalResult {
+                index: 0,
+                goal: "g".to_string(),
+                goal_key: "g".to_string(),
+                outcome: "failed".to_string(),
+                passed: false,
+                exit_code: 1,
+                duration_ms: 0,
+                device: None,
+                store: None,
+                runtime: None,
+                report_path: None,
+                historical_median_ms: None,
+                report: Some(with),
+                errors: Vec::new(),
+            }],
+            artifacts: Vec::new(),
+            errors: Vec::new(),
+        };
+        let json = redaction.redact_batch_report(&batch).unwrap();
+        assert_eq!(json["goals"][0]["report"]["failedStep"], failed_step);
     }
 }

@@ -12,7 +12,7 @@ use deja_core::provider_key_redactor;
 use deja_flow::{
     ActOutcome, ActPayload, DriverCapabilities, DriverCrashSignal, DriverError, DriverFuture,
     KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint,
-    VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context,
+    VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -1109,8 +1109,9 @@ impl PlatformDriver for DaemonDriver {
                     let mut outcome: WaitSelectorOutcome = (*wire_out).into();
                     if has_redactor {
                         if let Some(ref h) = outcome.hierarchy {
-                            outcome.visible_context = build_visible_context(
+                            outcome.visible_context = build_visible_context_for_target(
                                 &h.nodes,
+                                &req.selector,
                                 req.redactor.as_ref(),
                                 req.provider_redactor.as_ref(),
                                 VisibleContext::DEFAULT_LIMIT,
