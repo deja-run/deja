@@ -119,6 +119,45 @@ mod tests {
         }
     }
 
+    /// The runner has no unit-test target, so this pins the guard in the source: only observed focus,
+    /// never a visible keyboard, may skip the `hasKeyboardFocus` check before typing.
+    #[test]
+    fn typing_checks_keyboard_focus_even_when_a_keyboard_is_visible() {
+        let file = EMBEDDED_FILES
+            .iter()
+            .find(|f| f.relative_path.ends_with("/XcuiActions.swift"))
+            .expect("XcuiActions.swift");
+        let source = std::str::from_utf8(file.contents).expect("utf-8");
+        let body = source
+            .split_once("private func performType(")
+            .expect("performType")
+            .1;
+        let code: String = body
+            .split_once("app.typeText(text)")
+            .expect("typeText")
+            .0
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.trim_end().ends_with(
+                "if !hasSnapshotFocus {\n\
+                 let focusedElement = app.descendants(matching: .any)\n\
+                 .matching(NSPredicate(format: \"hasKeyboardFocus == true\"))\n\
+                 .firstMatch\n\
+                 if !focusedElement.exists {\n\
+                 return .noKeyboardFocus\n\
+                 }\n\
+                 }"
+            ),
+            "{code}"
+        );
+        assert_eq!(code.matches("hasSnapshotFocus = true").count(), 1);
+        assert!(code.contains("if info.hasFocus {\nhasSnapshotFocus = true\n}"));
+    }
+
     #[test]
     fn source_sha256_is_deterministic_64_hex() {
         let first = source_sha256();

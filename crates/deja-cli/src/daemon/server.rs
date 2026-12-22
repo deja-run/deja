@@ -10,6 +10,7 @@ use std::time::Duration;
 use deja_flow::{DriverError, PlatformDriver};
 use deja_store::now_iso8601;
 use thiserror::Error;
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -24,8 +25,8 @@ use crate::daemon::paths::{
 };
 use crate::daemon::pool::{DriverPool, LeaseGuard};
 use crate::daemon::protocol::{
-    BoundedNdjsonReader, ClientMessage, DriverOp, ServerMessage, WireDriverError, WireDriverResult,
-    WireDriverValue, WireWaitSelectorOutcome, write_ndjson_frame,
+    BoundedNdjsonReader, ClientMessage, DriverOp, ProtocolError, ServerMessage, WireDriverError,
+    WireDriverResult, WireDriverValue, WireWaitSelectorOutcome, write_ndjson_frame,
 };
 use crate::driver_factory::DriverFactory;
 
@@ -278,6 +279,17 @@ impl DaemonServer {
     }
 }
 
+/// Writes a driver op's result in a form this client can decode.
+async fn write_rpc_result(
+    writer: &mut OwnedWriteHalf,
+    id: u64,
+    result: WireDriverResult,
+    client_supports_no_keyboard_focus: bool,
+) -> Result<(), ProtocolError> {
+    let result = result.for_client(client_supports_no_keyboard_focus);
+    write_ndjson_frame(writer, &ServerMessage::RpcResult { id, result }).await
+}
+
 async fn handle_connection(
     stream: UnixStream,
     pool: Arc<DriverPool>,
@@ -289,6 +301,7 @@ async fn handle_connection(
     let mut reader = BoundedNdjsonReader::new(read_half);
     let mut lease: Option<LeaseGuard> = None;
     let mut active_rpc: Option<ActiveRpc> = None;
+    let mut client_supports_no_keyboard_focus = false;
     let shutdown_token = pool.shutdown_token().clone();
 
     loop {
@@ -311,12 +324,11 @@ async fn handle_connection(
                         }
                     }
                 };
-                if write_ndjson_frame(
+                if write_rpc_result(
                     &mut writer,
-                    &ServerMessage::RpcResult {
-                        id: rpc_id,
-                        result: wire_res,
-                    },
+                    rpc_id,
+                    wire_res,
+                    client_supports_no_keyboard_focus,
                 )
                 .await
                 .is_err()
@@ -395,7 +407,11 @@ async fn handle_connection(
                                 .await;
                                 return;
                             }
-                            ClientMessage::AcquireLease { ctx, session_key: _ } => {
+                            ClientMessage::AcquireLease {
+                                ctx,
+                                session_key: _,
+                                supports_no_keyboard_focus,
+                            } => {
                                 if lease.is_some() {
                                     let _ = write_ndjson_frame(
                                         &mut writer,
@@ -406,6 +422,7 @@ async fn handle_connection(
                                     .await;
                                     continue;
                                 }
+                                client_supports_no_keyboard_focus = supports_no_keyboard_focus;
                                 let driver_ctx = ctx.into_driver_context();
                                 let acquire_cancel = shutdown_token.child_token();
                                 let acquire_res = tokio::select! {
@@ -478,12 +495,11 @@ async fn handle_connection(
                                         .await
                                         {
                                             Ok(Ok(prev_res)) => {
-                                                if write_ndjson_frame(
+                                                if write_rpc_result(
                                                     &mut writer,
-                                                    &ServerMessage::RpcResult {
-                                                        id: prev.id,
-                                                        result: prev_res,
-                                                    },
+                                                    prev.id,
+                                                    prev_res,
+                                                    client_supports_no_keyboard_focus,
                                                 )
                                                 .await
                                                 .is_err()
@@ -555,12 +571,11 @@ async fn handle_connection(
                                         .await
                                     {
                                         Ok(Ok(res)) => {
-                                            let _ = write_ndjson_frame(
+                                            let _ = write_rpc_result(
                                                 &mut writer,
-                                                &ServerMessage::RpcResult {
-                                                    id: rpc.id,
-                                                    result: res,
-                                                },
+                                                rpc.id,
+                                                res,
+                                                client_supports_no_keyboard_focus,
                                             )
                                             .await;
                                         }

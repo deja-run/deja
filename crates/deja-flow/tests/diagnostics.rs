@@ -356,3 +356,114 @@ fn ranked_items_are_redacted_before_deduplication() {
         ]
     );
 }
+
+// ---------------------------------------------------------------- flow file names
+
+#[cfg(unix)]
+mod backslash_file_names {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use deja_core::create_redactor;
+    use deja_flow::{
+        DriverCapabilities, DriverCrashSignal, DriverFuture, FlowExecutionConfig, FlowExecutor,
+        KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy,
+        UiPoint,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    /// Accepts every action and always shows an empty screen.
+    struct EmptyScreen(DriverCapabilities);
+
+    macro_rules! accept {
+        ($($name:ident($($arg:ty),*);)*) => {
+            $(fn $name<'a>(&'a self, $(_: $arg,)* _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            })*
+        };
+    }
+
+    impl PlatformDriver for EmptyScreen {
+        fn platform(&self) -> &'static str {
+            "ios"
+        }
+        fn capabilities(&self) -> &DriverCapabilities {
+            &self.0
+        }
+        accept! {
+            ensure_session();
+            launch_app(&'a str, &'a LaunchOptions);
+            stop_app(&'a str);
+            kill_app(&'a str);
+            clear_state(&'a str);
+            clear_keychain();
+            open_link(Option<&'a str>, &'a str, &'a OpenLinkOptions);
+            add_media(&'a [PathBuf]);
+            tap_point(&'a str, UiPoint);
+            long_press_point(&'a str, UiPoint, Option<u64>);
+            double_tap_point(&'a str, UiPoint);
+            swipe(&'a SwipeParams);
+            input_text(&'a str, &'a str);
+            erase_text(&'a str, u32);
+            press_key(&'a str, &'a KeyPress);
+            hide_keyboard(&'a str);
+            back(&'a str);
+        }
+        fn hierarchy<'a>(
+            &'a self,
+            _: &'a str,
+            _: bool,
+            _: Option<&'a str>,
+            _: &'a CancellationToken,
+        ) -> DriverFuture<'a, UiHierarchy> {
+            Box::pin(async { Ok(UiHierarchy::default()) })
+        }
+        fn take_screenshot<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a CancellationToken,
+        ) -> DriverFuture<'a, Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn check_app_crash<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            _: &'a CancellationToken,
+        ) -> DriverFuture<'a, Option<DriverCrashSignal>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn shutdown<'a>(&'a self) -> DriverFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_backslashes_are_kept_and_redacted() {
+        let ws = std::env::temp_dir().join(format!("deja-backslash-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("flows")).expect("workspace");
+        let flow = Path::new("flows").join(r"sub\flow.yaml");
+        std::fs::write(ws.join(&flow), "appId: a\n---\n- assertVisible: Missing\n").expect("flow");
+
+        let secret = r"sub\flow".to_string();
+        for (secrets, expected) in [
+            (vec![], r"flows/sub\flow.yaml"),
+            (vec![secret], "flows/<redacted-fixture-value>.yaml"),
+        ] {
+            let mut config = FlowExecutionConfig::new(ws.clone());
+            config.default_step_timeout = Duration::ZERO;
+            config.redactor = create_redactor(&ws.to_string_lossy(), None, &secrets);
+            let out = FlowExecutor::new(config)
+                .execute_file(
+                    &EmptyScreen(DriverCapabilities::default()),
+                    &flow,
+                    &CancellationToken::new(),
+                )
+                .await;
+            let source = out.failed_step.expect("failed").source.expect("source");
+            assert_eq!(source.flow_file.as_deref(), Some(expected));
+            assert_eq!(source.flow_line, Some(3));
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

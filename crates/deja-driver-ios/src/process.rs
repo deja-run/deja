@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
@@ -736,7 +736,8 @@ pub struct ManagedXcodebuild {
     developer_dir: Option<OsString>,
     shut_down: bool,
     // Declared LAST so even on unexpected Drop it releases only after all cleanup completes.
-    sim_lock: Option<SimulatorLockGuard>,
+    // A caller may hold another clone to keep ownership a little longer.
+    sim_lock: Option<Arc<SimulatorLockGuard>>,
 }
 
 impl ManagedXcodebuild {
@@ -747,7 +748,7 @@ impl ManagedXcodebuild {
         xctestrun_path: PathBuf,
         env_path: Option<OsString>,
         developer_dir: Option<OsString>,
-        sim_lock: Option<SimulatorLockGuard>,
+        sim_lock: Option<Arc<SimulatorLockGuard>>,
     ) -> Self {
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         Self {
@@ -937,6 +938,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const TARGET_UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
@@ -1214,7 +1216,7 @@ mod tests {
             xctestrun_path,
             Some(OsString::from("/nonexistent-empty-path")),
             None,
-            Some(sim_lock),
+            Some(Arc::new(sim_lock)),
         );
 
         // Give the shell a moment to install `trap '' TERM`, then cancel `shutdown()` mid-flight.

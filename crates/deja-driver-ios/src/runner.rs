@@ -135,15 +135,16 @@ impl IosRunnerSession {
 
         // Acquire exclusive per-user simulator ownership (independent of DEJA_HOME) before
         // touching runner state or spawning.
-        let sim_lock = acquire_simulator_lock(&udid)?;
+        let sim_lock = Arc::new(acquire_simulator_lock(&udid)?);
         Self::start_with_lock(config, sim_lock, cancel).await
     }
 
-    /// Like [`Self::start`], but takes over a simulator lock the caller already holds, so simulator
-    /// setup and the runner session share one uninterrupted ownership.
+    /// Like [`Self::start`], but shares a simulator lock the caller already holds, so simulator setup
+    /// and the runner session have one uninterrupted ownership. On failure the runner is fully shut
+    /// down before this returns, and a caller that kept a clone still owns the simulator.
     pub async fn start_with_lock(
         config: IosRunnerConfig,
-        sim_lock: SimulatorLockGuard,
+        sim_lock: Arc<SimulatorLockGuard>,
         cancel: CancellationToken,
     ) -> Result<Self> {
         let udid = validate_udid(&config.udid)?;

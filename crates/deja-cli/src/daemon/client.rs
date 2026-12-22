@@ -388,6 +388,7 @@ impl DaemonClient {
                 ClientMessage::AcquireLease {
                     ctx: wire_ctx,
                     session_key,
+                    supports_no_keyboard_focus: true,
                 },
                 cancel,
                 None,

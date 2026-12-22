@@ -852,6 +852,9 @@ final class XcuiActions {
         var keyboardVisibleInSnapshot = false
         var checkedOutOfProcessKeyboard = false
         var focused = false
+        // Only a focused element in a snapshot counts: a visible keyboard may belong to a field that
+        // is resigning focus.
+        var hasSnapshotFocus = false
         var lastSnapshot: XCUIElementSnapshot?
 
         func waitForFocus(_ seconds: TimeInterval) {
@@ -860,6 +863,9 @@ final class XcuiActions {
                 if let snap = try? app.snapshot() {
                     lastSnapshot = snap
                     let info = inspectSnapshotFocusAndKeyboard(snap)
+                    if info.hasFocus {
+                        hasSnapshotFocus = true
+                    }
                     if info.keyboardHeight > 0 {
                         hadSoftwareKeyboard = true
                         keyboardVisibleInSnapshot = true
@@ -901,9 +907,10 @@ final class XcuiActions {
         }
 
         // DEJA-99: `typeText` without keyboard focus records an XCTest failure and drops the text, so
-        // report it instead. Snapshot `hasFocus` can miss a focused field when no software keyboard is
-        // shown; `hasKeyboardFocus` is the attribute `typeText` itself checks.
-        if !focused && !hadSoftwareKeyboard {
+        // report it instead. Snapshot `hasFocus` can miss a focused field, and a keyboard can stay
+        // visible while its field resigns focus; `hasKeyboardFocus` is the attribute `typeText` itself
+        // checks.
+        if !hasSnapshotFocus {
             let focusedElement = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "hasKeyboardFocus == true"))
                 .firstMatch

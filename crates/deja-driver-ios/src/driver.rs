@@ -577,10 +577,57 @@ impl IosDriver {
 
         // One lock covers boot, Reduce Motion setup, and the runner session that takes it over, so
         // no other Déjà process can claim the simulator in between.
-        let sim_lock = self
-            .acquire_temp_simulator_lock()
-            .map_err(|err| map_ios_err("ensure_session", err))?;
+        let sim_lock = Arc::new(
+            self.acquire_temp_simulator_lock()
+                .map_err(|err| map_ios_err("ensure_session", err))?,
+        );
+        let session = match self
+            .start_session_locked(&sim_lock, startup_started, startup_deadline, cancel)
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                // Any runner is already shut down; undo the simulator setup before unlocking.
+                self.restore_prior_reduce_motion_locked(true).await;
+                drop(sim_lock);
+                return Err(err);
+            }
+        };
 
+        let dirty = Arc::new(AtomicBool::new(false));
+        let handle = SessionHandle {
+            client: session.client().clone(),
+            dirty: Arc::clone(&dirty),
+        };
+        let pid = session.agent_pid().unwrap_or(0);
+        self.runner_pid.store(pid, Ordering::SeqCst);
+        self.attach_count.fetch_add(1, Ordering::SeqCst);
+
+        let previous = {
+            let mut guard = self.lock_session();
+            std::mem::replace(
+                &mut *guard,
+                SessionState::Runner {
+                    session: Box::new(session),
+                    dirty,
+                },
+            )
+        };
+        let _ = teardown_session(previous).await;
+
+        Ok(handle)
+    }
+
+    /// Boots and configures the simulator, then starts a runner session that shares `sim_lock`.
+    /// Call with `lifecycle` held. On error, Reduce Motion may still be on, so the caller must
+    /// restore it before releasing `sim_lock`.
+    async fn start_session_locked(
+        &self,
+        sim_lock: &Arc<SimulatorLockGuard>,
+        startup_started: Instant,
+        startup_deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<IosRunnerSession, DriverError> {
         if self.config.auto_boot_simulator {
             let boot_outcome = tokio::select! {
                 biased;
@@ -653,32 +700,9 @@ impl IosDriver {
             startup_timeout: remaining_startup,
             request_timeout: self.config.request_timeout,
         };
-        let session = IosRunnerSession::start_with_lock(runner_cfg, sim_lock, cancel.clone())
+        IosRunnerSession::start_with_lock(runner_cfg, Arc::clone(sim_lock), cancel.clone())
             .await
-            .map_err(|err| map_ios_err("ensure_session", err))?;
-
-        let dirty = Arc::new(AtomicBool::new(false));
-        let handle = SessionHandle {
-            client: session.client().clone(),
-            dirty: Arc::clone(&dirty),
-        };
-        let pid = session.agent_pid().unwrap_or(0);
-        self.runner_pid.store(pid, Ordering::SeqCst);
-        self.attach_count.fetch_add(1, Ordering::SeqCst);
-
-        let previous = {
-            let mut guard = self.lock_session();
-            std::mem::replace(
-                &mut *guard,
-                SessionState::Runner {
-                    session: Box::new(session),
-                    dirty,
-                },
-            )
-        };
-        let _ = teardown_session(previous).await;
-
-        Ok(handle)
+            .map_err(|err| map_ios_err("ensure_session", err))
     }
 
     fn lock_prior_reduce_motion(&self) -> StdMutexGuard<'_, Option<ReduceMotionState>> {
@@ -690,7 +714,7 @@ impl IosDriver {
     /// Records Reduce Motion before this driver first turns it on. Call with `lifecycle` and the
     /// simulator lock held.
     ///
-    /// Skipped once a value is recorded: after a runner crash the simulator still has the `1` this
+    /// Skipped while a value is recorded: after a failed restore the simulator still has the `1` this
     /// driver wrote, which must not replace the original value. An unreadable value is left
     /// unrecorded, so `shutdown` never writes a guess.
     async fn record_prior_reduce_motion_locked(
@@ -727,13 +751,13 @@ impl IosDriver {
     }
 
     /// Puts Reduce Motion back to its recorded value, keeping the record if that fails so a later
-    /// `shutdown` can retry. Never fails the caller. Call with `lifecycle` held; `runner_owns_lock`
-    /// says whether a live session already holds the simulator lock.
-    async fn restore_prior_reduce_motion_locked(&self, runner_owns_lock: bool) {
+    /// attach, invalidation, or `shutdown` can retry. Never fails the caller. Call with `lifecycle`
+    /// held; `lock_held` says whether the caller or a live session already holds the simulator lock.
+    async fn restore_prior_reduce_motion_locked(&self, lock_held: bool) {
         let Some(prior) = *self.lock_prior_reduce_motion() else {
             return;
         };
-        let _temp_lock = if runner_owns_lock || prior == ReduceMotionState::On {
+        let _temp_lock = if lock_held || prior == ReduceMotionState::On {
             None
         } else {
             match self.acquire_temp_simulator_lock() {
@@ -787,6 +811,11 @@ impl IosDriver {
 
     async fn invalidate_session_locked(&self, base_url: &str) {
         self.await_pending_wipe_locked().await;
+        // Declared before `taken` so that, if this future is dropped, the runner is torn down before
+        // `Detached` is published.
+        let _reset_guard = ResetStoppingGuard {
+            session: &self.session,
+        };
         let taken = {
             let mut guard = self.lock_session();
             let matches = guard
@@ -800,9 +829,8 @@ impl IosDriver {
             }
         };
         if let Some(old) = taken {
-            let _reset_guard = ResetStoppingGuard {
-                session: &self.session,
-            };
+            // Restore while the runner still holds the simulator lock.
+            self.restore_prior_reduce_motion_locked(true).await;
             let _ = teardown_session(old).await;
         }
     }
@@ -2858,6 +2886,7 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5864,17 +5893,19 @@ exit 0
                 std::fs::write(root.join("value"), value).unwrap();
             }
             // $4.. is `defaults <read|write|delete> <domain> <key> [-int <value>]`. A file named
-            // `slow-<verb>` stalls that verb, and `fail-<verb>` makes it fail.
+            // `slow-<verb>` stalls that verb past every limit, `pause-<verb>` only delays it, and
+            // `fail-<verb>` makes it fail.
             let script = r#"#!/bin/sh
 cd "ROOT" || exit 9
 [ "$4" = defaults ] || exit 0
 echo "$5 $9" >> log
 [ -f "slow-$5" ] && /bin/sleep 5
+[ -f "pause-$5" ] && /bin/sleep 1
 [ -f "fail-$5" ] && { echo "lookup failed" >&2; exit 1; }
 case "$5" in
   read) [ -f value ] || { echo "Error: Could not find key" >&2; exit 1; }; /bin/cat value ;;
   write) echo "$9" > value ;;
-  delete) /bin/rm value ;;
+  delete) [ -f value ] || { echo "Could not find key" >&2; exit 1; }; /bin/rm value ;;
 esac
 "#
             .replace("ROOT", &root.display().to_string());
@@ -5899,9 +5930,36 @@ esac
             assert!(res.is_err(), "attach must fail without xcodebuild");
         }
 
-        fn lock(&self) -> crate::process::SimulatorLockGuard {
+        /// Turns Reduce Motion on the way an attach does, then installs a mock live session. The
+        /// flag is set once that session's teardown ends.
+        async fn attach_live(&self, driver: &IosDriver) -> (MockAgent, Arc<AtomicBool>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            driver
+                .record_prior_reduce_motion_locked(deadline, &CancellationToken::new())
+                .await
+                .expect("record");
+            driver
+                .simctl
+                .set_reduce_motion(&driver.udid, true)
+                .await
+                .expect("set");
+            let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
+            let teardown_done = Arc::new(AtomicBool::new(false));
+            *driver.lock_session() = super::SessionState::Mock {
+                client: mock.client(),
+                dirty: Arc::default(),
+                teardown_delay: Duration::ZERO,
+                teardown_done: Some(Arc::clone(&teardown_done)),
+            };
+            (mock, teardown_done)
+        }
+
+        fn try_lock(&self) -> crate::error::Result<crate::process::SimulatorLockGuard> {
             crate::process::acquire_simulator_lock_in_dir(&self.root.join("locks"), TEST_UDID)
-                .expect("simulator lock is free")
+        }
+
+        fn lock(&self) -> crate::process::SimulatorLockGuard {
+            self.try_lock().expect("simulator lock is free")
         }
 
         fn value(&self) -> Option<String> {
@@ -5947,7 +6005,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn shutdown_puts_reduce_motion_back_after_a_failed_attach() {
+    async fn failed_attach_puts_reduce_motion_back() {
         for (initial, restore) in [
             (None, Some("delete")),
             (Some("0"), Some("write 0")),
@@ -5955,19 +6013,64 @@ esac
         ] {
             let sim = MotionSim::new("motion-restore", initial);
             let driver = sim.driver(true);
-            sim.attach(&driver).await;
-            assert_eq!(sim.value().as_deref(), Some("1"));
-            // A second attach must not record the `1` this driver wrote.
-            sim.attach(&driver).await;
+            let mut expected = Vec::new();
+            // The second attach reads the value again and turns Reduce Motion on again.
+            for _ in 0..2 {
+                sim.attach(&driver).await;
+                assert_eq!(sim.value().as_deref(), initial);
+                expected.extend(["read", "write 1"]);
+                expected.extend(restore);
+                assert_eq!(sim.log(), expected, "{initial:?}");
+                drop(sim.lock());
+            }
 
             driver.shutdown().await.expect("shutdown");
-            assert_eq!(sim.value().as_deref(), initial);
-            let mut expected = vec!["read", "write 1", "write 1"];
-            expected.extend(restore);
-            assert_eq!(sim.log(), expected, "{initial:?}");
-
-            driver.shutdown().await.expect("second shutdown");
             assert_eq!(sim.log(), expected, "a restored value is not written again");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_failed_attach_restores_reduce_motion_before_unlocking() {
+        // Which `write 1` flag makes setup fail; without one, starting the runner fails.
+        for (flag, cancelled) in [
+            (None, false),
+            (Some("fail-write"), false),
+            (Some("slow-write"), false),
+            (Some("slow-write"), true),
+        ] {
+            let sim = MotionSim::new("motion-locked", None);
+            sim.set("pause-delete", true);
+            if let Some(flag) = flag {
+                sim.set(flag, true);
+            }
+            let mut driver = sim.driver(true);
+            if flag == Some("slow-write") && !cancelled {
+                driver.config.startup_timeout = Duration::from_secs(2);
+            }
+            let cancel = CancellationToken::new();
+            let (res, ()) = tokio::join!(driver.ensure_session(&cancel), async {
+                if cancelled {
+                    sim.wait_for_log("write 1").await;
+                    cancel.cancel();
+                }
+                sim.wait_for_log("delete").await;
+                assert!(
+                    sim.try_lock().is_err(),
+                    "{flag:?}: unlocked before the restore ended"
+                );
+            });
+            let err = res.expect_err("attach must fail");
+            match (flag, cancelled) {
+                (_, true) => assert!(matches!(err, DriverError::Cancelled), "{err:?}"),
+                (Some("slow-write"), _) => {
+                    assert!(matches!(err, DriverError::Timeout { .. }), "{err:?}");
+                }
+                _ => {}
+            }
+            assert_eq!(sim.log(), ["read", "write 1", "delete"], "{flag:?}");
+            assert_eq!(sim.value(), None);
+            assert!(driver.lock_prior_reduce_motion().is_none());
             drop(sim.lock());
         }
     }
@@ -5985,21 +6088,25 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn failed_or_skipped_restore_is_retried_by_the_next_shutdown() {
+    async fn failed_or_skipped_restore_is_retried_later() {
         let sim = MotionSim::new("motion-retry", None);
         let driver = sim.driver(true);
-        sim.attach(&driver).await;
-
         sim.set("fail-delete", true);
+        sim.attach(&driver).await;
+        assert_eq!(sim.value().as_deref(), Some("1"));
+        // A second attach must not record the `1` this driver wrote.
+        sim.attach(&driver).await;
         driver.shutdown().await.expect("a warning only");
         assert_eq!(sim.value().as_deref(), Some("1"));
+        let expected = ["read", "write 1", "delete", "write 1", "delete", "delete"];
+        assert_eq!(sim.log(), expected);
         sim.set("fail-delete", false);
 
         let other_owner = sim.lock();
         driver.shutdown().await.expect("a warning only");
         assert_eq!(
             sim.log(),
-            ["read", "write 1", "delete"],
+            expected,
             "must not touch a simulator another session owns"
         );
         drop(other_owner);
@@ -6013,7 +6120,7 @@ esac
     async fn stalled_restore_does_not_hold_up_shutdown() {
         let sim = MotionSim::new("motion-stalled", None);
         let driver = sim.driver(true);
-        sim.attach(&driver).await;
+        let _live = sim.attach_live(&driver).await;
         sim.set("slow-delete", true);
         let started = Instant::now();
         driver.shutdown().await.expect("shutdown");
@@ -6024,86 +6131,82 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cancelled_attach_records_reduce_motion_only_once_read() {
-        for (verb, logged, recorded) in [("read", "read", false), ("write", "write 1", true)] {
-            let sim = MotionSim::new("motion-cancel", Some("0"));
-            sim.set(&format!("slow-{verb}"), true);
-            let driver = sim.driver(true);
-            let cancel = CancellationToken::new();
-            let started = Instant::now();
-            let (res, ()) = tokio::join!(driver.ensure_session(&cancel), async {
-                sim.wait_for_log(logged).await;
-                cancel.cancel();
-            });
-            assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
-            assert!(started.elapsed() < Duration::from_secs(4), "{verb}");
-            assert_eq!(driver.lock_prior_reduce_motion().is_some(), recorded);
-
-            sim.set(&format!("slow-{verb}"), false);
-            driver.shutdown().await.expect("shutdown");
-            assert_eq!(sim.log().last().map(String::as_str), {
-                if recorded {
-                    Some("write 0")
-                } else {
-                    Some("read")
-                }
-            });
-        }
+    async fn attach_cancelled_while_reading_reduce_motion_records_nothing() {
+        let sim = MotionSim::new("motion-cancel", Some("0"));
+        sim.set("slow-read", true);
+        let driver = sim.driver(true);
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let (res, ()) = tokio::join!(driver.ensure_session(&cancel), async {
+            sim.wait_for_log("read").await;
+            cancel.cancel();
+        });
+        assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(driver.lock_prior_reduce_motion().is_none());
+        driver.shutdown().await.expect("shutdown");
+        assert_eq!(sim.log(), ["read"]);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn reduce_motion_is_restored_before_a_live_runner_is_torn_down() {
-        use super::SessionState;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        for invalidate in [false, true] {
+            let sim = MotionSim::new("motion-order", None);
+            let driver = sim.driver(true);
+            let (mock, teardown_done) = sim.attach_live(&driver).await;
+            // Stands in for the lock a real runner session holds until its teardown ends.
+            let runner_lock = sim.lock();
 
-        let sim = MotionSim::new("motion-order", None);
-        let mut driver = sim.driver(true);
-        sim.attach(&driver).await;
-
-        let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
-        let teardown_done = Arc::new(AtomicBool::new(false));
-        driver.session = StdMutex::new(SessionState::Mock {
-            client: mock.client(),
-            dirty: Arc::new(AtomicBool::new(false)),
-            teardown_delay: Duration::ZERO,
-            teardown_done: Some(Arc::clone(&teardown_done)),
-        });
-        // Stands in for the lock a real runner session holds until its teardown ends.
-        let runner_lock = sim.lock();
-
-        // Stalling the restore shows that teardown waits for it.
-        sim.set("slow-delete", true);
-        let (res, ()) = tokio::join!(driver.shutdown(), async {
-            sim.wait_for_log("delete").await;
-            assert!(!teardown_done.load(Ordering::SeqCst));
-        });
-        res.expect("shutdown");
-        assert!(teardown_done.load(Ordering::SeqCst));
-        assert!(driver.is_detached());
-        drop(runner_lock);
+            // Delaying the restore shows that teardown waits for it.
+            sim.set("pause-delete", true);
+            let end_session = async {
+                if invalidate {
+                    let client = mock.client();
+                    driver
+                        .invalidate_session_if_matching(client.base_url())
+                        .await;
+                } else {
+                    driver.shutdown().await.expect("shutdown");
+                }
+            };
+            tokio::join!(end_session, async {
+                sim.wait_for_log("delete").await;
+                assert!(!teardown_done.load(Ordering::SeqCst));
+            });
+            assert!(teardown_done.load(Ordering::SeqCst));
+            assert!(driver.is_detached());
+            assert_eq!(sim.value(), None);
+            assert!(driver.lock_prior_reduce_motion().is_none());
+            drop(runner_lock);
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn invalidation_keeps_reduce_motion_and_opt_out_never_touches_it() {
+    async fn attach_after_invalidation_reads_and_sets_reduce_motion_again() {
         let sim = MotionSim::new("motion-invalidate", Some("0"));
         let driver = sim.driver(true);
-        sim.attach(&driver).await;
-        let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
-        let client = mock.client();
-        *driver.lock_session() = super::SessionState::Mock {
-            client: client.clone(),
-            dirty: Arc::default(),
-            teardown_delay: Duration::ZERO,
-            teardown_done: None,
-        };
-        driver
-            .invalidate_session_if_matching(client.base_url())
-            .await;
-        assert!(driver.is_detached());
-        assert_eq!(sim.log(), ["read", "write 1"]);
+        for round in 1..=2 {
+            let (mock, _) = sim.attach_live(&driver).await;
+            assert_eq!(sim.value().as_deref(), Some("1"));
+            // A session that is not the current one leaves everything alone.
+            driver
+                .invalidate_session_if_matching("http://127.0.0.1:1")
+                .await;
+            assert_eq!(sim.value().as_deref(), Some("1"));
+            let client = mock.client();
+            driver
+                .invalidate_session_if_matching(client.base_url())
+                .await;
+            assert_eq!(sim.value().as_deref(), Some("0"));
+            assert_eq!(sim.log(), ["read", "write 1", "write 0"].repeat(round));
+        }
+    }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opting_out_never_touches_reduce_motion() {
         let opted_out = MotionSim::new("motion-opt-out", Some("0"));
         let driver = opted_out.driver(false);
         opted_out.attach(&driver).await;

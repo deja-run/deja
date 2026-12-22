@@ -729,6 +729,24 @@ pub enum WireDriverResult {
 }
 
 impl WireDriverResult {
+    /// Replaces an error the client cannot decode, which would make it drop the connection, with
+    /// one that every client version knows.
+    #[must_use]
+    pub fn for_client(self, supports_no_keyboard_focus: bool) -> Self {
+        match self {
+            Self::Err {
+                error: WireDriverError::NoKeyboardFocus { detail },
+            } if !supports_no_keyboard_focus => Self::Err {
+                error: WireDriverError::Transport {
+                    operation: "inputText".to_string(),
+                    detail,
+                    transient: false,
+                },
+            },
+            other => other,
+        }
+    }
+
     pub fn from_result(res: Result<WireDriverValue, DriverError>) -> Self {
         match res {
             Ok(data) => Self::Ok { data },
@@ -789,6 +807,10 @@ pub enum ClientMessage {
     AcquireLease {
         ctx: WireDriverContext,
         session_key: String,
+        /// `true` when this client can decode [`WireDriverError::NoKeyboardFocus`]. Older clients
+        /// omit it and get [`WireDriverError::Transport`] instead.
+        #[serde(default)]
+        supports_no_keyboard_focus: bool,
     },
     Rpc {
         id: u64,
@@ -1026,6 +1048,32 @@ mod tests {
             DriverError::from(wire).to_string(),
             "no keyboard focus: nothing focused"
         );
+    }
+
+    #[test]
+    fn only_no_keyboard_focus_is_downgraded_for_older_clients() {
+        let focus = WireDriverResult::Err {
+            error: WireDriverError::NoKeyboardFocus {
+                detail: "nothing focused".to_string(),
+            },
+        };
+        assert_eq!(focus.clone().for_client(true), focus);
+        assert_eq!(
+            serde_json::to_value(focus.for_client(false)).expect("serialize"),
+            serde_json::json!({
+                "status": "err",
+                "error": {
+                    "kind": "transport",
+                    "operation": "inputText",
+                    "detail": "nothing focused",
+                    "transient": false
+                }
+            })
+        );
+        let other = WireDriverResult::Err {
+            error: WireDriverError::Cancelled,
+        };
+        assert_eq!(other.clone().for_client(false), other);
     }
 
     #[tokio::test]

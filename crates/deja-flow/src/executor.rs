@@ -419,6 +419,19 @@ impl Drop for TimeoutGuard {
 
 type StepResult<T = ()> = Result<T, Box<FailedStepContext>>;
 
+/// Joins the components of a relative path with `/`. A literal `\` in a Unix file name is kept, so
+/// exact-value redaction still matches it.
+fn slash_path(rel: &Path) -> Option<String> {
+    let parts = rel
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Records where a failing step is written, unless a more deeply nested step already did.
 ///
 /// Must run while the failing flow is still on top of `call_stack`.
@@ -431,7 +444,7 @@ fn attach_source(failed: &mut FailedStepContext, state: &RuntimeState, line: Opt
         .call_stack
         .last()
         .and_then(|path| path.strip_prefix(&state.canonical_workspace).ok())
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+        .and_then(slash_path);
     failed.source = Some(StepSource {
         flow_file,
         flow_line: line.and_then(|l| l.line),
