@@ -12,6 +12,7 @@ pub mod junit;
 pub mod parser;
 pub mod selector;
 pub mod timing;
+pub mod workspace_config;
 
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-flow";
@@ -55,7 +56,8 @@ pub use parser::{
     LaunchAppStep, MAX_PREFLIGHT_VISITS, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep,
     RetryStep, RunFlowStep, RunFlowTarget, ScrollDirection, ScrollUntilVisibleStep, StepLines,
     SwipeStep, TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, parse_flow,
-    validate_closure_app_id_confinement, validate_flow_app_id_confinement,
+    validate_closure_app_id_confinement, validate_closure_app_id_confinement_with_overrides,
+    validate_flow_app_id_confinement, validate_workspace_hooks_app_id_confinement,
 };
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
@@ -63,6 +65,10 @@ pub use selector::{
     build_visible_context_for_target, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
+pub use workspace_config::{
+    ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
+    WorkspaceConfigError, WorkspaceHooks,
+};
 
 #[cfg(test)]
 mod tests {

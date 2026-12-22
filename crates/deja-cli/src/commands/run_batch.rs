@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use deja_core::{
-    ArtifactKind, CacheMissReason, CoreError, Goal, RunArtifact, RunAttempt, RunCommand,
-    RunOutcome, WALK_RESULT_SCHEMA_VERSION, assertions_sha256, normalize_goal,
+    ArtifactKind, CacheMissReason, CacheStatus, CoreError, Goal, RunArtifact, RunAttempt,
+    RunCommand, RunOutcome, WALK_RESULT_SCHEMA_VERSION, assertions_sha256, collect_flow_closure,
+    normalize_goal,
 };
 use deja_driver_ios::validate_udid;
 use deja_flow::{
-    BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, PlatformDriver,
-    RunTimingBreakdown, count_assertions_in_closure,
+    BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, FlowFrontmatter,
+    PlatformDriver, RunTimingBreakdown, count_assertions_in_closure,
 };
 use deja_store::{
     ConsumerFlows, PostRunValidationOptions, RecordValidationInput, RunEventStatus,
@@ -35,14 +36,15 @@ use crate::commands::exec_common::{
     allocate_batch_report_rel_path_for_id, allocate_report_rel_path, build_base_report,
     build_consumer_flows, build_driver_context, check_closure_forbidden_values,
     checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
-    execute_single_attempt, failure_run_outcome, make_walk_identity, parse_goals_file_for_target,
-    record_run_event, run_artifacts, to_execution_result, validate_closure_app_id_confinement,
-    validate_explicit_output_path_with_precomputed_manifest, validate_no_implicit_report_collision,
-    validate_non_overlapping_outputs, write_internal_batch_reports, write_internal_reports,
+    execute_single_attempt, failure_run_outcome, make_walk_identity, parse_env_args,
+    parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
+    to_execution_result, validate_explicit_output_path_with_precomputed_manifest,
+    validate_no_implicit_report_collision, validate_non_overlapping_outputs,
+    validate_run_app_id_confinement, write_internal_batch_reports, write_internal_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run::{
-    ExecMode, RunPlan, failure_signature, plan_execution, verify_unchanged_closure,
+    ExecMode, ExecutionPlan, RunPlan, failure_signature, plan_execution, verify_unchanged_closure,
 };
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
@@ -52,11 +54,12 @@ use crate::exit_codes::{
     exit_code_for_outcome, exit_code_for_store_error,
 };
 use crate::fs_safe::write_atomic_nofollow_excl;
+use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
     BatchCounts, BatchGoalResult, BatchShardSummary, CliBatchRunReport, CliRunReport,
-    RedactionContext, emit_summary, failure_category_wire, format_batch_status_summary_line,
-    format_summary_line, outcome_wire_name, prepare_safe_junit, print_human_batch_report,
-    workspace_relative_display, write_batch_junit,
+    RedactionContext, SuiteReport, emit_summary, failure_category_wire,
+    format_batch_status_summary_line, format_summary_line, outcome_wire_name, prepare_safe_junit,
+    print_human_batch_report, workspace_relative_display, write_batch_junit,
 };
 
 #[derive(Debug, Clone)]
@@ -91,6 +94,56 @@ impl BatchGoal {
         self.eligible_shards
             .as_ref()
             .is_none_or(|allowed| allowed.contains(&shard_idx))
+    }
+}
+
+/// The flows of a `deja test` suite: a source of work for the batch engine that needs no manifest
+/// and no remembered walks.
+pub(crate) struct SuiteBatch {
+    /// Already resolved, including the suite's own environment and hooks.
+    pub(crate) config: Arc<LoadedConfig>,
+    pub(crate) redaction: Arc<RedactionContext>,
+    /// In running order.
+    pub(crate) flows: Vec<SuiteBatchFlow>,
+    /// Suite files that no output may overwrite.
+    pub(crate) protected: Vec<PathBuf>,
+    /// Whether flows still start after one failed.
+    pub(crate) continue_on_failure: bool,
+    pub(crate) markdown: Option<PathBuf>,
+    /// Set once the batch engine has taken care of `markdown`.
+    pub(crate) markdown_handled: AtomicBool,
+    pub(crate) report: SuiteReport,
+}
+
+pub(crate) struct SuiteBatchFlow {
+    /// Workspace-relative path with `/` separators; it also names the flow in reports and stats.
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+}
+
+impl SuiteBatchFlow {
+    /// Two flows may share a key, since names that differ only in case are different files on some
+    /// systems. Results are kept by index, so only `deja stats` counts them together.
+    fn goal(&self) -> Goal {
+        normalize_goal(&self.name).unwrap_or_else(|_| Goal {
+            text: self.name.clone(),
+            key: self.name.clone(),
+        })
+    }
+
+    fn plan(&self, workspace_root: &Path) -> Result<RunPlan, StoreError> {
+        let closure = collect_flow_closure(workspace_root, &self.path)?;
+        Ok(RunPlan::Execute(Box::new(ExecutionPlan {
+            flow_abs_path: self.path.clone(),
+            display_flow_path: self.name.clone(),
+            closure,
+            cache_status: CacheStatus::NotChecked,
+            miss_reason: None,
+            validation_origin: None,
+            closure_matches_manifest: false,
+            new_build_replay: None,
+            mode: ExecMode::Suite,
+        })))
     }
 }
 
@@ -278,6 +331,30 @@ pub async fn run_batch(
         cli_junit,
         explicit_report,
         Arc::new(AsyncMutex::new(())),
+        None,
+    )
+    .await
+}
+
+/// Runs the flows of a `deja test` suite. `args` carries only the device and retry options.
+pub(crate) async fn run_suite(
+    args: &RunArgs,
+    json_mode: bool,
+    deps: &CliDeps,
+    cli_junit: Option<PathBuf>,
+    explicit_report: Option<PathBuf>,
+    suite: Arc<SuiteBatch>,
+) -> u8 {
+    run_batch_inner(
+        args,
+        None,
+        json_mode,
+        deps,
+        None,
+        cli_junit,
+        explicit_report,
+        Arc::new(AsyncMutex::new(())),
+        Some(suite),
     )
     .await
 }
@@ -292,7 +369,9 @@ async fn run_batch_inner(
     cli_junit: Option<PathBuf>,
     explicit_report: Option<PathBuf>,
     manifest_mutex: Arc<AsyncMutex<()>>,
+    suite: Option<Arc<SuiteBatch>>,
 ) -> u8 {
+    let command_name = if suite.is_some() { "test" } else { "run" };
     let early_redaction =
         RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
     let first_devices_override: Option<String> = args.devices.first().map(|d| d.trim().to_string());
@@ -302,43 +381,58 @@ async fn run_batch_inner(
         args.device.as_deref()
     };
 
-    let config = match load_config(&LoadConfigOptions {
-        cwd: &deps.cwd,
-        explicit_config,
-        capability: CommandCapability::Execute,
-        device_override: device_override_for_config,
-        build_override: None,
-        env: &deps.env,
-    }) {
-        Ok(cfg) => Arc::new(cfg),
-        Err(err) => {
-            return emit_early_exec_error(
-                deps,
-                "run",
-                "batch",
-                cli_junit.as_deref(),
-                json_mode,
-                args.summary,
-                &early_redaction,
-                "CONFIG_ERROR",
-                &err.to_string(),
-                EXIT_USAGE_OR_CONFIG,
-            );
+    let config = if let Some(ref suite) = suite {
+        Arc::clone(&suite.config)
+    } else {
+        match load_config(&LoadConfigOptions {
+            cwd: &deps.cwd,
+            explicit_config,
+            capability: CommandCapability::Execute,
+            device_override: device_override_for_config,
+            build_override: None,
+            env: &deps.env,
+        }) {
+            Ok(mut cfg) => {
+                for w in &cfg.warnings {
+                    deps.output.writeln_stderr(w);
+                }
+                // `run` already refused values that do not parse.
+                cfg.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+                Arc::new(cfg)
+            }
+            Err(err) => {
+                return emit_early_exec_error(
+                    deps,
+                    command_name,
+                    "batch",
+                    cli_junit.as_deref(),
+                    json_mode,
+                    args.summary,
+                    &early_redaction,
+                    "CONFIG_ERROR",
+                    &err.to_string(),
+                    EXIT_USAGE_OR_CONFIG,
+                );
+            }
         }
     };
 
-    for w in &config.warnings {
-        deps.output.writeln_stderr(w);
+    let redaction = if let Some(ref suite) = suite {
+        Arc::clone(&suite.redaction)
+    } else {
+        Arc::new(RedactionContext::with_flow_env(
+            &config.workspace_root,
+            deps.home_dir.as_deref(),
+            &config.forbidden_values,
+            &deps.env,
+            &config.env_overrides,
+        ))
+    };
+
+    let mut extra_protected_owned: Vec<PathBuf> = goals_abs.iter().cloned().collect();
+    if let Some(ref suite) = suite {
+        extra_protected_owned.extend(suite.protected.iter().cloned());
     }
-
-    let redaction = Arc::new(RedactionContext::new(
-        &config.workspace_root,
-        deps.home_dir.as_deref(),
-        &config.forbidden_values,
-        &deps.env,
-    ));
-
-    let extra_protected_owned: Vec<PathBuf> = goals_abs.iter().cloned().collect();
     let extra_protected_refs: Vec<&Path> =
         extra_protected_owned.iter().map(PathBuf::as_path).collect();
 
@@ -348,7 +442,7 @@ async fn run_batch_inner(
     {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             None,
             json_mode,
@@ -375,7 +469,7 @@ async fn run_batch_inner(
     {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             None,
             json_mode,
@@ -398,7 +492,7 @@ async fn run_batch_inner(
     {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             cli_junit.as_deref(),
             json_mode,
@@ -417,7 +511,7 @@ async fn run_batch_inner(
         Err(msg) => {
             return emit_early_exec_error(
                 deps,
-                "run",
+                command_name,
                 "batch",
                 cli_junit.as_deref(),
                 json_mode,
@@ -454,6 +548,9 @@ async fn run_batch_inner(
     if let Some(ref rpath) = explicit_report {
         implicit_protected.push(("--report", rpath.as_path()));
     }
+    if let Some(mpath) = suite.as_ref().and_then(|suite| suite.markdown.as_deref()) {
+        implicit_protected.push(("--markdown-summary", mpath));
+    }
     let shard_store_id_refs: Vec<Option<&str>> =
         shard_specs.iter().map(|s| s.store_id.as_deref()).collect();
     if let Err(msg) = validate_no_implicit_report_collision(
@@ -465,7 +562,7 @@ async fn run_batch_inner(
     ) {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             None,
             json_mode,
@@ -483,7 +580,7 @@ async fn run_batch_inner(
     {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             None,
             json_mode,
@@ -498,7 +595,7 @@ async fn run_batch_inner(
     if args.verify && config.manifest.is_none() {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             effective_junit.as_deref(),
             json_mode,
@@ -513,7 +610,7 @@ async fn run_batch_inner(
     if args.all && config.manifest.is_none() {
         return emit_early_exec_error(
             deps,
-            "run",
+            command_name,
             "batch",
             effective_junit.as_deref(),
             json_mode,
@@ -525,12 +622,18 @@ async fn run_batch_inner(
         );
     }
 
-    let consumer: Option<Arc<ConsumerFlows>> = match build_consumer_flows(&config) {
+    // A suite runs the files on disk, so the manifest has no say in it.
+    let consumer_flows = if suite.is_some() {
+        Ok(None)
+    } else {
+        build_consumer_flows(&config)
+    };
+    let consumer: Option<Arc<ConsumerFlows>> = match consumer_flows {
         Ok(c) => c.map(Arc::new),
         Err(msg) => {
             return emit_early_exec_error(
                 deps,
-                "run",
+                command_name,
                 "batch",
                 effective_junit.as_deref(),
                 json_mode,
@@ -546,13 +649,15 @@ async fn run_batch_inner(
     // Load & validate batch goals (from `--goals <FILE>` or filtered manifest `--all`),
     // filtering manifest entries by `(appId, platform, adapter, browser)` in BOTH modes.
     let target_filter = GoalTargetFilter::from_config(&config);
-    let raw_goals = if let Some(ref gpath) = goals_abs {
+    let raw_goals = if suite.is_some() {
+        Vec::new()
+    } else if let Some(ref gpath) = goals_abs {
         match parse_goals_file_for_target(gpath, Some(target_filter)) {
             Ok(list) => list,
             Err(msg) => {
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -572,7 +677,7 @@ async fn run_batch_inner(
                 let code = exit_code_for_store_error(&err);
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -584,16 +689,57 @@ async fn run_batch_inner(
                 );
             }
         };
-        let matching: Vec<String> = manifest
+        let mut entries: Vec<_> = manifest
             .walks
             .into_iter()
             .filter(|entry| target_filter.matches_manifest_walk(entry))
-            .map(|entry| entry.goal)
             .collect();
+        // `run` already refused tags that do not parse.
+        let tags = parse_tag_filter(&args.include_tags, &args.exclude_tags).unwrap_or_default();
+        if !tags.is_empty() && !entries.is_empty() {
+            let selected = std::mem::take(&mut entries)
+                .into_iter()
+                .filter_map(|entry| {
+                    let flow = config.workspace_root.join(&entry.flow);
+                    match FlowFrontmatter::read(&config.workspace_root, &flow) {
+                        Ok(header) => tags.matches(&header.tags).then_some(Ok(entry)),
+                        Err(err) => Some(Err(err.to_string())),
+                    }
+                });
+            let error = match selected.collect::<Result<Vec<_>, String>>() {
+                Ok(selected) if selected.is_empty() => Some((
+                    "NO_MATCHING_GOALS",
+                    "no goal's flow matches `--include-tags` and `--exclude-tags`".to_string(),
+                )),
+                Ok(selected) => {
+                    entries = selected;
+                    None
+                }
+                Err(msg) => Some((
+                    "INVALID_FLOW",
+                    format!("cannot read the tags of a goal's flow: {msg}"),
+                )),
+            };
+            if let Some((code, msg)) = error {
+                return emit_early_exec_error(
+                    deps,
+                    command_name,
+                    "batch",
+                    effective_junit.as_deref(),
+                    json_mode,
+                    args.summary,
+                    &redaction,
+                    code,
+                    &msg,
+                    EXIT_USAGE_OR_CONFIG,
+                );
+            }
+        }
+        let matching: Vec<String> = entries.into_iter().map(|entry| entry.goal).collect();
         if matching.is_empty() {
             return emit_early_exec_error(
                 deps,
-                "run",
+                command_name,
                 "batch",
                 effective_junit.as_deref(),
                 json_mode,
@@ -608,7 +754,7 @@ async fn run_batch_inner(
             if has_unsafe_control_or_bidi_char(g) {
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -634,7 +780,7 @@ async fn run_batch_inner(
             Err(err) => {
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -649,7 +795,7 @@ async fn run_batch_inner(
         if !seen_goal_keys.insert(goal.key.clone()) {
             return emit_early_exec_error(
                 deps,
-                "run",
+                command_name,
                 "batch",
                 effective_junit.as_deref(),
                 json_mode,
@@ -664,6 +810,9 @@ async fn run_batch_inner(
             );
         }
         normalized_goals.push(goal);
+    }
+    if let Some(ref suite) = suite {
+        normalized_goals = suite.flows.iter().map(SuiteBatchFlow::goal).collect();
     }
 
     let batch_started_at = now_iso8601();
@@ -683,7 +832,7 @@ async fn run_batch_inner(
                 let code = exit_code_for_store_error(&err);
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -755,7 +904,7 @@ async fn run_batch_inner(
                 let code = exit_code_for_store_error(&err);
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -785,8 +934,9 @@ async fn run_batch_inner(
     // Pool all integrity-verified historical `duration_ms` samples across EVERY shard store inside
     // a cancellable `spawn_blocking` task so LPT uses the exact pooled median while remaining
     // promptly interruptible on cancellation.
+    // A suite keeps the order its author gave it.
     let mut aggregated_medians: BTreeMap<String, u64> = BTreeMap::new();
-    if !cancelled_during_setup {
+    if !cancelled_during_setup && suite.is_none() {
         match scan_duration_medians_cancellable(&opened_stores, &deps.cancel).await {
             Ok(medians) => aggregated_medians = medians,
             Err(None) => {
@@ -797,7 +947,7 @@ async fn run_batch_inner(
                 let code = exit_code_for_store_error(&err);
                 return emit_early_exec_error(
                     deps,
-                    "run",
+                    command_name,
                     "batch",
                     effective_junit.as_deref(),
                     json_mode,
@@ -835,7 +985,7 @@ async fn run_batch_inner(
     // close its store, exclude it from eligible shards, and continue running on healthy shards.
     let mut opened_shards: Vec<OpenedShard> = Vec::with_capacity(shard_specs.len());
     let mut shard_runtime_errors: BTreeMap<usize, (u8, String)> = BTreeMap::new();
-    if !cancelled_during_setup {
+    if !cancelled_during_setup && !input_goals.is_empty() {
         for (orig_idx, (spec, store)) in shard_specs.iter().zip(opened_stores.iter()).enumerate() {
             let mut base_ctx = build_driver_context(
                 &config,
@@ -888,7 +1038,7 @@ async fn run_batch_inner(
     // In multi-device sharding, probe read-only replay eligibility per `(goal, shard)` ONLY across
     // healthy resolved shards (NEVER treating an unresolved/failed shard as eligible) BEFORE
     // spawning workers so each goal runs only on shards whose store/runtime can execute it.
-    if !cancelled_during_setup && opened_shards.len() > 1 {
+    if !cancelled_during_setup && opened_shards.len() > 1 && suite.is_none() {
         for bg in &mut lpt_sorted {
             if deps.cancel.is_cancelled() {
                 cancelled_during_setup = true;
@@ -918,6 +1068,7 @@ async fn run_batch_inner(
     let total_goals = input_goals.len();
     let results: Arc<AsyncMutex<Vec<Option<BatchGoalOutcomeRecord>>>> =
         Arc::new(AsyncMutex::new(vec![None; total_goals]));
+    let stopped = Arc::new(AtomicBool::new(false));
     let refused_junit = Arc::new(AtomicBool::new(false));
     let refused_report = Arc::new(AtomicBool::new(false));
     let last_attach_error: Arc<AsyncMutex<Option<(u8, String)>>> = Arc::new(AsyncMutex::new(None));
@@ -965,6 +1116,8 @@ async fn run_batch_inner(
                 shared_staged: Arc::clone(&shared_staged),
                 manifest_mutex: Arc::clone(&manifest_mutex),
                 results: Arc::clone(&results),
+                suite: suite.clone(),
+                stopped: Arc::clone(&stopped),
                 refused_junit: Arc::clone(&refused_junit),
                 refused_report: Arc::clone(&refused_report),
                 last_attach_error: Arc::clone(&last_attach_error),
@@ -1007,7 +1160,17 @@ async fn run_batch_inner(
         if let Some(rec) = locked_results[bg.index].take() {
             final_records.push(rec);
         } else if cancelled {
-            final_records.push(make_skipped_goal_record(bg, &redaction));
+            final_records.push(make_skipped_goal_record(
+                bg,
+                "cancelled before execution",
+                &redaction,
+            ));
+        } else if stopped.load(Ordering::SeqCst) {
+            final_records.push(make_skipped_goal_record(
+                bg,
+                "not run because an earlier flow failed",
+                &redaction,
+            ));
         } else {
             let eligible_err = bg.eligible_shards.as_ref().and_then(|allowed| {
                 allowed
@@ -1146,7 +1309,7 @@ async fn run_batch_inner(
         }
     }
 
-    let mut final_exit = compute_batch_exit_code(
+    let final_exit = compute_batch_exit_code(
         cancelled,
         cancel_signal,
         explicit_artifact_failed,
@@ -1157,8 +1320,8 @@ async fn run_batch_inner(
     let mut batch_report = CliBatchRunReport {
         schema_version: WALK_RESULT_SCHEMA_VERSION,
         kind: "deja-batch-run".to_string(),
-        command: "run".to_string(),
-        mode: "batch".to_string(),
+        command: command_name.to_string(),
+        mode: if suite.is_some() { "suite" } else { "batch" }.to_string(),
         outcome: final_outcome,
         passed: final_exit == EXIT_OK && !cancelled,
         cancelled,
@@ -1177,9 +1340,33 @@ async fn run_batch_inner(
         scheduled_order,
         counts,
         goals: goal_results,
+        suite: suite.as_ref().map(|suite| suite.report.clone()),
         artifacts: batch_artifacts,
         errors: batch_errors,
     };
+
+    let fail_artifact = |report: &mut CliBatchRunReport, msg: String| {
+        deps.output.writeln_stderr(&format!("deja error: {msg}"));
+        report.errors.push(msg);
+        report.exit_code =
+            compute_batch_exit_code(cancelled, cancel_signal, true, &goal_exit_codes);
+        report.outcome = derive_batch_outcome(cancelled, report.exit_code, &report.goals);
+        report.passed = report.exit_code == EXIT_OK && !cancelled;
+    };
+
+    if let Some(ref suite) = suite
+        && let Some(ref mpath) = suite.markdown
+    {
+        suite.markdown_handled.store(true, Ordering::SeqCst);
+        let text = render_markdown_summary(&batch_report, &redaction);
+        if let Err(err) = write_atomic_nofollow_excl(mpath, text.as_bytes()) {
+            let msg = redaction.redact_str(&format!(
+                "failed to write --markdown-summary {}: {err}",
+                mpath.display()
+            ));
+            fail_artifact(&mut batch_report, msg);
+        }
+    }
 
     let mut redacted_json = match redaction.redact_batch_report(&batch_report) {
         Ok(val) => val,
@@ -1219,18 +1406,7 @@ async fn run_batch_inner(
         };
 
         if let Some(msg) = write_err_msg {
-            deps.output.writeln_stderr(&format!("deja error: {msg}"));
-            batch_report.errors.push(msg);
-            explicit_artifact_failed = true;
-            final_exit = compute_batch_exit_code(
-                cancelled,
-                cancel_signal,
-                explicit_artifact_failed,
-                &goal_exit_codes,
-            );
-            batch_report.exit_code = final_exit;
-            batch_report.outcome = derive_batch_outcome(cancelled, final_exit, &batch_report.goals);
-            batch_report.passed = final_exit == EXIT_OK && !cancelled;
+            fail_artifact(&mut batch_report, msg);
             if let Ok(updated) = redaction.redact_batch_report(&batch_report) {
                 redacted_json = updated;
             }
@@ -1273,7 +1449,7 @@ async fn run_batch_inner(
         }
     }
 
-    final_exit
+    batch_report.exit_code
 }
 
 fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<ShardSpec>, String> {
@@ -1391,6 +1567,9 @@ struct WorkerSharedContext {
     shared_staged: Arc<OnceCell<Option<SharedStagedBuild>>>,
     manifest_mutex: Arc<AsyncMutex<()>>,
     results: Arc<AsyncMutex<Vec<Option<BatchGoalOutcomeRecord>>>>,
+    suite: Option<Arc<SuiteBatch>>,
+    /// Set by the first failure of a suite that must not continue after one.
+    stopped: Arc<AtomicBool>,
     refused_junit: Arc<AtomicBool>,
     refused_report: Arc<AtomicBool>,
     last_attach_error: Arc<AsyncMutex<Option<(u8, String)>>>,
@@ -1459,7 +1638,10 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let maybe_goal = loop {
             let mut state = ctx.queue_state.lock().await;
             let _ = queue_version_rx.borrow_and_update();
-            if ctx.deps.cancel.is_cancelled() || state.dead_shards.contains(&shard.shard_idx) {
+            if ctx.deps.cancel.is_cancelled()
+                || ctx.stopped.load(Ordering::SeqCst)
+                || state.dead_shards.contains(&shard.shard_idx)
+            {
                 break None;
             }
             // Strictly pick the FIRST (longest-LPT) eligible goal in the queue — never prioritizing
@@ -1500,14 +1682,18 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let immutable_report_rel = allocate_report_rel_path(RunCommand::Run);
         let identity = make_walk_identity(&ctx.config, &bg.goal, (*ctx.build_fingerprint).clone());
 
-        let plan = match plan_execution(
-            &ctx.config,
-            ctx.consumer.as_deref(),
-            &shard.store,
-            &identity,
-            shard.runtime.as_deref(),
-            ctx.args_verify,
-        ) {
+        let planned = match ctx.suite {
+            Some(ref suite) => suite.flows[bg.index].plan(&ctx.config.workspace_root),
+            None => plan_execution(
+                &ctx.config,
+                ctx.consumer.as_deref(),
+                &shard.store,
+                &identity,
+                shard.runtime.as_deref(),
+                ctx.args_verify,
+            ),
+        };
+        let plan = match planned {
             Ok(p) => p,
             Err(err) => {
                 clear_attaching_shard(&ctx, shard.shard_idx).await;
@@ -1522,7 +1708,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     err.code(),
                     &ctx.redaction,
                 );
-                store_goal_record(&ctx.results, bg.index, rec).await;
+                store_goal_record(&ctx, bg.index, rec).await;
                 shard.goals_executed.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
@@ -1575,7 +1761,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     shard.runtime.as_deref(),
                     &ctx.redaction,
                 );
-                store_goal_record(&ctx.results, bg.index, rec).await;
+                store_goal_record(&ctx, bg.index, rec).await;
                 shard.goals_executed.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
@@ -1608,7 +1794,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "JunitPathRefused",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
@@ -1634,14 +1820,12 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "ReportPathRefused",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
 
-        if let Err(msg) =
-            validate_closure_app_id_confinement(&closure, &ctx.config.app_id, &ctx.config.env)
-        {
+        if let Err(msg) = validate_run_app_id_confinement(&closure, &ctx.config) {
             clear_attaching_shard(&ctx, shard.shard_idx).await;
             let rec = make_error_goal_record(
                 &bg,
@@ -1653,7 +1837,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "AppIdConfinement",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
@@ -1672,7 +1856,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "ForbiddenSecret",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
@@ -1698,7 +1882,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     "ClosureError",
                     &ctx.redaction,
                 );
-                store_goal_record(&ctx.results, bg.index, rec).await;
+                store_goal_record(&ctx, bg.index, rec).await;
                 shard.goals_executed.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
@@ -1719,7 +1903,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     "cancelled before driver attach",
                     &ctx.redaction,
                 );
-                store_goal_record(&ctx.results, bg.index, rec).await;
+                store_goal_record(&ctx, bg.index, rec).await;
                 break;
             }
 
@@ -1746,7 +1930,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         "cancelled while staging build",
                         &ctx.redaction,
                     );
-                    store_goal_record(&ctx.results, bg.index, rec).await;
+                    store_goal_record(&ctx, bg.index, rec).await;
                     break;
                 }
                 Err(err) => {
@@ -1761,7 +1945,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                             "cancelled while staging build",
                             &ctx.redaction,
                         );
-                        store_goal_record(&ctx.results, bg.index, rec).await;
+                        store_goal_record(&ctx, bg.index, rec).await;
                         break;
                     }
                     fail_attach_and_requeue(
@@ -1797,7 +1981,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         "cancelled while attaching driver",
                         &ctx.redaction,
                     );
-                    store_goal_record(&ctx.results, bg.index, rec).await;
+                    store_goal_record(&ctx, bg.index, rec).await;
                     break;
                 }
                 Err(err) => {
@@ -1812,7 +1996,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                             "cancelled while attaching driver",
                             &ctx.redaction,
                         );
-                        store_goal_record(&ctx.results, bg.index, rec).await;
+                        store_goal_record(&ctx, bg.index, rec).await;
                         break;
                     }
                     fail_attach_and_requeue(
@@ -1859,7 +2043,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         "cancelled during driver attach",
                         &ctx.redaction,
                     );
-                    store_goal_record(&ctx.results, bg.index, rec).await;
+                    store_goal_record(&ctx, bg.index, rec).await;
                 } else {
                     fail_attach_and_requeue(&ctx, shard.shard_idx, bg, code, msg).await;
                 }
@@ -1915,7 +2099,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "cancelled during execution",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             break;
         }
@@ -1983,7 +2167,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "cancelled during retry execution",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             break;
         }
@@ -2039,7 +2223,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 shard.runtime.as_deref(),
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
@@ -2104,7 +2288,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 "cancelled before persistence",
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             break;
         }
@@ -2128,7 +2312,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                             "cancelled while waiting for manifest lock",
                             &ctx.redaction,
                         );
-                        store_goal_record(&ctx.results, bg.index, rec).await;
+                        store_goal_record(&ctx, bg.index, rec).await;
                         shard.goals_executed.fetch_add(1, Ordering::SeqCst);
                         break;
                     };
@@ -2195,6 +2379,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     recorded_for_new_build = final_passed;
                 })
             }
+            ExecMode::Suite => Ok(()),
             ExecMode::ClassicHit => shard
                 .store
                 .record_validation(&identity, &validation_input)
@@ -2279,7 +2464,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         err.code(),
                         &ctx.redaction,
                     );
-                    store_goal_record(&ctx.results, bg.index, rec).await;
+                    store_goal_record(&ctx, bg.index, rec).await;
                     shard.goals_executed.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
@@ -2323,7 +2508,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 shard.runtime.as_deref(),
                 &ctx.redaction,
             );
-            store_goal_record(&ctx.results, bg.index, rec).await;
+            store_goal_record(&ctx, bg.index, rec).await;
             shard.goals_executed.fetch_add(1, Ordering::SeqCst);
             continue;
         }
@@ -2423,7 +2608,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             shard.runtime.as_deref(),
             &ctx.redaction,
         );
-        store_goal_record(&ctx.results, bg.index, rec).await;
+        store_goal_record(&ctx, bg.index, rec).await;
         shard.goals_executed.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -2435,12 +2620,14 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
     shard.store.close();
 }
 
-async fn store_goal_record(
-    results: &AsyncMutex<Vec<Option<BatchGoalOutcomeRecord>>>,
-    index: usize,
-    rec: BatchGoalOutcomeRecord,
-) {
-    let mut guard = results.lock().await;
+async fn store_goal_record(ctx: &WorkerSharedContext, index: usize, rec: BatchGoalOutcomeRecord) {
+    if !rec.result.passed
+        && rec.result.exit_code != EXIT_FLAKY
+        && ctx.suite.as_ref().is_some_and(|s| !s.continue_on_failure)
+    {
+        ctx.stopped.store(true, Ordering::SeqCst);
+    }
+    let mut guard = ctx.results.lock().await;
     guard[index] = Some(rec);
 }
 
@@ -2582,10 +2769,11 @@ fn make_cancelled_goal_record(
 
 fn make_skipped_goal_record(
     bg: &BatchGoal,
+    reason: &str,
     redaction: &RedactionContext,
 ) -> BatchGoalOutcomeRecord {
     let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
-    let reason = "cancelled before execution".to_string();
+    let reason = reason.to_string();
     BatchGoalOutcomeRecord {
         result: BatchGoalResult {
             index: bg.index,
@@ -3084,6 +3272,9 @@ mod tests {
             devices: Vec::new(),
             verify: true,
             checkpoints: false,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            env: Vec::new(),
             flow: None,
             device: None,
             store: None,
@@ -3108,6 +3299,7 @@ mod tests {
             None,
             None,
             Arc::clone(&manifest_mutex),
+            None,
         );
         let cancel_trigger = cancel.clone();
         let canceller = tokio::spawn(async move {

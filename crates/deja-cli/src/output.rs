@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use deja_core::{
     ArtifactKind, CacheStatus, EngineReport, EngineSource, FailureCategory, ProviderKeyRedactor,
     Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, create_redactor,
-    normalize_goal, provider_key_redactor, redact_json,
+    normalize_goal, provider_key_redactor, redact_json, secret_floor,
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
@@ -170,6 +170,22 @@ pub struct BatchGoalResult {
     pub errors: Vec<String>,
 }
 
+/// Which suite a `deja test` report is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuiteReport {
+    /// Workspace-relative.
+    pub path: String,
+    /// Workspace config that was used, workspace-relative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    /// `--shard`, as `K/N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+    /// Flows selected in the whole suite, before `--shard`.
+    pub selected_flows: usize,
+}
+
 /// Structured report emitted for multi-goal batch runs (`deja run --goals ...` / `deja run --all`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +214,9 @@ pub struct CliBatchRunReport {
     pub scheduled_order: Vec<String>,
     pub counts: BatchCounts,
     pub goals: Vec<BatchGoalResult>,
+    /// Present for `deja test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<SuiteReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<RunArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -250,6 +269,29 @@ impl RedactionContext {
         let provider =
             provider_key_redactor(env_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         Self { redactor, provider }
+    }
+
+    /// [`Self::new`] that also hides the values of secret-like variables given to flows, such as
+    /// `-e PASSWORD=...`. The same names count as secret as for process environment variables.
+    #[must_use]
+    pub fn with_flow_env<'a>(
+        workspace_root: &Path,
+        home_dir: Option<&Path>,
+        forbidden_values: &[String],
+        env_vars: &BTreeMap<String, String>,
+        flow_env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Self {
+        let mut hidden = forbidden_values.to_vec();
+        for (name, value) in flow_env {
+            // `${NAME}` only refers to a value.
+            if secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
+                && !value.contains("${")
+                && !hidden.contains(value)
+            {
+                hidden.push(value.clone());
+            }
+        }
+        Self::new(workspace_root, home_dir, &hidden, env_vars)
     }
 
     /// Redact an arbitrary text string through both configured and provider-key redactors.
@@ -797,7 +839,12 @@ pub fn print_human_batch_report(
 ) {
     let fp_short = format_fingerprint_12(&report.build_fingerprint);
     out.writeln_stdout(&format!(
-        "Déjà run (batch): {} (total={}, passed={}, failed={}, flaky={}, drifted={}, cancelled={}, skipped={}, errored={}, build={}, duration={}ms)",
+        "{}: {} (total={}, passed={}, failed={}, flaky={}, drifted={}, cancelled={}, skipped={}, errored={}, build={}, duration={}ms)",
+        if report.suite.is_some() {
+            "Déjà test"
+        } else {
+            "Déjà run (batch)"
+        },
         report.outcome,
         report.counts.total,
         report.counts.passed,
@@ -833,6 +880,15 @@ pub fn print_human_batch_report(
             entry.duration_ms,
             device_str,
         ));
+        if report.suite.is_some()
+            && let Some(line) = entry
+                .report
+                .as_ref()
+                .and_then(|run| run.failed_step.as_ref())
+                .and_then(|step| format_failed_step_location(step, redaction))
+        {
+            out.writeln_stdout(&format!("  {line}"));
+        }
         for err in &entry.errors {
             out.writeln_stderr(&format!("    error: {}", redaction.redact_str(err)));
         }
@@ -1194,6 +1250,7 @@ mod tests {
                 report: Some(with),
                 errors: Vec::new(),
             }],
+            suite: None,
             artifacts: Vec::new(),
             errors: Vec::new(),
         };

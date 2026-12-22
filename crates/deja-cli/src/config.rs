@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use deja_core::{StaleBuildPolicy, validate_forbidden_values};
 use deja_driver_ios::validate_udid;
@@ -138,6 +139,12 @@ pub struct LoadedConfig {
     pub checkpoints_requested: bool,
     /// Resolved checkpoint settings, set by `deja run` once the build fingerprint is known.
     pub checkpoints: Option<deja_flow::CheckpointSettings>,
+    /// Command-line `-e KEY=VAL` values, which win over `env` and every flow's own `env`.
+    pub env_overrides: BTreeMap<String, String>,
+    /// How long one step may wait, from `deja test --step-timeout`.
+    pub step_timeout_ms: Option<u64>,
+    /// Hooks from the Maestro `config.yaml` of a `deja test` suite.
+    pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
 }
 
 /// Configuration loading/validation error (always maps to CLI exit `2`).
@@ -756,6 +763,9 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         warnings,
         checkpoints_requested: is_truthy_env(opts.env, "DEJA_CHECKPOINTS"),
         checkpoints: None,
+        env_overrides: BTreeMap::new(),
+        step_timeout_ms: None,
+        workspace_hooks: None,
     })
 }
 

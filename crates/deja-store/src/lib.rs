@@ -1,7 +1,9 @@
 //! Unified SQLite v5 store, zero-`unsafe` writer locking, consumer flow manifest lifecycle
 //! (`DEJA-51`), multi-store/multi-runtime release gate (`DEJA-49`, `DEJA-55`, `DEJA-42`),
-//! persistent build fingerprint cache (`DEJA-53`), and legacy `walks.json` read-only importer.
+//! persistent build fingerprint cache (`DEJA-53`), legacy `walks.json` read-only importer, and the
+//! read-only remote validation lookup seam (`DEJA-81`).
 
+pub mod cas;
 pub mod consumer_flows;
 pub mod error;
 pub mod gate;
@@ -17,6 +19,7 @@ pub const CRATE_NAME: &str = "deja-store";
 /// Direct upstream workspace crates linked by `deja-store`.
 pub const UPSTREAM_CRATES: &[&str] = &[deja_core::CRATE_NAME];
 
+pub use cas::{NoopRemoteValidationCas, RemoteValidationCas, ValidationCasEntry, ValidationCasKey};
 pub use consumer_flows::{
     BeforeManifestCommitHook, ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan,
     ConsumerRunRequest, InspectedConsumerEntry, PostRunValidationOptions, SaveManifestWalkOptions,

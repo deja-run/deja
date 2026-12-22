@@ -1,9 +1,10 @@
 //! Shared flow validation, live execution, crash-check fallback, timing, and reporting helpers
 //! used by `deja remember` and `deja run`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,8 @@ pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
     ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
     FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown,
-    VisibleContext, count_assertions_in_closure,
+    TagFilter, VisibleContext, count_assertions_in_closure,
+    validate_closure_app_id_confinement_with_overrides,
 };
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, FailedStepEvent, RunEvent, RunEventStatus,
@@ -294,7 +296,15 @@ pub fn validate_non_overlapping_outputs(
     junit_path: Option<&Path>,
     report_path: Option<&Path>,
 ) -> Result<(), String> {
-    let (Some(jpath), Some(rpath)) = (junit_path, report_path) else {
+    validate_distinct_outputs(("--junit", junit_path), ("--report", report_path))
+}
+
+/// [`validate_non_overlapping_outputs`] for any two output flags.
+pub fn validate_distinct_outputs(
+    (first_flag, first): (&str, Option<&Path>),
+    (second_flag, second): (&str, Option<&Path>),
+) -> Result<(), String> {
+    let (Some(jpath), Some(rpath)) = (first, second) else {
         return Ok(());
     };
     let norm_j = lexical_normalize(jpath);
@@ -303,7 +313,7 @@ pub fn validate_non_overlapping_outputs(
     let res_r = resolve_with_nearest_ancestor(&norm_r).unwrap_or_else(|_| norm_r.clone());
     if norm_j == norm_r || res_j == norm_r || norm_j == res_r || res_j == res_r {
         return Err(format!(
-            "refusing to write --report and --junit to the same path: {}",
+            "refusing to write {second_flag} and {first_flag} to the same path: {}",
             rpath.display()
         ));
     }
@@ -702,6 +712,62 @@ pub fn check_closure_forbidden_values(
     Ok(())
 }
 
+/// Checks that nothing in `closure` targets another app, given the variables of this run.
+pub fn validate_run_app_id_confinement(
+    closure: &FlowClosure,
+    config: &LoadedConfig,
+) -> Result<(), String> {
+    validate_closure_app_id_confinement_with_overrides(
+        closure,
+        &config.app_id,
+        &config.env,
+        &config.env_overrides,
+    )
+}
+
+/// Parses repeated `-e KEY=VAL`; the last value of a key wins. Errors never show a value, since it may
+/// be a secret.
+pub fn parse_env_args(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for (i, entry) in raw.iter().enumerate() {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("`-e` value {} has no `=`; use `-e KEY=VAL`", i + 1));
+        };
+        if key.is_empty() {
+            return Err(format!(
+                "`-e` value {} has an empty key; use `-e KEY=VAL`",
+                i + 1
+            ));
+        }
+        if key.starts_with(|c: char| c.is_ascii_digit())
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "`-e` value {} has an invalid key; use letters, digits and `_`, not starting with a digit",
+                i + 1
+            ));
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    Ok(env)
+}
+
+/// Builds the tag filter of `--include-tags` and `--exclude-tags`.
+pub fn parse_tag_filter(include: &[String], exclude: &[String]) -> Result<TagFilter, String> {
+    let parse = |flag: &str, raw: &[String]| {
+        raw.iter()
+            .map(|tag| match tag.trim() {
+                "" => Err(format!("`{flag}` must not contain an empty tag")),
+                tag => Ok(tag.to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(TagFilter {
+        include: parse("--include-tags", include)?,
+        exclude: parse("--exclude-tags", exclude)?,
+    })
+}
+
 /// Result of one executed flow attempt including timestamps, redacted visible context, and
 /// post-executor crash-check fallback.
 #[derive(Debug, Clone)]
@@ -759,6 +825,13 @@ pub async fn execute_single_attempt(
         FlowExecutionConfig::new(config.workspace_root.clone()).with_closure_snapshot(closure);
     exec_cfg.app_id_override = Some(config.app_id.clone());
     exec_cfg.env = config.env.clone();
+    exec_cfg.env_overrides = config.env_overrides.clone();
+    if let Some(ref hooks) = config.workspace_hooks {
+        exec_cfg = exec_cfg.with_workspace_hooks(Arc::clone(hooks));
+    }
+    if let Some(ms) = config.step_timeout_ms {
+        exec_cfg.default_step_timeout = Duration::from_millis(ms);
+    }
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
     if let Some(ms) = config.action_fail_fast_min_wait_ms {
         exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
@@ -1152,11 +1225,30 @@ pub fn parse_goal_tokens(tokens: &[String]) -> Result<(String, Goal), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::config::{CommandCapability, LoadConfigOptions, load_config};
     use deja_core::{ManifestWalk, WalkManifest, collect_flow_closure, serialize_walk_manifest};
+
+    #[test]
+    fn env_args_split_at_the_first_equals_sign_and_errors_hide_values() {
+        let parse =
+            |raw: &[&str]| parse_env_args(&raw.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let env = parse(&["A=1", "URL=http://x/?a=b", "EMPTY=", "A=2"]).unwrap();
+        assert_eq!(env["A"], "2");
+        assert_eq!(env["URL"], "http://x/?a=b");
+        assert_eq!(env["EMPTY"], "");
+        for bad in [
+            "hunter2",
+            "=hunter2",
+            "MY-KEY=hunter2",
+            "1A=hunter2",
+            " A=hunter2",
+        ] {
+            let err = parse(&["OK=1", bad]).unwrap_err();
+            assert!(err.contains("`-e` value 2"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
 
     #[test]
     fn precomputed_manifest_protection_never_rescans_manifest_per_goal() {

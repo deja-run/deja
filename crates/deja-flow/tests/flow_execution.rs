@@ -942,6 +942,102 @@ onFlowComplete:
     assert!(outcome.hook_errors[0].contains("HookAlsoMissing"));
 }
 
+#[tokio::test]
+async fn env_overrides_win_over_every_env_block() {
+    let ws = TempDir::new("env-overrides");
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    fs::write(
+        ws.path().join("child.yaml"),
+        "appId: dev.deja.checkout\nenv:\n  WHO: child\n---\n- inputText: ${WHO} ${OTHER}\n",
+    )
+    .unwrap();
+    let main = ws.path().join("main.yaml");
+    fs::write(
+        &main,
+        "appId: dev.deja.checkout\nenv:\n  WHO: header\n  OTHER: header\n---\n- inputText: ${WHO} ${OTHER}\n- runFlow:\n    file: child.yaml\n    env:\n      WHO: step\n",
+    )
+    .unwrap();
+
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.env.insert("WHO".to_string(), "config".to_string());
+    cfg.env_overrides
+        .insert("WHO".to_string(), "cli".to_string());
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &main, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let typed: Vec<String> = driver
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DriverEvent::InputText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, ["cli header", "cli header"]);
+}
+
+#[tokio::test]
+async fn a_failing_workspace_hook_points_at_the_workspace_config() {
+    let ws = TempDir::new("workspace-hooks");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    fs::write(
+        root.join("config.yaml"),
+        "onFlowStart:\n  - assertVisible: Missing\nonFlowComplete:\n  - inputText: cleanup\n",
+    )
+    .unwrap();
+    let main = root.join("main.yaml");
+    fs::write(
+        &main,
+        "appId: dev.deja.checkout\n---\n- inputText: never typed\n",
+    )
+    .unwrap();
+    let suite = deja_flow::Suite::plan(&deja_flow::SuiteOptions {
+        workspace_root: &root,
+        path: &root,
+        config_file: None,
+        tags: deja_flow::TagFilter::default(),
+    })
+    .unwrap();
+
+    let mut cfg = FlowExecutionConfig::new(root.clone())
+        .with_workspace_hooks(std::sync::Arc::new(suite.hooks.unwrap()));
+    cfg.app_id_override = Some("dev.deja.checkout".to_string());
+    cfg.default_step_timeout = Duration::from_millis(60);
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &main, &CancellationToken::new())
+        .await;
+    assert!(!outcome.passed);
+    let failed = outcome.failed_step.expect("failed step").to_report();
+    assert_eq!(failed.flow_line, Some(2), "{failed:?}");
+    assert!(
+        failed
+            .flow_file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("config.yaml")),
+        "{failed:?}"
+    );
+    // The flow is not run, but the workspace still cleans up.
+    let events = driver.events();
+    assert!(!events.contains(&DriverEvent::InputText("never typed".to_string())));
+    assert!(events.contains(&DriverEvent::InputText("cleanup".to_string())));
+}
+
 // ============================================================================
 // Category 2: knownHash cached-node reuse & Swift<->Rust FNV-1a parity
 // ============================================================================

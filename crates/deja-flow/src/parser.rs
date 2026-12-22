@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::selector::{PointSpec, Selector, SelectorError};
+use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum AST nesting depth for inline control-flow blocks (`runFlow`/`repeat`/`retry`).
 const MAX_PARSE_DEPTH: usize = 64;
@@ -827,7 +828,7 @@ fn yaml_scalar_to_string(value: &YamlValue, context: &str) -> Result<String, Flo
     }
 }
 
-fn optional_non_empty_string(
+pub(crate) fn optional_non_empty_string(
     value: &YamlValue,
     context: &str,
 ) -> Result<Option<String>, FlowParseError> {
@@ -844,7 +845,11 @@ fn optional_non_empty_string(
     }
 }
 
-fn yaml_to_bool(value: &YamlValue, command: &str, field: &str) -> Result<bool, FlowParseError> {
+pub(crate) fn yaml_to_bool(
+    value: &YamlValue,
+    command: &str,
+    field: &str,
+) -> Result<bool, FlowParseError> {
     match value {
         YamlValue::Bool(b) => Ok(*b),
         _ => Err(FlowParseError::InvalidStep {
@@ -921,7 +926,10 @@ fn yaml_to_launch_arg(
     }
 }
 
-fn parse_string_list(value: &YamlValue, context: &str) -> Result<Vec<String>, FlowParseError> {
+pub(crate) fn parse_string_list(
+    value: &YamlValue,
+    context: &str,
+) -> Result<Vec<String>, FlowParseError> {
     let Some(items) = value.as_seq() else {
         return Err(FlowParseError::InvalidStructure(format!(
             "`{context}` must be a sequence"
@@ -934,7 +942,7 @@ fn parse_string_list(value: &YamlValue, context: &str) -> Result<Vec<String>, Fl
     Ok(out)
 }
 
-fn parse_env_map(
+pub(crate) fn parse_env_map(
     value: &YamlValue,
     context: &str,
 ) -> Result<BTreeMap<String, String>, FlowParseError> {
@@ -1946,7 +1954,16 @@ pub fn validate_flow_app_id_confinement(
     expected_app_id: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut env_stack = crate::executor::EnvStack::new(env.clone());
+    check_flow_app_id_confinement(flow, expected_app_id, env, &BTreeMap::new())
+}
+
+fn check_flow_app_id_confinement(
+    flow: &ParsedFlow,
+    expected_app_id: &str,
+    env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut env_stack = crate::executor::EnvStack::with_overrides(env.clone(), overrides.clone());
 
     let mut header_frame = BTreeMap::new();
     for (k, v) in &flow.header.env {
@@ -2205,9 +2222,57 @@ pub fn validate_closure_app_id_confinement(
     expected_app_id: &str,
     base_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    validate_closure_app_id_confinement_with_overrides(
+        closure,
+        expected_app_id,
+        base_env,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`validate_closure_app_id_confinement`] for a run whose `env_overrides` win over every flow `env`.
+pub fn validate_closure_app_id_confinement_with_overrides(
+    closure: &FlowClosure,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_parsed_closure(closure, None, expected_app_id, base_env, env_overrides)
+}
+
+/// [`validate_closure_app_id_confinement_with_overrides`] for the hooks of a workspace `config.yaml`.
+pub fn validate_workspace_hooks_app_id_confinement(
+    hooks: &WorkspaceHooks,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_parsed_closure(
+        &hooks.closure,
+        Some(&hooks.flow),
+        expected_app_id,
+        base_env,
+        env_overrides,
+    )
+}
+
+/// `parsed_main` stands in for a main file that is not itself a flow.
+fn validate_parsed_closure(
+    closure: &FlowClosure,
+    parsed_main: Option<&ParsedFlow>,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut parsed_by_path: BTreeMap<&str, ParsedFlow> = BTreeMap::new();
     for file in &closure.files {
         if file.kind != FlowReferenceKind::Flow {
+            continue;
+        }
+        if file.path == closure.main
+            && let Some(parsed) = parsed_main
+        {
+            parsed_by_path.insert(file.path.as_str(), parsed.clone());
             continue;
         }
         let text = std::str::from_utf8(&file.bytes)
@@ -2228,6 +2293,7 @@ pub fn validate_closure_app_id_confinement(
             &parsed_by_path,
             expected_app_id,
             base_env,
+            env_overrides,
             &mut validated,
             &mut visited_states,
             &mut visits,
@@ -2238,7 +2304,7 @@ pub fn validate_closure_app_id_confinement(
     // Belt-and-suspenders: ensure every YAML flow file in the closure was validated.
     for (path, parsed) in &parsed_by_path {
         if !validated.contains(*path) {
-            validate_flow_app_id_confinement(parsed, expected_app_id, base_env)
+            check_flow_app_id_confinement(parsed, expected_app_id, base_env, env_overrides)
                 .map_err(|err| format!("flow `{path}` violates appId confinement: {err}"))?;
         }
     }
@@ -2251,6 +2317,7 @@ fn validate_flow_tree(
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
     env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
@@ -2272,11 +2339,11 @@ fn validate_flow_tree(
     let Some(parsed) = parsed_by_path.get(rel_path) else {
         return Ok(());
     };
-    validate_flow_app_id_confinement(parsed, expected_app_id, env)
+    check_flow_app_id_confinement(parsed, expected_app_id, env, overrides)
         .map_err(|err| format!("flow `{rel_path}` violates appId confinement: {err}"))?;
     validated.insert(rel_path.to_string());
 
-    let mut stack = crate::executor::EnvStack::new(env.clone());
+    let mut stack = crate::executor::EnvStack::with_overrides(env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = stack
@@ -2302,6 +2369,7 @@ fn validate_flow_tree(
             steps,
             parsed_by_path,
             expected_app_id,
+            overrides,
             &mut stack,
             validated,
             visited_states,
@@ -2319,6 +2387,7 @@ fn validate_referenced_subflows(
     steps: &[FlowStep],
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
+    overrides: &BTreeMap<String, String>,
     stack: &mut crate::executor::EnvStack,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
@@ -2348,6 +2417,7 @@ fn validate_referenced_subflows(
                             parsed_by_path,
                             expected_app_id,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -2359,6 +2429,7 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
+                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -2392,6 +2463,7 @@ fn validate_referenced_subflows(
                             parsed_by_path,
                             expected_app_id,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -2403,6 +2475,7 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
+                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -2421,6 +2494,7 @@ fn validate_referenced_subflows(
                     &rep.commands,
                     parsed_by_path,
                     expected_app_id,
+                    overrides,
                     stack,
                     validated,
                     visited_states,

@@ -9640,3 +9640,637 @@ async fn stats_aggregate_passed_flaky_and_failed_runs() {
         assert_eq!(rep["topFailingSteps"][0]["failures"], 1, "{alias}: {rep}");
     }
 }
+
+// ===========================================================================
+// `deja test`, tags and `-e`, and `deja runner`
+// ===========================================================================
+
+fn write_suite_config(ws: &TempWs, extra: Value) {
+    let mut config = json!({
+        "workspaceRoot": ".",
+        "platform": "ios",
+        "appId": TEST_APP_ID,
+        "adapter": "maestro-ios/v1",
+        "buildPath": "build/App.bin",
+        "device": TEST_UDID,
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    ws.write_build("build/App.bin", b"build-v1");
+    ws.write("deja.config.json", &config.to_string());
+}
+
+/// A flow that types `text`, which the mock logs, and has the extra header lines in `header`.
+fn write_suite_flow(ws: &TempWs, rel: &str, header: &str, text: &str) {
+    ws.write(
+        rel,
+        &format!(
+            "appId: {TEST_APP_ID}\n{header}---\n- launchApp\n- inputText: {text:?}\n- assertVisible: Done\n"
+        ),
+    );
+}
+
+async fn run_deja(
+    ws: &TempWs,
+    factory: &Arc<BatchMockFactory>,
+    argv: &[&str],
+) -> (u8, deja_cli::output::CapturedOutput) {
+    let (deps, captured) = make_deps(
+        &ws.path,
+        Arc::clone(factory) as Arc<dyn DriverFactory>,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+    let code = run_cli_from_args(argv, &deps).await;
+    let out = captured.lock().unwrap().clone();
+    (code, out)
+}
+
+fn typed(factory: &BatchMockFactory) -> Vec<String> {
+    let mut log = factory.executed_log.lock().unwrap();
+    log.drain(..).map(|(_, text)| text).collect()
+}
+
+#[tokio::test]
+async fn test_runs_a_single_flow_without_a_manifest_and_records_stats() {
+    let ws = TempWs::new("suite-single");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "flows/Login.yaml", "", "login");
+    write_suite_flow(&ws, "flows/other.yaml", "", "other");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", "flows/Login.yaml", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["login"]);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["command"], "test");
+    assert_eq!(report["mode"], "suite");
+    assert_eq!(report["counts"]["passed"], 1);
+    assert_eq!(report["goals"][0]["goal"], "flows/Login.yaml");
+    assert_eq!(report["suite"]["path"], "flows/Login.yaml");
+    assert_eq!(report["suite"]["selectedFlows"], 1);
+    assert!(!ws.path.join("deja.walks.json").exists());
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "stats", "--json"]).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+    let stats: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(stats["goals"][0]["goal"], "flows/Login.yaml", "{stats}");
+    assert_eq!(stats["goals"][0]["passed"], 1);
+
+    // Nothing was remembered.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "list", "--json"]).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+    assert!(!out.stdout.contains("Login.yaml"), "{}", out.stdout);
+}
+
+#[tokio::test]
+async fn test_suite_applies_order_tags_env_precedence_and_shard_slices() {
+    let ws = TempWs::new("suite-order");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        ".maestro/config.yaml",
+        "appId: dev.deja.test.app\nflows:\n  - '**/*.yaml'\nincludeTags: [core]\nexcludeTags:\n  - wip\nenv:\n  WHO: workspace\n  GREETING: hi\nexecutionOrder:\n  flowsOrder: [zed, sub/b]\nnotifications:\n  email: [qa@example.com]\n",
+    );
+    write_suite_flow(
+        &ws,
+        ".maestro/a.yaml",
+        "tags: [core]\n",
+        "a ${WHO} ${GREETING}",
+    );
+    write_suite_flow(
+        &ws,
+        ".maestro/sub/b.yaml",
+        "tags: [core, slow]\nenv:\n  WHO: flow\n",
+        "b ${WHO} ${GREETING}",
+    );
+    write_suite_flow(&ws, ".maestro/sub/c.yaml", "tags: [core, wip]\n", "c");
+    // Names no app, so it runs against the workspace's.
+    ws.write(
+        ".maestro/d.yaml",
+        "tags: [nightly]\n---\n- launchApp\n- inputText: d\n- assertVisible: Done\n",
+    );
+    write_suite_flow(&ws, ".maestro/zed.yaml", "tags: [core]\n", "z ${WHO}");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", ".maestro"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        typed(&factory),
+        ["z workspace", "b flow hi", "a workspace hi"]
+    );
+    assert!(out.stderr.contains("notifications"), "{}", out.stderr);
+
+    // The command line wins over both `env` maps, and its tags replace the config's.
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            ".maestro",
+            "-e",
+            "WHO=cli",
+            "--include-tags",
+            "slow,nightly",
+            "--exclude-tags",
+            "none",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["b cli hi", "d"]);
+
+    // Two CI jobs cover the suite exactly once.
+    let mut covered = Vec::new();
+    for shard in ["1/2", "2/2"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "test", ".maestro", "--shard", shard, "--json"],
+        )
+        .await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["suite"]["shard"], shard);
+        assert_eq!(report["suite"]["selectedFlows"], 3);
+        covered.push(typed(&factory));
+    }
+    assert_eq!(
+        covered,
+        [vec!["z workspace", "a workspace hi"], vec!["b flow hi"]]
+    );
+
+    // More jobs than flows: the spare one has nothing to do, which is not a failure.
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", ".maestro", "--shard", "4/4"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("nothing to run"), "{}", out.stderr);
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn test_shards_run_in_parallel_on_the_given_devices_only() {
+    let ws = TempWs::new("suite-shards");
+    write_suite_config(&ws, json!({}));
+    for name in ["a", "b", "c", "d"] {
+        write_suite_flow(&ws, &format!("suite/{name}.yaml"), "", name);
+    }
+    // The first flow on each device waits for the other, so this only ends if they overlap.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let started = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let factory = Arc::new(
+        BatchMockFactory::new(Some("ios-27.2")).with_on_goal(Arc::new(move |device, _, _| {
+            let barrier = Arc::clone(&barrier);
+            let first = started.lock().unwrap().insert(device);
+            Box::pin(async move {
+                if first {
+                    tokio::time::timeout(Duration::from_secs(20), barrier.wait())
+                        .await
+                        .expect("both devices must run at the same time");
+                }
+            })
+        })),
+    );
+    let devices = format!("{TEST_UDID},{TEST_UDID_2}");
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "2",
+            "--devices",
+            &devices,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["shards"].as_array().unwrap().len(), 2);
+    let mut texts = typed(&factory);
+    texts.sort();
+    assert_eq!(texts, ["a", "b", "c", "d"]);
+    assert_eq!(factory.create_calls_by_device.lock().unwrap().len(), 2);
+
+    // Fewer shards than devices: the rest stay unused.
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "1",
+            "--devices",
+            &devices,
+        ],
+    )
+    .await;
+    assert_eq!(code, 0);
+    let used: Vec<String> = factory
+        .create_calls_by_device
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(used, [TEST_UDID]);
+
+    // Too few devices is a usage error, and nothing is started to make up for it.
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for args in [
+        &["deja", "test", "suite", "--shards", "2"][..],
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "2",
+            "--devices",
+            TEST_UDID,
+        ],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, args).await;
+        assert_eq!(code, 2, "{}", out.stdout);
+        assert!(
+            out.stderr
+                .contains("`--devices` with at least 2 different targets"),
+            "{}",
+            out.stderr
+        );
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+#[tokio::test]
+async fn test_stops_after_a_failure_only_when_asked_to() {
+    let ws = TempWs::new("suite-fail-fast");
+    write_suite_config(&ws, json!({}));
+    let config = |value: &str| {
+        ws.write(
+            "suite/config.yaml",
+            &format!("executionOrder:\n  continueOnFailure: {value}\n"),
+        );
+    };
+    for name in ["a", "b", "c"] {
+        write_suite_flow(&ws, &format!("suite/{name}.yaml"), "", name);
+    }
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("b");
+    let base = ["deja", "test", "suite", "--json", "--step-timeout", "1"];
+
+    for (value, flag, stops) in [
+        ("true", None, false),
+        ("false", None, true),
+        ("true", Some("--fail-fast"), true),
+        ("false", Some("--continue-on-failure"), false),
+    ] {
+        config(value);
+        let argv: Vec<&str> = base.into_iter().chain(flag).collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let expected: &[&str] = if stops { &["a", "b"] } else { &["a", "b", "c"] };
+        assert_eq!(typed(&factory), expected, "{value} {flag:?}");
+        assert_eq!(report["counts"]["failed"], 1);
+        assert_eq!(report["counts"]["skipped"], u8::from(stops));
+        if stops {
+            assert_eq!(
+                report["goals"][2]["errors"][0],
+                "not run because an earlier flow failed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_attempt() {
+    let ws = TempWs::new("suite-reports");
+    write_suite_config(&ws, json!({"secrets": ["configured-secret-1"]}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/flaky.yaml", "", "flaky");
+    ws.write(
+        "suite/login.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: login\n- assertVisible: \"No ${{API_TOKEN}} or configured-secret-1 | here\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("login");
+    factory.add_flaky_goal("flaky");
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--rerun-failed",
+            "--step-timeout",
+            "1",
+            "-e",
+            "API_TOKEN=tok-cli-9f8e7d6c5b",
+            "--junit",
+            "out/junit.xml",
+            "--report",
+            "out/report.json",
+            "--markdown-summary",
+            "out/summary.md",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+
+    let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+    let report = fs::read_to_string(ws.path.join("out/report.json")).unwrap();
+    let markdown = fs::read_to_string(ws.path.join("out/summary.md")).unwrap();
+    for text in [&junit, &report, &markdown, &out.stdout, &out.stderr] {
+        assert!(!text.contains("tok-cli-9f8e7d6c5b"), "{text}");
+        assert!(!text.contains("configured-secret-1"), "{text}");
+        assert!(!text.contains(&*ws.path.to_string_lossy()), "{text}");
+    }
+    assert!(junit.contains("suite/login.yaml"), "{junit}");
+
+    assert!(markdown.starts_with("## Déjà test: failed\n"), "{markdown}");
+    assert!(
+        markdown.contains("**3 flows**: 1 passed, 1 flaky, 1 failed in "),
+        "{markdown}"
+    );
+    let row = |flow: &str| {
+        let start = format!("| `suite/{flow}` | ");
+        markdown
+            .lines()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no row for {flow}: {markdown}"))
+            .to_string()
+    };
+    assert!(row("a.yaml").contains("✅ passed"));
+    assert!(row("login.yaml").contains("❌ "), "{markdown}");
+    assert!(
+        row("login.yaml").contains("`suite/login.yaml:5`"),
+        "{markdown}"
+    );
+    assert!(row("flaky.yaml").contains("⚠️ flaky"), "{markdown}");
+
+    // The first attempt's evidence survives the passing rerun, and the table points at it.
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let flaky = &report["goals"][1]["report"];
+    assert_eq!(flaky["attempts"].as_array().unwrap().len(), 2);
+    let evidence: Vec<&str> = flaky["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| artifact["attempt"] == 1)
+        .map(|artifact| artifact["path"].as_str().unwrap())
+        .collect();
+    assert!(!evidence.is_empty(), "{flaky}");
+    for path in &evidence {
+        assert!(ws.path.join(path).is_file(), "{path}");
+        let dir = Path::new(path).parent().unwrap().to_string_lossy();
+        assert!(row("flaky.yaml").contains(&*dir), "{markdown}");
+    }
+
+    // Flaky alone keeps the exit code `deja run` has for it.
+    factory.add_flaky_goal("flaky");
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite/flaky.yaml",
+            "--retries",
+            "1",
+            "--step-timeout",
+            "1",
+        ],
+    )
+    .await;
+    assert_eq!(code, 7, "{}{}", out.stdout, out.stderr);
+}
+
+#[tokio::test]
+async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
+    let ws = TempWs::new("suite-usage");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    write_suite_flow(&ws, "suite/sub/b.yaml", "", "b");
+    ws.write("other-app/config.yaml", "appId: com.example.other\n");
+    write_suite_flow(&ws, "other-app/a.yaml", "", "a");
+    ws.write("bad/config.yaml", "flows: ['../suite/*.yaml']\n");
+    ws.write("empty/notes.txt", "no flows");
+    write_suite_flow(&ws, "broken/a.yaml", "", "a");
+    ws.write(
+        "broken/b.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- noSuchCommand: x\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for (args, expected) in [
+        (&["missing"][..], "missing"),
+        (&["empty"], "flow"),
+        (&["bad"], ".."),
+        (&["other-app"], "com.example.other"),
+        (&["suite", "--include-tags", "nope"], "tag"),
+        (&["suite", "--include-tags", "core,"], "empty tag"),
+        (&["suite", "-e", "NOVALUE"], "no `=`"),
+        (&["suite", "-e", "=tok-hidden"], "empty key"),
+        (&["suite", "--shard", "3/2"], "K/N"),
+        (&["suite", "--platform", "android"], "does not match"),
+        (&["suite", "--device", "iPhone 17"], "UDID"),
+        (&["suite", "--device", ""], "empty"),
+        (
+            &["suite", "--junit", "o.xml", "--markdown-summary", "o.xml"],
+            "same path",
+        ),
+        (&["suite", "--markdown-summary", "suite/a.yaml"], "refusing"),
+        (&["suite", "--report", "deja.config.json"], "refusing"),
+        (&["../"], "outside"),
+    ] {
+        let argv: Vec<&str> = ["deja", "test"].iter().chain(args).copied().collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(expected), "{args:?}: {}", out.stderr);
+        assert!(!out.stderr.contains("tok-hidden"), "{}", out.stderr);
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+    let flow = fs::read_to_string(ws.path.join("suite/a.yaml")).unwrap();
+    assert!(flow.contains("launchApp"), "outputs must not touch flows");
+
+    // A flow Déjà cannot parse fails on its own; the others still run.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "broken"]).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("noSuchCommand"), "{}", out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+
+    // A CI job that only looks at the summary still sees why nothing ran.
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", "empty", "--markdown-summary", "summary.md"],
+    )
+    .await;
+    assert_eq!(code, 2);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.starts_with("## Déjà test: error\n"), "{summary}");
+
+    fs::remove_file(ws.path.join("deja.config.json")).unwrap();
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("`buildPath`"), "{}", out.stderr);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_never_follows_a_suite_out_of_the_workspace() {
+    let outside = TempWs::new("suite-outside");
+    write_suite_flow(&outside, "flows/evil.yaml", "", "evil");
+    let ws = TempWs::new("suite-escape");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    std::os::unix::fs::symlink(
+        outside.path.join("flows/evil.yaml"),
+        ws.path.join("suite/evil.yaml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path.join("flows"), ws.path.join("linked")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (_, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(typed(&factory), ["a"], "{}", out.stderr);
+    for path in ["linked", "suite/evil.yaml"] {
+        let (code, out) = run_deja(&ws, &factory, &["deja", "test", path]).await;
+        assert_eq!(code, 2, "{path}: {}", out.stdout);
+    }
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn test_runs_workspace_hooks_around_every_flow() {
+    let ws = TempWs::new("suite-hooks");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/config.yaml",
+        "env:\n  WHO: qa\nonFlowStart:\n  - inputText: \"start ${WHO}\"\nonFlowComplete:\n  - runFlow: shared/done.yaml\n",
+    );
+    ws.write(
+        "suite/shared/done.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- inputText: end\n"),
+    );
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/b.yaml", "", "b");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        typed(&factory),
+        ["start qa", "a", "end", "start qa", "b", "end"]
+    );
+
+    // A hook must not take the run to another app.
+    ws.write(
+        "suite/config.yaml",
+        "onFlowStart:\n  - launchApp: com.example.other\n",
+    );
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2, "{}", out.stdout);
+    assert!(out.stderr.contains("com.example.other"), "{}", out.stderr);
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn run_all_filters_goals_by_tag_and_applies_env() {
+    let ws = TempWs::new("run-all-tags");
+    write_suite_config(
+        &ws,
+        json!({"manifest": "deja.walks.json", "env": {"WHO": "config"}}),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "tags: [core]\n", "a ${WHO}");
+    write_suite_flow(&ws, "flows/b.yaml", "tags: [core, slow]\n", "b ${WHO}");
+    write_suite_flow(&ws, "flows/c.yaml", "", "c ${WHO}");
+    let entry = |goal, flow| (goal, TEST_APP_ID, "ios", "maestro-ios/v1", flow);
+    seed_manifest_walk(
+        &ws,
+        &[
+            entry("goal a", "flows/a.yaml"),
+            entry("goal b", "flows/b.yaml"),
+            entry("goal c", "flows/c.yaml"),
+        ],
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "run",
+            "--all",
+            "--verify",
+            "--include-tags",
+            "core",
+            "--exclude-tags",
+            "slow",
+            "-e",
+            "WHO=cli",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a cli"]);
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "run", "goal c", "--verify", "-e", "WHO=one"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["c one"]);
+
+    for args in [
+        &["deja", "run", "--all", "--include-tags", "nope"][..],
+        &["deja", "run", "goal a", "--include-tags", "core"],
+        &["deja", "run", "goal a", "-e", "WHO"],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, args).await;
+        assert_eq!(code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn runner_commands_refuse_platforms_without_a_runner() {
+    let ws = TempWs::new("runner-android");
+    let factory = Arc::new(BatchMockFactory::new(None));
+    for command in ["cache-key", "warmup"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "runner", command, "--platform", "android", "--json"],
+        )
+        .await;
+        assert_eq!(code, 2, "{}", out.stderr);
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "UNSUPPORTED_PLATFORM");
+    }
+}

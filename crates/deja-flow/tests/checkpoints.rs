@@ -653,6 +653,37 @@ async fn changing_the_prefix_subflow_creates_a_new_checkpoint() {
     );
 }
 
+/// A checkpoint would skip or repeat what the workspace hook does before the prefix.
+#[tokio::test]
+async fn a_workspace_on_flow_start_hook_makes_every_flow_ineligible() {
+    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+    fs::write(
+        fx.ws.0.join("config.yaml"),
+        "onFlowStart:\n  - assertNotVisible: Nothing\n",
+    )
+    .expect("config");
+    let root = fs::canonicalize(&fx.ws.0).expect("root");
+    let suite = deja_flow::Suite::plan(&deja_flow::SuiteOptions {
+        workspace_root: &root,
+        path: &root,
+        config_file: None,
+        tags: deja_flow::TagFilter::default(),
+    })
+    .expect("plan");
+    let hooks = std::sync::Arc::new(suite.hooks.expect("hooks"));
+
+    let driver = AppModel::new();
+    let outcome = fx
+        .run_with(&driver, true, |config| {
+            *config = config.clone().with_workspace_hooks(hooks);
+            config.app_id_override = Some("app.test".to_string());
+        })
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    driver.with(|m| assert_eq!(m.snapshots, 0));
+}
+
 #[tokio::test]
 async fn ineligible_and_unsupported_flows_replay_normally() {
     let fx = Fixture::new(
