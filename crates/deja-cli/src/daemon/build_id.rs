@@ -56,24 +56,48 @@ pub fn current_build_id() -> Option<String> {
         .clone()
 }
 
-/// Whether a daemon reporting `daemon_version` and `daemon_build_id` runs the binary at `exe`.
+/// How a daemon's build compares with an executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMatch {
+    Same,
+    /// Confirmed to be another build.
+    Different,
+    /// The versions agree, but one side could not hash its executable. Not a reason to replace a
+    /// daemon: its successor would be just as unknown, so every run would replace it again.
+    Unknown,
+}
+
+/// Compares a daemon with the binary at `exe`.
 ///
-/// The build ID decides, because equal bytes imply an equal version. A daemon that reports none is
-/// older than build IDs, so it never matches. Versions are compared only when `exe` cannot be read.
+/// `reports_build_ids` is false for daemons that predate build IDs. They cannot run a binary whose
+/// build ID is known, because that binary would report one.
 #[must_use]
-pub fn daemon_matches_exe(daemon_version: &str, daemon_build_id: Option<&str>, exe: &Path) -> bool {
-    matches_build(
+pub fn compare_daemon_with_exe(
+    daemon_version: &str,
+    daemon_build_id: Option<&str>,
+    reports_build_ids: bool,
+    exe: &Path,
+) -> BuildMatch {
+    compare(
         daemon_version,
         daemon_build_id,
+        reports_build_ids,
         build_id_for_exe(exe).as_deref(),
     )
 }
 
-fn matches_build(version: &str, build_id: Option<&str>, expected: Option<&str>) -> bool {
+fn compare(
+    version: &str,
+    build_id: Option<&str>,
+    reports_build_ids: bool,
+    expected: Option<&str>,
+) -> BuildMatch {
     match (build_id, expected) {
-        (None, _) => false,
-        (Some(actual), Some(expected)) => actual == expected,
-        (Some(_), None) => version == env!("CARGO_PKG_VERSION"),
+        (Some(actual), Some(expected)) if actual == expected => BuildMatch::Same,
+        (Some(_), Some(_)) => BuildMatch::Different,
+        _ if version != env!("CARGO_PKG_VERSION") => BuildMatch::Different,
+        (None, Some(_)) if !reports_build_ids => BuildMatch::Different,
+        _ => BuildMatch::Unknown,
     }
 }
 
@@ -82,14 +106,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_or_different_build_ids_never_match() {
-        let version = env!("CARGO_PKG_VERSION");
-        assert!(matches_build(version, Some("a"), Some("a")));
-        assert!(!matches_build(version, Some("a"), Some("b")));
-        assert!(!matches_build(version, None, Some("a")));
-        assert!(!matches_build(version, None, None));
-        assert!(matches_build(version, Some("a"), None));
-        assert!(!matches_build("0.0.0", Some("a"), None));
+    fn only_confirmed_differences_count_as_another_build() {
+        use BuildMatch::{Different, Same, Unknown};
+        let ours = env!("CARGO_PKG_VERSION");
+        for (version, build_id, reports_build_ids, expected, result) in [
+            (ours, Some("a"), true, Some("a"), Same),
+            (ours, Some("a"), true, Some("b"), Different),
+            // One side could not read its executable.
+            (ours, Some("a"), true, None, Unknown),
+            (ours, None, true, Some("a"), Unknown),
+            (ours, None, true, None, Unknown),
+            ("0.0.0", Some("a"), true, None, Different),
+            ("0.0.0", None, true, Some("a"), Different),
+            // The daemon predates build IDs.
+            (ours, None, false, Some("a"), Different),
+            (ours, None, false, None, Unknown),
+            ("0.0.0", None, false, None, Different),
+        ] {
+            assert_eq!(
+                compare(version, build_id, reports_build_ids, expected),
+                result,
+                "{version} {build_id:?} {reports_build_ids} {expected:?}"
+            );
+        }
     }
 
     #[test]

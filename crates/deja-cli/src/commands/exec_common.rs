@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::commands::failure_evidence::FailureEvidence;
-pub use crate::commands::failure_evidence::failure_evidence_dir;
+pub use crate::commands::failure_evidence::RunEvidence;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{DEFAULT_CONFIG_PATH, LoadedConfig};
 use crate::driver_factory::DriverContext;
@@ -723,12 +723,11 @@ pub struct ExecutedAttempt {
 }
 
 /// Where one attempt writes its files.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AttemptOutput<'a> {
     /// 1-based.
     pub attempt: u32,
-    /// See [`failure_evidence_dir`].
-    pub failure_dir: &'a Path,
+    pub evidence: &'a RunEvidence,
     /// Isolates `takeScreenshot` paths per goal and attempt in batch runs, via
     /// [`FlowExecutionConfig::screenshot_dir_override`].
     pub screenshot_dir: Option<&'a Path>,
@@ -839,14 +838,11 @@ pub async fn execute_single_attempt(
         let evidence = FailureEvidence {
             config,
             redaction,
-            dir: output.failure_dir,
+            run: output.evidence,
             attempt: output.attempt,
+            cancel,
         };
-        artifacts.extend(
-            evidence
-                .save(driver, &mut outcome, duration_ms, cancel)
-                .await,
-        );
+        artifacts.extend(evidence.save(driver, &mut outcome, duration_ms).await);
     }
 
     ExecutedAttempt {

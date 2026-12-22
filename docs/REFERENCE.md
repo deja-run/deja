@@ -435,17 +435,19 @@ rest keep screen order. On-screen keyboards and system chrome are left out.
 down. With the warm daemon that is when the daemon drops the device or stops, not after each run. If
 Déjà is killed with `SIGKILL`, or cannot read the earlier value, the setting stays on.
 
-**Upgrading.** You do not need to stop the warm daemon after upgrading Déjà. A client compares the
+**Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares the
 SHA-256 of its own executable with the build the daemon runs. If they differ and the daemon is idle,
-the client stops it and starts its own. If the daemon is in use, the client waits up to 2 seconds and
-then leaves it alone: `deja daemon start` fails with `DAEMON_BUSY`, and a run prints a warning and
-uses the device directly.
+the client stops it and starts its own. It leaves the daemon alone if it is still in use after
+2 seconds, if it is too old to stop safely (it does not report a build), or if it started at the same
+moment as the client's own. Then a run prints a warning and uses the device directly, and
+`deja daemon start` fails with `DAEMON_BUSY` or `DAEMON_BUILD_MISMATCH`. Run `deja daemon stop` to
+replace such a daemon yourself. If an executable cannot be read, only the versions are compared.
 
 ### Evidence of failed attempts
 
 Every failed attempt of `deja run`, `deja run --all` and `deja remember` saves what the device looked
-like, with no flow changes. This includes the first attempt of a `flaky` run. Cancelled runs save
-nothing, and neither do MCP runs. The files are in `.deja/reports/failures/<report name>/`:
+like, with no flow changes. This includes the first attempt of a `flaky` run. A cancelled run deletes
+what it saved, and MCP runs save nothing. The files are in `.deja/reports/failures/<report name>/`:
 
 | File | Artifact `kind` | Content |
 | --- | --- | --- |
@@ -456,8 +458,9 @@ nothing, and neither do MCP runs. The files are in `.deja/reports/failures/<repo
 
 Each file is listed in `artifacts` with its `attempt` number. Saving is best effort: a file that
 cannot be captured is left out, and the result of the run does not change. The JSON files and the
-crash report are redacted. **The screenshot is not**, so check it before you share it. Déjà does not
-delete old evidence.
+crash report are redacted; a crash report that is not valid JSON is not copied. **The screenshot is
+not redacted**, so check it before you share it. On macOS and Linux only your user can read these
+files. Déjà does not delete old evidence.
 
 ### Run statistics
 
@@ -467,7 +470,7 @@ steps to the store. `deja stats` reads them; it never touches a device or the ne
 ```sh
 deja stats                                  # all goals, last 30 days
 deja stats --goal checkout --days 7 --json
-deja stats --store shard-a --store shard-b  # combine device shards
+deja stats --store shard-a --store shard-b  # combine device shards; each database counts once
 ```
 
 - For each goal it shows the number of runs, pass rate, flake rate, and median and p95 duration. A

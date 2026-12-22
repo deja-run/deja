@@ -43,6 +43,12 @@ pub enum DaemonPathError {
         pid: u32,
         active_leases: usize,
     },
+    /// A daemon running another build cannot be replaced: it predates the atomic "stop if idle"
+    /// request, or it started while this client was starting its own.
+    #[error(
+        "a Déjà daemon from another build (v{version}, pid {pid}) is running and was left alone; run `deja daemon stop`, then try again"
+    )]
+    OtherBuildDaemon { version: String, pid: u32 },
     #[error(transparent)]
     Io(#[from] io::Error),
 }

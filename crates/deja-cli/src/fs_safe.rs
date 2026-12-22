@@ -436,6 +436,50 @@ pub fn write_atomic_confined(canonical_root: &Path, target: &Path, bytes: &[u8])
     write_atomic_nofollow_excl(&confined_target, bytes)
 }
 
+/// Creates `dir` strictly inside `canonical_root`, readable only by the current user (`0700` on
+/// Unix), and returns its canonical path. An existing directory is tightened to the same mode.
+/// Missing parents get the default mode.
+pub fn create_private_dir_confined(canonical_root: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let parent = ensure_confined_parent_dir(canonical_root, dir)?;
+    let name = dir.file_name().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("directory path has no name: {}", dir.display()),
+        )
+    })?;
+    let path = parent.join(name);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&path) {
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Fails for a symlink or anything else that is not a directory.
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&path)?;
+        if opened.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            opened.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("not a directory: {}", path.display()),
+        ));
+    }
+    Ok(path)
+}
+
 /// Platform file identity used to verify a file has not been swapped between check and delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {

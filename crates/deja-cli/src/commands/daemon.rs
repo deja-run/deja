@@ -200,6 +200,7 @@ async fn run_start(args: &DaemonStartArgs, json_mode: bool, deps: &CliDeps) -> u
         Err(err) => {
             let code = match err {
                 DaemonPathError::StaleDaemonBusy { .. } => "DAEMON_BUSY",
+                DaemonPathError::OtherBuildDaemon { .. } => "DAEMON_BUILD_MISMATCH",
                 _ => "DAEMON_START_FAILED",
             };
             emit_daemon_error(deps, json_mode, code, &err.to_string(), EXIT_FAILURE)

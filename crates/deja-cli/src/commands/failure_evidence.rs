@@ -3,6 +3,7 @@
 //!
 //! Saving is best effort. Nothing here changes how the attempt failed or how it is classified.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,11 +14,16 @@ use deja_flow::{
     VisibleContext,
 };
 use serde::Serialize;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::commands::exec_common::ExecutedAttempt;
 use crate::config::LoadedConfig;
-use crate::fs_safe::{read_to_string_nofollow_bounded, write_atomic_confined};
+use crate::fs_safe::{
+    create_private_dir_confined, is_symlink_or_escapes, read_to_string_nofollow_bounded,
+    write_atomic_nofollow_excl_with_mode,
+};
 use crate::output::{RedactionContext, workspace_relative_display};
 
 /// Limit for each device call made to collect evidence.
@@ -26,11 +32,87 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const EVIDENCE_SCHEMA_VERSION: u32 = 1;
 
-/// Directory for the evidence of the run whose report is saved at `report_rel_path`.
-#[must_use]
-pub fn failure_evidence_dir(workspace_root: &Path, report_rel_path: &str) -> PathBuf {
-    let run = Path::new(report_rel_path).file_stem().unwrap_or_default();
-    workspace_root.join(".deja/reports/failures").join(run)
+const EVIDENCE_ROOT: &str = ".deja/reports/failures";
+const EVIDENCE_FILE_PREFIX: &str = "failure-attempt-";
+
+/// The evidence files of one run, over all its attempts.
+///
+/// Dropping this deletes them, so a run that is cancelled or never reports them leaves nothing
+/// behind. [`Self::settle`] keeps them.
+pub struct RunEvidence {
+    workspace_root: PathBuf,
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl RunEvidence {
+    /// For the run whose report is saved at `report_rel_path`.
+    #[must_use]
+    pub fn new(workspace_root: &Path, report_rel_path: &str) -> Self {
+        let run = Path::new(report_rel_path).file_stem().unwrap_or_default();
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            dir: workspace_root.join(EVIDENCE_ROOT).join(run),
+            keep: false,
+        }
+    }
+
+    /// Call once, right before `attempts` go into a report that lists their artifacts. Keeps the
+    /// files, or if the run was cancelled, deletes them and removes them from `attempts`.
+    pub fn settle(&mut self, attempts: &mut [ExecutedAttempt], cancel: &CancellationToken) {
+        if !cancel.is_cancelled() {
+            self.keep = true;
+            return;
+        }
+        for attempt in attempts {
+            if let Some(failure) = attempt.failure.as_mut()
+                && attempt.artifacts.iter().any(|artifact| {
+                    artifact.attempt.is_some()
+                        && Some(&artifact.path) == failure.raw_artifact_path.as_ref()
+                })
+            {
+                failure.raw_artifact_path = None;
+            }
+            attempt
+                .artifacts
+                .retain(|artifact| artifact.attempt.is_none());
+        }
+        self.discard();
+    }
+
+    fn discard(&self) {
+        // Never delete through a symlink that leaves the workspace.
+        if !matches!(
+            is_symlink_or_escapes(&self.workspace_root, &self.dir),
+            Ok(false)
+        ) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // A leading dot marks a file that was still being written.
+            let ours = name.to_str().is_some_and(|name| {
+                name.trim_start_matches('.')
+                    .starts_with(EVIDENCE_FILE_PREFIX)
+            });
+            if ours && let Err(err) = fs::remove_file(entry.path()) {
+                warn!(error = %err, "could not delete the failure evidence of a cancelled run");
+            }
+        }
+        // Fails if anything else is in there, which then stays.
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for RunEvidence {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.discard();
+        }
+    }
 }
 
 /// `failure-attempt-<n>-trace.json`.
@@ -64,10 +146,11 @@ struct FailureHierarchy<'a> {
 pub struct FailureEvidence<'a> {
     pub config: &'a LoadedConfig,
     pub redaction: &'a RedactionContext,
-    /// See [`failure_evidence_dir`].
-    pub dir: &'a Path,
+    pub run: &'a RunEvidence,
     /// 1-based.
     pub attempt: u32,
+    /// Once this fires, nothing more is captured or written.
+    pub cancel: &'a CancellationToken,
 }
 
 impl FailureEvidence<'_> {
@@ -79,7 +162,6 @@ impl FailureEvidence<'_> {
         driver: &dyn PlatformDriver,
         outcome: &mut FlowExecutionOutcome,
         duration_ms: u64,
-        cancel: &CancellationToken,
     ) -> Vec<RunArtifact> {
         let mut artifacts = Vec::new();
         let app_id = outcome
@@ -90,13 +172,16 @@ impl FailureEvidence<'_> {
             .unwrap_or(&self.config.app_id)
             .to_string();
 
-        if let Some(png) = capture(cancel, |cancel| async move {
+        if let Some(png) = capture(self.cancel, |cancel| async move {
             driver.take_screenshot(&app_id, &cancel).await
         })
         .await
         .filter(|png| !png.is_empty())
         {
             artifacts.extend(self.write(ArtifactKind::FailureScreenshot, ".png", &png));
+        }
+        if self.cancel.is_cancelled() {
+            return artifacts;
         }
 
         let visible_context = outcome
@@ -164,17 +249,18 @@ impl FailureEvidence<'_> {
             .clone()
             .or_else(default_crash_report_dir)?
             .join(file);
-        match read_to_string_nofollow_bounded(&source, MAX_CRASH_REPORT_BYTES) {
-            Ok(text) => self.write(
-                ArtifactKind::CrashReport,
-                "-crash.ips",
-                self.redaction.redact_str(&text).as_bytes(),
-            ),
+        let text = match read_to_string_nofollow_bounded(&source, MAX_CRASH_REPORT_BYTES) {
+            Ok(text) => text,
             Err(err) => {
                 debug!(error = %err, "could not read the crash report");
-                None
+                return None;
             }
-        }
+        };
+        let Some(redacted) = redact_crash_report(&text, self.redaction) else {
+            warn!("the crash report is not in the expected JSON format, so no copy was saved");
+            return None;
+        };
+        self.write(ArtifactKind::CrashReport, "-crash.ips", redacted.as_bytes())
     }
 
     fn write_json(
@@ -196,24 +282,50 @@ impl FailureEvidence<'_> {
     }
 
     fn write(&self, kind: ArtifactKind, suffix: &str, bytes: &[u8]) -> Option<RunArtifact> {
-        let path = self
-            .dir
-            .join(format!("failure-attempt-{}{suffix}", self.attempt));
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        let name = format!("{EVIDENCE_FILE_PREFIX}{}{suffix}", self.attempt);
         let root = &self.config.workspace_root;
-        if let Err(err) = write_atomic_confined(root, &path, bytes) {
+        let written = create_private_dir_confined(root, &root.join(EVIDENCE_ROOT))
+            .and_then(|_| create_private_dir_confined(root, &self.run.dir))
+            .and_then(|dir| {
+                write_atomic_nofollow_excl_with_mode(&dir.join(&name), bytes, Some(0o600))
+            });
+        if let Err(err) = written {
             debug!(error = %err, ?kind, "could not write failure evidence");
             return None;
         }
         Some(RunArtifact {
             kind,
-            path: workspace_relative_display(root, &path),
+            path: workspace_relative_display(root, &self.run.dir.join(&name)),
             sha256: None,
             attempt: Some(self.attempt),
         })
     }
 }
 
-/// Runs one device call within [`CAPTURE_TIMEOUT`], telling the driver to stop when time is up.
+/// Redacts the decoded values of an `.ips` report, so JSON escapes cannot hide a secret. The report
+/// is a header object followed by a payload object, or a single object; anything else gives `None`.
+fn redact_crash_report(text: &str, redaction: &RedactionContext) -> Option<String> {
+    let records = serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if !matches!(records.len(), 1 | 2) || !records.iter().all(Value::is_object) {
+        return None;
+    }
+    // One line per record: readers expect the header alone on the first line.
+    Some(
+        records
+            .iter()
+            .map(|record| format!("{}\n", redaction.redact_json(record)))
+            .collect(),
+    )
+}
+
+/// Runs one device call within [`CAPTURE_TIMEOUT`], telling the driver to stop when time is up or
+/// `cancel` fires.
 async fn capture<T, F>(
     cancel: &CancellationToken,
     call: impl FnOnce(CancellationToken) -> F,
@@ -221,9 +333,14 @@ async fn capture<T, F>(
 where
     F: Future<Output = Result<T, deja_flow::DriverError>>,
 {
-    let cancel = cancel.child_token();
-    let _stop = cancel.clone().drop_guard();
-    match tokio::time::timeout(CAPTURE_TIMEOUT, call(cancel)).await {
+    let call_cancel = cancel.child_token();
+    let _stop = call_cancel.clone().drop_guard();
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return None,
+        result = tokio::time::timeout(CAPTURE_TIMEOUT, call(call_cancel)) => result,
+    };
+    match result {
         Ok(Ok(value)) => Some(value),
         Ok(Err(err)) => {
             debug!(error = %err, "could not capture failure evidence");

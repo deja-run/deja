@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::build_id::daemon_matches_exe;
+use crate::daemon::build_id::{BuildMatch, compare_daemon_with_exe};
 use crate::daemon::paths::{
     DaemonMetadata, DaemonPathError, DaemonPaths, connect_verified, ensure_daemon_dir_secure,
     probe_daemon_lock_held,
@@ -1191,16 +1191,59 @@ impl PlatformDriver for DaemonDriver {
     }
 }
 
-async fn runs_build_of(version: &str, build_id: Option<&str>, exe: &Path) -> bool {
+async fn compare_build(
+    version: &str,
+    build_id: Option<&str>,
+    reports_build_ids: bool,
+    exe: &Path,
+) -> BuildMatch {
     let (version, build_id, exe) = (
         version.to_string(),
         build_id.map(str::to_string),
         exe.to_path_buf(),
     );
     // Hashing the executable reads the whole file.
-    tokio::task::spawn_blocking(move || daemon_matches_exe(&version, build_id.as_deref(), &exe))
-        .await
-        .unwrap_or(true)
+    tokio::task::spawn_blocking(move || {
+        compare_daemon_with_exe(&version, build_id.as_deref(), reports_build_ids, &exe)
+    })
+    .await
+    .unwrap_or(BuildMatch::Unknown)
+}
+
+async fn is_other_build(ping: &PingResponse, exe: &Path) -> bool {
+    let reports_build_ids = ping.active_leases.is_some();
+    compare_build(
+        &ping.version,
+        ping.build_id.as_deref(),
+        reports_build_ids,
+        exe,
+    )
+    .await
+        == BuildMatch::Different
+}
+
+/// Whether the daemon that published `meta` certainly runs the same build as this process.
+async fn runs_own_build(meta: &DaemonMetadata) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    compare_build(&meta.version, meta.build_id.as_deref(), true, &exe).await == BuildMatch::Same
+}
+
+/// Accepts a daemon that answered during startup, unless it runs another build.
+async fn accept_daemon(
+    started: bool,
+    ping: PingResponse,
+    meta: &DaemonMetadata,
+    exe: &Path,
+) -> Result<StartedDaemonInfo, DaemonPathError> {
+    if is_other_build(&ping, exe).await {
+        return Err(DaemonPathError::OtherBuildDaemon {
+            version: ping.version,
+            pid: ping.pid,
+        });
+    }
+    Ok(StartedDaemonInfo::new(started, ping, meta))
 }
 
 fn interrupted_startup() -> DaemonPathError {
@@ -1213,25 +1256,24 @@ fn interrupted_startup() -> DaemonPathError {
 /// Stops a daemon that runs another build and waits until it releases `daemon.lock`.
 ///
 /// Never interrupts a session: if the daemon is still in use after [`STALE_DAEMON_BUSY_WAIT`], it
-/// keeps running and this returns [`DaemonPathError::StaleDaemonBusy`].
+/// keeps running and this returns [`DaemonPathError::StaleDaemonBusy`]. A daemon that predates
+/// [`ClientMessage::ShutdownIfIdle`] is never stopped, because a session could start between asking
+/// whether it is idle and stopping it.
 async fn retire_stale_daemon(
     paths: &DaemonPaths,
     client: DaemonClient,
     stale: PingResponse,
     cancel: &CancellationToken,
 ) -> Result<(), DaemonPathError> {
+    if stale.active_leases.is_none() {
+        return Err(DaemonPathError::OtherBuildDaemon {
+            version: stale.version,
+            pid: stale.pid,
+        });
+    }
     let busy_deadline = Instant::now() + STALE_DAEMON_BUSY_WAIT;
     loop {
-        let asked = if stale.active_leases.is_some() {
-            client.shutdown_daemon_if_idle(cancel).await
-        } else {
-            // An older daemon cannot decide atomically and reports its leases only in `Status`.
-            match client.status(cancel).await {
-                Ok(report) if report.active_leases > 0 => Ok(Some(report.active_leases)),
-                Ok(_) => client.shutdown_daemon(cancel).await.map(|_| None),
-                Err(err) => Err(err),
-            }
-        };
+        let asked = client.shutdown_daemon_if_idle(cancel).await;
         if cancel.is_cancelled() {
             return Err(interrupted_startup());
         }
@@ -1289,7 +1331,8 @@ async fn retire_stale_daemon(
 /// Start the background warm daemon (or attach to an already-running one) and poll up to 5s until
 /// `Ping` succeeds. Fails closed immediately on any security/permission error.
 ///
-/// A running daemon from another build is replaced if idle; see [`retire_stale_daemon`].
+/// A running daemon from another build is replaced if idle; see [`retire_stale_daemon`]. The daemon
+/// this returns never runs a build known to be another one.
 pub async fn ensure_background_daemon_started(
     paths: &DaemonPaths,
     env: &BTreeMap<String, String>,
@@ -1322,21 +1365,19 @@ pub async fn ensure_background_daemon_started_with_exe(
     // never inherits a short-lived caller's ephemeral `TMPDIR`.
     ensure_daemon_dir_secure(&paths.dir)?;
 
-    // Fast path: already running. After replacing one daemon, accept whichever comes next, so clients
-    // of two different builds cannot keep replacing each other's.
+    // Fast path: already running. Replace at most one daemon, so clients of two different builds
+    // cannot keep replacing each other's.
     let mut may_replace = true;
     loop {
         match DaemonClient::connect(paths).await {
             Ok(client) => {
                 if let Ok(ping) = client.ping(cancel).await {
-                    if may_replace
-                        && !runs_build_of(&ping.version, ping.build_id.as_deref(), exe).await
-                    {
+                    if may_replace && is_other_build(&ping, exe).await {
                         may_replace = false;
                         retire_stale_daemon(paths, client, ping, cancel).await?;
                         continue;
                     }
-                    return Ok(StartedDaemonInfo::new(false, ping, client.metadata()));
+                    return accept_daemon(false, ping, client.metadata(), exe).await;
                 }
             }
             Err(err) if err.is_security_violation() => return Err(err),
@@ -1394,7 +1435,7 @@ pub async fn ensure_background_daemon_started_with_exe(
             Ok(client) => {
                 if let Ok(ping) = client.ping(cancel).await {
                     let started = spawned_pid.is_none_or(|spawned| spawned == ping.pid);
-                    return Ok(StartedDaemonInfo::new(started, ping, client.metadata()));
+                    return accept_daemon(started, ping, client.metadata(), exe).await;
                 }
             }
             Err(err) if err.is_security_violation() => return Err(err),
@@ -1419,7 +1460,7 @@ pub async fn ensure_background_daemon_started_with_exe(
                     if let Ok(client) = DaemonClient::connect(paths).await
                         && let Ok(ping) = client.ping(cancel).await
                     {
-                        return Ok(StartedDaemonInfo::new(false, ping, client.metadata()));
+                        return accept_daemon(false, ping, client.metadata(), exe).await;
                     }
                     // The lock holder went away without serving: an old daemon finished its
                     // shutdown drain. Our child exited only because that lock was held, so start
@@ -1539,7 +1580,7 @@ impl DaemonDriverFactory {
     }
 
     /// Connects to a daemon running this build, starting or replacing one if allowed. Returns `None`
-    /// when a daemon from another build is still in use; the caller should run without the daemon.
+    /// when a daemon from another build has to be left alone; the caller should run without it.
     async fn connect_client(
         &self,
         paths: &DaemonPaths,
@@ -1548,15 +1589,8 @@ impl DaemonDriverFactory {
     ) -> Result<Option<DaemonClient>, DriverFactoryError> {
         match DaemonClient::connect(paths).await {
             Ok(client) => {
-                let meta = client.metadata();
-                let usable = !self.auto_start
-                    || match std::env::current_exe() {
-                        Ok(exe) => {
-                            runs_build_of(&meta.version, meta.build_id.as_deref(), &exe).await
-                        }
-                        Err(_) => true,
-                    };
-                if usable {
+                // Anything but the same build is decided below, where the daemon is asked directly.
+                if !self.auto_start || runs_own_build(client.metadata()).await {
                     return Ok(Some(client));
                 }
             }
@@ -1581,17 +1615,36 @@ impl DaemonDriverFactory {
             .await
         {
             Ok(_) => {}
-            Err(err @ DaemonPathError::StaleDaemonBusy { .. }) => {
+            Err(
+                err @ (DaemonPathError::StaleDaemonBusy { .. }
+                | DaemonPathError::OtherBuildDaemon { .. }),
+            ) => {
                 tracing::warn!("{err}; running without the daemon this time");
                 return Ok(None);
             }
             Err(err) => return Err(DriverFactoryError::Runtime(err.to_string())),
         }
 
-        DaemonClient::connect(paths)
+        // This is a new connection, so another daemon may have taken over since the check above.
+        let client = DaemonClient::connect(paths)
             .await
-            .map(Some)
-            .map_err(|err| DriverFactoryError::Runtime(err.to_string()))
+            .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
+        if !runs_own_build(client.metadata()).await {
+            let ping = client
+                .ping(cancel)
+                .await
+                .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
+            let exe = std::env::current_exe()
+                .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?;
+            if is_other_build(&ping, &exe).await {
+                tracing::warn!(
+                    pid = ping.pid,
+                    "a Déjà daemon from another build took over; running without the daemon this time"
+                );
+                return Ok(None);
+            }
+        }
+        Ok(Some(client))
     }
 }
 

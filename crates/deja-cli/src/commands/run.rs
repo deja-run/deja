@@ -23,12 +23,12 @@ use deja_store::{
 use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::exec_common::{
-    AttemptOutput, ExecutedAttempt, allocate_report_rel_path, build_base_report,
+    AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
     build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
-    checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_evidence_dir,
-    failure_run_outcome, finalize_run_report, make_walk_identity, parse_goal_tokens,
-    record_run_event, run_artifacts, to_execution_result, validate_closure_app_id_confinement,
-    validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
+    checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
+    finalize_run_report, make_walk_identity, parse_goal_tokens, record_run_event, run_artifacts,
+    to_execution_result, validate_closure_app_id_confinement, validate_early_output_path,
+    validate_explicit_output_path, validate_non_overlapping_outputs,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -832,7 +832,7 @@ pub async fn run(
     let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
     let mut mid_retry_drift: Option<String> = None;
 
-    let failure_dir = failure_evidence_dir(&config.workspace_root, &immutable_report_rel);
+    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel);
 
     let first_attempt = execute_single_attempt(
         driver.as_ref(),
@@ -841,7 +841,7 @@ pub async fn run(
         timeout_ms,
         AttemptOutput {
             attempt: 1,
-            failure_dir: &failure_dir,
+            evidence: &evidence,
             screenshot_dir: None,
         },
         &redaction,
@@ -880,7 +880,7 @@ pub async fn run(
                 timeout_ms,
                 AttemptOutput {
                     attempt,
-                    failure_dir: &failure_dir,
+                    evidence: &evidence,
                     screenshot_dir: None,
                 },
                 &redaction,
@@ -903,6 +903,7 @@ pub async fn run(
 
     // If files drifted between retry attempts, refuse with `flow-changed` (exit 6), zero writes.
     if let Some(drift_msg) = mid_retry_drift {
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         store.close();
         let total_ms = cmd_t0.elapsed().as_millis() as u64;
         let mut report = build_base_report(
@@ -1141,6 +1142,7 @@ pub async fn run(
                 );
             }
         };
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         let mut report = build_base_report(
             RunCommand::Run,
             identity,
@@ -1161,6 +1163,7 @@ pub async fn run(
             .core
             .errors
             .push(redaction.redact_str(&err.to_string()));
+        report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(timing);
         return finalize_run_report(
             deps,
@@ -1175,6 +1178,9 @@ pub async fn run(
             &mut report,
         );
     }
+
+    evidence.settle(&mut attempts_raw, &deps.cancel);
+    let first = &attempts_raw[0];
 
     // Build full schema-1 report.
     let mut report = build_base_report(

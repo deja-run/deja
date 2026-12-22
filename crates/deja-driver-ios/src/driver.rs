@@ -3984,6 +3984,8 @@ exit 0
 
         let warmup_mode = Arc::new(StdMutex::new(0u8));
         let warmup_mode_clone = Arc::clone(&warmup_mode);
+        let app_exited = Arc::new(AtomicBool::new(false));
+        let app_exited_clone = Arc::clone(&app_exited);
         let mock = MockAgent::start(Arc::new(move |req| {
             if req.target == "/health" {
                 (
@@ -3997,7 +3999,9 @@ exit 0
                     .to_string(),
                 )
             } else if req.target == "/warmup" {
-                match *warmup_mode_clone.lock().unwrap() {
+                let mode = *warmup_mode_clone.lock().unwrap();
+                app_exited_clone.store(mode == 1, Ordering::SeqCst);
+                match mode {
                     0 => (
                         200,
                         json!({
@@ -4133,7 +4137,10 @@ exit 0
         *warmup_mode.lock().unwrap() = 1;
         let crash_dir_for_writer = crash_dir.clone();
         let crash_writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Only reports written after the launch count, so wait until it has happened.
+            while !app_exited.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let ips_body = format!(
                 "{{\"app_name\":\"DejaFixture\",\"bundleID\":\"dev.deja.ios.checkout\"}}\n{{\"procName\":\"DejaFixture\",\"procPath\":\"/var/mobile/Library/Developer/CoreSimulator/Devices/{TEST_UDID}/data/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/DejaFixture.app/DejaFixture\"}}\n"
             );
@@ -4502,7 +4509,10 @@ exit 0
         .unwrap();
         std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mock = MockAgent::start_async(Arc::new(|req| {
+        let warmups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let warmups_seen = Arc::clone(&warmups);
+        let mock = MockAgent::start_async(Arc::new(move |req| {
+            let warmups = Arc::clone(&warmups_seen);
             Box::pin(async move {
                 if req.target == "/health" {
                     (
@@ -4510,6 +4520,7 @@ exit 0
                         json!({"status": "ok", "agent": "DejaXCTestRunner", "version": "1", "pid": 88}).to_string(),
                     )
                 } else if req.target == "/warmup" {
+                    warmups.fetch_add(1, Ordering::SeqCst);
                     // Simulate a stalled HTTP response much longer than `app_launch_timeout`.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     (200, r#"{"ok":false}"#.to_string())
@@ -4523,7 +4534,8 @@ exit 0
         let mut cfg = IosDriverConfig::new(TEST_UDID);
         cfg.env.env_path = Some(OsString::from(bin_dir.as_os_str()));
         cfg.crash_report_dir = Some(crash_dir.clone());
-        cfg.app_launch_timeout = Duration::from_millis(180);
+        // Room for a slow first run of the stub, yet far below the 5 s stall.
+        cfg.app_launch_timeout = Duration::from_millis(600);
         cfg.crash_report_grace = Duration::from_millis(30);
         cfg.request_timeout = Duration::from_secs(30);
         let driver = IosDriver::with_mock_client_for_tests(
@@ -4545,7 +4557,7 @@ exit 0
             "got {err:?}"
         );
         assert!(
-            t0.elapsed() < Duration::from_millis(1_000),
+            t0.elapsed() < Duration::from_millis(2_000),
             "stalled warmup overshot app_launch_timeout: {:?}",
             t0.elapsed()
         );
@@ -4562,7 +4574,10 @@ exit 0
         .expect("driver_b");
         let dir_for_writer = crash_dir.clone();
         let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Only reports written after the launch count, so wait for this launch's warmup.
+            while warmups.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let content = format!(
                 "{{\"app_name\":\"DejaFixture\",\"bundleID\":\"dev.deja.ios.checkout\"}}\n{{\"procName\":\"DejaFixture\",\"procPath\":\"/sim/Library/Developer/CoreSimulator/Devices/{TEST_UDID}/data/Containers/Bundle/Application/11111111-2222-3333-4444-555555555555/DejaFixture.app/DejaFixture\"}}\n"
             );
@@ -4580,7 +4595,7 @@ exit 0
         }
         writer.await.unwrap();
         assert!(
-            t1.elapsed() < Duration::from_millis(1_000),
+            t1.elapsed() < Duration::from_millis(2_000),
             "crash attribution after stalled warmup took {:?}",
             t1.elapsed()
         );

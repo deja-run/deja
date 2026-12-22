@@ -2,7 +2,8 @@
 //! recorded by `deja run` and `deja remember`. Read-only.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::normalize_goal;
@@ -17,6 +18,8 @@ use crate::CliDeps;
 use crate::cli::StatsArgs;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_store_error};
+#[cfg(unix)]
+use crate::fs_safe::FileIdentity;
 use crate::output::RedactionContext;
 
 const STATS_SCHEMA_VERSION: u32 = 1;
@@ -147,6 +150,35 @@ pub fn run(
     EXIT_OK
 }
 
+/// Tells whether two store paths are the same database.
+struct DatabaseId {
+    path: PathBuf,
+    #[cfg(unix)]
+    file: Option<FileIdentity>,
+}
+
+impl DatabaseId {
+    fn of(path: &Path) -> Self {
+        Self {
+            path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            #[cfg(unix)]
+            file: fs::metadata(path)
+                .ok()
+                .map(|meta| FileIdentity::from_metadata(&meta)),
+        }
+    }
+}
+
+impl PartialEq for DatabaseId {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.file.is_some() && self.file == other.file {
+            return true;
+        }
+        self.path == other.path
+    }
+}
+
 fn read_events(
     args: &StatsArgs,
     config: &LoadedConfig,
@@ -176,8 +208,15 @@ fn read_events(
     };
     let mut labels = Vec::new();
     let mut events = Vec::new();
+    let mut seen: Vec<DatabaseId> = Vec::new();
     for option in options {
         let store = SqliteWalkStore::open_readonly(option)?;
+        // Different ids can name one database, for example by case or through a link.
+        let id = DatabaseId::of(store.memory_path());
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
         labels.push(store.store_label());
         events.extend(store.list_run_events(&filter)?);
     }
