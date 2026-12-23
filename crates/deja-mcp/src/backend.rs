@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use deja_core::StaleBuildPolicy;
-use deja_flow::{DriverError, PlatformDriver};
+use deja_flow::{DriverError, PlatformDriver, ScriptHttpClient};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -114,6 +115,9 @@ pub struct McpServerConfig {
     pub explore_backend_available: bool,
     pub headless: Option<bool>,
     pub screen_size: Option<Value>,
+    /// HTTP access for scripts of workspace flows. Steps that a client sends to `deja_exec_batch`
+    /// never get it.
+    pub script_http: Arc<dyn ScriptHttpClient>,
 }
 
 impl McpServerConfig {

@@ -198,6 +198,27 @@ fn contains_regex_meta(s: &str) -> bool {
 }
 
 impl Selector {
+    /// Every text in this selector and the selectors inside it.
+    pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+        let mut texts: Vec<&mut String> = self.id.iter_mut().chain(&mut self.text).collect();
+        for nested in [
+            &mut self.below,
+            &mut self.above,
+            &mut self.left_of,
+            &mut self.right_of,
+            &mut self.child_of,
+            &mut self.contains_child,
+        ] {
+            texts.extend(nested.iter_mut().flat_map(|selector| selector.texts_mut()));
+        }
+        texts.extend(
+            self.contains_descendants
+                .iter_mut()
+                .flat_map(Self::texts_mut),
+        );
+        texts
+    }
+
     pub fn by_text(text: impl Into<String>) -> Self {
         Self {
             text: Some(text.into()),

@@ -17,8 +17,9 @@ pub use cache::{
 pub use client::{
     AGENT_TOKEN_HEADER, ActKind, ActRequest, ActResponse, ActionResponse, AgentClient,
     AppStateResponse, ElementFrame, HealthResponse, HierarchyNode, HierarchyResponse, KeyRequest,
-    SwipeRequest, TapRequest, TextMatchMode, TypeRequest, WaitForSelectorRequest,
-    WaitForSelectorResponse, WarmupRequest, WarmupResponse, compute_hierarchy_hash,
+    OrientationRequest, SwipeRequest, TapRequest, TextMatchMode, TypeRequest,
+    WaitForSelectorRequest, WaitForSelectorResponse, WarmupRequest, WarmupResponse,
+    compute_hierarchy_hash,
 };
 pub use crash::{
     CrashSearchOptions, MAX_CRASH_REPORT_BYTES, default_crash_report_dir, find_crash_report,
@@ -41,7 +42,7 @@ pub use runner::{IosRunnerConfig, IosRunnerSession};
 pub use simctl::{
     SimDevice, SimRuntime, Simctl, SimctlEnv, clear_app_data_container,
     clear_app_data_container_cancellable, clear_app_group_container_cancellable,
-    find_device_runtime_version, map_privacy_action, map_privacy_service,
+    find_device_runtime_version, map_privacy_action, map_privacy_permission, map_privacy_service,
     normalize_ios_runtime_identifier, normalize_runtime_identifier,
     parse_app_group_container_entries, parse_app_group_containers, validate_app_group_id,
     validate_env_key, validate_launch_arg_key, validate_launch_inputs, validate_media_paths,

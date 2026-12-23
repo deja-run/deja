@@ -40,10 +40,11 @@ use deja_cli::output::OutputSink;
 use deja_cli::{CliDeps, run_cli_from_args};
 use deja_core::{CrashSignalSource, create_redactor, fingerprint_file, provider_key_redactor};
 use deja_flow::{
-    ActAction, ActOutcome, ActPayload, DriverCapabilities, DriverCapability, DriverCrashSignal,
-    DriverError, DriverFuture, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, Selector,
-    SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext, WaitSelectorOutcome,
-    WaitSelectorRequest, wait_local,
+    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
+    OpenLinkOptions, PlatformDriver, Selector, SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect,
+    UiSize, UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
+    wait_local,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Barrier, Notify};
@@ -336,6 +337,55 @@ impl PlatformDriver for DaemonMockDriver {
         let url = url.to_string();
         Box::pin(async move {
             self.record(format!("open_link:{url}"));
+            Ok(())
+        })
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            self.record("get_clipboard");
+            Ok(Some("copied\ntext".to_string()))
+        })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        text: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = format!("set_clipboard:{text}");
+        Box::pin(async move {
+            self.record(op);
+            Ok(())
+        })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        point: GeoPoint,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            self.record(format!(
+                "set_location:{},{}",
+                point.latitude, point.longitude
+            ));
+            Ok(())
+        })
+    }
+
+    fn set_orientation<'a>(
+        &'a self,
+        app_id: &'a str,
+        orientation: DeviceOrientation,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = format!("set_orientation:{app_id}:{}", orientation.as_str());
+        Box::pin(async move {
+            self.record(op);
             Ok(())
         })
     }
@@ -1911,6 +1961,38 @@ async fn dropped_hierarchy_future_sends_cancel_rpc_without_corrupting_framing_an
         )
         .await
         .unwrap();
+    assert_eq!(
+        driver.get_clipboard(&cancel).await.unwrap().as_deref(),
+        Some("copied\ntext")
+    );
+    driver.set_clipboard("a b", &cancel).await.unwrap();
+    driver
+        .set_location(GeoPoint::new(1.5, -2.0).unwrap(), &cancel)
+        .await
+        .unwrap();
+    driver
+        .set_orientation(&ctx.app_id, DeviceOrientation::LandscapeLeft, &cancel)
+        .await
+        .unwrap();
+    // The mock has no airplane mode: its refusal crosses the wire unchanged.
+    assert!(matches!(
+        driver.set_airplane_mode(Some(true), &cancel).await,
+        Err(DriverError::Unsupported(UnsupportedCapability {
+            capability: DriverCapability::AirplaneMode,
+            ..
+        }))
+    ));
+    {
+        let ops = mock_ref.recorded_ops.lock().unwrap();
+        for op in [
+            "get_clipboard".to_string(),
+            "set_clipboard:a b".to_string(),
+            "set_location:1.5,-2".to_string(),
+            format!("set_orientation:{}:LANDSCAPE_LEFT", ctx.app_id),
+        ] {
+            assert!(ops.contains(&op), "missing {op}");
+        }
+    }
     driver
         .add_media(&[PathBuf::from("/tmp/img.png")], &cancel)
         .await
@@ -2130,6 +2212,7 @@ async fn regression_r1_f1_mcp_releases_daemon_lease_after_tool_call_while_stayin
         explore_backend_available: false,
         headless: None,
         screen_size: None,
+        script_http: Arc::new(deja_flow::NoScriptHttp),
     };
 
     let bridge: Arc<dyn McpDriverFactory> = Arc::new(TestMcpBridge {

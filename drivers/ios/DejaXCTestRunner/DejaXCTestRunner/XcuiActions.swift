@@ -252,6 +252,8 @@ final class XcuiActions {
             return handleType(request)
         case ("POST", "/key"):
             return handleKey(request)
+        case ("POST", "/orientation"):
+            return handleOrientation(request)
         case ("POST", "/act"):
             return handleAct(request)
         case ("POST", "/waitForSelector"):
@@ -375,6 +377,29 @@ final class XcuiActions {
             _ = executeAction(appId: appId, action: action)
             return HttpResponse.json(200, object: ["ok": true])
         }
+    }
+
+    private func handleOrientation(_ request: HttpRequest) -> HttpResponse {
+        guard let json = parseJsonBody(request.body) else {
+            return HttpResponse.jsonError(status: 400, message: "invalid JSON body")
+        }
+        let orientation: UIDeviceOrientation
+        switch json["orientation"] as? String {
+        case "PORTRAIT":
+            orientation = .portrait
+        case "LANDSCAPE_LEFT":
+            orientation = .landscapeLeft
+        case "LANDSCAPE_RIGHT":
+            orientation = .landscapeRight
+        case "UPSIDE_DOWN":
+            orientation = .portraitUpsideDown
+        default:
+            return HttpResponse.jsonError(status: 400, message: "missing or invalid orientation")
+        }
+        // The field under the last tap moves with the screen.
+        lastSingleTap = nil
+        XCUIDevice.shared.orientation = orientation
+        return HttpResponse.json(200, object: ["ok": true])
     }
 
     /// Compound action + optional post-action delay + optional hierarchy observation in one round-trip.

@@ -10536,6 +10536,83 @@ async fn test_redacts_secrets_of_subflows_and_hooks() {
     assert_hidden(&out, &["junit.xml", "summary.md"]);
 }
 
+#[tokio::test]
+async fn test_runs_scripts_and_hides_the_secrets_they_fetch() {
+    const TOKEN: &str = "fetched-1a2b3c4d5e";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    // Answers both requests of this test.
+    let backend = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let body = format!(r#"{{"token": "{TOKEN}"}}"#);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let ws = TempWs::new("suite-scripts");
+    write_suite_config(&ws, json!({}));
+    let login = "output.token = json(http.get(BACKEND + '/login').body).token\n";
+    ws.write("suite/scripts/login.js", login);
+    let flow = |last: &str| {
+        ws.write(
+            "suite/a.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- launchApp\n- runScript:\n    file: scripts/login.js\n    env:\n      BACKEND: ${{BACKEND}}\n- inputText: \"${{output.token ? 'signed in' : 'no token'}}\"\n- assertVisible: {last}\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let backend_arg = format!("BACKEND={origin}");
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "-e",
+        &backend_arg,
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+    ];
+
+    flow("Done");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["signed in"]);
+
+    flow("Missing ${output.token}");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    backend.join().unwrap();
+    let report = fs::read_to_string(ws.path.join("report.json")).unwrap();
+    assert!(report.contains("Missing <"), "{report}");
+    let junit = fs::read_to_string(ws.path.join("junit.xml")).unwrap();
+    for text in [&out.stdout, &out.stderr, &report, &junit] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+
+    // A script is part of the suite, so a report never replaces it.
+    typed(&factory);
+    let argv = ["deja", "test", "suite", "--junit", "suite/scripts/login.js"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(typed(&factory).is_empty());
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/scripts/login.js")).unwrap(),
+        login
+    );
+}
+
 /// A quoted name with spaces and a comment after it cannot be found by looking at the text.
 #[tokio::test]
 async fn test_keeps_media_of_a_malformed_flow_when_no_flow_matches() {

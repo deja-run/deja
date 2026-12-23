@@ -706,6 +706,16 @@ impl ProviderKeyRedactor {
     pub fn redact(&self, text: &str) -> String {
         replace_secrets(text, &[], &self.env_values).unwrap_or_else(|| text.to_string())
     }
+
+    /// This redactor, which also hides `secrets`, such as tokens that a script got while running.
+    #[must_use]
+    pub fn with_secrets<'a>(&self, secrets: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut values: Vec<String> = self.env_values.iter().map(|l| l.value.clone()).collect();
+        values.extend(secrets.into_iter().map(str::to_string));
+        Self {
+            env_values: Literal::all(values, SpanKind::Secret),
+        }
+    }
 }
 
 /// Construct a [`ProviderKeyRedactor`] from an iterator of `(name, value)` environment pairs.

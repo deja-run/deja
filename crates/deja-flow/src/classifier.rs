@@ -29,6 +29,8 @@ pub enum StepFailureKind {
     AssertionFailed,
     SelectorNotFound,
     NavigationFailed,
+    /// A script is invalid or threw an error.
+    ScriptError,
     Other,
 }
 
@@ -111,11 +113,11 @@ impl FailureClassifier {
     /// 2. timeout -> `FailureCategory::Timeout` (`repair_eligible: false`)
     /// 3. cancelled / unsupported / transport / parse / limit -> `FailureCategory::Runner`
     /// 4. crash signal -> `FailureCategory::AppCrash` (`repair_eligible: false`)
-    /// 5. `assertVisible` (text OR ID-only) & `assertNotVisible` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
+    /// 5. `assertVisible` (text OR ID-only), `assertNotVisible` & `assertTrue` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
     /// 6. `extendedWaitUntil` -> `FailureCategory::Timeout` (`repair_eligible: false`)
-    /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`) -> `FailureCategory::Selector` (`repair_eligible: true`)
-    /// 8. `launchApp` / `openLink` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
-    /// 9. anything else, including `NoKeyboardFocus` -> `FailureCategory::Unknown` (`repair_eligible: false`)
+    /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`/`copyTextFrom`) -> `FailureCategory::Selector` (`repair_eligible: true`)
+    /// 8. `launchApp` / `openLink` / `openBrowser` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
+    /// 9. anything else, including `NoKeyboardFocus` and `ScriptError` -> `FailureCategory::Unknown` (`repair_eligible: false`)
     ///
     /// Always sets `advisory: true`.
     #[must_use]
@@ -182,7 +184,7 @@ impl FailureClassifier {
         if let Some(step) = input.failed_step {
             let category = match (step.command.as_str(), step.kind) {
                 (
-                    "assertVisible" | "assertNotVisible",
+                    "assertVisible" | "assertNotVisible" | "assertTrue",
                     StepFailureKind::AssertionFailed | StepFailureKind::SelectorNotFound,
                 ) => FailureCategory::ProductAssertion,
                 (
@@ -192,10 +194,11 @@ impl FailureClassifier {
                     | StepFailureKind::Timeout,
                 ) => FailureCategory::Timeout,
                 (
-                    "tapOn" | "longPressOn" | "doubleTapOn" | "scrollUntilVisible" | "swipe",
+                    "tapOn" | "longPressOn" | "doubleTapOn" | "scrollUntilVisible" | "swipe"
+                    | "copyTextFrom",
                     StepFailureKind::SelectorNotFound,
                 ) => FailureCategory::Selector,
-                ("launchApp" | "openLink", StepFailureKind::NavigationFailed) => {
+                ("launchApp" | "openLink" | "openBrowser", StepFailureKind::NavigationFailed) => {
                     FailureCategory::Navigation
                 }
                 _ => FailureCategory::Unknown,

@@ -684,3 +684,15 @@ fn redactor_stays_linear_on_1mb_hostile_strings() {
     }
     assert!(slow.is_empty(), "slow hostile redaction cases: {slow:?}");
 }
+
+#[test]
+fn secrets_found_later_join_those_of_the_environment() {
+    let provider = provider_key_redactor([("API_TOKEN", "from-the-environment")]);
+    let extended = provider.with_secrets(["fetched-token"]);
+    let text = "from-the-environment fetched-token shown";
+    let hidden = extended.redact(text);
+    assert!(!hidden.contains("from-the-environment"), "{hidden}");
+    assert!(!hidden.contains("fetched-token"), "{hidden}");
+    assert!(hidden.ends_with(" shown"), "{hidden}");
+    assert!(provider.redact(text).contains("fetched-token"));
+}

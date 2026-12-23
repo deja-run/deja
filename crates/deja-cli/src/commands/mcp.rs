@@ -15,6 +15,7 @@ use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::output::RedactionContext;
+use crate::script_http::ReqwestScriptHttpClient;
 
 /// Bridges `deja-cli`'s concrete [`DriverFactory`] into `deja-mcp`'s trait boundary so
 /// `deja-mcp` never links concrete platform drivers or `deja-cli`.
@@ -187,6 +188,7 @@ pub async fn run(
         explore_backend_available: false,
         headless: config.headless,
         screen_size: config.screen_size.clone(),
+        script_http: Arc::new(ReqwestScriptHttpClient::default()),
     };
 
     let deja_home = deps

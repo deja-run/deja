@@ -14,19 +14,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::{LaunchArgumentValue, provider_key_redactor, redact_combined};
 use deja_flow::{
-    ActAction, ActOutcome, ActPayload, DriverCapabilities, DriverCapability, DriverCrashSignal,
-    DriverError, DriverFuture, KeyPress, LaunchOptions, ObservationSource, OpenLinkOptions,
-    PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
-    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
-    build_visible_context_for_target, wait_local,
+    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
+    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
+    UiRect, UiSize, UnsupportedCapability, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest, build_visible_context_for_target, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::client::{
-    ActKind, ActRequest, AgentClient, HierarchyNode, HierarchyResponse, KeyRequest, SwipeRequest,
-    TapRequest, TextMatchMode, TypeRequest, WaitForSelectorRequest, WarmupRequest,
+    ActKind, ActRequest, AgentClient, HierarchyNode, HierarchyResponse, KeyRequest,
+    OrientationRequest, SwipeRequest, TapRequest, TextMatchMode, TypeRequest,
+    WaitForSelectorRequest, WarmupRequest,
 };
 use crate::crash::{
     CrashSearchOptions, default_crash_report_dir, find_crash_report, find_crash_report_with_grace,
@@ -38,8 +39,8 @@ use crate::process::{SimulatorLockGuard, acquire_simulator_lock, validate_udid};
 use crate::runner::{IosRunnerConfig, IosRunnerSession};
 use crate::simctl::{
     ClearStateTargets, ReduceMotionState, Simctl, SimctlEnv, clear_state_targets_sync,
-    map_privacy_action, map_privacy_service, plan_restore_copies, run_restore_copies,
-    snapshot_state_targets, validate_launch_inputs, validate_open_link_url,
+    map_privacy_permission, plan_restore_copies, run_restore_copies, snapshot_state_targets,
+    validate_launch_inputs, validate_open_link_url,
 };
 
 const MAX_KEY_BATCH: u32 = 100;
@@ -1468,9 +1469,7 @@ impl PlatformDriver for IosDriver {
             // Validate the entire launch specification (permissions, bundle ID, argument keys/values,
             // and env keys/values) BEFORE touching runner/simulator state.
             for (service, action) in effective_permissions {
-                map_privacy_service(service)
-                    .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
-                map_privacy_action(action)
+                map_privacy_permission(service, action)
                     .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
             }
             let mut formatted_args = BTreeMap::new();
@@ -1951,6 +1950,92 @@ impl PlatformDriver for IosDriver {
                     })
                 }
             }
+        })
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let _lease = self
+                .acquire_simulator_ownership("get_clipboard", cancel)
+                .await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(DriverError::Cancelled),
+                res = self.simctl.get_clipboard(&self.udid) => {
+                    res.map_err(|err| map_ios_err("get_clipboard", err))
+                }
+            }
+        })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        text: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let _lease = self
+                .acquire_simulator_ownership("set_clipboard", cancel)
+                .await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(DriverError::Cancelled),
+                res = self.simctl.set_clipboard(&self.udid, text) => {
+                    res.map_err(|err| map_ios_err("set_clipboard", err))
+                }
+            }
+        })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        point: GeoPoint,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let _lease = self
+                .acquire_simulator_ownership("set_location", cancel)
+                .await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(DriverError::Cancelled),
+                res = self.simctl.set_location(&self.udid, point.latitude, point.longitude) => {
+                    res.map_err(|err| map_ios_err("set_location", err))
+                }
+            }
+        })
+    }
+
+    fn set_orientation<'a>(
+        &'a self,
+        _app_id: &'a str,
+        orientation: DeviceOrientation,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let handle = self.get_handle_or_start(cancel).await?;
+            let req = OrientationRequest {
+                orientation: orientation.as_str().to_string(),
+            };
+            let resp = self
+                .call_agent(
+                    &handle,
+                    "set_orientation",
+                    handle.client.set_orientation(&req),
+                    cancel,
+                )
+                .await?;
+            if !resp.ok {
+                return Err(DriverError::Transport {
+                    operation: "set_orientation".to_string(),
+                    detail: "agent returned ok=false".to_string(),
+                    transient: false,
+                });
+            }
+            Ok(())
         })
     }
 
@@ -2996,8 +3081,8 @@ mod tests {
         CrashSignalSource, LaunchArgumentValue, create_redactor, provider_key_redactor,
     };
     use deja_flow::{
-        ActAction, ActPayload, DriverCapability, DriverError, KeyPress, ObservationSource,
-        OpenLinkOptions, PlatformDriver, Selector, SwipeParams, UiPoint, UiSize,
+        ActAction, ActPayload, DeviceOrientation, DriverCapability, DriverError, KeyPress,
+        ObservationSource, OpenLinkOptions, PlatformDriver, Selector, SwipeParams, UiPoint, UiSize,
         WaitSelectorRequest,
     };
     use serde_json::{Value, json};
@@ -3408,6 +3493,53 @@ mod tests {
             .await
             .expect("zero key");
         assert!(mock.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_orientation_posts_the_name_and_reports_refusals() {
+        let mock = MockAgent::start(Arc::new(|req| {
+            let name = req
+                .body
+                .as_ref()
+                .map(|body| body["orientation"].clone())
+                .unwrap_or_default();
+            if req.target != "/orientation" {
+                (404, r#"{"error":"not found"}"#.to_string())
+            } else if name == "UPSIDE_DOWN" {
+                (400, r#"{"error":"no such orientation"}"#.to_string())
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(IosDriverConfig::new(TEST_UDID), mock.client())
+                .expect("driver");
+        let cancel = CancellationToken::new();
+        let app = "dev.deja.ios.checkout";
+        driver
+            .set_orientation(app, DeviceOrientation::LandscapeLeft, &cancel)
+            .await
+            .expect("rotate");
+        assert_eq!(
+            mock.recorded()[0].body,
+            Some(json!({ "orientation": "LANDSCAPE_LEFT" }))
+        );
+        assert!(
+            driver
+                .set_orientation(app, DeviceOrientation::UpsideDown, &cancel)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            driver.set_airplane_mode(None, &cancel).await,
+            Err(DriverError::Unsupported(_))
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            driver.set_clipboard("text", &cancel).await,
+            Err(DriverError::Cancelled)
+        ));
     }
 
     #[tokio::test]

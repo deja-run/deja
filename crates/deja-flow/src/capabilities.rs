@@ -24,6 +24,10 @@ pub enum DriverCapability {
     AppCrashReports,
     PixelOcrFallback,
     StateCheckpoints,
+    Clipboard,
+    Location,
+    Orientation,
+    AirplaneMode,
 }
 
 impl DriverCapability {
@@ -42,6 +46,10 @@ impl DriverCapability {
             Self::AppCrashReports => "app_crash_reports",
             Self::PixelOcrFallback => "pixel_ocr_fallback",
             Self::StateCheckpoints => "state_checkpoints",
+            Self::Clipboard => "clipboard",
+            Self::Location => "location",
+            Self::Orientation => "orientation",
+            Self::AirplaneMode => "airplane_mode",
         }
     }
 }

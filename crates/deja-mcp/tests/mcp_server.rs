@@ -128,6 +128,7 @@ struct MockDriver {
     hierarchies: Arc<Mutex<Vec<UiHierarchy>>>,
     launch_count: Arc<AtomicUsize>,
     shutdown_count: Arc<AtomicUsize>,
+    clipboard_calls: Arc<AtomicUsize>,
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
@@ -144,6 +145,7 @@ impl MockDriver {
             hierarchies: Arc::new(Mutex::new(hierarchies)),
             launch_count: Arc::new(AtomicUsize::new(0)),
             shutdown_count: Arc::new(AtomicUsize::new(0)),
+            clipboard_calls: Arc::new(AtomicUsize::new(0)),
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
@@ -171,6 +173,23 @@ impl MockDriver {
 impl PlatformDriver for MockDriver {
     fn platform(&self) -> &'static str {
         "ios"
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Some("from the host".to_string())) })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        _text: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 
     fn is_daemon_backed(&self) -> bool {
@@ -487,6 +506,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         explore_backend_available: false,
         headless: None,
         screen_size: None,
+        script_http: Arc::new(deja_flow::NoScriptHttp),
     }
 }
 
@@ -1249,6 +1269,11 @@ async fn group3_tools_confinement_and_batch_execution() {
         "appId: com.evil.app\n---\n- launchApp\n",
         "url: https://evil.example\n---\n- launchApp\n",
         "- runScript: hack.js\n",
+        "- openBrowser: https://example.com\n",
+        "- setAirplaneMode: enabled\n",
+        "- toggleAirplaneMode\n",
+        "- launchApp:\n    appId: \"${'com.evil' + '.app'}\"\n",
+        "- takeScreenshot: \"${'../' + 'escape'}\"\n",
     ]
     .into_iter()
     .enumerate()
@@ -1952,6 +1977,134 @@ async fn regression_r1_f2_mcp_screenshots_confined_to_dedicated_dir_and_no_clobb
         "original-bytes",
         "existing screenshot file must remain untouched"
     );
+
+    client.close_and_join().await;
+}
+
+/// Answers every request with the same body.
+#[derive(Debug)]
+struct FixedHttp(&'static str);
+
+impl deja_flow::ScriptHttpClient for FixedHttp {
+    fn send(
+        &self,
+        _request: &deja_flow::ScriptHttpRequest,
+        _cancel: &CancellationToken,
+    ) -> Result<deja_flow::ScriptHttpResponse, String> {
+        Ok(deja_flow::ScriptHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: self.0.to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn scripts_run_in_batches_without_network_and_in_workspace_flows_with_it() {
+    let ws = TempWs::new("scripts");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/login.js",
+        "output.token = json(http.get('http://127.0.0.1/login').body).token\n",
+    );
+    ws.write(
+        "flows/scripted.yaml",
+        "appId: dev.deja.mcp.test\n---\n- runScript: login.js\n- assertTrue: ${output.token == 'none'}\n- assertVisible: ${output.token}\n",
+    );
+    let mut config = default_config(&ws, Some(build_file));
+    config.script_http = Arc::new(FixedHttp(r#"{"token": "fetched-token-123"}"#));
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), MockDriver::new(vec![])));
+    let mut client = McpTestClient::spawn(
+        config,
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let resp = client
+        .call_tool(
+            json!(1),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${output.n = 20 + 1; console.log('n is ' + output.n)}\"\n- assertTrue: ${output.n == 21}\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], true, "{resp}");
+    assert_eq!(content["scriptLogs"], json!(["n is 21"]));
+
+    let resp = client
+        .call_tool(
+            json!(2),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${http.get('http://127.0.0.1/')}\"\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], false, "{resp}");
+    assert_eq!(content["failedStep"]["command"], "evalScript", "{resp}");
+
+    // The token is a secret that only the script knows, and the step that fails right after it.
+    let resp = client
+        .call_tool(
+            json!(3),
+            "deja_remember",
+            json!({"goal": "log in", "flow": "flows/scripted.yaml"}),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let text = resp.to_string();
+    assert!(text.contains("assertTrue"), "{resp}");
+    assert!(!text.contains("fetched-token-123"), "{resp}");
+
+    client.close_and_join().await;
+}
+
+/// The Simulator app can sync its clipboard with the host's.
+#[tokio::test]
+async fn mcp_flows_never_use_the_device_clipboard() {
+    let ws = TempWs::new("clipboard");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let header = "appId: dev.deja.mcp.test\n---\n";
+    let own_text = "- setClipboard: Hello\n- pasteText\n- copyTextFrom: Home\n- pasteText\n- assertTrue: ${maestro.copiedText == 'Home'}\n- assertVisible: Home\n";
+    ws.write("flows/own.yaml", &format!("{header}{own_text}"));
+    ws.write(
+        "flows/paste.yaml",
+        &format!("{header}- pasteText\n- assertVisible: Home\n"),
+    );
+    let screen = make_hierarchy("dev.deja.mcp.test", vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![screen]);
+    let clipboard_calls = driver.clipboard_calls.clone();
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let calls = [
+        ("deja_exec_batch", json!({"steps": own_text}), true),
+        ("deja_exec_batch", json!({"steps": "- pasteText\n"}), false),
+        (
+            "deja_remember",
+            json!({"goal": "use own text", "flow": "flows/own.yaml"}),
+            true,
+        ),
+        (
+            "deja_remember",
+            json!({"goal": "paste", "flow": "flows/paste.yaml"}),
+            false,
+        ),
+    ];
+    for (id, (tool, arguments, passes)) in calls.into_iter().enumerate() {
+        let resp = client.call_tool(json!(id + 1), tool, arguments).await;
+        let text = resp.to_string();
+        assert_eq!(text.contains("nothing to paste"), !passes, "{resp}");
+        if passes {
+            assert_ne!(resp["result"]["isError"], true, "{resp}");
+        }
+        assert!(!text.contains("from the host"), "{resp}");
+    }
+    assert_eq!(clipboard_calls.load(Ordering::SeqCst), 0);
 
     client.close_and_join().await;
 }

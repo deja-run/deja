@@ -44,6 +44,7 @@ use crate::output::{
     format_summary_line, native_engine_report, print_human_run_report, workspace_relative_display,
     write_early_error_junit, write_report_junit,
 };
+use crate::script_http::ReqwestScriptHttpClient;
 
 const MAX_GOALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static PREALLOC_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -849,6 +850,8 @@ pub async fn execute_single_attempt(
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();
+    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
         .files
@@ -860,6 +863,11 @@ pub async fn execute_single_attempt(
 
     let executor = FlowExecutor::new(exec_cfg);
     let mut outcome: FlowExecutionOutcome = executor.execute_file(driver, &main_path, cancel).await;
+    // Scripts can have fetched or computed secrets that nobody knew before the run.
+    let redaction = &RedactionContext {
+        redactor: redaction.redactor.clone(),
+        provider: runtime_secrets.add_to(&redaction.provider),
+    };
 
     // Post-executor crash check fallback: ONLY run when `FlowExecutor` did not already finish
     // a full `driver.check_app_crash` probe (e.g., if `flow_timeout` truncated the in-flow probe).

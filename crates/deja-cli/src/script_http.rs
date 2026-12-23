@@ -1,0 +1,422 @@
+//! HTTP client behind `http.*` calls in flow scripts.
+
+use std::fmt;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use deja_flow::{ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
+use reqwest::{Client, Method, StatusCode, Url};
+use tokio_util::sync::CancellationToken;
+
+/// Time for one `http.*` call, including redirects and reading the body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 10;
+
+/// Sends the requests of flow scripts to any `http` or `https` address, including local ones, where
+/// test backends often run. Flows are trusted code, but the servers they talk to are not, so:
+///
+/// - responses are limited in size and time;
+/// - a redirect to another origin does not get the script's headers, is refused if it would get the
+///   body, and never moves from `https` to `http`;
+/// - errors name only the method, the scheme, and the host, because the rest can hold secrets.
+#[derive(Debug, Default)]
+pub struct ReqwestScriptHttpClient {
+    client: OnceLock<Client>,
+}
+
+impl ScriptHttpClient for ReqwestScriptHttpClient {
+    fn send(
+        &self,
+        request: &ScriptHttpRequest,
+        cancel: &CancellationToken,
+    ) -> Result<ScriptHttpResponse, String> {
+        let url = Url::parse(&request.url).map_err(|_| "the URL is invalid".to_string())?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("only http:// and https:// URLs are allowed".to_string());
+        }
+        let label = format!("{} {}", request.method, url.origin().ascii_serialization());
+        let fail = |reason: &dyn fmt::Display| format!("{label}: {reason}");
+
+        let method = Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| "the method is invalid".to_string())?;
+        let headers = header_map(&request.headers).map_err(|err| fail(&err))?;
+        let client = self.client().map_err(|err| fail(&err))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| fail(&"could not start the HTTP client"))?;
+        runtime
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err("cancelled".to_string()),
+                    result = tokio::time::timeout(
+                        REQUEST_TIMEOUT,
+                        send_following_redirects(client, method, url, headers, request.body.clone()),
+                    ) => result.unwrap_or_else(|_| {
+                        Err(format!("no complete response within {} s", REQUEST_TIMEOUT.as_secs()))
+                    }),
+                }
+            })
+            .map_err(|err| fail(&err))
+    }
+}
+
+impl ReqwestScriptHttpClient {
+    fn client(&self) -> Result<&Client, String> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            // Every call has its own runtime, and a connection cannot outlive the one it is from.
+            .pool_max_idle_per_host(0)
+            .user_agent(concat!("deja/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| "could not start the HTTP client".to_string())?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+
+fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, String> {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "a header name is invalid".to_string())?;
+        let mut value = HeaderValue::from_str(value)
+            .map_err(|_| format!("the value of the `{name}` header is invalid"))?;
+        value.set_sensitive(true);
+        map.append(name, value);
+    }
+    Ok(map)
+}
+
+async fn send_following_redirects(
+    client: &Client,
+    mut method: Method,
+    mut url: Url,
+    mut headers: HeaderMap,
+    mut body: Option<String>,
+) -> Result<ScriptHttpResponse, String> {
+    for _ in 0..=MAX_REDIRECTS {
+        let mut request = client
+            .request(method.clone(), url.clone())
+            .headers(headers.clone());
+        if let Some(ref body) = body {
+            request = request.body(body.clone());
+        }
+        let response = request.send().await.map_err(|err| describe(&err))?;
+        let status = response.status();
+        let Some(location) = redirect_target(&response) else {
+            return read_response(response).await;
+        };
+
+        // Like browsers: only 307 and 308 keep the method and the body.
+        let becomes_get = status == StatusCode::SEE_OTHER && method != Method::HEAD
+            || matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+                && method == Method::POST;
+        if becomes_get {
+            method = Method::GET;
+            body = None;
+            headers.remove(CONTENT_TYPE);
+        }
+        let mut next = url
+            .join(&location)
+            .map_err(|_| "the server redirected to an invalid URL".to_string())?;
+        if !matches!(next.scheme(), "http" | "https")
+            || url.scheme() == "https" && next.scheme() == "http"
+        {
+            return Err("the server redirected to an insecure or unsupported URL".to_string());
+        }
+        if next.origin() != url.origin() {
+            // The script chose who gets the body, not the server.
+            if body.is_some() {
+                return Err(
+                    "the server redirected the request to another origin, which must not get its body"
+                        .to_string(),
+                );
+            }
+            let kept = [ACCEPT, CONTENT_TYPE];
+            headers = headers
+                .iter()
+                .filter(|(name, _)| kept.contains(name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+        } else if next.username().is_empty() && next.password().is_none() {
+            // Same origin: keep the credentials that the script put into the URL.
+            let _ = next.set_username(url.username());
+            let _ = next.set_password(url.password());
+        }
+        url = next;
+    }
+    Err(format!("more than {MAX_REDIRECTS} redirects"))
+}
+
+fn redirect_target(response: &reqwest::Response) -> Option<String> {
+    let redirects = matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308);
+    let location = response.headers().get(LOCATION).filter(|_| redirects)?;
+    Some(String::from_utf8_lossy(location.as_bytes()).into_owned())
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<ScriptHttpResponse, String> {
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
+        .collect();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| describe(&err))? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "the response is larger than {} MiB",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(ScriptHttpResponse {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+/// The text of a `reqwest` error can contain the whole URL, so use only its kind.
+fn describe(err: &reqwest::Error) -> String {
+    if err.is_connect() {
+        "could not connect"
+    } else if err.is_timeout() {
+        "timed out"
+    } else if err.is_body() || err.is_decode() {
+        "the connection broke while reading the response"
+    } else {
+        "the request failed"
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    /// Answers one connection per reply. Returns the origin and the raw requests.
+    fn serve(replies: Vec<String>) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = sender.send(read_request(&mut stream));
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (origin, requests)
+    }
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.trim().parse().unwrap());
+                if body.len() >= length {
+                    return String::from_utf8(raw).unwrap();
+                }
+            }
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "connection closed early");
+            raw.extend_from_slice(&buffer[..read]);
+        }
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn request(method: &str, url: String, body: Option<&str>) -> ScriptHttpRequest {
+        ScriptHttpRequest {
+            method: method.to_string(),
+            url,
+            headers: vec![
+                ("Accept".to_string(), "text/plain".to_string()),
+                ("X-Api-Key".to_string(), "header-secret".to_string()),
+            ],
+            body: body.map(str::to_string),
+        }
+    }
+
+    fn send(request: &ScriptHttpRequest) -> Result<ScriptHttpResponse, String> {
+        ReqwestScriptHttpClient::default().send(request, &CancellationToken::new())
+    }
+
+    #[test]
+    fn sends_the_request_and_returns_error_statuses_too() {
+        let (origin, requests) = serve(vec![reply("404 Not Found", "x-a: 1\r\n", "caf\u{e9}")]);
+        let response = send(&request("PUT", format!("{origin}/a?b=c"), Some("{}"))).unwrap();
+        assert_eq!(
+            (response.status, response.body.as_str()),
+            (404, "caf\u{e9}")
+        );
+        assert!(
+            response
+                .headers
+                .contains(&("x-a".to_string(), "1".to_string()))
+        );
+        let sent = requests.recv().unwrap();
+        assert!(sent.starts_with("PUT /a?b=c HTTP/1.1\r\n"), "{sent}");
+        assert!(sent.contains("x-api-key: header-secret\r\n"), "{sent}");
+        assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
+    }
+
+    #[test]
+    fn redirects_keep_headers_only_on_the_same_origin() {
+        let (other, other_requests) = serve(vec![reply("200 OK", "", "done")]);
+        let (origin, requests) = serve(vec![
+            reply("302 Found", "location: /next\r\n", ""),
+            reply(
+                "307 Temporary Redirect",
+                &format!("location: {other}/end\r\n"),
+                "",
+            ),
+        ]);
+        let response = send(&request("POST", format!("{origin}/start"), Some("body"))).unwrap();
+        assert_eq!(response.body, "done");
+        assert!(requests.recv().unwrap().starts_with("POST /start"));
+        let second = requests.recv().unwrap();
+        assert!(second.starts_with("GET /next"), "{second}");
+        assert!(second.contains("header-secret"), "{second}");
+        let last = other_requests.recv().unwrap();
+        assert!(last.starts_with("GET /end"), "{last}");
+        assert!(last.contains("accept: text/plain"), "{last}");
+        assert!(!last.contains("header-secret"), "{last}");
+    }
+
+    #[test]
+    fn a_body_is_resent_only_to_the_same_origin() {
+        for (status, method) in [
+            ("307 Temporary Redirect", "POST"),
+            ("308 Permanent Redirect", "POST"),
+            // Only POST turns into GET here, so PUT would keep its body.
+            ("302 Found", "PUT"),
+        ] {
+            let (other, other_requests) = serve(vec![reply("200 OK", "", "leaked")]);
+            let (origin, _requests) = serve(vec![reply(
+                status,
+                &format!("location: {other}/end\r\n"),
+                "",
+            )]);
+            let err = send(&request(
+                method,
+                format!("{origin}/start"),
+                Some("body-secret"),
+            ))
+            .unwrap_err();
+            assert!(err.contains("another origin"), "{status}: {err}");
+            assert!(!err.contains("body-secret"), "{status}: {err}");
+            assert!(other_requests.try_recv().is_err(), "{status}");
+        }
+
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let (origin, requests) = serve(vec![
+                reply(status, "location: /next\r\n", ""),
+                reply("200 OK", "", "done"),
+            ]);
+            let response = send(&request("POST", format!("{origin}/start"), Some("body"))).unwrap();
+            assert_eq!(response.body, "done");
+            assert!(requests.recv().unwrap().starts_with("POST /start"));
+            let second = requests.recv().unwrap();
+            assert!(second.starts_with("POST /next"), "{second}");
+            assert!(second.ends_with("\r\n\r\nbody"), "{second}");
+        }
+
+        // Without a body there is nothing to protect.
+        let (other, _other_requests) = serve(vec![reply("200 OK", "", "done")]);
+        let location = format!("location: {other}/end\r\n");
+        let (origin, _requests) = serve(vec![reply("307 Temporary Redirect", &location, "")]);
+        assert_eq!(send(&request("GET", origin, None)).unwrap().body, "done");
+    }
+
+    #[test]
+    fn endless_redirects_and_unsafe_targets_fail() {
+        let (origin, _requests) = serve(vec![reply("302 Found", "location: /\r\n", ""); 11]);
+        let err = send(&request("GET", origin, None)).unwrap_err();
+        assert!(err.ends_with("more than 10 redirects"), "{err}");
+        let (origin, _requests) = serve(vec![reply(
+            "302 Found",
+            "location: file:///etc/hosts\r\n",
+            "",
+        )]);
+        let err = send(&request("GET", origin, None)).unwrap_err();
+        assert!(err.contains("unsupported URL"), "{err}");
+    }
+
+    #[test]
+    fn large_responses_fail() {
+        let body = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let (origin, _requests) = serve(vec![reply("200 OK", "", &body)]);
+        let err = send(&request("GET", origin, None)).unwrap_err();
+        assert!(err.contains("larger than 2 MiB"), "{err}");
+    }
+
+    #[test]
+    fn errors_show_only_the_method_and_the_origin() {
+        // A port that nothing listens on.
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("http://user:url-secret@127.0.0.1:{port}/path-secret?q=query-secret");
+        let err = send(&request("POST", url, Some("body-secret"))).unwrap_err();
+        assert_eq!(
+            err,
+            format!("POST http://127.0.0.1:{port}: could not connect")
+        );
+
+        let mut bad_header = request("GET", "http://127.0.0.1/".to_string(), None);
+        bad_header.headers[1].1 = "line\nsecret".to_string();
+        let err = send(&bad_header).unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
+
+        for url in ["file:///etc/hosts", "ftp://example.com/secret", "secret"] {
+            let err = send(&request("GET", url.to_string(), None)).unwrap_err();
+            assert!(!err.contains("secret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn cancelling_stops_a_waiting_request() {
+        // Accepts connections (through the backlog) but never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let err = ReqwestScriptHttpClient::default()
+            .send(&request("GET", url, None), &cancel)
+            .unwrap_err();
+        assert!(err.ends_with("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}
