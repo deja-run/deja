@@ -30,7 +30,7 @@ Verification gates every saved test, and replay uses no model. Learning a flow w
 
 ## Operating Context
 
-- Current version: `0.3.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
+- Current version: `0.4.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
 - Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (in progress: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
 - Optional cold exploration with an OpenAI-compatible chooser is planned (`DEJA-71`). `deja test`, remember, replay, and gating work with zero model calls and no API key.
@@ -52,7 +52,7 @@ Verification gates every saved test, and replay uses no model. Learning a flow w
 
 ## Evidence on Hand
 
-- iOS benchmark, Déjà `0.3.0` vs plain Maestro: `176.2 s` vs `318.3 s` over six SwiftUI flows (1.8x faster). Data in `docs/benchmarks/ios-maestro-vs-deja.json`, chart in `docs/results-chart.svg`.
+- iOS benchmark, Déjà `0.3.0` vs plain Maestro: `332.3 s` vs `546.7 s` over seven SwiftUI flows, 3-run average (1.6x faster); 2-shard wall time `3m 40s` vs `6m 50s` (1.86x faster). Data in `docs/benchmarks/ios-maestro-vs-deja.json`, chart in `docs/results-chart.svg`.
 - Live native iOS Simulator proof (`DEJA-60`): `drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md`.
 - No exploration results exist for the Rust CLI. The retired prototype measured one model only, Kimi K3.1 Pro on Cerebras; claim no other.
 - No customers, testimonials or pricing exist yet. Don't invent any.

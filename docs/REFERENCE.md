@@ -4,7 +4,7 @@ Long reference material moved from the README.
 
 ## Verified support and limitations
 
-| Platform | Status in 0.3.0 | Limits |
+| Platform | Status in 0.4.0 | Limits |
 | --- | --- | --- |
 | iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |

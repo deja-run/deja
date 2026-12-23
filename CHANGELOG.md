@@ -4,9 +4,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
 
-- iOS benchmark data for plain Maestro and Déjà 0.3.0, and a new results chart drawn from it.
+- iOS benchmark data for plain Maestro and Déjà 0.3.0, averaged over three runs of seven flows, and a new results chart drawn from it. Déjà is 1.6× faster in total flow time and 1.86× faster in 2-shard wall time.
 - Changelog, security policy, and issue and pull request templates.
 - One-line installer, `install.sh`, attached to each release. It verifies the binary against `SHA256SUMS`, and takes `DEJA_VERSION` and `DEJA_INSTALL_DIR`.
 - `deja completions <shell>` for `bash`, `zsh`, `fish`, `elvish` and `powershell`.
@@ -77,7 +79,8 @@ First release as a standalone Rust binary for macOS (Apple silicon) and Linux (x
 - SQLite store with writer locks, and the committed `deja.walks.json` manifest.
 - `deja mcp`, a local MCP server over stdio.
 
-[Unreleased]: https://github.com/deja-run/deja/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/deja-run/deja/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/deja-run/deja/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/deja-run/deja/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/deja-run/deja/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/deja-run/deja/releases/tag/v0.1.0
