@@ -782,7 +782,10 @@ async fn group2_handshake_tools_list_and_explore_gating() {
             "deja_inspect",
             "deja_run",
             "deja_remember",
-            "deja_exec_batch"
+            "deja_exec_batch",
+            "deja_heal",
+            "deja_fix",
+            "deja_verify"
         ]
     );
 

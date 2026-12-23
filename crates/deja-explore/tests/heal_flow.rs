@@ -1,0 +1,644 @@
+//! Heals flows against a small simulated app, with no device and no network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use deja_core::{
+    DEFAULT_FLOW_SCHEMA_VERSION, FailureCategory, FlowClosure, ManifestWalk, ReceiptGoalEntry,
+    ReceiptSubject, SelectorQuery, VerificationReceipt, WalkIdentity, WalkManifest, WalkOrigin,
+    assertions_sha256, collect_flow_closure, empty_walk_manifest,
+};
+use deja_explore::{
+    AppliedHeal, ApplyContext, ApplyError, ChooserFuture, CleanState, ElementChoice,
+    ElementChooser, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
+    HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_receipt, heal_flow,
+    is_healed_closure, manifest_sha256, resolve_flow,
+};
+use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
+use deja_store::{
+    ConsumerFlows, ConsumerFlowsOptions, PersistVerifiedCandidateOptions, RecordValidationInput,
+    SqliteStoreOptions, SqliteWalkStore,
+};
+
+mod support;
+
+use support::{APP, App};
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("deja-heal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self(fs::canonicalize(root).unwrap())
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn closure(&self, path: &str) -> FlowClosure {
+        collect_flow_closure(&self.0, Path::new(path)).unwrap()
+    }
+
+    fn with_flow(name: &str, yaml: &str) -> Self {
+        let ws = Self::new(name);
+        ws.write("flows/save.yaml", yaml);
+        ws
+    }
+
+    fn store(&self) -> SqliteWalkStore {
+        SqliteWalkStore::open_writable(SqliteStoreOptions::new(&self.0)).unwrap()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const FLOW: &str = "appId: com.example.notes\n---\n- launchApp\n- tapOn: \"Save\" # keep\n- assertVisible: Saved\n";
+const HEALED: &str = "appId: com.example.notes\n---\n- launchApp\n- tapOn: \"Save note\" # keep\n- assertVisible: Saved\n";
+
+#[derive(Default)]
+struct Options<'a> {
+    candidate: Option<&'a str>,
+    keep_state: bool,
+    chooser: Option<&'a dyn ElementChooser>,
+    limits: HealLimits,
+    forbidden: Option<&'a str>,
+}
+
+async fn heal(ws: &Workspace, app: &App, options: Options<'_>) -> HealReport {
+    heal_closure(ws, app, &ws.closure("flows/save.yaml"), options).await
+}
+
+async fn heal_closure(
+    ws: &Workspace,
+    app: &App,
+    closure: &FlowClosure,
+    options: Options<'_>,
+) -> HealReport {
+    let root = ws.0.clone();
+    let config = move |closure: &FlowClosure| {
+        let mut config = FlowExecutionConfig::new(root.clone()).with_closure_snapshot(closure);
+        config.app_id_override = Some(APP.to_string());
+        config.default_step_timeout = Duration::from_millis(60);
+        config.tap_settle_timeout = Duration::ZERO;
+        config
+    };
+    let forbidden = options.forbidden.map(str::to_string);
+    let policy = move |closure: &FlowClosure| {
+        let text = |f: &deja_core::ClosureFile| String::from_utf8_lossy(&f.bytes).into_owned();
+        match &forbidden {
+            Some(word) if closure.files.iter().any(|f| text(f).contains(word)) => {
+                Err("a forbidden value".to_string())
+            }
+            _ => Ok(()),
+        }
+    };
+    heal_flow(
+        &HealRequest {
+            driver: app,
+            app_id: APP,
+            closure,
+            config: &config,
+            policy: &policy,
+            limits: options.limits,
+            candidate_yaml: options.candidate,
+            may_clear_state: !options.keep_state,
+            chooser: options.chooser,
+        },
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+fn identity(goal: &str) -> WalkIdentity {
+    WalkIdentity {
+        goal: goal.to_string(),
+        app_id: APP.to_string(),
+        platform: "ios".to_string(),
+        flow_schema_version: DEFAULT_FLOW_SCHEMA_VERSION.to_string(),
+        build_fingerprint: "c".repeat(64),
+        adapter: Some("ios-native".to_string()),
+        browser: None,
+    }
+}
+
+fn apply(
+    ws: &Workspace,
+    flow: &ResolvedFlow,
+    report: &HealReport,
+    store: Option<&SqliteWalkStore>,
+    consumer: Option<&ConsumerFlows>,
+) -> Result<AppliedHeal, ApplyError> {
+    apply_heal(
+        &ApplyContext {
+            workspace_root: &ws.0,
+            identity: &identity("unused"),
+            runtime: Some("iOS 26.0"),
+            store,
+            consumer,
+            duration_ms: 5,
+        },
+        flow,
+        report.patch.as_ref().unwrap(),
+        report.diff.as_ref().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn heals_drift_from_a_clean_state_without_writing() {
+    let ws = Workspace::with_flow("drift", FLOW);
+    let app = App::renamed();
+    let report = heal(&ws, &app, Options::default()).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(report.category, Some(FailureCategory::Selector));
+    assert_eq!(report.source, Some(HealSource::Heuristic));
+    assert_eq!((report.runs, report.model_calls), (2, 0));
+    let verification = report.verification.as_ref().unwrap();
+    assert_eq!(verification.clean_state, CleanState::Cleared);
+    assert_eq!(verification.assertions_executed, 1);
+    assert_eq!((app.count("clear"), app.count("launch")), (2, 2));
+    let diff = report.diff.as_ref().unwrap();
+    assert!(!diff.auto_commit);
+    assert_eq!(diff.affected_files, ["flows/save.yaml"]);
+    assert!(
+        diff.contents
+            .contains("-- tapOn: \"Save\" # keep\n+- tapOn: \"Save note\" # keep\n"),
+        "{diff:?}"
+    );
+    let original = ws.closure("flows/save.yaml");
+    assert_eq!(
+        report.assertions_sha256,
+        Some(assertions_sha256(&original).unwrap())
+    );
+
+    assert_eq!(ws.read("flows/save.yaml"), FLOW);
+    assert!(!ws.0.join(".deja").exists());
+}
+
+#[tokio::test]
+async fn never_clears_state_that_is_not_its_own() {
+    let ws = Workspace::with_flow("keep-state", FLOW);
+    let app = App::renamed();
+    let options = Options {
+        keep_state: true,
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(
+        report.verification.unwrap().clean_state,
+        CleanState::Relaunched
+    );
+    assert_eq!((app.count("clear"), app.count("kill")), (0, 2));
+}
+
+#[tokio::test]
+async fn a_passing_flow_needs_no_heal() {
+    let ws = Workspace::with_flow("passing", HEALED);
+    let report = heal(&ws, &App::renamed(), Options::default()).await;
+    assert_eq!((report.status, report.runs), (HealStatus::NotNeeded, 1));
+}
+
+#[tokio::test]
+async fn refuses_product_failures_and_crashes_even_with_a_candidate() {
+    let broken = App::new(
+        vec![vec![("save", "Save")], vec![("done", "Error")]],
+        vec![(0, "Save", 1)],
+    );
+    let mut crashed = App::renamed();
+    crashed.crash = Some(DriverCrashSignal {
+        source: deja_core::CrashSignalSource::CrashReport,
+        report_file: Some("Notes.ips".to_string()),
+        process: Some("Notes".to_string()),
+        detail: None,
+    });
+    let weaker = FLOW.replace("Saved", "Error");
+    for (name, app, category) in [
+        ("product", broken, FailureCategory::ProductAssertion),
+        ("crash", crashed, FailureCategory::AppCrash),
+    ] {
+        let ws = Workspace::with_flow(name, FLOW);
+        for candidate in [None, Some(weaker.as_str()), Some(HEALED)] {
+            let report = heal(
+                &ws,
+                &app,
+                Options {
+                    candidate,
+                    ..Options::default()
+                },
+            )
+            .await;
+            assert_eq!(report.status, HealStatus::Refused, "{name}: {report:?}");
+            assert_eq!(report.category, Some(category));
+            assert!(report.patch.is_none() && report.diff.is_none());
+            assert_eq!(report.runs, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn checks_and_verifies_a_supplied_candidate() {
+    let ws = Workspace::with_flow("candidate", FLOW);
+    let app = App::renamed();
+    let run = |candidate: String| {
+        let (ws, app) = (&ws, &app);
+        async move {
+            let options = Options {
+                candidate: Some(&candidate),
+                ..Options::default()
+            };
+            heal(ws, app, options).await
+        }
+    };
+    let report = run(HEALED.to_string()).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(
+        (report.source, report.confidence),
+        (Some(HealSource::Candidate), None)
+    );
+
+    for bad in [
+        HEALED.replace("- assertVisible: Saved\n", ""),
+        HEALED.replace("Saved", ".*"),
+        HEALED.replace("- assert", "- evalScript: ${1}\n- assert"),
+        FLOW.to_string(),
+        "nonsense: [".to_string(),
+    ] {
+        let report = run(bad.clone()).await;
+        // It never ran: only the original did.
+        assert_eq!(
+            (report.status, report.runs),
+            (HealStatus::Rejected, 1),
+            "{bad}"
+        );
+    }
+    let report = run(FLOW.replace("\"Save\"", "Cancel")).await;
+    assert_eq!(
+        (report.status, report.runs),
+        (HealStatus::VerificationFailed, 2)
+    );
+    assert!(report.patch.is_none());
+}
+
+#[tokio::test]
+async fn heals_several_steps_and_subflows_within_the_budget() {
+    let ws = Workspace::with_flow(
+        "several",
+        "appId: com.example.notes\n---\n- launchApp\n- runFlow: parts/open.yaml\n- tapOn:\n    id: save_button\n- assertVisible: Saved\n",
+    );
+    ws.write(
+        "flows/parts/open.yaml",
+        "appId: com.example.notes\n---\n- tapOn: New\n",
+    );
+    let app = App::new(
+        vec![
+            vec![("", "New note"), ("", "Help")],
+            vec![("save_note_button", "Keep"), ("cancel_button", "Cancel")],
+            vec![("done", "Saved")],
+        ],
+        vec![(0, "New note", 1), (1, "Keep", 2)],
+    );
+    let report = heal(&ws, &app, Options::default()).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(
+        (report.changed_steps.len(), report.replacements.len()),
+        (2, 2)
+    );
+    let mut files = report.diff.as_ref().unwrap().affected_files.clone();
+    files.sort();
+    assert_eq!(files, ["flows/parts/open.yaml", "flows/save.yaml"]);
+
+    let limits = HealLimits {
+        max_changed_steps: 1,
+        ..HealLimits::default()
+    };
+    let report = heal(
+        &ws,
+        &app,
+        Options {
+            limits,
+            ..Options::default()
+        },
+    )
+    .await;
+    assert_eq!(report.status, HealStatus::Rejected, "{report:?}");
+}
+
+#[tokio::test]
+async fn does_not_guess() {
+    let ws = Workspace::with_flow("guess", FLOW);
+    let unrelated = App::new(
+        vec![vec![("help", "Help"), ("cancel", "Cancel")]],
+        Vec::new(),
+    );
+    let report = heal(&ws, &unrelated, Options::default()).await;
+    assert_eq!(
+        (report.status, report.runs),
+        (HealStatus::NoCandidate, 1),
+        "{report:?}"
+    );
+
+    // A similar button that leads somewhere else.
+    let wrong = App::new(vec![vec![("save_draft", "Save draft")]], Vec::new());
+    let report = heal(&ws, &wrong, Options::default()).await;
+    assert_eq!(report.status, HealStatus::VerificationFailed, "{report:?}");
+    assert!(!report.notes.is_empty());
+
+    // The caller's own rules apply to repairs too.
+    let options = Options {
+        forbidden: Some("Save note"),
+        ..Options::default()
+    };
+    let report = heal(&ws, &App::renamed(), options).await;
+    assert_eq!(
+        (report.status, report.runs),
+        (HealStatus::Rejected, 1),
+        "{report:?}"
+    );
+}
+
+struct Model {
+    answer: Result<Option<usize>, String>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl ElementChooser for Model {
+    fn choose<'a>(
+        &'a self,
+        command: &'a str,
+        missing: &'a SelectorQuery,
+        elements: &'a [ElementChoice],
+    ) -> ChooserFuture<'a> {
+        let request = format!("{command} {missing:?} {elements:?}");
+        self.seen.lock().unwrap().push(request);
+        Box::pin(async { self.answer.clone() })
+    }
+}
+
+#[tokio::test]
+async fn a_model_only_picks_from_the_screen_and_is_verified() {
+    let ws = Workspace::with_flow("model", FLOW);
+    let app = App::new(
+        vec![vec![("", "Keep")], vec![("", "Saved")]],
+        vec![(0, "Keep", 1)],
+    );
+    let ask = |answer| Model {
+        answer,
+        seen: Mutex::default(),
+    };
+
+    let model = ask(Ok(Some(0)));
+    let options = Options {
+        chooser: Some(&model),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(
+        (report.source, report.model_calls),
+        (Some(HealSource::Model), 1)
+    );
+    let seen = model.seen.lock().unwrap().join("\n");
+    assert!(
+        seen.contains("Keep") && !seen.contains(APP) && !seen.contains("flows"),
+        "{seen}"
+    );
+
+    for answer in [Ok(Some(7)), Ok(None), Err("no answer".to_string())] {
+        let model = ask(answer);
+        let options = Options {
+            chooser: Some(&model),
+            ..Options::default()
+        };
+        let report = heal(&ws, &app, options).await;
+        assert_eq!((report.status, report.runs), (HealStatus::NoCandidate, 1));
+        assert_eq!(report.notes.len(), 1);
+    }
+
+    // A sure match needs no model.
+    let model = ask(Ok(Some(0)));
+    let options = Options {
+        chooser: Some(&model),
+        ..Options::default()
+    };
+    let report = heal(&ws, &App::renamed(), options).await;
+    assert_eq!((report.status, report.model_calls), (HealStatus::Healed, 0));
+}
+
+#[tokio::test]
+async fn applies_to_a_plain_flow_file_and_records_it() {
+    let ws = Workspace::with_flow("apply-file", FLOW);
+    let store = ws.store();
+    let name = FlowName::File(Path::new("flows/save.yaml"));
+    let flow = resolve_flow(&ws.0, name, &identity("unused"), Some(&store), None).unwrap();
+    assert_eq!(
+        (&flow.owner, flow.goal.as_str()),
+        (&FlowOwner::File, "flows/save.yaml")
+    );
+    let report = heal(&ws, &App::renamed(), Options::default()).await;
+
+    let applied = apply(&ws, &flow, &report, Some(&store), None).unwrap();
+    assert_eq!(ws.read("flows/save.yaml"), HEALED);
+    assert_eq!(applied.written_files, ["flows/save.yaml"]);
+    assert!(applied.recorded && applied.warning.is_none(), "{applied:?}");
+    assert_eq!(
+        ws.read(&applied.patch_path),
+        report.diff.as_ref().unwrap().contents
+    );
+    let walk = store.list_walks().unwrap().remove(0);
+    assert_eq!(walk.origin, Some(WalkOrigin::Repair));
+    let healed = report.closure_sha256.as_deref().unwrap();
+    assert!(is_healed_closure(walk.repair_history.as_deref(), healed));
+
+    // The same repair does not fit the changed file.
+    let again = apply(&ws, &flow, &report, Some(&store), None);
+    assert!(matches!(again, Err(ApplyError::FlowChanged)), "{again:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn does_not_write_through_a_symbolic_link() {
+    let ws = Workspace::with_flow("apply-link", FLOW);
+    let name = FlowName::File(Path::new("flows/save.yaml"));
+    let flow = resolve_flow(&ws.0, name, &identity("unused"), None, None).unwrap();
+    let report = heal(&ws, &App::renamed(), Options::default()).await;
+    fs::rename(ws.0.join("flows/save.yaml"), ws.0.join("flows/real.yaml")).unwrap();
+    std::os::unix::fs::symlink("real.yaml", ws.0.join("flows/save.yaml")).unwrap();
+    assert!(apply(&ws, &flow, &report, None, None).is_err());
+    assert_eq!(ws.read("flows/real.yaml"), FLOW);
+    // The patch of a heal that failed is not left behind.
+    let patches = ws.0.join(".deja/patches");
+    assert!(!patches.exists() || fs::read_dir(patches).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn applies_to_a_remembered_goal_without_touching_other_files() {
+    let ws = Workspace::with_flow("apply-goal", FLOW);
+    let store = ws.store();
+    let options = PersistVerifiedCandidateOptions {
+        candidate_path: PathBuf::from("flows/save.yaml"),
+        validation: RecordValidationInput::new(true, "2026-05-01T10:00:00Z"),
+        expected_flow_sha256: None,
+        expected_closure_sha256: None,
+        exploration: None,
+        repair_history: None,
+    };
+    let old = store
+        .persist_verified_candidate(&identity("Save a note"), &options)
+        .unwrap();
+    let name = FlowName::Goal("save a  NOTE");
+    let flow = resolve_flow(&ws.0, name, &identity("unused"), Some(&store), None).unwrap();
+    assert!(matches!(flow.owner, FlowOwner::Stored(_)));
+    let app = App::renamed();
+    let report = heal_closure(&ws, &app, &flow.closure, Options::default()).await;
+    let applied = apply(&ws, &flow, &report, Some(&store), None).unwrap();
+    assert!(
+        applied.written_files.is_empty() && applied.recorded,
+        "{applied:?}"
+    );
+    let walk = store.list_walks().unwrap().remove(0);
+    assert_eq!(walk.goal, "Save a note");
+    assert_eq!(ws.read(&walk.flow_path), HEALED);
+    assert_eq!(walk.repair_history.map(|repairs| repairs.len()), Some(1));
+    let staged = fs::read_dir(ws.0.join(".deja/attempts")).unwrap().count();
+    assert_eq!(staged, 0);
+    assert_eq!(ws.read("flows/save.yaml"), FLOW);
+    assert_eq!(ws.read(&old.flow_path), FLOW);
+    let own_copy = FlowName::File(Path::new(&old.flow_path));
+    assert!(resolve_flow(&ws.0, own_copy, &identity("unused"), None, None).is_err());
+}
+
+fn manifest_for(ws: &Workspace) -> WalkManifest {
+    let closure = ws.closure("flows/save.yaml");
+    let mut manifest = empty_walk_manifest();
+    manifest.walks.push(ManifestWalk {
+        goal: "save a note".to_string(),
+        app_id: APP.to_string(),
+        platform: "ios".to_string(),
+        adapter: "ios-native".to_string(),
+        browser: None,
+        flow: "flows/save.yaml".to_string(),
+        assertions_sha256: assertions_sha256(&closure).unwrap(),
+        closure_sha256: closure.sha256,
+        owner_rules: None,
+        profile: None,
+    });
+    manifest
+}
+
+#[tokio::test]
+async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
+    let ws = Workspace::with_flow("apply-manifest", FLOW);
+    let store = ws.store();
+    let options = ConsumerFlowsOptions::new(&ws.0, "deja.walks.json");
+    let consumer = ConsumerFlows::new(options).unwrap();
+    consumer.write_manifest(&manifest_for(&ws)).unwrap();
+    let before = consumer.load().unwrap().walks.remove(0);
+
+    let id = identity("unused");
+    let by_goal = resolve_flow(
+        &ws.0,
+        FlowName::Goal("Save a note"),
+        &id,
+        None,
+        Some(&consumer),
+    );
+    let name = FlowName::File(Path::new("flows/save.yaml"));
+    let flow = resolve_flow(&ws.0, name, &id, None, Some(&consumer)).unwrap();
+    assert_eq!(by_goal.unwrap(), flow);
+    let report = heal(&ws, &App::renamed(), Options::default()).await;
+    let applied = apply(&ws, &flow, &report, Some(&store), Some(&consumer)).unwrap();
+    assert!(applied.recorded, "{applied:?}");
+    let after = consumer.load().unwrap().walks.remove(0);
+    assert_eq!(after.assertions_sha256, before.assertions_sha256);
+    assert_eq!(Some(&after.closure_sha256), report.closure_sha256.as_ref());
+
+    let receipt = |manifest_sha256: Option<String>| {
+        let subject = ReceiptSubject {
+            app_id: APP.to_string(),
+            platform: "ios".to_string(),
+            adapter: Some("ios-native".to_string()),
+            runtime: None,
+            build_fingerprint: "c".repeat(64),
+            manifest_sha256,
+            generated_at: "2026-10-01T12:00:00Z".to_string(),
+        };
+        let goal = ReceiptGoalEntry {
+            goal: "save a note".to_string(),
+            outcome: "passed".to_string(),
+            closure_sha256: Some(after.closure_sha256.clone()),
+            assertions_sha256: Some(after.assertions_sha256.clone()),
+            duration_ms: 1,
+            attempts: 1,
+            healed: true,
+        };
+        VerificationReceipt::seal(subject, vec![goal]).unwrap()
+    };
+    let check = |receipt: &VerificationReceipt, required: Option<&[String]>| {
+        let context = ReceiptCheckContext {
+            workspace_root: &ws.0,
+            identity: &id,
+            store: Some(&store),
+            consumer: Some(&consumer),
+            required_goals: required,
+        };
+        check_receipt(receipt, &context)
+    };
+    let good = receipt(manifest_sha256(&consumer).unwrap());
+    assert_eq!(check(&good, None).problems, Vec::<String>::new());
+    assert!(check(&good, Some(&["Save a note".to_string()])).valid);
+    assert!(!check(&good, Some(&["sign in".to_string()])).valid);
+    assert!(!check(&receipt(None), None).valid);
+    let mut tampered = good.clone();
+    tampered.goals[0].healed = false;
+    assert!(!check(&tampered, None).valid);
+
+    ws.write("flows/save.yaml", &HEALED.replace("Saved", "Sav.*"));
+    let drifted = check(&good, None);
+    assert_eq!(drifted.problems.len(), 1, "{drifted:?}");
+    ws.write("flows/save.yaml", HEALED);
+    consumer.write_manifest(&empty_walk_manifest()).unwrap();
+    assert_eq!(check(&good, None).problems.len(), 2);
+}
+
+#[tokio::test]
+async fn stops_when_cancelled() {
+    let ws = Workspace::with_flow("cancel", FLOW);
+    let closure = ws.closure("flows/save.yaml");
+    let root = ws.0.clone();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let app = App::renamed();
+    let report = heal_flow(
+        &HealRequest {
+            driver: &app,
+            app_id: APP,
+            closure: &closure,
+            config: &move |closure: &FlowClosure| {
+                FlowExecutionConfig::new(root.clone()).with_closure_snapshot(closure)
+            },
+            policy: &|_: &FlowClosure| Ok(()),
+            limits: HealLimits::default(),
+            candidate_yaml: None,
+            may_clear_state: true,
+            chooser: None,
+        },
+        &cancel,
+    )
+    .await;
+    assert_eq!(report.status, HealStatus::Cancelled);
+    assert!(report.patch.is_none());
+}

@@ -1,0 +1,444 @@
+//! `deja verify`: runs required goals on the current build and writes a receipt, or checks a receipt
+//! against the workspace (`--check`).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+
+use deja_core::{
+    Goal, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, VerificationReceipt,
+    WalkIdentity, format_receipt_markdown,
+};
+use deja_explore::{
+    ReceiptCheckContext, check_receipt, is_healed_closure, manifest_sha256, stored_walk,
+};
+use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601};
+
+use crate::CliDeps;
+use crate::cli::{RunArgs, VerifyArgs};
+use crate::commands::exec_common::{
+    GoalTargetFilter, build_consumer_flows, emit_early_exec_error, make_walk_identity,
+    parse_goals_file_for_target, validate_distinct_outputs, validate_explicit_output_path,
+};
+use crate::commands::run_batch::{Verification, run_verification};
+use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
+use crate::exit_codes::{
+    EXIT_GATE_CLOSED, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
+    exit_code_for_store_error,
+};
+use crate::fs_safe::{
+    ensure_confined_parent_dir, lexical_normalize, path_inside, read_to_string_nofollow_bounded,
+    write_atomic_nofollow_excl, write_atomic_nofollow_excl_with_mode,
+};
+use crate::output::{CliBatchRunReport, OutputSink, RedactionContext};
+
+const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A command that stopped: exit code, error code and message.
+struct Stopped(u8, &'static str, String);
+
+fn usage(message: impl Into<String>) -> Stopped {
+    Stopped(EXIT_USAGE_OR_CONFIG, "USAGE_ERROR", message.into())
+}
+
+fn store_error(err: &StoreError) -> Stopped {
+    Stopped(
+        exit_code_for_store_error(err),
+        "STORE_ERROR",
+        err.to_string(),
+    )
+}
+
+pub async fn run(
+    args: &VerifyArgs,
+    explicit_config: Option<&Path>,
+    json_mode: bool,
+    deps: &CliDeps,
+) -> u8 {
+    let early = RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
+    let stop = |Stopped(exit, code, message): Stopped, redaction: &RedactionContext| {
+        emit_early_exec_error(
+            deps, "verify", "verify", None, json_mode, false, redaction, code, &message, exit,
+        )
+    };
+    if args.installed_app {
+        return stop(
+            usage(
+                "`--installed-app` cannot be verified: a receipt is for an exact build, and an installed app has none",
+            ),
+            &early,
+        );
+    }
+    let config = match load_config(&LoadConfigOptions {
+        cwd: &deps.cwd,
+        explicit_config,
+        capability: if args.check.is_some() {
+            CommandCapability::Static
+        } else {
+            CommandCapability::Execute
+        },
+        device_override: args.device.as_deref(),
+        build_override: None,
+        env: &deps.env,
+    }) {
+        Ok(config) => config,
+        Err(err) => {
+            let stopped = Stopped(EXIT_USAGE_OR_CONFIG, "CONFIG_ERROR", err.to_string());
+            return stop(stopped, &early);
+        }
+    };
+    let redaction = RedactionContext::new(
+        &config.workspace_root,
+        deps.home_dir.as_deref(),
+        &config.forbidden_values,
+        &deps.env,
+    );
+    let result = match args.check {
+        Some(ref receipt) => check(args, receipt, &config, &redaction, json_mode, deps),
+        None => verify(args, explicit_config, &config, &redaction, json_mode, deps).await,
+    };
+    result.unwrap_or_else(|stopped| stop(stopped, &redaction))
+}
+
+fn consumer_of(config: &LoadedConfig) -> Result<Option<ConsumerFlows>, Stopped> {
+    build_consumer_flows(config)
+        .map_err(|msg| Stopped(EXIT_USAGE_OR_CONFIG, "INVALID_MANIFEST", msg))
+}
+
+/// The app and the target. The goal and the build are placeholders.
+fn target_identity(config: &LoadedConfig) -> WalkIdentity {
+    let goal = Goal {
+        text: "verify".to_string(),
+        key: "verify".to_string(),
+    };
+    make_walk_identity(config, &goal, String::new())
+}
+
+fn check(
+    args: &VerifyArgs,
+    receipt: &Path,
+    config: &LoadedConfig,
+    redaction: &RedactionContext,
+    json_mode: bool,
+    deps: &CliDeps,
+) -> Result<u8, Stopped> {
+    let path = lexical_normalize(&deps.cwd.join(receipt));
+    let refuse = |message: String| Stopped(EXIT_GATE_CLOSED, "INVALID_RECEIPT", message);
+    let text = read_to_string_nofollow_bounded(&path, MAX_RECEIPT_BYTES)
+        .map_err(|err| refuse(format!("cannot read the receipt: {err}")))?;
+    let receipt = VerificationReceipt::parse(&text).map_err(|err| refuse(err.to_string()))?;
+
+    let required = match args.goals {
+        Some(ref goals) => {
+            let goals = lexical_normalize(&deps.cwd.join(goals));
+            let filter = GoalTargetFilter::from_config(config);
+            Some(parse_goals_file_for_target(&goals, Some(filter)).map_err(usage)?)
+        }
+        None => None,
+    };
+    let consumer = consumer_of(config)?;
+    let required = match (required, &consumer) {
+        (None, Some(consumer)) if args.all => {
+            let filter = GoalTargetFilter::from_config(config);
+            let manifest = consumer.load().map_err(|err| store_error(&err))?;
+            let walks = manifest.walks.into_iter();
+            let goals = walks.filter(|walk| filter.matches_manifest_walk(walk));
+            Some(goals.map(|walk| walk.goal).collect())
+        }
+        (None, None) if args.all => {
+            return Err(usage("`--all` requires `manifest` in deja.config.json"));
+        }
+        (required, _) => required,
+    };
+    // The manifest has all that is needed; otherwise only the store knows the flows.
+    let store = match consumer {
+        Some(_) => None,
+        None => {
+            let options = SqliteStoreOptions::new(&config.workspace_root);
+            Some(SqliteWalkStore::open_readonly(options).map_err(|err| store_error(&err))?)
+        }
+    };
+    let identity = target_identity(config);
+    let result = check_receipt(
+        &receipt,
+        &ReceiptCheckContext {
+            workspace_root: &config.workspace_root,
+            identity: &identity,
+            store: store.as_ref(),
+            consumer: consumer.as_ref(),
+            required_goals: required.as_deref(),
+        },
+    );
+    if json_mode {
+        let value = serde_json::to_value(&result).expect("receipt check serializes");
+        let text = serde_json::to_string_pretty(&redaction.redact_json(&value));
+        deps.output
+            .writeln_stdout(&text.expect("receipt check serializes"));
+    } else if result.valid {
+        deps.output.writeln_stdout(&format!(
+            "Déjà verify: receipt is valid ({} goal(s), build {})",
+            result.goals_checked, result.build_fingerprint
+        ));
+    } else {
+        deps.output
+            .writeln_stdout("Déjà verify: receipt is NOT valid");
+        for problem in &result.problems {
+            deps.output
+                .writeln_stdout(&redaction.redact_str(&format!("  - {problem}")));
+        }
+    }
+    Ok(if result.valid {
+        EXIT_OK
+    } else {
+        EXIT_GATE_CLOSED
+    })
+}
+
+struct Outputs {
+    receipt: PathBuf,
+    markdown: Option<PathBuf>,
+}
+
+fn check_outputs(
+    args: &VerifyArgs,
+    goals: Option<&Path>,
+    config: &LoadedConfig,
+    deps: &CliDeps,
+) -> Result<Outputs, Stopped> {
+    let refuse = |message: String| Stopped(EXIT_USAGE_OR_CONFIG, "OUTPUT_PATH_REFUSED", message);
+    // The default belongs to the workspace, even if the command runs in another directory.
+    let base = if args.out.starts_with(".deja") {
+        &config.workspace_root
+    } else {
+        &deps.cwd
+    };
+    let receipt = lexical_normalize(&base.join(&args.out));
+    let markdown = args
+        .markdown
+        .as_ref()
+        .map(|path| lexical_normalize(&deps.cwd.join(path)));
+    validate_distinct_outputs(
+        ("--out", Some(receipt.as_path())),
+        ("--markdown", markdown.as_deref()),
+    )
+    .map_err(refuse)?;
+    let inputs: Vec<&Path> = goals.into_iter().collect();
+    for (flag, path) in [("--out", Some(&receipt)), ("--markdown", markdown.as_ref())] {
+        if let Some(path) = path {
+            validate_explicit_output_path(path, flag, config, None, &inputs).map_err(refuse)?;
+        }
+    }
+
+    // The configured root is canonical, but the working directory may go through a link.
+    let parent = receipt.parent().unwrap_or(&receipt);
+    let inside = crate::fs_safe::resolve_with_nearest_ancestor(parent)
+        .is_ok_and(|parent| path_inside(&config.workspace_root, &parent));
+    if !inside {
+        return Err(refuse("`--out` must be inside the workspace".to_string()));
+    }
+    // An old receipt must not outlive a run that does not get as far as writing a new one.
+    if receipt.exists() {
+        let is_receipt = read_to_string_nofollow_bounded(&receipt, MAX_RECEIPT_BYTES)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|value| value.get("receiptSha256").is_some());
+        if !is_receipt {
+            return Err(refuse(
+                "`--out` names an existing file that is not a receipt".to_string(),
+            ));
+        }
+        std::fs::remove_file(&receipt)
+            .map_err(|err| refuse(format!("cannot replace the old receipt: {err}")))?;
+    }
+    Ok(Outputs { receipt, markdown })
+}
+
+async fn verify(
+    args: &VerifyArgs,
+    explicit_config: Option<&Path>,
+    config: &LoadedConfig,
+    redaction: &RedactionContext,
+    json_mode: bool,
+    deps: &CliDeps,
+) -> Result<u8, Stopped> {
+    if config.manifest.is_none() && args.goals.is_none() {
+        return Err(usage(
+            "name the required goals with `--goals <file>`; `--all` needs `manifest` in deja.config.json",
+        ));
+    }
+    let goals = args
+        .goals
+        .as_ref()
+        .map(|goals| lexical_normalize(&deps.cwd.join(goals)));
+    let outputs = check_outputs(args, goals.as_deref(), config, deps)?;
+    let consumer = consumer_of(config)?;
+    let manifest_hash = || {
+        let hash = consumer.as_ref().map(manifest_sha256).transpose();
+        hash.map(Option::flatten).map_err(|err| {
+            let message = format!("cannot read the walk manifest: {err}");
+            Stopped(EXIT_USAGE_OR_CONFIG, "INVALID_MANIFEST", message)
+        })
+    };
+    let manifest_before = manifest_hash()?;
+
+    let verification = Arc::new(Verification::default());
+    let exit = run_verification(
+        &batch_args(args),
+        explicit_config,
+        json_mode,
+        deps,
+        goals,
+        Arc::clone(&verification),
+    )
+    .await;
+    let report = verification
+        .report
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(report) = report else {
+        // The batch engine has already said why nothing ran.
+        return Ok(exit);
+    };
+    if report.cancelled || deps.cancel.is_cancelled() {
+        let signal = deps.cancel_signal.load(std::sync::atomic::Ordering::SeqCst);
+        return Err(Stopped(
+            exit_code_for_cancel_signal(signal),
+            "CANCELLED",
+            "the verification was cancelled; no receipt was written".to_string(),
+        ));
+    }
+    if manifest_hash()? != manifest_before {
+        return Err(Stopped(
+            EXIT_GATE_CLOSED,
+            "MANIFEST_CHANGED",
+            "the walk manifest changed during the verification; no receipt was written".to_string(),
+        ));
+    }
+
+    let receipt = build_receipt(&report, &verification, config, redaction, manifest_before)?;
+    let mut text = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
+    text.push('\n');
+    let markdown = format_receipt_markdown(&receipt);
+    let write_error = |flag: &str, err: std::io::Error| {
+        let message = format!("cannot write {flag}: {err}");
+        Stopped(EXIT_USAGE_OR_CONFIG, "OUTPUT_ERROR", message)
+    };
+    ensure_confined_parent_dir(&config.workspace_root, &outputs.receipt)
+        .and_then(|_| {
+            write_atomic_nofollow_excl_with_mode(&outputs.receipt, text.as_bytes(), Some(0o600))
+        })
+        .map_err(|err| write_error("--out", err))?;
+    if let Some(ref path) = outputs.markdown {
+        write_atomic_nofollow_excl(path, markdown.as_bytes())
+            .map_err(|err| write_error("--markdown", err))?;
+    }
+    if json_mode {
+        deps.output.write_stdout(&text);
+    } else {
+        print(&deps.output, &markdown, &report, redaction);
+    }
+    Ok(if receipt.all_passed && exit == EXIT_OK {
+        EXIT_OK
+    } else {
+        EXIT_GATE_CLOSED
+    })
+}
+
+fn print(
+    out: &OutputSink,
+    markdown: &str,
+    report: &CliBatchRunReport,
+    redaction: &RedactionContext,
+) {
+    out.write_stdout(markdown);
+    for goal in report.goals.iter().filter(|goal| !goal.passed) {
+        for error in &goal.errors {
+            let line = format!("{}: {error}", goal.goal);
+            out.writeln_stderr(&redaction.redact_str(&line));
+        }
+    }
+}
+
+fn batch_args(args: &VerifyArgs) -> RunArgs {
+    RunArgs {
+        goal: Vec::new(),
+        goals: args.goals.clone(),
+        all: args.goals.is_none(),
+        devices: Vec::new(),
+        changed_from: None,
+        always_include: Vec::new(),
+        fallback_all_on: Vec::new(),
+        verify: false,
+        rerun_failed: false,
+        retries: None,
+        device: args.device.clone(),
+        store: None,
+        report: None,
+        junit: None,
+        summary: false,
+        checkpoints: false,
+        include_tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        env: Vec::new(),
+        flow: None,
+    }
+}
+
+fn build_receipt(
+    report: &CliBatchRunReport,
+    verification: &Verification,
+    config: &LoadedConfig,
+    redaction: &RedactionContext,
+    manifest: Option<String>,
+) -> Result<VerificationReceipt, Stopped> {
+    let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&config.workspace_root))
+        .map_err(|err| store_error(&err))?;
+    let hashes = verification
+        .hashes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut goals = Vec::with_capacity(report.goals.len());
+    for goal in &report.goals {
+        let (closure, assertions) = hashes.get(&goal.index).cloned().unzip();
+        let identity = WalkIdentity {
+            goal: goal.goal.clone(),
+            ..target_identity(config)
+        };
+        let walk = stored_walk(&store, &identity).map_err(|err| store_error(&err))?;
+        let repairs = walk.and_then(|walk| walk.repair_history);
+        let healed = closure
+            .as_deref()
+            .is_some_and(|closure| is_healed_closure(repairs.as_deref(), closure));
+        let attempts = goal.report.as_ref().map_or(0, |run| {
+            let several = run.core.attempts.as_ref().map(Vec::len);
+            several.unwrap_or(usize::from(run.core.execution.is_some()))
+        });
+        goals.push(ReceiptGoalEntry {
+            goal: redaction.redact_str(&goal.goal),
+            outcome: if goal.passed {
+                RECEIPT_OUTCOME_PASSED.to_string()
+            } else {
+                goal.outcome.clone()
+            },
+            closure_sha256: closure,
+            assertions_sha256: assertions,
+            duration_ms: goal.duration_ms,
+            attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            healed,
+        });
+    }
+    let subject = ReceiptSubject {
+        app_id: redaction.redact_str(&report.app_id),
+        platform: report.platform.clone(),
+        adapter: report.adapter.clone(),
+        runtime: report
+            .shards
+            .first()
+            .and_then(|shard| shard.runtime.clone()),
+        build_fingerprint: report.build_fingerprint.clone(),
+        manifest_sha256: manifest,
+        generated_at: now_iso8601(),
+    };
+    VerificationReceipt::seal(subject, goals)
+        .map_err(|err| Stopped(EXIT_GATE_CLOSED, "INVALID_RECEIPT", err.to_string()))
+}

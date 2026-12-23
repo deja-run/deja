@@ -4267,3 +4267,48 @@ fn run_events_round_trip_filter_and_detect_tampering() {
         conn.execute_batch(undo).unwrap();
     }
 }
+
+#[test]
+fn append_repair_history_keeps_earlier_repairs() {
+    let ws = TempWorkspace::new("append-repair");
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
+    let id = ios_identity("Heal me", "build-heal-1");
+    let repair = |n: u32| RepairProvenance {
+        attempt_id: format!("heal-{n}"),
+        patch_path: format!(".deja/patches/heal-{n}.diff"),
+        previous_build_fingerprint: fake_sha("build-old"),
+        previous_flow_sha256: fake_sha("flow-old"),
+    };
+    // There is no walk yet.
+    assert!(store.append_repair_history(&id, &repair(1)).is_err());
+
+    let (flow_path, flow_sha256) = write_classic_flow(
+        &ws,
+        ".deja/flows/heal/ios-main.yaml",
+        "appId: com.example.app\n---\n- assertVisible: Done\n",
+    );
+    let input = UpsertWalkInput {
+        identity: id.clone(),
+        flow_path,
+        flow_sha256,
+        subflow_files: Some(Vec::new()),
+        legacy_closure: false,
+        closure_sha256: None,
+        validation: RecordValidationInput::new(true, "2026-05-01T10:00:00Z"),
+        exploration: None,
+        repair_history: None,
+    };
+    store.upsert_walk(&input).unwrap();
+    store.append_repair_history(&id, &repair(1)).unwrap();
+    store.append_repair_history(&id, &repair(2)).unwrap();
+    // Later validations keep the history.
+    store.upsert_walk(&input).unwrap();
+    let walks = store.list_walks().unwrap();
+    assert_eq!(walks[0].repair_history, Some(vec![repair(1), repair(2)]));
+
+    let outside = RepairProvenance {
+        patch_path: ".deja/patches/../../x.diff".to_string(),
+        ..repair(3)
+    };
+    assert!(store.append_repair_history(&id, &outside).is_err());
+}

@@ -1,6 +1,7 @@
 //! MCP tool definitions, strict input validation, warm-session execution, and redacted
 //! structured responses for `deja_list`, `deja_inspect`, `deja_run`, `deja_remember`,
-//! `deja_exec_batch` (`deja_run_steps` alias), and gated `deja_explore`.
+//! `deja_exec_batch` (`deja_run_steps` alias), `deja_heal`, `deja_fix`, `deja_verify`, and gated
+//! `deja_explore`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -36,6 +37,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
+
+mod agent;
 
 use crate::backend::{McpDriverContext, McpDriverFactory, McpServerConfig};
 use crate::fs_safe::{
@@ -193,6 +196,9 @@ pub fn is_known_tool(name: &str) -> bool {
             | "deja_remember"
             | "deja_exec_batch"
             | "deja_run_steps"
+            | "deja_heal"
+            | "deja_fix"
+            | "deja_verify"
             | "deja_explore"
     )
 }
@@ -315,6 +321,7 @@ pub fn tool_definitions(mcp_explore: bool, explore_backend_available: bool) -> V
             }
         }),
     ];
+    tools.extend(agent::definitions());
 
     if mcp_explore && explore_backend_available {
         tools.push(json!({
@@ -364,11 +371,14 @@ pub async fn dispatch_tool_call(
         "deja_inspect" => handle_deja_inspect(&ctx, raw_arguments, &cancel),
         // Each execution handler releases any daemon lease itself while still holding
         // `exec_mutex`, so queued requests that are cancelled never wait on it.
-        "deja_run" => handle_deja_run(&ctx, raw_arguments, &cancel).await,
+        "deja_run" => handle_deja_run(&ctx, raw_arguments, &cancel, None).await,
         "deja_remember" => handle_deja_remember(&ctx, raw_arguments, &cancel).await,
         "deja_exec_batch" | "deja_run_steps" => {
             handle_deja_exec_batch(&ctx, raw_arguments, &cancel).await
         }
+        "deja_heal" => agent::handle_heal(&ctx, raw_arguments, &cancel).await,
+        "deja_fix" => agent::handle_fix(&ctx, &raw_arguments),
+        "deja_verify" => agent::handle_verify(&ctx, &raw_arguments, &cancel).await,
         "deja_explore" => handle_deja_explore(&ctx, raw_arguments),
         _ => ToolDispatchResult::Response(tool_error(
             &ctx.redaction,
@@ -869,11 +879,38 @@ struct ExecutedAttempt {
     artifacts: Vec<RunArtifact>,
 }
 
+/// How the flow of a remembered walk or of a workspace file runs.
+fn closure_execution_config(
+    config: &McpServerConfig,
+    closure: &FlowClosure,
+    timeout_ms: u64,
+    screenshots_dir: PathBuf,
+    redaction: &RedactionContext,
+) -> FlowExecutionConfig {
+    let mut exec_cfg = FlowExecutionConfig::new(config.canonical_workspace_root.clone())
+        .with_closure_snapshot(closure);
+    exec_cfg.app_id_override = Some(config.app_id.clone());
+    exec_cfg.env = config.env.clone();
+    exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    apply_action_fail_fast_min_wait(&mut exec_cfg, config.action_fail_fast_min_wait_ms);
+    exec_cfg.redactor = redaction.redactor.clone();
+    exec_cfg.provider_redactor = redaction.provider.clone();
+    exec_cfg.screenshot_dir = Some(screenshots_dir);
+    exec_cfg.screenshot_confine_to_dir = true;
+    exec_cfg.screenshot_no_clobber = true;
+    exec_cfg.script_http = Arc::clone(&config.script_http);
+    exec_cfg.allow_system_clipboard = false;
+    exec_cfg
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_closure_attempt(
     driver: &dyn PlatformDriver,
     config: &McpServerConfig,
     closure: &FlowClosure,
     timeout_ms: u64,
+    report_rel: &str,
+    attempt: u32,
     redaction: &RedactionContext,
     cancel: &CancellationToken,
 ) -> ExecutedAttempt {
@@ -916,19 +953,13 @@ async fn execute_single_closure_attempt(
         };
     }
 
-    let mut exec_cfg = FlowExecutionConfig::new(config.canonical_workspace_root.clone())
-        .with_closure_snapshot(closure);
-    exec_cfg.app_id_override = Some(config.app_id.clone());
-    exec_cfg.env = config.env.clone();
-    exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
-    apply_action_fail_fast_min_wait(&mut exec_cfg, config.action_fail_fast_min_wait_ms);
-    exec_cfg.redactor = redaction.redactor.clone();
-    exec_cfg.provider_redactor = redaction.provider.clone();
-    exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
-    exec_cfg.screenshot_confine_to_dir = true;
-    exec_cfg.screenshot_no_clobber = true;
-    exec_cfg.script_http = Arc::clone(&config.script_http);
-    exec_cfg.allow_system_clipboard = false;
+    let exec_cfg = closure_execution_config(
+        config,
+        closure,
+        timeout_ms,
+        attempt_screenshots_dir,
+        redaction,
+    );
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
@@ -995,6 +1026,16 @@ async fn execute_single_closure_attempt(
             sha256: None,
             attempt: None,
         });
+    }
+    if !outcome.passed && !cancel.is_cancelled() {
+        artifacts.extend(agent::save_failure_evidence(
+            config,
+            redaction,
+            report_rel,
+            attempt,
+            &outcome,
+            duration_ms,
+        ));
     }
 
     ExecutedAttempt {
@@ -1295,6 +1336,7 @@ async fn handle_deja_run(
     ctx: &ToolContext,
     raw_args: Value,
     cancel: &CancellationToken,
+    mut verification: Option<&mut agent::VerifiedRun>,
 ) -> ToolDispatchResult {
     let map = match parse_arguments_object(&raw_args, &["goal", "verify", "rerunFailed", "retries"])
     {
@@ -1347,7 +1389,7 @@ async fn handle_deja_run(
         ));
     }
 
-    let timeout_ms = if verify {
+    let timeout_ms = if verify || verification.is_some() {
         ctx.config.verification_timeout_ms
     } else {
         ctx.config.timeout_ms
@@ -1458,14 +1500,27 @@ async fn handle_deja_run(
             return ToolDispatchResult::Cancelled;
         }
 
-        let plan = match plan_run_execution(
-            &ctx.config,
-            consumer.as_ref(),
-            &store,
-            &identity,
-            runtime.as_deref(),
-            verify,
-        ) {
+        let planned = if let Some(ref mut run) = verification {
+            run.build_fingerprint.clone_from(&build_fp);
+            run.runtime.clone_from(&runtime);
+            agent::plan_verification(
+                &ctx.config,
+                consumer.as_ref(),
+                &store,
+                &identity,
+                runtime.as_deref(),
+            )
+        } else {
+            plan_run_execution(
+                &ctx.config,
+                consumer.as_ref(),
+                &store,
+                &identity,
+                runtime.as_deref(),
+                verify,
+            )
+        };
+        let plan = match planned {
             Ok(p) => p,
             Err(err) => {
                 store.close();
@@ -1582,6 +1637,12 @@ async fn handle_deja_run(
                 ));
             }
         };
+        if let Some(ref mut run) = verification {
+            run.hashes = Some((
+                expected_closure_sha256.clone(),
+                expected_assertions_sha256.clone(),
+            ));
+        }
         let assertion_count = count_assertions_in_closure(&closure).ok();
 
         let driver_attach_ms = match ensure_warm_driver_and_install(
@@ -1625,6 +1686,8 @@ async fn handle_deja_run(
                 &ctx.config,
                 &closure,
                 timeout_ms,
+                &immutable_report_rel,
+                1,
                 &ctx.redaction,
                 cancel,
             )
@@ -1640,7 +1703,7 @@ async fn handle_deja_run(
 
         if !first_passed && max_extra_retries > 0 && !cancel.is_cancelled() {
             let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-            for _ in 0..max_extra_retries {
+            for retry in 0..max_extra_retries {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -1660,6 +1723,8 @@ async fn handle_deja_run(
                         &ctx.config,
                         &closure,
                         timeout_ms,
+                        &immutable_report_rel,
+                        retry as u32 + 2,
                         &ctx.redaction,
                         cancel,
                     )
@@ -1681,6 +1746,9 @@ async fn handle_deja_run(
             session.teardown_driver().await;
             store.close();
             return ToolDispatchResult::Cancelled;
+        }
+        if let Some(ref mut run) = verification {
+            run.attempts = attempts_raw.len() as u32;
         }
 
         let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
@@ -3127,6 +3195,8 @@ async fn handle_deja_remember(
                 &ctx.config,
                 &closure,
                 timeout_ms,
+                &immutable_report_rel,
+                attempts_raw.len() as u32 + 1,
                 &ctx.redaction,
                 cancel,
             )

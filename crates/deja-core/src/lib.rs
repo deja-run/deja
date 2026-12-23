@@ -5,11 +5,14 @@ pub mod canonical_json;
 pub mod contracts;
 pub mod error;
 pub mod fingerprint;
+pub mod fix;
 pub mod flow_assertions;
 pub mod flow_closure;
 pub mod flow_references;
 pub mod flow_scalars;
+pub mod heal;
 pub mod manifest;
+pub mod receipt;
 pub mod redaction;
 pub mod secret_scan;
 pub mod semantic;
@@ -40,10 +43,14 @@ pub use fingerprint::{
     BuildFingerprintCache, FINGERPRINT_CHUNK_BYTES, fingerprint_file, fingerprint_file_cancellable,
     fingerprint_tree, fingerprint_tree_cancellable,
 };
+pub use fix::{
+    FIX_PACKET_SCHEMA_VERSION, FixCategory, FixInput, FixPacket, build_fix_packet,
+    format_fix_markdown, is_masked,
+};
 pub use flow_assertions::{
     ASSERTION_HASH_VERSION, ClosureAssertion, FlowAssertion, FlowAssertionCall,
     FlowAssertionCallKind, MAX_CLOSURE_ASSERTION_BYTES, MAX_CLOSURE_ASSERTIONS, assertions_sha256,
-    closure_assertions, find_flow_assertions,
+    closure_assertions, find_flow_assertions, flow_assertions_sha256,
 };
 pub use flow_closure::{
     ClosureFile, FlowClosure, MAX_DEPTH, MAX_FILE_BYTES, MAX_FILES, MAX_MEDIA_BYTES,
@@ -55,11 +62,22 @@ pub use flow_references::{
     FlowReference, FlowReferenceCommand, FlowReferenceKind, find_flow_references,
 };
 pub use flow_scalars::find_flow_strings;
+pub use heal::{
+    CandidateElement, ChangedStep, DEFAULT_MAX_CHANGED_STEPS, DEFAULT_MIN_CONFIDENCE,
+    HealGuardConfig, HealGuardError, HealPatchAudit, NormalizedBounds, ScoredCandidate,
+    SelectorQuery, StepChangeKind, propose_deterministic_selector_patch,
+    propose_deterministic_selector_patch_with, rank_selector_candidates, selector_of_step,
+    step_index_at_line, step_strings, validate_assertion_locked_patch,
+};
 pub use manifest::{
     LaunchArgumentValue, MANIFEST_HASH_VERSION, ManifestOwnerRules, ManifestProfile, ManifestWalk,
     TextSelectorViolation, WALK_MANIFEST_VERSION, WalkManifest, check_manifest_flow_path,
     check_owner_rules, empty_walk_manifest, find_disallowed_text_selectors, manifest_walk_key,
     parse_walk_manifest, serialize_walk_manifest,
+};
+pub use receipt::{
+    RECEIPT_OUTCOME_PASSED, RECEIPT_SCHEMA_VERSION, ReceiptError, ReceiptGoalEntry, ReceiptSubject,
+    VerificationReceipt, compute_receipt_sha256, format_receipt_markdown, verify_receipt_digest,
 };
 pub use redaction::{
     KEY_FLOOR, PASSWORD_FLOOR, ProviderKeyRedactor, Redactor, create_redactor, is_json_secret_key,

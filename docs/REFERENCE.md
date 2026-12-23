@@ -10,7 +10,7 @@ Long reference material moved from the README.
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
 | Android | In progress. Runs fail with a configuration error | No driver yet |
 
-Cold exploration and repair do not ship on any platform yet (DEJA-71 to DEJA-72). A flow that works on
+Cold exploration does not ship on any platform yet (DEJA-71). A flow that works on
 one platform is not proof that it works on another. For timings against plain Maestro, see
 [PERFORMANCE.md](PERFORMANCE.md).
 
@@ -31,6 +31,9 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
+| `fix [<failure>]` | Explain a saved failure: fix the flow or the app? See [Explain a failure](#explain-a-failure-deja-fix). |
+| `heal <flow-or-goal> [--apply]` | Repair a flow whose element was renamed or moved, without touching its assertions. See [Repair a flow](#repair-a-flow-deja-heal). |
+| `verify [--goals <file>]`, `verify --check <receipt>` | Run required goals and write a receipt, or check one offline. See [Verification receipts](#verification-receipts-deja-verify). |
 | `gate --goals <file>` | Read-only release gate: did every listed goal pass on this exact build? See [Release gate](#release-gate). |
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
@@ -109,7 +112,8 @@ deja test .maestro --shard 1/2 --junit out/junit.xml --markdown-summary "$GITHUB
 
 Each flow runs through the same engine as `deja run --all`: daemon, checkpoints, reruns, failure
 evidence, crash labels and redaction are the same, and `deja stats` counts the runs under the flow's
-path. No walk is stored, so `deja test` never satisfies `deja gate`.
+path. No walk is stored, so `deja test` never satisfies `deja gate`. The exception is a flow that `--apply-heal` writes:
+its repair is remembered with the flow's path as the goal.
 
 | Option | Meaning |
 | --- | --- |
@@ -124,6 +128,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
+| `--heal`, `--apply-heal` | Repair flows whose elements were renamed or moved, and with `--apply-heal` also write the repairs. See [Repair a flow](#repair-a-flow-deja-heal). |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
@@ -743,8 +748,8 @@ replace such a daemon yourself. If an executable cannot be read, only the versio
 ### Evidence of failed attempts
 
 Every failed attempt of `deja run`, `deja run --all`, `deja test` and `deja remember` saves what the device looked
-like, with no flow changes. This includes the first attempt of a `flaky` run. A cancelled run deletes
-what it saved, and MCP runs save nothing. The files are in `.deja/reports/failures/<report name>/`:
+like, with no flow changes. This includes the first attempt of a `flaky` run. A cancelled CLI run deletes
+what it saved. `deja_run` and `deja_remember` over MCP save only the hierarchy and the trace. The files are in `.deja/reports/failures/<report name>/`:
 
 | File | Artifact `kind` | Content |
 | --- | --- | --- |
@@ -1020,6 +1025,104 @@ fingerprint, the host's `label`, and per goal: `outcome`, `validatedAt` (the run
 `closureSha256` (manifest mode), `detail` and `reportPath` (the run report that recorded the
 validation, when it is still in `.deja/reports`). It goes through the same redaction as run reports.
 
+### Explain a failure: `deja fix`
+
+`deja fix` reads the saved [evidence](#evidence-of-failed-attempts) of a failed attempt and says what to do next. It
+needs no device, network or model, and changes nothing.
+
+```sh
+deja fix                                             # the latest failure
+deja fix .deja/reports/failures/<report name>        # the last failed attempt of that run
+deja fix --json
+```
+
+The JSON output (`schemaVersion` 1) has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `category` | `selector-drift`, `timing-or-animation`, `navigation-regression`, `product-assertion`, `app-crash` or `infra-error` |
+| `repairableFlow` | Whether a change of the flow can be the fix. Always `false` for `product-assertion` and `app-crash`. |
+| `confidence` | `0` to `1` |
+| `goal`, `flowPath`, `failedStepIndex`, `failedCommand`, `errorSummary` | What failed. `failedFlowFile` and `failedLine` say where, if that is known. |
+| `candidateReplacements` | Up to three elements on the failure screen that are most like the missing one, with scores |
+| `proposedPatch` | A diff, only if it passes the assertion lock below. It has not run yet: `deja heal` does that. |
+| `codeSearchHints` | Texts and IDs to search the app's code for |
+| `recommendedCommand` | The next command |
+
+Everything is redacted like a report. Exit codes: `0` for a diagnosis, `2` if there is no evidence to read.
+
+### Repair a flow: `deja heal`
+
+`deja heal` repairs a flow that fails because an element or a navigation target was renamed or moved.
+
+```sh
+deja heal .maestro/checkout.yaml                     # propose a repair and show the diff
+deja heal checkout --apply                           # repair the flow of a remembered goal and write it
+deja heal checkout --candidate new-checkout.yaml     # check your own version instead
+```
+
+1. It runs the flow once to see how it fails now. A failed assertion, a crash, a timeout or an infrastructure problem
+   is refused: a repair of the flow would hide it.
+2. It looks for a repair, in this order: your `--candidate`, if you give one, and nothing else; elements on the screen that
+   are similar to the missing one; and a [model](#models), if you set one up and the matcher is not sure.
+3. It checks the repair against the assertion lock.
+4. It runs the repaired flow from a clean state. Only a full pass counts.
+
+**The assertion lock.** `assertionsSha256` of the flow must stay the same. A repair also must not move a step to the
+other side of an assertion, make a required step optional, change the flow header, add `evalScript` or `runScript`, or change
+more than `--max-changed-steps` steps (default 6). The app ID, `secrets` and owner rules of a normal run apply too.
+
+**Writing.** Without `--apply`, no flow file changes. With it, Déjà replaces the flow files atomically, saves the diff
+in `.deja/patches/`, and records the repair in the store and, for a manifest goal, in `deja.walks.json`. It refuses if a file has changed
+since the check, if a path has a symbolic link, or if a path leaves the workspace. It never commits.
+
+- **App data:** `deja heal` clears the app's data before each run. It does not do this for an [installed app](#installed-and-system-apps-ios)
+  that Déjà did not install: there it only restarts the app.
+- For a goal without a manifest, `--apply` changes Déjà's own copy of the flow, not the file that you remembered it from.
+- For a flow file that is not in the manifest, `--apply` remembers the flow with its path as the goal.
+- With `-e`, or without a build, nothing is recorded, and only a plain flow file can be written.
+- A repair can change a subflow that other goals use. Run `deja manifest check` afterwards, and
+  `deja run <goal> --verify` for each goal that it lists.
+
+Exit codes: `0` healed or no repair needed, `1` not repaired, `2` usage or config error.
+
+**In a suite.** `deja test --heal` does the same for each flow that fails for a reason that can be repaired. A healed flow passes with the
+outcome `repaired`, and the reports list it as healed, so the exit code is `0`. Files change only with `--apply-heal`.
+A flaky flow is not healed. Healing clears the app's data, also for the flows that run after it on that device.
+
+### Verification receipts: `deja verify`
+
+`deja verify` runs the goals you require on the current build and writes a receipt: which flows, with which
+assertions, passed on which build.
+
+```sh
+deja verify                                          # every goal in the manifest
+deja verify --goals goals.txt --markdown receipt.md  # a list of goals, and a table for a pull request
+deja verify --check .deja/receipts/latest.json       # check a receipt; runs nothing
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--goals <file>`, `--all` | The same formats as `deja gate --goals`, or every goal of the manifest (the default) |
+| `--out <file>` | The receipt, inside the workspace. Default `.deja/receipts/latest.json`. Only your user can read it (`0600`). An old receipt is deleted first; any other existing file is refused. |
+| `--markdown <file>` | Also write a Markdown table |
+| `--check <file>` | Check a receipt instead of running goals |
+
+A goal passes only if the flow is exactly the remembered one and passes. A flow that no longer matches the manifest
+does not run: review it and use `deja run <goal> --verify` first. A flaky goal does not pass. `--installed-app` is refused, since
+there is no build to verify. If the manifest changes during the run, no receipt is written.
+
+The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `runtime`, `buildFingerprint`, `manifestSha256`, the sorted
+`goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`), `allPassed`, `passedCount`, `failedCount`,
+`healedCount`, `generatedAt` and `receiptSha256`, the SHA-256 of all other fields.
+
+`--check` fails if the digest is wrong, a goal did not pass, a goal of `--goals` is missing, or a flow or its assertions
+differ from the files or the manifest now. It does not look at the build, so compare `buildFingerprint` yourself if you need that.
+**The digest is not a signature.** It shows that a receipt was damaged or edited by accident, but anyone can compute a new one. Only trust
+a receipt from a place you trust, such as your own CI job.
+
+Exit codes: `0` every goal passed, or the receipt is valid; `10` a goal failed, or the receipt is not valid; `2` usage or config error.
+
 ### MCP server
 
 `deja mcp [--config <file>] [--device <id>] [--store <id>]` (DEJA-9) is a stdio MCP server, so a coding agent in a
@@ -1035,6 +1138,9 @@ another workspace, device or store. Tool names use underscores because the Claud
 | `deja_run` | `goal` | The schema-1 `RunResult` plus `report` (the saved report's paths). Replay only. |
 | `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) | A saved, redacted `RunResult`. |
 | `deja_remember` | `goal`, `flow` (workspace-relative `.yaml` or `.yml`) | The `RunResult`. Saved only on a full pass. |
+| `deja_heal` | `goal` or `flow` (workspace-relative), `candidateYaml?`, `apply?`, `maxChangedSteps?` | The heal report with the diff, plus `goal`, `flowPath` and `applied`. The rules of [`deja heal`](#repair-a-flow-deja-heal) apply; it needs a build. |
+| `deja_fix` | `failure?` (inside `.deja/reports/failures/`) | `{ packet, markdown }`, see [`deja fix`](#explain-a-failure-deja-fix) |
+| `deja_verify` | `goals?` (an array; default: every goal of the manifest) | `{ receipt, markdown, receiptPath, failures }`, see [`deja verify`](#verification-receipts-deja-verify) |
 | `deja_explore` | `goal` | The `RunResult`. Advertised only when `"mcp": { "explore": true }` is set **and** an exploration backend is available. None ships yet, so it is not listed today. Spends model calls once it exists. |
 
 What the server will not do, whatever a tool call says:
@@ -1119,7 +1225,7 @@ directory, so give an absolute `--config` path unless the client starts in the p
 | `7` | Flaky (`--rerun-failed`): the replay failed, then passed or failed differently on a rerun of the same YAML. Not a pass; the first failure is recorded |
 | `6` | Manifest mode: `flow-changed`, `not-validated`, `needs-migration` or `assertions-changed`. Nothing was replayed or written. Run with `--verify`, or review the change and run `remember` |
 | `8` | `manifest check`: at least one entry is `flow-changed`, `assertions-changed`, `identity-mismatch`, `missing-file` or `closure-error`. A manifest that is malformed, of an unknown version or missing exits `2` |
-| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed` |
+| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed`. `verify`: a goal did not pass, or the receipt is not valid |
 | `11` | `gate`: it could not decide. The store, a stored walk or flow, or the build could not be read or trusted (`invalid`), or the evidence file could not be written |
 | `5` | The store is locked by another run (`STORE_LOCKED`), two runs collided taking over a stale lock (`STORE_LOCK_CONTENTION`), or the filesystem cannot hold the lock (`STORE_LOCK_UNAVAILABLE`). Use a different `--store <id>` per device; for contention, run again |
 
@@ -1156,6 +1262,7 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
   reports/<command>-<timestamp>-<pid>.json    # immutable per-run result
   reports/latest.json                         # atomically replaced latest result
   reports/<run-id>/                           # runner stdout/stderr/combined output
+  receipts/latest.json                        # receipt of the last `deja verify`
   reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
 ```
 
@@ -1168,11 +1275,23 @@ belong in committed evidence.
 
 ## Models
 
-Only cold exploration uses a model. `remember`, `run`, `gate` and repair never call a model, and
-replay never needs a provider key.
+No command needs a model. `remember`, `run`, `gate`, `fix` and `verify` never call one, and replay never needs a
+provider key.
 
-Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71 to DEJA-72) and does not ship
-yet, so there is no model setting today. The design is not tied to one model, provider or agent
+`deja heal`, `deja test --heal` and `deja_heal` can use an OpenAI-compatible chat API, but only if you set it up, and only
+when the built-in matcher is not sure which element replaces the missing one:
+
+| Variable | Meaning |
+| --- | --- |
+| `DEJA_MODEL_BASE_URL` | For example `https://api.example.com/v1`. Must be `https`, or `http` on this computer. |
+| `DEJA_MODEL_NAME` | The model. Needed together with the URL. |
+| `DEJA_MODEL_API_KEY` | Sent as a bearer token, if set |
+
+The request has the missing selector and the redacted IDs, texts and types of the elements on the screen. It never has
+flows, app code, paths or screenshots. The model can only pick one of these elements, and the repair must still pass the assertion lock and a
+run from a clean state.
+
+Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71) and does not ship yet. The design is not tied to one model, provider or agent
 framework: action choosers talk to any OpenAI-compatible chat API, and a scripted chooser needs no
 model at all. See [Exploration, AI testing and optimization](design/PATH_MEMORY_AND_EXPLORATION.md).
 

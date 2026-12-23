@@ -9,8 +9,15 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
 
+- `deja heal <flow-or-goal>` repairs a flow that fails because an element or a navigation target was renamed or moved. Assertions never change, and a repair must pass a run from a clean state. It shows a diff, and writes only with `--apply`. It needs no model; a model can be set up to pick an element when the built-in matcher is not sure.
+- `deja test --heal` tries such repairs in a suite and reports healed flows as `repaired`. `--apply-heal` also writes them.
+- `deja fix` explains the last failure: what kind it is, whether to change the flow or the app, a flow patch if one is safe, and what to search the code for.
+- `deja verify` runs required goals on the current build and writes a receipt with the build, flow and assertion hashes, as JSON and optional Markdown. `deja verify --check` checks a receipt offline.
+- MCP tools `deja_heal`, `deja_fix` and `deja_verify`.
+
 ### Changed
 
+- Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed

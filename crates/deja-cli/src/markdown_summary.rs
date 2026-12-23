@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::output::{BatchGoalResult, CliBatchRunReport, RedactionContext, failure_category_wire};
+use crate::output::{
+    BatchGoalResult, CliBatchRunReport, RedactionContext, failure_category_wire, healed_note,
+};
 
 /// Longest failure message shown, in characters.
 const MAX_MESSAGE_CHARS: usize = 300;
@@ -24,7 +26,11 @@ pub fn render_markdown_summary(report: &CliBatchRunReport, redaction: &Redaction
         format!("{} flaky", counts.flaky),
         format!("{} failed", counts.failed + counts.errored + counts.drifted),
     ];
-    for (count, label) in [(counts.skipped, "skipped"), (counts.cancelled, "cancelled")] {
+    for (count, label) in [
+        (counts.healed.unwrap_or(0), "of them healed"),
+        (counts.skipped, "skipped"),
+        (counts.cancelled, "cancelled"),
+    ] {
         if count > 0 {
             parts.push(format!("{count} {label}"));
         }
@@ -73,6 +79,22 @@ pub fn render_markdown_summary(report: &CliBatchRunReport, redaction: &Redaction
         }
     }
 
+    let healed: Vec<String> = report
+        .goals
+        .iter()
+        .filter_map(|entry| {
+            let note = healed_note(entry)?;
+            Some(format!(
+                "- {}: {}",
+                code(&entry.goal, redaction),
+                code(&note, redaction)
+            ))
+        })
+        .collect();
+    if !healed.is_empty() {
+        let _ = writeln!(out, "\n### Healed\n\n{}", healed.join("\n"));
+    }
+
     let failures: Vec<(&str, &str)> = report
         .goals
         .iter()
@@ -112,6 +134,7 @@ fn status(outcome: &str) -> String {
     let icon = match outcome {
         "passed" => "✅",
         "flaky" => "⚠️",
+        "repaired" => "🩹",
         "skipped" | "cancelled" => "⏭️",
         _ => "❌",
     };

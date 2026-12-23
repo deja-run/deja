@@ -812,6 +812,35 @@ pub struct AttemptOutput<'a> {
     pub screenshot_dir: Option<&'a Path>,
 }
 
+/// How `config` runs `closure`, reading its files from memory.
+pub fn flow_execution_config(
+    config: &LoadedConfig,
+    closure: &FlowClosure,
+    timeout_ms: u64,
+    redaction: &RedactionContext,
+) -> FlowExecutionConfig {
+    let mut exec_cfg =
+        FlowExecutionConfig::new(config.workspace_root.clone()).with_closure_snapshot(closure);
+    exec_cfg.app_id_override = Some(config.app_id.clone());
+    exec_cfg.env = config.env.clone();
+    exec_cfg.env_overrides = config.env_overrides.clone();
+    if let Some(ref hooks) = config.workspace_hooks {
+        exec_cfg = exec_cfg.with_workspace_hooks(Arc::clone(hooks));
+    }
+    if let Some(ms) = config.step_timeout_ms {
+        exec_cfg.default_step_timeout = Duration::from_millis(ms);
+    }
+    exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    if let Some(ms) = config.action_fail_fast_min_wait_ms {
+        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
+    }
+    exec_cfg.redactor = redaction.redactor.clone();
+    exec_cfg.provider_redactor = redaction.provider.clone();
+    exec_cfg.checkpoints = config.checkpoints.clone();
+    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    exec_cfg
+}
+
 /// Execute a single flow closure on an already-attached `driver` exclusively from the
 /// preflight-validated in-memory `closure` bytes (never reopening flow/subflow files from disk),
 /// and run the post-executor `.ips` crash-report fallback ONLY when [`FlowExecutor`] did not
@@ -834,26 +863,8 @@ pub async fn execute_single_attempt(
         .unwrap_or(0);
     let t0 = Instant::now();
 
-    let mut exec_cfg =
-        FlowExecutionConfig::new(config.workspace_root.clone()).with_closure_snapshot(closure);
-    exec_cfg.app_id_override = Some(config.app_id.clone());
-    exec_cfg.env = config.env.clone();
-    exec_cfg.env_overrides = config.env_overrides.clone();
-    if let Some(ref hooks) = config.workspace_hooks {
-        exec_cfg = exec_cfg.with_workspace_hooks(Arc::clone(hooks));
-    }
-    if let Some(ms) = config.step_timeout_ms {
-        exec_cfg.default_step_timeout = Duration::from_millis(ms);
-    }
-    exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
-    if let Some(ms) = config.action_fail_fast_min_wait_ms {
-        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
-    }
+    let mut exec_cfg = flow_execution_config(config, closure, timeout_ms, redaction);
     exec_cfg.screenshot_dir_override = output.screenshot_dir.map(Path::to_path_buf);
-    exec_cfg.redactor = redaction.redactor.clone();
-    exec_cfg.provider_redactor = redaction.provider.clone();
-    exec_cfg.checkpoints = config.checkpoints.clone();
-    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure

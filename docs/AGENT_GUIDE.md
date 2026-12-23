@@ -9,6 +9,7 @@ Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YA
 3. **Replay after each code edit.** Rebuild the app, then run `deja run <goal>`. Pin the device per call (`--device` or `DEJA_DEVICE`) so that parallel agents never share one.
 4. **Gate releases.** Run `deja manifest check` before device suites. `deja gate` must exit `0` on the current build.
 5. **Respect product assertions.** A failing assertion may be a real bug. Never weaken or remove one to get a green run.
+6. **Explain, then repair.** After a failure run `deja fix`. Use `deja heal` only for renamed or moved elements, and review its diff.
 
 ## Commands
 
@@ -34,6 +35,14 @@ deja run --all --changed-from origin/main        # only goals affected by change
 deja manifest check                              # do flows still match deja.walks.json? (no device)
 deja gate --goals deja.walks.json                # did every goal pass on this exact build?
 
+# Explain, repair and prove
+deja fix                                         # explain the last failure: fix the flow or the app?
+deja heal <flow.yaml|goal>                       # propose a repair of a renamed element, as a diff
+deja heal <flow.yaml|goal> --apply               # also write it
+deja test .maestro --heal                        # repaired flows pass as `repaired`; files stay as they are
+deja verify                                      # run every goal in the manifest, write a receipt
+deja verify --check .deja/receipts/latest.json   # is this receipt intact and still true? (no device)
+
 # Look at results
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
@@ -50,10 +59,11 @@ Commands that work with an app read `deja.config.json` in the current directory,
 
 ## When a Run Fails
 
-1. Read the failure class, failing step and `file:line` in the output or in `.deja/reports/latest.json`.
-2. Open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save no evidence there.
-3. Decide whether the app or the flow is wrong. Fix the app for a product bug. For an intended UI change, edit the flow and verify it again.
-4. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
+1. Run `deja fix` (or call `deja_fix`). It names the category, the failing step and the next command.
+2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save only the hierarchy and the trace.
+3. `product-assertion` and `app-crash`: fix the app. `deja heal` refuses these. Search the code for the hints that `deja fix` gives.
+4. `selector-drift` or `navigation-regression`: check that the change in the app is intended. Then run `deja heal <flow-or-goal>`, review the diff, and run it again with `--apply`. You can write the repair yourself and pass it with `--candidate <file.yaml>`; it has to follow the same rules.
+5. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -66,12 +76,12 @@ Commands that work with an app read `deja.config.json` in the current directory,
 | `6` | The flow, its assertions or its validation do not match the manifest |
 | `7` | Flaky: it failed, then passed or failed differently on a rerun |
 | `8` | `deja manifest check` found a mismatch |
-| `10` | `deja gate`: a required goal has not passed on this build |
+| `10` | `deja gate`: a required goal has not passed on this build. `deja verify`: a goal failed, or the receipt is not valid |
 | `11` | `deja gate`: it could not decide, so treat it as closed |
 
 ## MCP Tools
 
-`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember` and `deja_exec_batch`. The app, device and store come from the config and flags; no tool can change them.
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_heal`, `deja_fix` and `deja_verify`. The app, device and store come from the config and flags; no tool can change them.
 
 To run several servers in parallel, give each one its own device **and** its own store. `--store` alone does not change the device:
 
@@ -87,7 +97,8 @@ Or give each server its own `--config` with a different `device`, and still pass
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
 - **Android:** in progress. Runs fail with a configuration error today.
-- **AI exploration and automatic repair:** planned. Write or edit the flow YAML yourself.
+- **Repair:** `deja heal` looks for a renamed or moved element. It never changes an assertion, and it clears the app's data before each run.
+- **AI exploration:** planned. Write the first flow YAML yourself.
 
 ## Privacy Rules
 

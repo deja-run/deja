@@ -1,0 +1,558 @@
+//! `deja heal`, `deja fix`, `deja verify` and `deja test --heal` against a simulated app.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use deja_cli::driver_factory::{
+    DoctorCheck, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
+    DriverFactoryError, FactoryFuture,
+};
+use deja_cli::output::OutputSink;
+use deja_cli::{CliDeps, run_cli_from_args};
+use deja_core::{CrashSignalSource, VerificationReceipt, verify_receipt_digest};
+use deja_flow::{CancellationToken, DriverCrashSignal, PlatformDriver};
+use serde_json::{Value, json};
+
+#[path = "../../deja-explore/tests/support/mod.rs"]
+mod support;
+
+use support::{APP, App};
+
+const UDID: &str = "11111111-2222-3333-4444-555555555555";
+const FLOW: &str =
+    "appId: com.example.notes\n---\n- launchApp\n- tapOn: Save # keep\n- assertVisible: Saved\n";
+
+struct Factory(App);
+
+impl DriverFactory for Factory {
+    fn resolve_runtime<'a>(
+        &'a self,
+        _: &'a DriverContext,
+        _: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<String>, DriverFactoryError>> {
+        Box::pin(async { Ok(Some("iOS 26.0".to_string())) })
+    }
+    fn create<'a>(
+        &'a self,
+        _: &'a DriverContext,
+        _: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Box<dyn PlatformDriver>, DriverFactoryError>> {
+        Box::pin(async { Ok(Box::new(self.0.clone()) as Box<dyn PlatformDriver>) })
+    }
+    fn install_app<'a>(
+        &'a self,
+        _: &'a DriverContext,
+        _: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<(), DriverFactoryError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct NoProbes;
+
+impl DoctorProbes for NoProbes {
+    fn probe<'a>(&'a self, _: &'a DoctorProbeRequest) -> FactoryFuture<'a, Vec<DoctorCheck>> {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+struct Ws(PathBuf);
+
+impl Ws {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("deja-cli-heal-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let ws = Self(fs::canonicalize(root).unwrap());
+        ws.write("app.bin", "build one");
+        ws.write("flows/save.yaml", FLOW);
+        ws.config(json!({}));
+        ws
+    }
+
+    /// Also pins `flows/save.yaml` as the goal "save a note".
+    fn with_manifest() -> Self {
+        let ws = Self::new();
+        ws.config(json!({"manifest": "deja.walks.json", "adapter": "ios-native"}));
+        ws.pin(&[("save a note", "flows/save.yaml")]);
+        ws
+    }
+
+    fn config(&self, extra: Value) {
+        let mut config = json!({
+            "appId": APP, "platform": "ios", "buildPath": "app.bin", "device": UDID,
+            "timeoutMs": 20000, "verificationTimeoutMs": 20000,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        self.write("deja.config.json", &config.to_string());
+    }
+
+    fn pin(&self, walks: &[(&str, &str)]) {
+        let walks: Vec<Value> = walks
+            .iter()
+            .map(|(goal, flow)| {
+                let closure = deja_core::collect_flow_closure(&self.0, Path::new(flow)).unwrap();
+                json!({
+                    "goal": goal, "appId": APP, "platform": "ios", "adapter": "ios-native",
+                    "flow": flow, "closureSha256": closure.sha256,
+                    "assertionsSha256": deja_core::assertions_sha256(&closure).unwrap(),
+                })
+            })
+            .collect();
+        let manifest = json!({"manifestVersion": 1, "hashVersion": 1, "walks": walks});
+        self.write("deja.walks.json", &manifest.to_string());
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    async fn deja(&self, app: &App, args: &[&str]) -> Ran {
+        let (output, captured) = OutputSink::captured();
+        let deps = CliDeps {
+            cwd: self.0.clone(),
+            // The screen of the simulated app never changes by itself.
+            env: BTreeMap::from([(
+                "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+                "0".to_string(),
+            )]),
+            home_dir: None,
+            output,
+            driver_factory: Arc::new(Factory(app.clone())),
+            doctor_probes: Arc::new(NoProbes),
+            cancel: CancellationToken::new(),
+            cancel_signal: Arc::new(AtomicU8::new(0)),
+        };
+        let args = ["deja"].iter().chain(args).map(|arg| (*arg).to_string());
+        let code = run_cli_from_args(args.collect::<Vec<_>>(), &deps).await;
+        let captured = captured.lock().unwrap();
+        let ran = Ran {
+            code,
+            out: captured.stdout.clone(),
+            err: captured.stderr.clone(),
+        };
+        let root = self.0.to_string_lossy();
+        assert!(!ran.out.contains(&*root), "leaked the path: {}", ran.out);
+        assert!(!ran.err.contains(&*root), "leaked the path: {}", ran.err);
+        ran
+    }
+}
+
+impl Drop for Ws {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug)]
+struct Ran {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+impl Ran {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.out).unwrap_or_else(|err| panic!("{err}: {self:?}"))
+    }
+}
+
+/// The app for which `FLOW` was written.
+fn working() -> App {
+    App::new(
+        vec![vec![("save_button", "Save")], vec![("done", "Saved")]],
+        vec![(0, "Save", 1)],
+    )
+}
+
+fn crashing() -> App {
+    let mut app = App::renamed();
+    app.crash = Some(DriverCrashSignal {
+        source: CrashSignalSource::CrashReport,
+        report_file: Some("Notes.ips".to_string()),
+        process: Some("Notes".to_string()),
+        detail: None,
+    });
+    app
+}
+
+/// "Save" works, but the app no longer says "Saved".
+fn broken() -> App {
+    App::new(
+        vec![vec![("save_button", "Save")], vec![("done", "Error")]],
+        vec![(0, "Save", 1)],
+    )
+}
+
+#[tokio::test]
+async fn heal_proposes_and_then_applies_a_repair_of_a_file() {
+    let ws = Ws::new();
+    let app = App::renamed();
+    let healed = FLOW.replace("Save #", "Save note #");
+
+    let shown = ws.deja(&app, &["heal", "flows/save.yaml", "--json"]).await;
+    assert_eq!(shown.code, 0, "{shown:?}");
+    let report = shown.json();
+    assert_eq!(report["status"], "healed");
+    assert_eq!(report["source"], "heuristic");
+    assert_eq!(report["flowPath"], "flows/save.yaml");
+    assert_eq!(report["applied"], Value::Null);
+    assert_eq!(report["diff"]["autoCommit"], false);
+    let diff = report["diff"]["contents"].as_str().unwrap();
+    assert!(diff.contains("-- tapOn: Save # keep"), "{diff}");
+    assert_eq!(
+        ws.read("flows/save.yaml"),
+        FLOW,
+        "a proposal writes nothing"
+    );
+    let text = ws.deja(&app, &["heal", "flows/save.yaml"]).await;
+    assert!(text.out.contains("Nothing was written"), "{text:?}");
+    assert!(text.out.contains("+- tapOn: Save note # keep"), "{text:?}");
+
+    let applied = ws
+        .deja(&app, &["heal", "flows/save.yaml", "--apply", "--json"])
+        .await;
+    assert_eq!(applied.code, 0, "{applied:?}");
+    let report = applied.json();
+    assert_eq!(
+        report["applied"]["writtenFiles"],
+        json!(["flows/save.yaml"])
+    );
+    assert_eq!(ws.read("flows/save.yaml"), healed);
+    assert!(
+        ws.0.join(report["applied"]["patchPath"].as_str().unwrap())
+            .is_file()
+    );
+
+    let again = ws.deja(&app, &["heal", "flows/save.yaml", "--json"]).await;
+    assert_eq!(
+        (again.code, again.json()["status"].clone()),
+        (0, json!("not-needed"))
+    );
+}
+
+#[tokio::test]
+async fn heal_of_a_goal_updates_the_flow_and_its_manifest_entry() {
+    let ws = Ws::with_manifest();
+    let before: Value = serde_json::from_str(&ws.read("deja.walks.json")).unwrap();
+    let ran = ws
+        .deja(
+            &App::renamed(),
+            &["heal", "save", "a", "note", "--apply", "--json"],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["goal"], "save a note");
+    let after: Value = serde_json::from_str(&ws.read("deja.walks.json")).unwrap();
+    let (before, after) = (&before["walks"][0], &after["walks"][0]);
+    assert_ne!(before["closureSha256"], after["closureSha256"]);
+    assert_eq!(before["assertionsSha256"], after["assertionsSha256"]);
+
+    let unknown = ws.deja(&App::renamed(), &["heal", "delete a note"]).await;
+    assert_ne!(unknown.code, 0, "{unknown:?}");
+}
+
+#[tokio::test]
+async fn heal_refuses_changed_checks_product_failures_and_crashes() {
+    let ws = Ws::new();
+    ws.write("weaker.yaml", &FLOW.replace("Saved", "Save note"));
+    ws.write("good.yaml", &FLOW.replace("Save #", "Save note #"));
+    ws.write(
+        "script.yaml",
+        &FLOW.replace("- launchApp", "- launchApp\n- evalScript: ${1}"),
+    );
+    let heal = |app: App, candidate: &'static str| {
+        let ws = &ws;
+        async move {
+            let args = [
+                "heal",
+                "flows/save.yaml",
+                "--apply",
+                "--json",
+                "--candidate",
+                candidate,
+            ];
+            let ran = ws.deja(&app, &args).await;
+            assert_eq!(ws.read("flows/save.yaml"), FLOW, "{candidate}");
+            (ran.code, ran.json()["status"].as_str().unwrap().to_string())
+        }
+    };
+    let expect = |status: &str| (1, status.to_string());
+    assert_eq!(
+        heal(App::renamed(), "weaker.yaml").await,
+        expect("rejected")
+    );
+    assert_eq!(
+        heal(App::renamed(), "script.yaml").await,
+        expect("rejected")
+    );
+    assert_eq!(heal(broken(), "good.yaml").await, expect("refused"));
+    assert_eq!(heal(crashing(), "good.yaml").await, expect("refused"));
+
+    for args in [
+        &["heal", "flows/save.yaml", "--candidate", "missing.yaml"][..],
+        &["heal", "flows/save.yaml", "--max-changed-steps", "0"],
+        &["heal"],
+    ] {
+        let ran = ws.deja(&App::renamed(), args).await;
+        assert_eq!(ran.code, 2, "{args:?}: {ran:?}");
+    }
+}
+
+#[tokio::test]
+async fn fix_explains_the_latest_failure() {
+    let ws = Ws::new();
+    let none = ws.deja(&App::renamed(), &["fix"]).await;
+    assert_eq!(none.code, 2, "{none:?}");
+
+    assert_ne!(
+        ws.deja(&App::renamed(), &["test", "flows/save.yaml"])
+            .await
+            .code,
+        0
+    );
+    let ran = ws.deja(&App::renamed(), &["fix", "--json"]).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let packet = ran.json();
+    assert_eq!(packet["schemaVersion"], 1);
+    assert_eq!(packet["category"], "selector-drift");
+    assert_eq!(packet["repairableFlow"], true);
+    assert_eq!(packet["flowPath"], "flows/save.yaml");
+    let patch = packet["proposedPatch"].to_string();
+    assert!(patch.contains("Save note"), "{packet}");
+    let text = ws.deja(&App::renamed(), &["fix"]).await;
+    assert!(
+        text.out.contains("deja heal --apply flows/save.yaml"),
+        "{text:?}"
+    );
+    assert_eq!(ws.read("flows/save.yaml"), FLOW);
+
+    for (app, category) in [(broken(), "product-assertion"), (crashing(), "app-crash")] {
+        let _ = fs::remove_dir_all(ws.0.join(".deja/reports/failures"));
+        assert_ne!(ws.deja(&app, &["test", "flows/save.yaml"]).await.code, 0);
+        let packet = ws.deja(&app, &["fix", "--json"]).await.json();
+        assert_eq!(packet["category"], category);
+        assert_eq!(packet["repairableFlow"], false);
+        assert!(
+            packet.get("proposedPatch").is_none_or(Value::is_null),
+            "{packet}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verify_writes_a_receipt_that_check_accepts_until_something_changes() {
+    let ws = Ws::with_manifest();
+    let ran = ws
+        .deja(
+            &working(),
+            &["verify", "--markdown", "receipt.md", "--json"],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let text = ws.read(".deja/receipts/latest.json");
+    assert_eq!(ran.out, text);
+    let receipt = VerificationReceipt::parse(&text).unwrap();
+    verify_receipt_digest(&receipt).unwrap();
+    assert!(receipt.all_passed);
+    assert_eq!(
+        (
+            receipt.passed_count,
+            receipt.failed_count,
+            receipt.healed_count
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(receipt.runtime.as_deref(), Some("iOS 26.0"));
+    assert!(receipt.manifest_sha256.is_some());
+    assert!(ws.read("receipt.md").contains("save a note"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(ws.0.join(".deja/receipts/latest.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    let check = ["verify", "--check", ".deja/receipts/latest.json", "--json"];
+    let ok = ws.deja(&working(), &check).await;
+    assert_eq!(
+        (ok.code, ok.json()["valid"].clone()),
+        (0, json!(true)),
+        "{ok:?}"
+    );
+
+    ws.write("goals.txt", "save a note\ndelete a note\n");
+    let mut with_goals = check.to_vec();
+    with_goals.extend(["--goals", "goals.txt"]);
+    let missing = ws.deja(&working(), &with_goals).await;
+    assert_eq!(missing.code, 10, "{missing:?}");
+
+    ws.write(
+        "forged.json",
+        &text.replace("\"attempts\": 1", "\"attempts\": 2"),
+    );
+    let forged = ws
+        .deja(&working(), &["verify", "--check", "forged.json"])
+        .await;
+    assert_eq!(forged.code, 10, "{forged:?}");
+    ws.write("forged.json", "{}");
+    let malformed = ws
+        .deja(&working(), &["verify", "--check", "forged.json"])
+        .await;
+    assert_eq!(malformed.code, 10, "{malformed:?}");
+
+    ws.write("flows/save.yaml", &FLOW.replace("Saved", "Save"));
+    let drifted = ws.deja(&working(), &check).await;
+    assert_eq!(drifted.code, 10, "{drifted:?}");
+    assert_eq!(drifted.json()["valid"], false);
+    // A drifted flow does not run, and leaves a receipt that says so.
+    let rerun = ws.deja(&working(), &["verify", "--json"]).await;
+    assert_eq!(
+        (rerun.code, rerun.json()["allPassed"].clone()),
+        (10, json!(false))
+    );
+}
+
+#[tokio::test]
+async fn verify_fails_closed() {
+    let ws = Ws::with_manifest();
+    ws.write("notes.txt", "mine");
+    assert_eq!(ws.deja(&working(), &["verify"]).await.code, 0);
+    let failed = ws.deja(&broken(), &["verify", "--json"]).await;
+    assert_eq!(failed.code, 10, "{failed:?}");
+    let receipt = failed.json();
+    assert_eq!(
+        (receipt["failedCount"].clone(), receipt["allPassed"].clone()),
+        (json!(1), json!(false))
+    );
+    let check = ["verify", "--check", ".deja/receipts/latest.json"];
+    assert_eq!(ws.deja(&working(), &check).await.code, 10);
+
+    for args in [
+        &["verify", "--installed-app"][..],
+        &["verify", "--out", "../receipt.json"],
+        &["verify", "--out", "notes.txt"],
+        &["verify", "--out", "deja.walks.json"],
+        &["verify", "--goals", "missing.txt"],
+        &["verify", "--goals", "goals.txt", "--all"],
+    ] {
+        let ran = ws.deja(&working(), args).await;
+        assert_eq!(ran.code, 2, "{args:?}: {ran:?}");
+    }
+    assert_eq!(ws.read("notes.txt"), "mine");
+
+    // A receipt from before must not survive a run that could not start.
+    ws.write("empty.txt", "");
+    assert_eq!(ws.deja(&working(), &["verify"]).await.code, 0);
+    assert_ne!(
+        ws.deja(&working(), &["verify", "--goals", "empty.txt"])
+            .await
+            .code,
+        0
+    );
+    assert!(!ws.0.join(".deja/receipts/latest.json").exists());
+
+    let plain = Ws::new();
+    assert_eq!(plain.deja(&working(), &["verify"]).await.code, 2);
+}
+
+#[tokio::test]
+async fn verify_without_a_manifest_uses_remembered_flows_and_marks_healed_ones() {
+    let ws = Ws::new();
+    let remembered = ws
+        .deja(
+            &working(),
+            &["remember", "save", "a", "note", "--flow", "flows/save.yaml"],
+        )
+        .await;
+    assert_eq!(remembered.code, 0, "{remembered:?}");
+    ws.write("goals.txt", "save a note\n");
+    let verify = ["verify", "--goals", "goals.txt", "--json"];
+    let ran = ws.deja(&working(), &verify).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["healedCount"], 0);
+
+    let healed = ws
+        .deja(
+            &App::renamed(),
+            &["heal", "save a note", "--apply", "--json"],
+        )
+        .await;
+    assert_eq!(healed.code, 0, "{healed:?}");
+    let ran = ws.deja(&App::renamed(), &verify).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["healedCount"], 1);
+    assert_eq!(ran.json()["goals"][0]["healed"], true);
+    let check = ["verify", "--check", ".deja/receipts/latest.json"];
+    assert_eq!(ws.deja(&working(), &check).await.code, 0);
+
+    ws.write("goals.txt", "save a note\nnever seen\n");
+    let ran = ws.deja(&App::renamed(), &verify).await;
+    assert_eq!(
+        (ran.code, ran.json()["failedCount"].clone()),
+        (10, json!(1))
+    );
+}
+
+#[tokio::test]
+async fn test_heal_reports_repairs_and_writes_only_with_apply_heal() {
+    let ws = Ws::new();
+    let test = [
+        "test",
+        "flows",
+        "--json",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let plain = ws.deja(&App::renamed(), &test).await;
+    assert_ne!(plain.code, 0);
+    assert_eq!(plain.json()["counts"].get("healed"), None);
+
+    let mut args = test.to_vec();
+    args.push("--heal");
+    let ran = ws.deja(&App::renamed(), &args).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let report = ran.json();
+    assert_eq!(report["counts"]["healed"], 1);
+    assert_eq!(report["goals"][0]["outcome"], "repaired");
+    assert!(ws.read("summary.md").contains("### Healed"));
+    assert_eq!(ws.read("flows/save.yaml"), FLOW);
+    let text = ws.deja(&App::renamed(), &["test", "flows", "--heal"]).await;
+    assert!(text.out.to_lowercase().contains("healed"), "{text:?}");
+
+    for app in [broken(), crashing()] {
+        let ran = ws
+            .deja(&app, &["test", "flows", "--heal", "--apply-heal"])
+            .await;
+        assert_ne!(ran.code, 0, "{ran:?}");
+        assert_eq!(ws.read("flows/save.yaml"), FLOW);
+    }
+    assert_eq!(
+        ws.deja(&working(), &["test", "flows", "--apply-heal"])
+            .await
+            .code,
+        2
+    );
+
+    args.push("--apply-heal");
+    let ran = ws.deja(&App::renamed(), &args).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(
+        ws.read("flows/save.yaml"),
+        FLOW.replace("Save #", "Save note #")
+    );
+    assert_eq!(ws.deja(&App::renamed(), &["test", "flows"]).await.code, 0);
+}

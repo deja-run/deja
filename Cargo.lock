@@ -586,6 +586,14 @@ dependencies = [
  "deja-core",
  "deja-flow",
  "deja-store",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deja_core::{CoreError, FlowClosure, collect_flow_closure};
 use deja_driver_ios::{validate_bundle_id, validate_udid};
 use deja_driver_web::validate_loopback_http_url;
+use deja_explore::ModelChooser;
 use deja_flow::{
     EnvStack, Suite, SuiteOptions, WorkspaceConfigError, closure_env,
     validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
@@ -24,7 +25,7 @@ use crate::commands::exec_common::{
     validate_explicit_output_path_with_precomputed_manifest,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
-use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, run_suite};
+use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
@@ -433,6 +434,14 @@ fn plan(
         rerun_failed: args.rerun_failed,
         retries: args.retries,
     };
+    let heal = if args.heal {
+        Some(SuiteHeal {
+            apply: args.apply_heal,
+            chooser: ModelChooser::from_env(&deps.env).map_err(usage)?,
+        })
+    } else {
+        None
+    };
     let batch = SuiteBatch {
         config: Arc::new(config),
         redaction,
@@ -442,8 +451,67 @@ fn plan(
         markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
         report,
+        heal,
     };
     Ok((Arc::new(batch), run_args))
+}
+
+/// The configuration and the redaction with which `deja test <flow>` would run one flow file.
+pub(crate) fn plan_single_flow(
+    flow: &Path,
+    device: Option<&str>,
+    env: &[String],
+    explicit_config: Option<&Path>,
+    deps: &CliDeps,
+) -> Result<(LoadedConfig, RedactionContext), Refusal> {
+    let args = TestArgs {
+        path: flow.to_path_buf(),
+        config_yaml: None,
+        include_tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        env: env.to_vec(),
+        platform: None,
+        app_id: None,
+        installed_app: false,
+        devices: device.map(str::to_string).into_iter().collect(),
+        shards: None,
+        shard: None,
+        continue_on_failure: false,
+        fail_fast: false,
+        rerun_failed: false,
+        retries: None,
+        checkpoints: false,
+        no_checkpoints: true,
+        timeout: None,
+        step_timeout: None,
+        junit: None,
+        report: None,
+        markdown_summary: None,
+        heal: false,
+        apply_heal: false,
+    };
+    let mut reporting = ErrorReporting {
+        outputs: Outputs::default(),
+        redaction: Arc::new(RedactionContext::new(
+            &deps.cwd,
+            deps.home_dir.as_deref(),
+            &[],
+            &deps.env,
+        )),
+    };
+    let outputs = Outputs::default();
+    match plan(
+        &args,
+        explicit_config,
+        flow,
+        None,
+        outputs,
+        &mut reporting,
+        deps,
+    ) {
+        Ok((suite, _)) => Ok(((*suite.config).clone(), (*suite.redaction).clone())),
+        Err((code, msg)) => Err((code, reporting.redaction.redact_str(&msg))),
+    }
 }
 
 /// `K/N` with `1 <= K <= N`.

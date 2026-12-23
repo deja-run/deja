@@ -511,3 +511,20 @@ pub fn assertions_sha256(closure: &FlowClosure) -> Result<String, CoreError> {
     );
     Ok(hex::encode(Sha256::digest(payload.as_bytes())))
 }
+
+/// `assertionsSha256` of one YAML file on its own, without expanding the files it runs.
+///
+/// Every `runFlow`, `retry` and `runScript` line still counts, with its target path. For the same
+/// `path` this equals [`assertions_sha256`] of a closure whose only file is that flow.
+pub fn flow_assertions_sha256(path: &str, contents: &str) -> Result<String, CoreError> {
+    let assertions = find_flow_assertions(contents)?;
+    let lines: Vec<String> = assertions
+        .iter()
+        .map(|assertion| format!("{path}||{}", assertion.entry))
+        .collect();
+    let payload = format!(
+        "deja-assertions-v{ASSERTION_HASH_VERSION}\n{}\n",
+        lines.join("\n")
+    );
+    Ok(hex::encode(Sha256::digest(payload.as_bytes())))
+}

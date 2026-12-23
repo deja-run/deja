@@ -465,14 +465,19 @@ pub fn verify_closure_files_nofollow(
 }
 
 /// Create a brand-new regular file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW` on Unix).
-fn create_new_nofollow(path: &Path) -> io::Result<File> {
+fn create_new_nofollow(path: &Path, private: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
+        if private {
+            opts.mode(0o600);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = private;
     opts.open(path)
 }
 
@@ -668,6 +673,24 @@ pub fn create_confined_private_dir(canonical_root: &Path, dir: &Path) -> io::Res
 /// Atomically write `bytes` to `target` strictly inside `canonical_root` with ancestor symlink
 /// confinement and `O_EXCL | O_NOFOLLOW` staging.
 pub fn write_atomic_confined(canonical_root: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_confined(canonical_root, target, bytes, false)
+}
+
+/// Like [`write_atomic_confined`], for a file that only the current user may read (`0600`).
+pub fn write_private_confined(
+    canonical_root: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write_confined(canonical_root, target, bytes, true)
+}
+
+fn write_confined(
+    canonical_root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    private: bool,
+) -> io::Result<()> {
     let canonical_parent = ensure_confined_parent_dir(canonical_root, target)?;
     let file_name = target.file_name().ok_or_else(|| {
         io::Error::new(
@@ -701,7 +724,7 @@ pub fn write_atomic_confined(canonical_root: &Path, target: &Path, bytes: &[u8])
     let name_str = file_name.to_string_lossy();
     let temp_path = confined_target.with_file_name(format!(".{name_str}.{}.tmp", temp_nonce()));
     let write_res = (|| -> io::Result<()> {
-        let mut f = create_new_nofollow(&temp_path)?;
+        let mut f = create_new_nofollow(&temp_path, private)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())

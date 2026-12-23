@@ -6,16 +6,21 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use deja_core::{
-    ArtifactKind, CacheMissReason, CacheStatus, CoreError, Goal, RunArtifact, RunAttempt,
-    RunCommand, RunOutcome, WALK_RESULT_SCHEMA_VERSION, assertions_sha256, collect_flow_closure,
-    failure_signature, normalize_goal,
+    ArtifactKind, CacheMissReason, CacheStatus, CoreError, FlowClosure, Goal, RepairResult,
+    RepairStatus, RunArtifact, RunAttempt, RunCommand, RunOutcome, WALK_RESULT_SCHEMA_VERSION,
+    WalkIdentity, WalkOrigin, assertions_sha256, collect_flow_closure, failure_signature,
+    normalize_goal,
 };
 use deja_driver_ios::validate_udid;
+use deja_explore::{
+    ElementChooser, FlowName, HealLimits, HealStatus, ModelChooser, resolve_flow, stored_closure,
+    stored_walk,
+};
 use deja_flow::{
     BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, FlowFrontmatter,
     PlatformDriver, RunTimingBreakdown, count_assertions_in_closure,
@@ -43,6 +48,7 @@ use crate::commands::exec_common::{
     validate_no_implicit_report_collision, validate_non_overlapping_outputs,
     validate_run_app_id_confinement, write_internal_batch_reports, write_internal_reports,
 };
+use crate::commands::heal::{HealOnDriver, apply_report, heal_on_driver, repair_result};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run::{
     ExecMode, ExecutionPlan, RunPlan, plan_execution, verify_unchanged_closure,
@@ -118,6 +124,88 @@ pub(crate) struct SuiteBatch {
     /// Set once the batch engine has taken care of `markdown`.
     pub(crate) markdown_handled: AtomicBool,
     pub(crate) report: SuiteReport,
+    pub(crate) heal: Option<SuiteHeal>,
+}
+
+/// `deja test --heal`.
+pub(crate) struct SuiteHeal {
+    /// Whether to write verified repairs to the flow files.
+    pub(crate) apply: bool,
+    pub(crate) chooser: Option<ModelChooser>,
+}
+
+/// Makes a batch a `deja verify`: every goal runs its remembered flow on the current build, a flow that
+/// is not the remembered one is refused, and the results are kept for a receipt.
+#[derive(Default)]
+pub(crate) struct Verification {
+    pub(crate) report: Mutex<Option<CliBatchRunReport>>,
+    /// `closureSha256` and `assertionsSha256` of the flows that ran, by goal index.
+    pub(crate) hashes: Mutex<BTreeMap<usize, (String, String)>>,
+}
+
+impl Verification {
+    fn plan(
+        config: &LoadedConfig,
+        consumer: Option<&ConsumerFlows>,
+        store: &SqliteWalkStore,
+        identity: &WalkIdentity,
+        runtime: Option<&str>,
+    ) -> Result<RunPlan, StoreError> {
+        let refuse = |miss_reason, outcome, detail: String, yaml_path| RunPlan::Refuse {
+            cache_status: CacheStatus::Miss,
+            miss_reason,
+            outcome,
+            detail,
+            yaml_path,
+        };
+        if consumer.is_some() {
+            let plan = plan_execution(config, consumer, store, identity, runtime, true)?;
+            return Ok(match plan {
+                // A pass would write the new hash to the manifest, and a receipt must not bless a flow
+                // that nobody has reviewed.
+                RunPlan::Execute(plan) if !plan.closure_matches_manifest => refuse(
+                    CacheMissReason::FlowChanged,
+                    RunOutcome::FlowChanged,
+                    format!(
+                        "{} no longer matches the manifest; run `deja run --verify` for this goal first",
+                        plan.display_flow_path
+                    ),
+                    Some(plan.display_flow_path),
+                ),
+                plan => plan,
+            });
+        }
+        let Some(walk) = stored_walk(store, identity)? else {
+            return Ok(refuse(
+                CacheMissReason::NotFound,
+                RunOutcome::NotValidated,
+                format!("no remembered walk found for {:?}", identity.goal),
+                None,
+            ));
+        };
+        let closure = match stored_closure(&config.workspace_root, &walk) {
+            Ok(closure) => closure,
+            Err(err) => {
+                return Ok(refuse(
+                    CacheMissReason::FlowChanged,
+                    RunOutcome::FlowChanged,
+                    err.to_string(),
+                    Some(walk.flow_path),
+                ));
+            }
+        };
+        Ok(RunPlan::Execute(Box::new(ExecutionPlan {
+            flow_abs_path: config.workspace_root.join(&walk.flow_path),
+            display_flow_path: walk.flow_path,
+            closure,
+            cache_status: CacheStatus::NotChecked,
+            miss_reason: None,
+            validation_origin: Some(WalkOrigin::Verify),
+            closure_matches_manifest: false,
+            new_build_replay: None,
+            mode: ExecMode::ClassicHit,
+        })))
+    }
 }
 
 pub(crate) struct SuiteBatchFlow {
@@ -337,6 +425,31 @@ pub async fn run_batch(
         explicit_report,
         Arc::new(AsyncMutex::new(())),
         None,
+        None,
+    )
+    .await
+}
+
+/// Runs the goals of `deja verify` and leaves the report in `verification`.
+pub(crate) async fn run_verification(
+    args: &RunArgs,
+    explicit_config: Option<&Path>,
+    json_mode: bool,
+    deps: &CliDeps,
+    goals_abs: Option<PathBuf>,
+    verification: Arc<Verification>,
+) -> u8 {
+    run_batch_inner(
+        args,
+        explicit_config,
+        json_mode,
+        deps,
+        goals_abs,
+        None,
+        None,
+        Arc::new(AsyncMutex::new(())),
+        None,
+        Some(verification),
     )
     .await
 }
@@ -360,6 +473,7 @@ pub(crate) async fn run_suite(
         explicit_report,
         Arc::new(AsyncMutex::new(())),
         Some(suite),
+        None,
     )
     .await
 }
@@ -375,8 +489,13 @@ async fn run_batch_inner(
     explicit_report: Option<PathBuf>,
     manifest_mutex: Arc<AsyncMutex<()>>,
     suite: Option<Arc<SuiteBatch>>,
+    verification: Option<Arc<Verification>>,
 ) -> u8 {
-    let command_name = if suite.is_some() { "test" } else { "run" };
+    let command_name = match (&suite, &verification) {
+        (Some(_), _) => "test",
+        (None, Some(_)) => "verify",
+        (None, None) => "run",
+    };
     let early_redaction =
         RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
     let first_devices_override: Option<String> = args.devices.first().map(|d| d.trim().to_string());
@@ -1181,6 +1300,7 @@ async fn run_batch_inner(
                 manifest_mutex: Arc::clone(&manifest_mutex),
                 results: Arc::clone(&results),
                 suite: suite.clone(),
+                verification: verification.clone(),
                 stopped: Arc::clone(&stopped),
                 refused_junit: Arc::clone(&refused_junit),
                 refused_report: Arc::clone(&refused_report),
@@ -1316,7 +1436,11 @@ async fn run_batch_inner(
     for rec in final_records {
         goal_exit_codes.push(rec.result.exit_code);
         match rec.result.outcome.as_str() {
-            "passed" | "remembered" | "cold-recorded" | "repaired" => counts.passed += 1,
+            "repaired" => {
+                counts.passed += 1;
+                *counts.healed.get_or_insert(0) += 1;
+            }
+            "passed" | "remembered" | "cold-recorded" => counts.passed += 1,
             "flaky" => counts.flaky += 1,
             "flow-changed" | "not-validated" | "needs-migration" | "assertions-changed" => {
                 counts.drifted += 1
@@ -1487,7 +1611,13 @@ async fn run_batch_inner(
         )));
     }
 
-    if json_mode {
+    if let Some(ref verification) = verification {
+        // `deja verify` prints its own result.
+        *verification
+            .report
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(batch_report.clone());
+    } else if json_mode {
         deps.output.writeln_stdout(
             &serde_json::to_string_pretty(&redacted_json).expect("redacted batch JSON serializes"),
         );
@@ -1635,6 +1765,7 @@ struct WorkerSharedContext {
     manifest_mutex: Arc<AsyncMutex<()>>,
     results: Arc<AsyncMutex<Vec<Option<BatchGoalOutcomeRecord>>>>,
     suite: Option<Arc<SuiteBatch>>,
+    verification: Option<Arc<Verification>>,
     /// Set by the first failure of a suite that must not continue after one.
     stopped: Arc<AtomicBool>,
     refused_junit: Arc<AtomicBool>,
@@ -1751,6 +1882,13 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
 
         let planned = match ctx.suite {
             Some(ref suite) => suite.flows[bg.index].plan(&ctx.config.workspace_root),
+            None if ctx.verification.is_some() => Verification::plan(
+                &ctx.config,
+                ctx.consumer.as_deref(),
+                &shard.store,
+                &identity,
+                shard.runtime.as_deref(),
+            ),
             None => plan_execution(
                 &ctx.config,
                 ctx.consumer.as_deref(),
@@ -1956,6 +2094,17 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             }
         };
         let assertion_count = count_assertions_in_closure(&closure).ok();
+        if let Some(ref verification) = ctx.verification {
+            let hashes = (
+                expected_closure_sha256.clone(),
+                expected_assertions_sha256.clone(),
+            );
+            let mut all = verification
+                .hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            all.insert(bg.index, hashes);
+        }
 
         // Lazily stage the shared `.app` ONCE and attach ONE persistent driver per shard.
         let mut driver_attach_ms = 0u64;
@@ -2128,7 +2277,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             .expect("persistent driver attached");
 
         let exec_t0 = Instant::now();
-        let timeout_ms = if ctx.args_verify {
+        let timeout_ms = if ctx.args_verify || ctx.verification.is_some() {
             ctx.config.verification_timeout_ms
         } else {
             ctx.config.timeout_ms
@@ -2299,7 +2448,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
 
         // Classify aggregate outcome across attempts.
         let first = &attempts_raw[0];
-        let (final_outcome, final_passed, is_flaky) = if first.passed {
+        let (mut final_outcome, mut final_passed, is_flaky) = if first.passed {
             (RunOutcome::Passed, true, false)
         } else if attempts_raw.len() >= 2 {
             let first_sig = failure_signature(first.failure.as_ref());
@@ -2315,6 +2464,43 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         } else {
             (failure_run_outcome(first.failure.as_ref()), false, false)
         };
+
+        let mut repair = None;
+        if let Some(ref suite) = ctx.suite
+            && let Some(ref heal) = suite.heal
+            && !is_flaky
+            && first.failure.as_ref().is_some_and(|f| f.repair_eligible)
+        {
+            let result = heal_suite_flow(
+                &ctx,
+                heal,
+                driver_ref,
+                &exec_plan.flow_abs_path,
+                &closure,
+                &identity,
+                shard.runtime.as_deref(),
+                &shard.store,
+            )
+            .await;
+            if ctx.deps.cancel.is_cancelled() {
+                let rec = make_cancelled_goal_record(
+                    &bg,
+                    goal_t0.elapsed().as_millis() as u64,
+                    &shard.device,
+                    shard.store_id.as_deref(),
+                    shard.runtime.as_deref(),
+                    "cancelled while healing",
+                    &ctx.redaction,
+                );
+                store_goal_record(&ctx, bg.index, rec).await;
+                shard.goals_executed.fetch_add(1, Ordering::SeqCst);
+                break;
+            }
+            if result.status == RepairStatus::Repaired {
+                (final_outcome, final_passed) = (RunOutcome::Repaired, true);
+            }
+            repair = Some(result);
+        }
 
         let mut timing = RunTimingBreakdown {
             build_fingerprint_ms: ctx.build_fingerprint_ms,
@@ -2495,7 +2681,8 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             record_run_event(
                 &shard.store,
                 &identity,
-                if final_passed {
+                // A healed flow still failed as it was written.
+                if first_passed {
                     RunEventStatus::Passed
                 } else if is_flaky {
                     RunEventStatus::Flaky
@@ -2612,6 +2799,16 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         };
         report.core.execution = Some(to_execution_result(first, Some(&closure)));
         report.core.errors = first.errors.clone();
+        if let Some(repair) = repair {
+            report.core.repair_count = repair.repair_count;
+            report.core.diffs = repair.diffs.clone();
+            if final_passed {
+                report.core.errors.clear();
+            } else {
+                report.core.errors.extend(repair.errors.iter().cloned());
+            }
+            report.core.repair = Some(repair);
+        }
         report.core.artifacts.push(RunArtifact {
             kind: ArtifactKind::Yaml,
             path: exec_plan.display_flow_path,
@@ -2691,6 +2888,73 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let _ = driver.shutdown().await;
     }
     shard.store.close();
+}
+
+/// Heals a failed flow of `deja test --heal`.
+#[allow(clippy::too_many_arguments)]
+async fn heal_suite_flow(
+    ctx: &WorkerSharedContext,
+    heal: &SuiteHeal,
+    driver: &dyn PlatformDriver,
+    flow: &Path,
+    closure: &FlowClosure,
+    identity: &WalkIdentity,
+    runtime: Option<&str>,
+    store: &SqliteWalkStore,
+) -> RepairResult {
+    let t0 = Instant::now();
+    // The manifest can pin a flow of the suite too, and may then also restrict it.
+    let consumer = build_consumer_flows(&ctx.config);
+    let resolved = consumer.and_then(|consumer| {
+        let name = FlowName::File(flow);
+        let root = &ctx.config.workspace_root;
+        resolve_flow(root, name, identity, Some(store), consumer.as_ref())
+            .map(|resolved| (resolved, consumer))
+            .map_err(|err| err.to_string())
+    });
+    let outcome = match resolved {
+        Err(err) => Err(format!("not healed: {err}")),
+        Ok((resolved, consumer)) => {
+            let report = heal_on_driver(&HealOnDriver {
+                driver,
+                config: &ctx.config,
+                redaction: &ctx.redaction,
+                closure,
+                owner: &resolved.owner,
+                limits: HealLimits::default(),
+                candidate_yaml: None,
+                chooser: heal.chooser.as_ref().map(|c| c as &dyn ElementChooser),
+                cancel: &ctx.deps.cancel,
+            })
+            .await;
+            if report.status != HealStatus::Healed || ctx.deps.cancel.is_cancelled() {
+                Err(format!(
+                    "not healed ({}): {}",
+                    report.status.as_str(),
+                    report.detail
+                ))
+            } else if heal.apply {
+                // One flow at a time, since flows can share files and all share the manifest.
+                let _guard = ctx.manifest_mutex.lock().await;
+                apply_report(
+                    &ctx.config,
+                    &ctx.redaction,
+                    &resolved,
+                    &report,
+                    identity,
+                    runtime,
+                    Some(store),
+                    consumer.as_ref(),
+                )
+                .map(|applied| (report, Some(applied)))
+                .map_err(|(_, err)| format!("the verified repair was not written: {err}"))
+            } else {
+                Ok((report, None))
+            }
+        }
+    };
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    repair_result(outcome, duration_ms, &ctx.redaction)
 }
 
 async fn store_goal_record(ctx: &WorkerSharedContext, index: usize, rec: BatchGoalOutcomeRecord) {
@@ -3379,6 +3643,7 @@ mod tests {
             None,
             None,
             Arc::clone(&manifest_mutex),
+            None,
             None,
         );
         let cancel_trigger = cancel.clone();

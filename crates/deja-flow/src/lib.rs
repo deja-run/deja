@@ -75,6 +75,7 @@ pub use selector::{
     build_visible_context_for_target, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
+pub use tokio_util::sync::CancellationToken;
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceHooks,

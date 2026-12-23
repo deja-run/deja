@@ -1,4 +1,12 @@
-//! Graph explorer, choosers, path memory, and bounded step repair.
+//! Self-healing, failure diagnosis and receipt checks over `PlatformDriver` and the walk store.
+
+pub mod apply;
+pub mod chooser;
+pub mod evidence;
+pub mod heal;
+pub mod receipt_check;
+pub mod screen;
+pub mod target;
 
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-explore";
@@ -9,6 +17,17 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     deja_flow::CRATE_NAME,
     deja_store::CRATE_NAME,
 ];
+
+pub use apply::{AppliedHeal, ApplyContext, ApplyError, apply_heal, is_healed_closure};
+pub use chooser::{ChooserFuture, ElementChoice, ElementChooser, ModelChooser};
+pub use evidence::{EvidenceError, FAILURES_DIR, FailureBundle, diagnose_failure, load_failure};
+pub use heal::{
+    CleanState, HEAL_REPORT_SCHEMA_VERSION, HealLimits, HealReport, HealRequest, HealSource,
+    HealStatus, HealVerification, PatchedFile, VerifiedPatch, heal_flow,
+};
+pub use receipt_check::{ReceiptCheck, ReceiptCheckContext, check_receipt, manifest_sha256};
+pub use screen::{candidate_elements, landmarks};
+pub use target::{FlowName, FlowOwner, ResolvedFlow, resolve_flow, stored_closure, stored_walk};
 
 #[cfg(test)]
 mod tests {

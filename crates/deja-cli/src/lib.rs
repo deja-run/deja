@@ -126,6 +126,15 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         Some(Commands::Test(ref args)) => {
             commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
         }
+        Some(Commands::Heal(ref args)) => {
+            commands::heal::run(args, explicit_config, cli.json, effective_deps).await
+        }
+        Some(Commands::Fix(ref args)) => {
+            commands::fix::run(args, explicit_config, cli.json, effective_deps)
+        }
+        Some(Commands::Verify(ref args)) => {
+            commands::verify::run(args, explicit_config, cli.json, effective_deps).await
+        }
         Some(Commands::Remember(ref args)) => {
             commands::remember::run(args, explicit_config, cli.json, effective_deps).await
         }

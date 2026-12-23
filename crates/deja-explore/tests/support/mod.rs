@@ -1,0 +1,247 @@
+//! A small simulated app, shared by the heal tests of several crates.
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use deja_flow::{
+    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture,
+    KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode,
+    UiPoint, UiRect, UiSize,
+};
+
+pub const APP: &str = "com.example.notes";
+
+/// Screens of `(id, label)` buttons. Tapping a button named in `links` opens another screen.
+#[derive(Clone)]
+pub struct App {
+    caps: DriverCapabilities,
+    screens: Vec<Vec<(&'static str, &'static str)>>,
+    links: Vec<(usize, &'static str, usize)>,
+    pub crash: Option<DriverCrashSignal>,
+    screen: Arc<Mutex<usize>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl App {
+    pub fn new(
+        screens: Vec<Vec<(&'static str, &'static str)>>,
+        links: Vec<(usize, &'static str, usize)>,
+    ) -> Self {
+        Self {
+            caps: DriverCapabilities::with([
+                DriverCapability::AccessibilityTree,
+                DriverCapability::ClearState,
+                DriverCapability::AppCrashReports,
+            ]),
+            screens,
+            links,
+            crash: None,
+            screen: Arc::default(),
+            calls: Arc::default(),
+        }
+    }
+
+    /// "Save" has become "Save note", and opens a screen that says "Saved".
+    pub fn renamed() -> Self {
+        Self::new(
+            vec![
+                vec![
+                    ("save_note_button", "Save note"),
+                    ("cancel_button", "Cancel"),
+                ],
+                vec![("done", "Saved")],
+            ],
+            vec![(0, "Save note", 1)],
+        )
+    }
+
+    pub fn count(&self, call: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == call)
+            .count()
+    }
+
+    fn act(&self, call: &'static str) -> DriverFuture<'_, ()> {
+        self.calls.lock().unwrap().push(call);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn frame(row: usize) -> UiRect {
+        UiRect::new(20.0, 100.0 + 60.0 * row as f64, 200.0, 44.0)
+    }
+}
+
+impl PlatformDriver for App {
+    fn platform(&self) -> &'static str {
+        "ios"
+    }
+    fn capabilities(&self) -> &DriverCapabilities {
+        &self.caps
+    }
+    fn ensure_session<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("session")
+    }
+    fn launch_app<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a LaunchOptions,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        *self.screen.lock().unwrap() = 0;
+        self.act("launch")
+    }
+    fn stop_app<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("stop")
+    }
+    fn kill_app<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("kill")
+    }
+    fn clear_state<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("clear")
+    }
+    fn clear_keychain<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("keychain")
+    }
+    fn open_link<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: &'a OpenLinkOptions,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("link")
+    }
+    fn add_media<'a>(&'a self, _: &'a [PathBuf], _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("media")
+    }
+    fn hierarchy<'a>(
+        &'a self,
+        app_id: &'a str,
+        _: bool,
+        _: Option<&'a str>,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        Box::pin(async move {
+            let nodes = self.screens[*self.screen.lock().unwrap()]
+                .iter()
+                .enumerate()
+                .map(|(i, (id, label))| UiNode {
+                    index: i,
+                    source: "app".to_string(),
+                    element_type: "Button".to_string(),
+                    identifier: (*id).to_string(),
+                    label: (*label).to_string(),
+                    enabled: true,
+                    hittable: true,
+                    is_on_screen: true,
+                    frame: Self::frame(i),
+                    ..UiNode::default()
+                })
+                .collect();
+            let mut hierarchy = UiHierarchy {
+                app_id: app_id.to_string(),
+                state: "runningForeground".to_string(),
+                viewport: Some(UiSize::new(390.0, 844.0)),
+                truncated: false,
+                hierarchy_hash: String::new(),
+                unchanged: false,
+                nodes,
+            };
+            hierarchy.hierarchy_hash = hierarchy.hierarchy_hash_hex();
+            Ok(hierarchy)
+        })
+    }
+    fn tap_point<'a>(
+        &'a self,
+        _: &'a str,
+        point: UiPoint,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let mut screen = self.screen.lock().unwrap();
+        let tapped = self.screens[*screen].iter().enumerate().find(|(i, _)| {
+            let frame = Self::frame(*i);
+            (frame.y..frame.bottom()).contains(&point.y)
+        });
+        if let Some((_, (_, label))) = tapped
+            && let Some((_, _, to)) = self
+                .links
+                .iter()
+                .find(|(from, name, _)| from == &*screen && name == label)
+        {
+            *screen = *to;
+        }
+        self.act("tap")
+    }
+    fn long_press_point<'a>(
+        &'a self,
+        _: &'a str,
+        _: UiPoint,
+        _: Option<u64>,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("long-press")
+    }
+    fn double_tap_point<'a>(
+        &'a self,
+        _: &'a str,
+        _: UiPoint,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("double-tap")
+    }
+    fn swipe<'a>(&'a self, _: &'a SwipeParams, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("swipe")
+    }
+    fn input_text<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("input")
+    }
+    fn erase_text<'a>(
+        &'a self,
+        _: &'a str,
+        _: u32,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("erase")
+    }
+    fn press_key<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a KeyPress,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("key")
+    }
+    fn hide_keyboard<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("hide-keyboard")
+    }
+    fn back<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.act("back")
+    }
+    fn take_screenshot<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn check_app_crash<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<DriverCrashSignal>> {
+        Box::pin(async { Ok(self.crash.clone()) })
+    }
+    fn shutdown<'a>(&'a self) -> DriverFuture<'a, ()> {
+        self.act("shutdown")
+    }
+}

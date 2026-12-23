@@ -1533,6 +1533,50 @@ impl SqliteWalkStore {
         })
     }
 
+    /// Adds one repair to the history of an existing walk (`DEJA-72`). Earlier repairs stay.
+    pub fn append_repair_history(
+        &self,
+        identity: &WalkIdentity,
+        repair: &RepairProvenance,
+    ) -> Result<(), StoreError> {
+        let norm = normalize_walk_identity(identity)?;
+        validate_repair_provenance(repair)?;
+        self.with_write_tx(|tx| {
+            let walk = query_walk_by_identity(tx, &norm)?.ok_or_else(|| {
+                StoreError::InvalidWalkMemory(format!(
+                    "cannot record a repair for unknown walk {:?}",
+                    norm.goal_key
+                ))
+            })?;
+            let position = i64::try_from(query_repair_history(tx, walk.id)?.len())
+                .map_err(|_| StoreError::InvalidWalkMemory("repair history is too long".into()))?;
+            let integrity = compute_repair_history_integrity(
+                walk.id,
+                position,
+                &repair.attempt_id,
+                &repair.patch_path,
+                &repair.previous_build_fingerprint,
+                &repair.previous_flow_sha256,
+            );
+            tx.execute(
+                "INSERT INTO repair_history (
+                    walk_id, position, attempt_id, patch_path, previous_build_fingerprint,
+                    previous_flow_sha256, integrity_sha256
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    walk.id,
+                    position,
+                    repair.attempt_id,
+                    repair.patch_path,
+                    repair.previous_build_fingerprint,
+                    repair.previous_flow_sha256,
+                    integrity,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// List every stored walk in deterministic `id` order, verifying every row's `integrity_sha256`.
     pub fn list_walks(&self) -> Result<Vec<StoredWalk>, StoreError> {
         let mut guard = self.lock_inner()?;
