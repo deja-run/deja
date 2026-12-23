@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use deja_core::audit::{AuditCategories, DEFAULT_BUDGET_PCT, DEFAULT_SLOW_STEP_MS};
 
 /// Top-level `deja` CLI arguments.
 #[derive(Debug, Parser)]
@@ -31,6 +32,9 @@ pub struct Cli {
 /// Top-level `deja` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Set up Déjà in this project: detect the app and flows, and write `deja.config.json`.
+    Init(InitArgs),
+
     /// Replay a remembered walk on the current build with zero model calls.
     Run(RunArgs),
 
@@ -45,6 +49,9 @@ pub enum Commands {
 
     /// Run required goals on this build and write a receipt, or check a receipt offline.
     Verify(VerifyArgs),
+
+    /// Run flows and collect their screenshots, with an HTML contact sheet.
+    Shots(ShotsArgs),
 
     /// Execute a reviewed YAML flow and persist it only on a complete pass.
     Remember(RememberArgs),
@@ -213,12 +220,127 @@ pub struct CheckpointsPruneArgs {
     pub max_age_days: Option<u64>,
 }
 
+/// Arguments for `deja init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Use existing Maestro flows. Without DIR, looks in `.maestro/`, `maestro/` and `flows/`, and
+    /// fails if there are none.
+    #[arg(long, value_name = "DIR", num_args = 0..=1)]
+    pub from_maestro: Option<Option<PathBuf>>,
+
+    /// Platform to configure (default: detected from the project files and flows).
+    #[arg(long, value_enum, value_name = "PLATFORM")]
+    pub platform: Option<Platform>,
+
+    /// Bundle ID, package ID or loopback URL (default: the most common `appId` of the flows).
+    #[arg(long, value_name = "ID")]
+    pub app_id: Option<String>,
+
+    /// Also write a GitHub Actions workflow, `.github/workflows/deja.yml`.
+    #[arg(long)]
+    pub ci: bool,
+
+    /// Add `.deja/` to `.gitignore` if it is not ignored yet.
+    #[arg(long)]
+    pub update_gitignore: bool,
+
+    /// Overwrite files that already exist, including `deja.walks.json`.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Show what would be written, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// Arguments for `deja completions <shell>`.
 #[derive(Debug, Args)]
 pub struct CompletionsArgs {
     /// Shell to print completions for.
     #[arg(value_enum, value_name = "SHELL")]
     pub shell: clap_complete::Shell,
+}
+
+/// Arguments for `deja shots <FLOW>...`.
+#[derive(Debug, Args)]
+pub struct ShotsArgs {
+    /// Flow files, suite directories, or names of remembered goals.
+    #[arg(value_name = "FLOW", required = true)]
+    pub flows: Vec<String>,
+
+    /// Directory for the screenshots, inside the workspace. An existing one must be empty or from an
+    /// earlier `deja shots`.
+    #[arg(long, value_name = "DIR", default_value = ".deja/shots")]
+    pub out: PathBuf,
+
+    /// iOS: run every flow once per theme.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "THEMES")]
+    pub themes: Vec<Theme>,
+
+    /// iOS: show 9:41, a full battery and full signal while capturing.
+    #[arg(long)]
+    pub status_bar_clean: bool,
+
+    /// Write `contact-sheet.html` with all screenshots (`--contact-sheet=false` to skip it).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_value_t = true, default_missing_value = "true", action = clap::ArgAction::Set)]
+    pub contact_sheet: bool,
+
+    /// Compare with the screenshots of an earlier `--out` directory.
+    #[arg(long, value_name = "DIR")]
+    pub baseline: Option<PathBuf>,
+
+    /// Override target device / simulator UDID (`--device` > `DEJA_DEVICE` > `config.device`).
+    #[arg(long, value_name = "ID")]
+    pub device: Option<String>,
+
+    /// Set a flow variable (repeatable). Wins over every `env` in the config and the flows.
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+}
+
+/// Appearance of an iOS simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+/// Audit options shared by `deja run` and `deja test`.
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    /// Check the captured screens and timings: `a11y`, `layout`, `perf` (comma-separated) or `all`.
+    #[arg(long, value_name = "LIST")]
+    pub audit: Option<AuditCategories>,
+
+    /// Exit 1 when the audit has errors. Warnings never fail a run.
+    #[arg(long, requires = "audit")]
+    pub audit_strict: bool,
+
+    /// Report steps that take longer than this.
+    #[arg(long, value_name = "MS", requires = "audit", default_value_t = DEFAULT_SLOW_STEP_MS)]
+    pub audit_slow_step_ms: u64,
+
+    /// How much slower than the p95 of earlier passed runs a run may be, in percent.
+    #[arg(long, value_name = "PCT", requires = "audit", default_value_t = DEFAULT_BUDGET_PCT, value_parser = parse_percent)]
+    pub budget_pct: f64,
+}
+
+impl Default for AuditArgs {
+    fn default() -> Self {
+        Self {
+            audit: None,
+            audit_strict: false,
+            audit_slow_step_ms: DEFAULT_SLOW_STEP_MS,
+            budget_pct: DEFAULT_BUDGET_PCT,
+        }
+    }
+}
+
+fn parse_percent(raw: &str) -> Result<f64, String> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|pct| pct.is_finite() && *pct >= 0.0)
+        .ok_or_else(|| "must be a number of percent, 0 or more".to_string())
 }
 
 /// Arguments for `deja run [<goal>... | --goals <FILE> | --all]`.
@@ -300,6 +422,9 @@ pub struct RunArgs {
     /// Set a flow variable for this run (repeatable). Wins over the config's and the flow's `env`.
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
+
+    #[command(flatten)]
+    pub audit: AuditArgs,
 
     #[command(flatten)]
     pub net: NetFlags,
@@ -410,6 +535,9 @@ pub struct TestArgs {
     /// Write a redacted Markdown summary to this path (for example `$GITHUB_STEP_SUMMARY`).
     #[arg(long, value_name = "PATH")]
     pub markdown_summary: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub audit: AuditArgs,
 
     #[command(flatten)]
     pub net: NetFlags,
@@ -629,6 +757,15 @@ pub struct StatsArgs {
     /// Store id(s) to read (repeatable, to combine device shards).
     #[arg(long = "store", value_name = "ID")]
     pub stores: Vec<String>,
+
+    /// Exit 10 if the latest passed run of a goal took longer than this.
+    #[arg(long, value_name = "MS")]
+    pub budget_ms: Option<u64>,
+
+    /// Exit 10 if the latest passed run of a goal took this many percent longer than the p95 of the
+    /// passed runs before it.
+    #[arg(long, value_name = "PCT", value_parser = parse_percent)]
+    pub budget_regression_pct: Option<f64>,
 }
 
 /// Arguments for `deja inspect <target>`.

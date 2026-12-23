@@ -337,6 +337,9 @@ pub struct UiHierarchy {
     pub state: String,
     #[serde(default)]
     pub viewport: Option<UiSize>,
+    /// Physical pixels per density-independent pixel, on platforms whose coordinates are pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<f64>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
@@ -408,6 +411,7 @@ impl UiHierarchy {
             app_id: effective_app_id,
             state: effective_state,
             viewport: effective_viewport,
+            density: self.density.or(cached.density),
             truncated: self.truncated || cached.truncated,
             hierarchy_hash: effective_hash,
             unchanged: false,

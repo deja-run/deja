@@ -144,6 +144,7 @@ impl PlatformDriver for App {
                 })
                 .collect();
             let mut hierarchy = UiHierarchy {
+                density: None,
                 app_id: app_id.to_string(),
                 state: "runningForeground".to_string(),
                 viewport: Some(UiSize::new(390.0, 844.0)),

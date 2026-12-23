@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
+use crate::commands::audit::{attach_audit, earlier_passed_ms, elapsed_ms_before};
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, GoalTargetFilter, INSTALLED_APP_FINGERPRINT, RunEvidence,
@@ -526,6 +527,7 @@ async fn run_batch_inner(
                 }
                 // `run` already refused values that do not parse.
                 cfg.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+                cfg.audit = args.audit.settings();
                 cfg.attach_net(deps.net.clone());
                 note_ad_hoc_run(&cfg, deps);
                 Arc::new(cfg)
@@ -2337,6 +2339,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 attempt: 1,
                 evidence: &evidence,
                 screenshot_dir: Some(&first_shot_dir),
+                capture_final_screenshot: false,
             },
             &ctx.redaction,
             &ctx.deps.cancel,
@@ -2394,6 +2397,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         attempt,
                         evidence: &evidence,
                         screenshot_dir: Some(&retry_shot_dir),
+                        capture_final_screenshot: false,
                     },
                     &ctx.redaction,
                     &ctx.deps.cancel,
@@ -2744,6 +2748,9 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             }
         };
 
+        let (recorded_ms, earlier_ms) = elapsed_ms_before(goal_t0, || {
+            earlier_passed_ms(ctx.config.audit.as_ref(), &shard.store, &identity)
+        });
         if persist_res.is_ok() {
             record_run_event(
                 &shard.store,
@@ -2758,7 +2765,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 },
                 &attempts_raw,
                 shard.runtime.as_deref(),
-                goal_t0.elapsed().as_millis() as u64,
+                recorded_ms,
                 &ctx.redaction,
                 &ctx.deps,
             );
@@ -2934,6 +2941,14 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         } else {
             first.failed_step.clone()
         };
+        attach_audit(
+            &mut report,
+            ctx.config.audit.as_ref(),
+            first,
+            // The time of a healed flow includes the heal, so it cannot be compared.
+            earlier_ms.filter(|_| first_passed),
+            recorded_ms,
+        );
 
         save_run_trace(
             &evidence,
@@ -3484,6 +3499,7 @@ mod tests {
                         app_id: app,
                         state: "foreground".to_string(),
                         viewport: Some(UiSize::new(390.0, 844.0)),
+                        density: None,
                         truncated: false,
                         hierarchy_hash: String::new(),
                         unchanged: false,
@@ -3711,6 +3727,7 @@ mod tests {
             summary: false,
             rerun_failed: false,
             retries: None,
+            audit: Default::default(),
         };
 
         // Hold `manifest_mutex` BEFORE starting `run_batch_inner` so the worker blocks right at

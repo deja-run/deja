@@ -33,6 +33,9 @@ pub const EXIT_MANIFEST_CHECK_FAILED: u8 = 8;
 /// `deja gate`: gate closed (at least one goal is `failed`, `flaky`, `not-run`, or `flow-changed`).
 pub const EXIT_GATE_CLOSED: u8 = 10;
 
+/// `deja stats`: a goal's latest passed run exceeds `--budget-ms` or `--budget-regression-pct`.
+pub const EXIT_BUDGET_EXCEEDED: u8 = 10;
+
 /// `deja gate`: error or undecidable (`invalid`, unreadable/corrupt store, build fingerprint failure, or evidence write failure).
 pub const EXIT_GATE_ERROR: u8 = 11;
 

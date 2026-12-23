@@ -22,6 +22,7 @@ use deja_store::{
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
+use crate::commands::audit::{attach_audit, earlier_passed_ms, elapsed_ms_before};
 use crate::commands::changed_from::validate_git_ref_syntax;
 use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
@@ -508,6 +509,7 @@ pub async fn run(
     }
 
     config.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+    config.audit = args.audit.settings();
     config.attach_net(deps.net.clone());
     note_ad_hoc_run(&config, deps);
     let redaction = RedactionContext::with_flow_env(
@@ -991,6 +993,7 @@ pub async fn run(
             attempt: 1,
             evidence: &evidence,
             screenshot_dir: None,
+            capture_final_screenshot: false,
         },
         &redaction,
         &deps.cancel,
@@ -1030,6 +1033,7 @@ pub async fn run(
                     attempt,
                     evidence: &evidence,
                     screenshot_dir: None,
+                    capture_final_screenshot: false,
                 },
                 &redaction,
                 &deps.cancel,
@@ -1252,6 +1256,9 @@ pub async fn run(
             Ok(())
         }
     })();
+    let (recorded_ms, earlier_ms) = elapsed_ms_before(cmd_t0, || {
+        earlier_passed_ms(config.audit.as_ref(), &store, &identity)
+    });
     if persist_res.is_ok() && !deps.cancel.is_cancelled() {
         record_run_event(
             &store,
@@ -1265,7 +1272,7 @@ pub async fn run(
             },
             &attempts_raw,
             runtime.as_deref(),
-            cmd_t0.elapsed().as_millis() as u64,
+            recorded_ms,
             &redaction,
             deps,
         );
@@ -1422,6 +1429,13 @@ pub async fn run(
     } else {
         first.failed_step.clone()
     };
+    attach_audit(
+        &mut report,
+        config.audit.as_ref(),
+        first,
+        earlier_ms,
+        recorded_ms,
+    );
 
     save_run_trace(
         &evidence,

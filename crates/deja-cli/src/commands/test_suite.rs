@@ -18,7 +18,7 @@ use deja_flow::{
 };
 
 use crate::CliDeps;
-use crate::cli::{NetFlags, RunArgs, TestArgs};
+use crate::cli::{AuditArgs, NetFlags, RunArgs, TestArgs};
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
@@ -310,6 +310,7 @@ fn plan(
     env.extend(std::mem::take(&mut config.env));
     config.env = env;
     config.env_overrides = env_overrides;
+    config.audit = args.audit.settings();
     config.attach_net(deps.net.clone());
 
     // Every flow counts here, also those that tags or `--shard` leave out below.
@@ -437,6 +438,8 @@ fn plan(
         summary: false,
         rerun_failed: args.rerun_failed,
         retries: args.retries,
+        // Already in the config.
+        audit: AuditArgs::default(),
     };
     let heal = if args.heal {
         Some(SuiteHeal {
@@ -487,6 +490,7 @@ pub(crate) fn plan_single_flow(
         checkpoints: false,
         no_checkpoints: true,
         net: NetFlags::default(),
+        audit: AuditArgs::default(),
         timeout: None,
         step_timeout: None,
         junit: None,
@@ -566,7 +570,7 @@ fn resolve_devices(
 }
 
 /// The workspace `appId` and hooks must stay with the app under test, like every flow.
-fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
+pub(crate) fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
     if let Some(ref app_id) = suite.config.app_id {
         let resolved = EnvStack::with_overrides(config.env.clone(), config.env_overrides.clone())
             .interpolate(app_id)
@@ -591,11 +595,11 @@ fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
 
 /// What has to be known about the suite's files before anything is written or printed.
 #[derive(Default)]
-struct SuiteInputs {
+pub(crate) struct SuiteInputs {
     /// Every file the suite is known to read.
     protected: BTreeSet<PathBuf>,
     /// Every variable the suite may set, for redaction.
-    env: BTreeSet<(String, String)>,
+    pub(crate) env: BTreeSet<(String, String)>,
     /// The first flow whose files could not all be listed. `protected` is incomplete then. The error is
     /// not kept: it can quote a secret from a flow that was not loaded, which redaction does not know.
     incomplete: Option<PathBuf>,
@@ -604,7 +608,7 @@ struct SuiteInputs {
 impl SuiteInputs {
     /// Looks at all flows of `suite` and its hooks. `load` lists the files of one flow; they come with
     /// their contents, so each result is dropped before the next flow is loaded.
-    fn collect<C: Borrow<FlowClosure>>(
+    pub(crate) fn collect<C: Borrow<FlowClosure>>(
         suite: &Suite,
         config: &LoadedConfig,
         mut load: impl FnMut(&Path) -> Result<C, CoreError>,

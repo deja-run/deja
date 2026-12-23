@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use deja_core::audit::SnapshotAudit;
 use deja_core::{
     ArtifactKind, CacheMissReason, CacheStatus, DEFAULT_FLOW_SCHEMA_VERSION, ExecutionResult,
     FailureCategory, FlowClosure, FlowReferenceKind, Goal, RunArtifact, RunCommand, RunOutcome,
@@ -901,8 +902,22 @@ pub struct ExecutedAttempt {
     pub timing: RunTimingBreakdown,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
+    /// What `takeScreenshot` wrote, in order.
+    pub screenshots: Vec<TakenScreenshot>,
+    /// Only with [`AttemptOutput::capture_final_screenshot`]. The error is redacted.
+    pub final_screenshot: Option<Result<Vec<u8>, String>>,
     /// How the attempt used app-state checkpoints (`None` when disabled).
     pub checkpoint: Option<deja_flow::CheckpointReport>,
+    /// Redacted accessibility and layout findings. Empty without `--audit`.
+    pub audit: SnapshotAudit,
+}
+
+/// A file from `takeScreenshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenScreenshot {
+    pub path: PathBuf,
+    /// Path inside [`AttemptOutput::screenshot_dir`], or else inside the workspace. Redacted.
+    pub name: String,
 }
 
 /// Where one attempt writes its files.
@@ -914,6 +929,8 @@ pub struct AttemptOutput<'a> {
     /// Isolates `takeScreenshot` paths per goal and attempt in batch runs, via
     /// [`FlowExecutionConfig::screenshot_dir_override`].
     pub screenshot_dir: Option<&'a Path>,
+    /// See [`FlowExecutionConfig::capture_final_screenshot`].
+    pub capture_final_screenshot: bool,
 }
 
 /// How `config` runs `closure`, reading its files from memory.
@@ -971,6 +988,8 @@ pub async fn execute_single_attempt(
 
     let mut exec_cfg = flow_execution_config(config, closure, timeout_ms, redaction);
     exec_cfg.screenshot_dir_override = output.screenshot_dir.map(Path::to_path_buf);
+    exec_cfg.capture_final_screenshot = output.capture_final_screenshot;
+    exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
     let trace = output
         .evidence
@@ -1042,6 +1061,13 @@ pub async fn execute_single_attempt(
         errors.push(redaction.redact_str(hook_err));
     }
 
+    let mut audit = std::mem::take(&mut outcome.audit);
+    audit.findings = audit
+        .findings
+        .into_iter()
+        .map(|finding| finding.map_text(|text| redaction.redact_str(text)))
+        .collect();
+
     let mut artifacts = Vec::new();
     for shot in &outcome.screenshots {
         artifacts.push(RunArtifact {
@@ -1051,6 +1077,15 @@ pub async fn execute_single_attempt(
             attempt: None,
         });
     }
+    let screenshot_root = output.screenshot_dir.unwrap_or(&config.workspace_root);
+    let screenshots = outcome
+        .screenshots
+        .iter()
+        .map(|path| TakenScreenshot {
+            path: path.clone(),
+            name: redaction.redact_str(&workspace_relative_display(screenshot_root, path)),
+        })
+        .collect();
     if !outcome.passed && !cancel.is_cancelled() {
         let evidence = FailureEvidence {
             config,
@@ -1077,7 +1112,13 @@ pub async fn execute_single_attempt(
         timing: outcome.timing,
         errors,
         artifacts,
+        screenshots,
+        final_screenshot: outcome
+            .final_screenshot
+            .take()
+            .map(|taken| taken.map_err(|err| redaction.redact_str(&err))),
         checkpoint: outcome.checkpoint.clone(),
+        audit,
     }
 }
 
@@ -1258,6 +1299,7 @@ pub fn build_base_report(
         visible_context: None,
         selection_reason: None,
         failed_step: None,
+        audit: None,
     }
 }
 

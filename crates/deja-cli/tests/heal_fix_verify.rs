@@ -610,6 +610,30 @@ async fn heal_never_touches_screenshots_of_the_workspace() {
 }
 
 #[tokio::test]
+async fn the_audit_of_a_healed_flow_does_not_compare_its_time() {
+    let ws = Ws::new();
+    let test = ["test", "flows", "--heal", "--audit", "all", "--json"];
+    let run = |app: App| {
+        let (ws, test) = (&ws, &test);
+        async move {
+            let ran = ws.deja(&app, test).await;
+            assert_eq!(ran.code, 0, "{ran:?}");
+            let goal = ran.json()["goals"][0].clone();
+            let audit = goal["report"]["audit"].clone();
+            assert!(audit.is_object(), "{goal}");
+            (goal["outcome"].clone(), audit.to_string())
+        }
+    };
+    let (outcome, audit) = run(App::renamed()).await;
+    assert_eq!(outcome, "repaired");
+    assert!(!audit.contains("perf.regression"), "{audit}");
+    // Without earlier runs, a flow that passes on its own says that there is nothing to compare.
+    let (outcome, audit) = run(working()).await;
+    assert_eq!(outcome, "passed");
+    assert!(audit.contains("perf.regression"), "{audit}");
+}
+
+#[tokio::test]
 async fn heal_refuses_only_the_fixture_values_that_a_candidate_adds() {
     let ws = Ws::new();
     ws.config(json!({"fixtureCredentials": [{"label": "old", "value": "first-value"}, {"label": "new", "value": "second-value"}]}));

@@ -14,7 +14,7 @@ use deja_explore::{
 use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601};
 
 use crate::CliDeps;
-use crate::cli::{NetFlags, RunArgs, VerifyArgs};
+use crate::cli::{AuditArgs, NetFlags, RunArgs, VerifyArgs};
 use crate::commands::exec_common::{
     GoalTargetFilter, build_consumer_flows, emit_early_exec_error, make_walk_identity,
     parse_goals_file_for_target, validate_distinct_outputs, validate_explicit_output_path,
@@ -378,6 +378,7 @@ fn batch_args(args: &VerifyArgs) -> RunArgs {
         summary: false,
         checkpoints: false,
         net: NetFlags::default(),
+        audit: AuditArgs::default(),
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),

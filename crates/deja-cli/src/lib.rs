@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod contact_sheet;
 pub mod daemon;
 pub mod driver_factory;
 pub mod exit_codes;
@@ -128,6 +129,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
             );
             EXIT_USAGE_OR_CONFIG
         }
+        Some(Commands::Init(ref args)) => {
+            commands::init::run(args, explicit_config, cli.json, effective_deps)
+        }
         Some(Commands::Run(ref args)) => {
             let net = NetRequest {
                 command: "run",
@@ -192,6 +196,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Verify(ref args)) => {
             commands::verify::run(args, explicit_config, cli.json, effective_deps).await
+        }
+        Some(Commands::Shots(ref args)) => {
+            commands::shots::run(args, explicit_config, cli.json, effective_deps).await
         }
         Some(Commands::Remember(ref args)) => {
             commands::remember::run(args, explicit_config, cli.json, effective_deps).await
