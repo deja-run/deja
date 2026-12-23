@@ -934,6 +934,7 @@ async fn execute_single_closure_attempt(
     exec_cfg.screenshot_confine_to_dir = true;
     exec_cfg.screenshot_no_clobber = true;
     exec_cfg.script_http = Arc::clone(&config.script_http);
+    exec_cfg.allow_system_clipboard = false;
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
@@ -3736,6 +3737,7 @@ async fn handle_deja_exec_batch(
         exec_cfg.screenshot_confine_to_dir = true;
         exec_cfg.screenshot_no_clobber = true;
         exec_cfg.capture_final_visible_context = observe_final;
+        exec_cfg.allow_system_clipboard = false;
         let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
         let exec_t0 = Instant::now();

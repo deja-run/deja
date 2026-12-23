@@ -23,7 +23,7 @@ use boa_engine::builtins::promise::PromiseState;
 use boa_engine::context::{ContextBuilder, HostHooks};
 use boa_engine::module::IdleModuleLoader;
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::object::builtins::JsPromise;
+use boa_engine::object::builtins::{JsPromise, JsProxy};
 use boa_engine::property::PropertyKey;
 use boa_engine::realm::Realm;
 use boa_engine::{
@@ -61,13 +61,14 @@ const MAX_ENGINES: usize = 64;
 
 /// `console.log` lines kept per script.
 const MAX_LOG_LINES: usize = 200;
-/// Longest `console.log` line taken from a script. Callers redact it before shortening it further.
-const MAX_RAW_LOG_CHARS: usize = 16 * 1024;
+/// Longest `console.log` line or error message taken from a script. A longer one is left out: its
+/// start could end with a part of a secret, which redaction does not find. Callers redact the text
+/// before they shorten it.
+const MAX_RAW_DIAGNOSTIC_CHARS: usize = 64 * 1024;
 
 /// Values looked at when searching `output` for secrets.
 const MAX_SECRET_SCAN_VALUES: usize = 10_000;
 const MAX_SECRET_SCAN_DEPTH: usize = 16;
-const MAX_ERROR_CHARS: usize = 4 * 1024;
 
 const PRELUDE: &str = include_str!("js_prelude.js");
 
@@ -582,20 +583,29 @@ impl Engine {
         }
         check_source(job.source.encode_utf16()).map_err(ScriptError::Limit)?;
 
-        let result = self.run_in_new_realm(job).map_err(|failure| match failure {
+        self.run_in_new_realm(job).map_err(|failure| match failure {
             Failure::Interrupted => job.limits.error(),
             Failure::Error(error) => script_error(&error, job.file.as_deref()),
-        });
-        if !job.limits.is_over() {
-            self.collect_output_secrets();
-        }
-        result
+        })
     }
 
     fn run_in_new_realm(&mut self, job: &Job) -> Result<ScriptValue, Failure> {
         let realm = self.context.create_realm()?;
         let outer = self.context.enter_realm(realm);
+        let global = self.context.global_object();
         let result = self.run(job);
+
+        // `output = {...}` replaces the shared object. Also after an error, which can show its values.
+        let replacement = data_property(&global, &PropertyKey::from(JsString::from("output")))
+            .and_then(|output| output.as_object())
+            .filter(|output| !JsObject::equals(output, &self.output));
+        self.collect_secrets(&self.output.clone());
+        if let Some(output) = replacement {
+            self.collect_secrets(&output);
+            if result.is_ok() {
+                self.output = output;
+            }
+        }
         self.context.enter_realm(outer);
         result
     }
@@ -611,21 +621,11 @@ impl Engine {
         let script = Script::parse(source, None, &mut self.context)?;
         let value = self.run_with_limits(&script, &job.limits)?;
         let value = self.settle(value)?;
-        let result = if job.needs_value {
-            self.script_value_of(&value)?
+        if job.needs_value {
+            self.script_value_of(&value)
         } else {
-            ScriptValue::default()
-        };
-
-        // `output = {...}` replaces the shared object.
-        let global = self.context.global_object();
-        if let Some(output) = global
-            .get(JsString::from("output"), &mut self.context)?
-            .as_object()
-        {
-            self.output = output.clone();
+            Ok(ScriptValue::default())
         }
-        Ok(result)
     }
 
     fn define_globals(&mut self, job: &Job) -> JsResult<()> {
@@ -717,12 +717,18 @@ impl Engine {
         })
     }
 
-    fn collect_output_secrets(&mut self) {
+    fn collect_secrets(&mut self, output: &JsObject) {
         let mut scan = SecretScan::default();
-        let output = JsValue::from(self.output.clone());
-        scan.visit_js(&output, None, 0, &mut self.context);
+        scan.visit_js(&output.clone().into(), None, 0, &mut self.context);
         let _ = with_host(|host| host.secrets.append(&mut scan.found));
     }
+}
+
+/// The value of an own property, without running any JavaScript. `None` for a getter, and for every
+/// property of a proxy.
+fn data_property(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
+    let object = object.try_borrow().ok()?;
+    object.properties().get(key)?.value().cloned()
 }
 
 /// Maestro decides `assertTrue` and `true:` conditions by the text of the value.
@@ -745,7 +751,7 @@ impl From<JsError> for Failure {
     }
 }
 
-/// Turns `error` into one short message, with the line for script files.
+/// Turns `error` into one message, with the line for script files.
 fn script_error(error: &JsError, file: Option<&str>) -> ScriptError {
     // `Error: text (path:line:column)`, then one line for each stack frame.
     let full = error.to_string();
@@ -756,7 +762,12 @@ fn script_error(error: &JsError, file: Option<&str>) -> ScriptError {
         Some(rest) => (rest, message[rest.len()..].split([' ', ',']).nth(3)),
         None => (message, None),
     };
-    let message: String = message.chars().take(MAX_ERROR_CHARS).collect();
+    let length = message.chars().count();
+    let message = if length > MAX_RAW_DIAGNOSTIC_CHARS {
+        format!("(an error message of {length} characters is too long to show)")
+    } else {
+        message.to_string()
+    };
     if error
         .as_native()
         .is_some_and(JsNativeError::is_runtime_limit)
@@ -799,8 +810,11 @@ fn console_log(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
         .to_string(context)?;
     with_host(|host| {
         if host.logs.len() < MAX_LOG_LINES {
-            let units: Vec<u16> = line.iter().take(MAX_RAW_LOG_CHARS).collect();
-            host.logs.push(String::from_utf16_lossy(&units));
+            host.logs.push(if line.len() > MAX_RAW_DIAGNOSTIC_CHARS {
+                format!("(a line of {} characters is too long to show)", line.len())
+            } else {
+                line.to_std_string_lossy()
+            });
         } else if host.logs.len() == MAX_LOG_LINES {
             host.logs
                 .push(format!("(only the first {MAX_LOG_LINES} lines are shown)"));
@@ -945,6 +959,7 @@ impl SecretScan {
         }
     }
 
+    /// Never runs JavaScript: a getter or a proxy could change something or send requests.
     fn visit_js(
         &mut self,
         value: &JsValue,
@@ -964,13 +979,16 @@ impl SecretScan {
             }
             return;
         };
+        if JsProxy::from_object(object.clone()).is_ok() {
+            return;
+        }
         for key in object.own_property_keys(context).unwrap_or_default() {
             let name = match &key {
                 PropertyKey::String(name) => name.to_std_string_lossy(),
                 PropertyKey::Index(index) => index.get().to_string(),
                 PropertyKey::Symbol(_) => continue,
             };
-            if let Ok(field) = object.get(key, context) {
+            if let Some(field) = data_property(&object, &key) {
                 self.visit_js(&field, secret_floor(&name).or(floor), depth + 1, context);
             }
         }
@@ -1350,6 +1368,81 @@ mod tests {
         let source = "for (let i = 0; i < 1000; i++) console.log('x'.repeat(100000))";
         let logs = js.run_file(source, None).await.logs;
         assert_eq!(logs.len(), MAX_LOG_LINES + 1);
-        assert_eq!(logs[0].len(), MAX_RAW_LOG_CHARS);
+        assert_eq!(logs[0], "(a line of 100000 characters is too long to show)");
+        let error = js.failure("throw new Error('x'.repeat(100000))").await;
+        assert!(error.contains("too long to show"), "{error}");
+        assert!(!error.contains("xx"), "{error}");
+    }
+
+    fn redacted(js: &Scripts, text: &str) -> String {
+        let redactor = deja_core::provider_key_redactor(std::iter::empty::<(&str, &str)>());
+        js.runtime.secrets.add_to(&redactor).redact(text)
+    }
+
+    #[tokio::test]
+    async fn secrets_in_a_replaced_output_are_recorded_even_after_an_error() {
+        let endings = [
+            "throw new Error(output.apiToken)",
+            "while (true) {}",
+            "Promise.reject(output.apiToken)",
+            "1",
+        ];
+        for ending in endings {
+            let mut js = Scripts::new();
+            js.text("output.first = 'kept'").await;
+            let source = format!(
+                "output.password = 'in-the-old-output'; output = {{apiToken: 'secret_thrown_12345'}};
+                console.log(output.apiToken); {ending}"
+            );
+            let evaluation = js.run_file(&source, None).await;
+            let texts = format!("{:?} {:?}", evaluation.result, evaluation.logs);
+            assert!(texts.contains("secret_thrown_12345"), "{texts}");
+            let texts = redacted(&js, &format!("{texts} in-the-old-output"));
+            assert!(!texts.contains("secret_thrown_12345"), "{texts}");
+            assert!(!texts.contains("in-the-old-output"), "{texts}");
+            // Only a script that succeeds replaces the shared object.
+            let kept = if ending == "1" { "undefined" } else { "kept" };
+            assert_eq!(js.text("output.first").await, kept, "{ending}");
+        }
+
+        // A script that runs out of time.
+        let mut js = Scripts::with(Arc::new(NoScriptHttp), Duration::from_millis(200));
+        let source = "output = {apiToken: 'secret_slow_12345'}; console.log(output.apiToken);
+            const f = (n) => n < 1 ? 1 : f(n - 1) + f(n - 1); f(60)";
+        let logs = js.run_file(source, None).await.logs.join("");
+        assert_eq!(logs, "secret_slow_12345");
+        assert_eq!(redacted(&js, &logs), "<redacted-secret>");
+    }
+
+    #[tokio::test]
+    async fn looking_for_secrets_never_runs_javascript() {
+        let mut js = Scripts::new();
+        js.text(
+            "output.calls = 0;
+            const count = () => { output.calls++; return 'never-returned' };
+            output.token = {
+                get value() { return count() },
+                get broken() { count(); throw new Error('no') },
+                plain: 'plain-secret-1',
+                list: ['listed-secret-2'],
+            };
+            const traps = { get: count, ownKeys: count, getOwnPropertyDescriptor: count };
+            output.proxy = new Proxy({ password: 'x' }, traps);
+            'done'",
+        )
+        .await;
+        assert_eq!(js.text("output.calls").await, "0");
+        assert_eq!(
+            redacted(&js, "plain-secret-1 listed-secret-2"),
+            "<redacted-secret> <redacted-secret>"
+        );
+
+        // `output` itself can have a getter, too. It then does not replace the shared object.
+        js.text(
+            "const shared = output;
+            Object.defineProperty(globalThis, 'output', { get() { shared.calls++; return {} } })",
+        )
+        .await;
+        assert_eq!(js.text("output.calls").await, "0");
     }
 }

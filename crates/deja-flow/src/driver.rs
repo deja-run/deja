@@ -784,6 +784,28 @@ impl GeoPoint {
         Self::parse(latitude, longitude)
     }
 
+    /// The point after `part` (0 to 1) of the way to `other`. Like [`Self::meters_to`], takes the
+    /// short way around, which can cross the 180th meridian.
+    pub(crate) fn toward(self, other: Self, part: f64) -> Self {
+        if part >= 1.0 {
+            return other;
+        }
+        let wrap = |degrees: f64| {
+            if degrees > 180.0 {
+                degrees - 360.0
+            } else if degrees < -180.0 {
+                degrees + 360.0
+            } else {
+                degrees
+            }
+        };
+        let turn = wrap(other.longitude - self.longitude);
+        Self {
+            latitude: self.latitude + (other.latitude - self.latitude) * part,
+            longitude: wrap(self.longitude + turn * part),
+        }
+    }
+
     /// Distance along the surface.
     pub(crate) fn meters_to(self, other: Self) -> f64 {
         const EARTH_RADIUS_METERS: f64 = 6_371_000.0;
@@ -1197,5 +1219,34 @@ pub trait PlatformDriver: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, WaitSelectorOutcome> {
         Box::pin(async move { selector::wait_local(self, req, cancel).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_between_take_the_short_way_around() {
+        let point = |latitude, longitude| GeoPoint {
+            latitude,
+            longitude,
+        };
+        for (from, to, part, expected) in [
+            ((0.0, 179.0), (0.0, -179.0), 0.25, (0.0, 179.5)),
+            ((0.0, 179.0), (0.0, -179.0), 0.75, (0.0, -179.5)),
+            ((0.0, -179.0), (4.0, 179.0), 0.75, (3.0, 179.5)),
+            ((0.0, 179.0), (0.0, -179.0), 1.0, (0.0, -179.0)),
+            ((0.0, 180.0), (0.0, -180.0), 0.5, (0.0, 180.0)),
+            ((10.0, -20.0), (20.0, 40.0), 0.5, (15.0, 10.0)),
+            ((0.0, -90.0), (0.0, 90.0), 0.5, (0.0, 0.0)),
+        ] {
+            let between = point(from.0, from.1).toward(point(to.0, to.1), part);
+            assert_eq!(
+                between,
+                point(expected.0, expected.1),
+                "{from:?} {to:?} {part}"
+            );
+        }
     }
 }

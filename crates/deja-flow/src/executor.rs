@@ -283,6 +283,9 @@ const CHECKPOINT_SETTLE_POLLS: usize = 12;
 /// `console.log` lines kept per flow run, and characters kept per line.
 const MAX_SCRIPT_LOG_LINES: usize = 1_000;
 const MAX_SCRIPT_LOG_LINE_CHARS: usize = 4 * 1024;
+/// Characters kept of a script's error message, and of the expression in front of it.
+const MAX_SCRIPT_ERROR_CHARS: usize = 4 * 1024;
+const MAX_SHOWN_EXPRESSION_CHARS: usize = 500;
 /// Location updates `travel` sends between two points at most, like Maestro.
 const TRAVEL_STEPS_PER_LEG: f64 = 50.0;
 /// Longest time one `travel` may take.
@@ -349,6 +352,9 @@ pub struct FlowExecutionConfig {
     pub script_http: Arc<dyn ScriptHttpClient>,
     /// How long one script may run, without the time it waits for HTTP responses.
     pub script_timeout: Duration,
+    /// Whether clipboard commands may use the clipboard of the device. A simulator can share it with
+    /// the host, so without this they only use the text that the flow itself copied.
+    pub allow_system_clipboard: bool,
     /// Makes the `inputRandom*` commands type the same text on every run.
     pub random_seed: Option<u64>,
     /// Filled while flows run. Redact with these too when reporting anything about a run.
@@ -384,6 +390,7 @@ impl FlowExecutionConfig {
             checkpoints: None,
             script_http: Arc::new(NoScriptHttp),
             script_timeout: DEFAULT_SCRIPT_TIMEOUT,
+            allow_system_clipboard: true,
             random_seed: None,
             runtime_secrets: RuntimeSecrets::default(),
         }
@@ -1220,6 +1227,11 @@ impl FlowExecutor {
         redact_combined(&self.config.redactor, &self.provider_redactor(), text)
     }
 
+    /// Redacts all of `text` before shortening it, so that no part of a secret stays at the end.
+    fn scrub_and_shorten(&self, text: &str, max_chars: usize) -> String {
+        self.scrub(text).chars().take(max_chars).collect()
+    }
+
     /// Also hides the secrets that scripts got so far.
     fn provider_redactor(&self) -> ProviderKeyRedactor {
         self.config
@@ -1235,12 +1247,19 @@ impl FlowExecutor {
         kind: StepFailureKind,
         message: &str,
     ) -> Box<FailedStepContext> {
+        let message = match kind {
+            // Scripts choose these messages, so they can be very long.
+            StepFailureKind::ScriptError | StepFailureKind::LimitExceeded => {
+                self.scrub_and_shorten(message, MAX_SCRIPT_ERROR_CHARS)
+            }
+            _ => self.scrub(message),
+        };
         Box::new(FailedStepContext {
             step_index,
             command: command.to_string(),
             label: self.scrub(&label.into()),
             kind,
-            message: self.scrub(message),
+            message,
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
@@ -1307,9 +1326,15 @@ impl FlowExecutor {
                         .run_script(source, None, true, state, cancel)
                         .await
                         .map_err(|err| match err {
-                            FlowExecutionError::Script(message) => FlowExecutionError::Script(
-                                format!("`${{{}}}`: {message}", source.trim()),
-                            ),
+                            FlowExecutionError::Script(message) => {
+                                FlowExecutionError::Script(format!(
+                                    "`${{{}}}`: {message}",
+                                    self.scrub_and_shorten(
+                                        source.trim(),
+                                        MAX_SHOWN_EXPRESSION_CHARS
+                                    )
+                                ))
+                            }
                             other => other,
                         })?;
                     push_bounded(&mut out, &value.text)?;
@@ -1340,12 +1365,7 @@ impl FlowExecutor {
         };
         let evaluation = state.scripts.evaluate(input, cancel).await;
         for line in evaluation.logs {
-            // Shorten only after redaction, so that no part of a secret stays.
-            let line: String = self
-                .scrub(&line)
-                .chars()
-                .take(MAX_SCRIPT_LOG_LINE_CHARS)
-                .collect();
+            let line = self.scrub_and_shorten(&line, MAX_SCRIPT_LOG_LINE_CHARS);
             info!(target: "deja::script", "{line}");
             if state.script_logs.len() < MAX_SCRIPT_LOG_LINES {
                 state.script_logs.push(line);
@@ -2877,7 +2897,7 @@ impl FlowExecutor {
         if value.truthy {
             return Ok(());
         }
-        let actual: String = self.scrub(&value.text).chars().take(200).collect();
+        let actual = self.scrub_and_shorten(&value.text, 200);
         Err(self.failed_step(
             step_index,
             step.command_name(),
@@ -3060,7 +3080,7 @@ impl FlowExecutor {
     }
 
     /// Remembers `text` for `pasteText` and `maestro.copiedText`, and puts it on the device clipboard
-    /// if there is one.
+    /// if there is one that the flow may use.
     async fn copy<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
@@ -3068,9 +3088,13 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<(), DriverError> {
-        let copied = match driver.set_clipboard(&text, cancel).await {
-            Err(DriverError::Unsupported(_)) => Ok(()),
-            other => other,
+        let copied = if self.config.allow_system_clipboard {
+            match driver.set_clipboard(&text, cancel).await {
+                Err(DriverError::Unsupported(_)) => Ok(()),
+                other => other,
+            }
+        } else {
+            Ok(())
         };
         state.scripts.copied_text = Some(text);
         copied
@@ -3112,6 +3136,15 @@ impl FlowExecutor {
         let (command, label) = (step.command_name(), step.display_label());
         let text = match state.scripts.copied_text.clone() {
             Some(text) => Some(text),
+            None if !self.config.allow_system_clipboard => {
+                return Err(self.failed_step(
+                    step_index,
+                    command,
+                    label,
+                    StepFailureKind::Other,
+                    "nothing to paste: no earlier step copied text, and this run may not read the device clipboard",
+                ));
+            }
             None => match driver.get_clipboard(cancel).await {
                 Err(DriverError::Unsupported(_)) => None,
                 other => other
@@ -3193,10 +3226,23 @@ impl FlowExecutor {
         }
         let point = GeoPoint::parse(&degrees[0], &degrees[1])
             .map_err(|err| self.invalid_value(step, step_index, &err))?;
-        driver
-            .set_location(point, cancel)
+        self.move_device(driver, point, state, cancel)
             .await
             .map_err(|err| self.driver_err_to_failed_step(step_index, command, label, err))
+    }
+
+    /// Sets the location. The app can show something else there, so what was on screen is outdated.
+    async fn move_device<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        point: GeoPoint,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<(), DriverError> {
+        driver.set_location(point, cancel).await?;
+        state.last_hierarchy = None;
+        state.last_hierarchy_is_fresh = false;
+        Ok(())
     }
 
     fn invalid_value(
@@ -3333,8 +3379,7 @@ impl FlowExecutor {
 
         let driver_error =
             |err| self.driver_err_to_failed_step(step_index, command, label.clone(), err);
-        driver
-            .set_location(points[0], cancel)
+        self.move_device(driver, points[0], state, cancel)
             .await
             .map_err(driver_error)?;
         for leg in points.windows(2) {
@@ -3349,13 +3394,8 @@ impl FlowExecutor {
                     () = cancel.cancelled() => return Err(driver_error(DriverError::Cancelled)),
                     () = tokio::time::sleep(due.saturating_sub(started.elapsed())) => {}
                 }
-                let between = |from: f64, to: f64| from + (to - from) * part;
-                let position = GeoPoint {
-                    latitude: between(leg[0].latitude, leg[1].latitude),
-                    longitude: between(leg[0].longitude, leg[1].longitude),
-                };
-                driver
-                    .set_location(position, cancel)
+                let position = leg[0].toward(leg[1], part);
+                self.move_device(driver, position, state, cancel)
                     .await
                     .map_err(driver_error)?;
             }

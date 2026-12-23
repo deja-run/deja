@@ -128,6 +128,7 @@ struct MockDriver {
     hierarchies: Arc<Mutex<Vec<UiHierarchy>>>,
     launch_count: Arc<AtomicUsize>,
     shutdown_count: Arc<AtomicUsize>,
+    clipboard_calls: Arc<AtomicUsize>,
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
@@ -144,6 +145,7 @@ impl MockDriver {
             hierarchies: Arc::new(Mutex::new(hierarchies)),
             launch_count: Arc::new(AtomicUsize::new(0)),
             shutdown_count: Arc::new(AtomicUsize::new(0)),
+            clipboard_calls: Arc::new(AtomicUsize::new(0)),
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
@@ -171,6 +173,23 @@ impl MockDriver {
 impl PlatformDriver for MockDriver {
     fn platform(&self) -> &'static str {
         "ios"
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Some("from the host".to_string())) })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        _text: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 
     fn is_daemon_backed(&self) -> bool {
@@ -2036,6 +2055,56 @@ async fn scripts_run_in_batches_without_network_and_in_workspace_flows_with_it()
     let text = resp.to_string();
     assert!(text.contains("assertTrue"), "{resp}");
     assert!(!text.contains("fetched-token-123"), "{resp}");
+
+    client.close_and_join().await;
+}
+
+/// The Simulator app can sync its clipboard with the host's.
+#[tokio::test]
+async fn mcp_flows_never_use_the_device_clipboard() {
+    let ws = TempWs::new("clipboard");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let header = "appId: dev.deja.mcp.test\n---\n";
+    let own_text = "- setClipboard: Hello\n- pasteText\n- copyTextFrom: Home\n- pasteText\n- assertTrue: ${maestro.copiedText == 'Home'}\n- assertVisible: Home\n";
+    ws.write("flows/own.yaml", &format!("{header}{own_text}"));
+    ws.write(
+        "flows/paste.yaml",
+        &format!("{header}- pasteText\n- assertVisible: Home\n"),
+    );
+    let screen = make_hierarchy("dev.deja.mcp.test", vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![screen]);
+    let clipboard_calls = driver.clipboard_calls.clone();
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let calls = [
+        ("deja_exec_batch", json!({"steps": own_text}), true),
+        ("deja_exec_batch", json!({"steps": "- pasteText\n"}), false),
+        (
+            "deja_remember",
+            json!({"goal": "use own text", "flow": "flows/own.yaml"}),
+            true,
+        ),
+        (
+            "deja_remember",
+            json!({"goal": "paste", "flow": "flows/paste.yaml"}),
+            false,
+        ),
+    ];
+    for (id, (tool, arguments, passes)) in calls.into_iter().enumerate() {
+        let resp = client.call_tool(json!(id + 1), tool, arguments).await;
+        let text = resp.to_string();
+        assert_eq!(text.contains("nothing to paste"), !passes, "{resp}");
+        if passes {
+            assert_ne!(resp["result"]["isError"], true, "{resp}");
+        }
+        assert!(!text.contains("from the host"), "{resp}");
+    }
+    assert_eq!(clipboard_calls.load(Ordering::SeqCst), 0);
 
     client.close_and_join().await;
 }

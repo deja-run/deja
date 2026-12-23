@@ -18,8 +18,8 @@ const MAX_REDIRECTS: usize = 10;
 /// test backends often run. Flows are trusted code, but the servers they talk to are not, so:
 ///
 /// - responses are limited in size and time;
-/// - a redirect to another origin does not get the script's headers, and a redirect never moves
-///   from `https` to `http`;
+/// - a redirect to another origin does not get the script's headers, is refused if it would get the
+///   body, and never moves from `https` to `http`;
 /// - errors name only the method, the scheme, and the host, because the rest can hold secrets.
 #[derive(Debug, Default)]
 pub struct ReqwestScriptHttpClient {
@@ -131,6 +131,13 @@ async fn send_following_redirects(
             return Err("the server redirected to an insecure or unsupported URL".to_string());
         }
         if next.origin() != url.origin() {
+            // The script chose who gets the body, not the server.
+            if body.is_some() {
+                return Err(
+                    "the server redirected the request to another origin, which must not get its body"
+                        .to_string(),
+                );
+            }
             let kept = [ACCEPT, CONTENT_TYPE];
             headers = headers
                 .iter()
@@ -300,6 +307,51 @@ mod tests {
         assert!(last.starts_with("GET /end"), "{last}");
         assert!(last.contains("accept: text/plain"), "{last}");
         assert!(!last.contains("header-secret"), "{last}");
+    }
+
+    #[test]
+    fn a_body_is_resent_only_to_the_same_origin() {
+        for (status, method) in [
+            ("307 Temporary Redirect", "POST"),
+            ("308 Permanent Redirect", "POST"),
+            // Only POST turns into GET here, so PUT would keep its body.
+            ("302 Found", "PUT"),
+        ] {
+            let (other, other_requests) = serve(vec![reply("200 OK", "", "leaked")]);
+            let (origin, _requests) = serve(vec![reply(
+                status,
+                &format!("location: {other}/end\r\n"),
+                "",
+            )]);
+            let err = send(&request(
+                method,
+                format!("{origin}/start"),
+                Some("body-secret"),
+            ))
+            .unwrap_err();
+            assert!(err.contains("another origin"), "{status}: {err}");
+            assert!(!err.contains("body-secret"), "{status}: {err}");
+            assert!(other_requests.try_recv().is_err(), "{status}");
+        }
+
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let (origin, requests) = serve(vec![
+                reply(status, "location: /next\r\n", ""),
+                reply("200 OK", "", "done"),
+            ]);
+            let response = send(&request("POST", format!("{origin}/start"), Some("body"))).unwrap();
+            assert_eq!(response.body, "done");
+            assert!(requests.recv().unwrap().starts_with("POST /start"));
+            let second = requests.recv().unwrap();
+            assert!(second.starts_with("POST /next"), "{second}");
+            assert!(second.ends_with("\r\n\r\nbody"), "{second}");
+        }
+
+        // Without a body there is nothing to protect.
+        let (other, _other_requests) = serve(vec![reply("200 OK", "", "done")]);
+        let location = format!("location: {other}/end\r\n");
+        let (origin, _requests) = serve(vec![reply("307 Temporary Redirect", &location, "")]);
+        assert_eq!(send(&request("GET", origin, None)).unwrap().body, "done");
     }
 
     #[test]

@@ -25,6 +25,8 @@ struct Device {
     events: Mutex<Vec<String>>,
     clipboard: Mutex<Option<String>>,
     nodes: Vec<UiNode>,
+    /// What the screen shows instead once the location has changed.
+    nodes_after_move: Option<Vec<UiNode>>,
     /// Whether the driver has the clipboard and device commands.
     extended: bool,
 }
@@ -36,6 +38,7 @@ impl Device {
             events: Mutex::default(),
             clipboard: Mutex::default(),
             nodes: vec![node("home", "Home", None, None)],
+            nodes_after_move: None,
             extended: true,
         }
     }
@@ -136,6 +139,11 @@ impl PlatformDriver for Device {
         _: Option<&'a str>,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
+        let moved = self.events().iter().any(|e| e.starts_with("location "));
+        let nodes = match &self.nodes_after_move {
+            Some(nodes) if moved => nodes,
+            _ => &self.nodes,
+        };
         let mut hierarchy = UiHierarchy {
             app_id: "dev.deja.checkout".to_string(),
             state: "running_foreground".to_string(),
@@ -143,7 +151,7 @@ impl PlatformDriver for Device {
             truncated: false,
             hierarchy_hash: String::new(),
             unchanged: false,
-            nodes: self.nodes.clone(),
+            nodes: nodes.clone(),
         };
         hierarchy.hierarchy_hash = hierarchy.hierarchy_hash_hex();
         Box::pin(async move { Ok(hierarchy) })
@@ -225,6 +233,10 @@ impl PlatformDriver for Device {
         Box::pin(async { Ok(()) })
     }
     fn get_clipboard<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, Option<String>> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("read clipboard".to_string());
         let text = self.clipboard.lock().unwrap().clone();
         Box::pin(async { Ok(text) })
     }
@@ -627,8 +639,32 @@ async fn clipboard_commands_share_the_copied_text() {
     *device.clipboard.lock().unwrap() = Some("from the device".to_string());
     assert_eq!(
         run_ok(&device, "- pasteText\n").await,
-        ["type from the device"]
+        ["read clipboard", "type from the device"]
     );
+}
+
+#[tokio::test]
+async fn flows_without_clipboard_access_only_use_their_own_text() {
+    let workspace = Workspace::new(&[]);
+    let config = || FlowExecutionConfig {
+        allow_system_clipboard: false,
+        ..workspace.config()
+    };
+    let device = Device::new();
+    *device.clipboard.lock().unwrap() = Some("from the host".to_string());
+    let steps = "- setClipboard: one\n- pasteText\n- copyTextFrom: Home\n- pasteText\n- inputText: ${maestro.copiedText}\n";
+    let outcome = run_with(&device, config(), steps).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(device.events(), ["type one", "type Home", "type Home"]);
+
+    let device = Device::new();
+    *device.clipboard.lock().unwrap() = Some("from the host".to_string());
+    let outcome = run_with(&device, config(), "- pasteText\n").await;
+    let failed = outcome.failed_step.unwrap();
+    assert_eq!(failed.command, "pasteText");
+    assert_eq!(failed.kind, StepFailureKind::Other);
+    assert!(failed.message.contains("nothing to paste"), "{failed:?}");
+    assert!(device.events().is_empty());
 }
 
 #[tokio::test]
@@ -677,6 +713,43 @@ async fn device_commands_reach_the_driver() {
             "location 0.000,0.001",
         ]
     );
+}
+
+#[tokio::test]
+async fn travel_crosses_the_180th_meridian_the_short_way() {
+    let steps = "- travel: { points: [\"0,179\", \"0,-179\"], speed: 700000 }\n";
+    let events = run_ok(&Device::new(), steps).await;
+    let longitudes: Vec<f64> = events
+        .iter()
+        .map(|event| event.split_once(',').unwrap().1.parse().unwrap())
+        .collect();
+    assert!(longitudes.len() >= 3, "{events:?}");
+    assert!(longitudes.iter().all(|l| l.abs() >= 179.0), "{events:?}");
+    assert_eq!(longitudes.last(), Some(&-179.0));
+}
+
+#[tokio::test]
+async fn a_new_location_makes_the_known_screen_outdated() {
+    for step in [
+        "- setLocation: { latitude: 1, longitude: 2 }\n",
+        "- travel: { points: [\"1,2\"] }\n",
+        "- travel: { points: [\"0,0\", \"0,0.001\"], speed: 4000 }\n",
+    ] {
+        let device = Device {
+            nodes_after_move: Some(vec![node("shop", "Shop nearby", None, None)]),
+            ..Device::new()
+        };
+        let workspace = Workspace::new(&[]);
+        let config = FlowExecutionConfig {
+            capture_final_visible_context: true,
+            ..workspace.config()
+        };
+        let outcome = run_with(&device, config, &format!("- assertVisible: Home\n{step}")).await;
+        assert!(outcome.passed, "{step} {:?}", outcome.failed_step);
+        let context = format!("{:?}", outcome.final_visible_context.unwrap());
+        assert!(context.contains("Shop nearby"), "{step} {context}");
+        assert!(!context.contains("Home"), "{step} {context}");
+    }
 }
 
 #[tokio::test]
@@ -839,6 +912,45 @@ async fn runtime_secrets_never_reach_the_outcome() {
             secrets.add_to(&empty).redact("fresh-token-1"),
             "<redacted-secret>"
         );
+    }
+}
+
+/// `output = {...}` replaces the shared object, and the script fails before that takes effect.
+#[tokio::test]
+async fn secrets_of_a_failing_script_are_redacted() {
+    let steps = r#"
+- evalScript: |
+    output = { apiToken: "secret_thrown_12345" };
+    console.log(output.apiToken);
+    throw new Error(output.apiToken);
+"#;
+    let outcome = run(&Device::new(), steps).await;
+    assert_eq!(outcome.script_logs, ["<redacted-secret>"]);
+    let failed = outcome.failed_step.as_ref().unwrap();
+    assert_eq!(failed.kind, StepFailureKind::ScriptError);
+    assert!(failed.message.contains("<redacted-secret>"), "{failed:?}");
+    assert!(!format!("{outcome:?}").contains("secret_thrown"));
+}
+
+/// Shortening before redaction would leave a part of the secret that no longer looks like it.
+#[tokio::test]
+async fn long_diagnostics_never_show_a_part_of_a_secret() {
+    let secret = format!("qqfrontqq{}zzbackzz", "-".repeat(40));
+    for limit in [4 * 1024, 16 * 1024, 64 * 1024] {
+        // The secret crosses the limit, also with some words in front of the message.
+        let steps = format!(
+            "- evalScript: \"output.token = '{secret}'\"\n- evalScript: \"const text = 'x'.repeat({}) + output.token + 'y'.repeat(100); console.log(text); throw new Error(text)\"\n",
+            limit - 45
+        );
+        let outcome = run(&Device::new(), &steps).await;
+        assert_eq!(outcome.script_logs.len(), 1);
+        let failed = outcome.failed_step.as_ref().unwrap();
+        assert_eq!(failed.kind, StepFailureKind::ScriptError);
+        for text in [&outcome.script_logs[0], &failed.message] {
+            assert!(!text.is_empty() && text.chars().count() <= 4 * 1024);
+        }
+        let all = format!("{outcome:?}");
+        assert!(!all.contains("qqf") && !all.contains("zzb"), "{limit}");
     }
 }
 

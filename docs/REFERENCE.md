@@ -215,12 +215,14 @@ Other variables do not last from one script to the next. Maestro's `faker` and `
   `limit_exceeded`.
 
 Limits for one script: 10 seconds without the time spent waiting for HTTP, 5 million loop rounds, 100 HTTP
-requests and 200 log lines. After a script hits the time limit, no more scripts run in that flow. There is no
+requests and 200 log lines. Log lines and error messages are cut after 4,096 characters, and left out if they have
+more than 65,536. After a script hits the time limit, no more scripts run in that flow. There is no
 separate memory limit, so run only scripts you trust.
 
 HTTP calls may go to any `http` or `https` address, including `localhost`. Each may take 30 seconds and
 return 2 MiB. Up to 10 redirects are followed, never from `https` to `http`, and a redirect to another origin
-does not get your headers.
+does not get your headers. If a redirect would send the request's body to another origin (status 307 or 308), the
+request fails.
 
 **Secrets.** Reports, logs and errors hide the values of secret-like names, also when a script sets
 them (`output.token`) or gets them from a server (`{"token": ...}`). Déjà cannot recognize a secret that a script
@@ -238,7 +240,8 @@ has changed, for example by splitting it, so do not do that in `console.log` or 
 
 On Web only the flow sees the copied text, not the browser. The Simulator app can sync its clipboard with
 your Mac (Edit > Automatically Sync Pasteboard). While that is on, these commands also read and replace the Mac's
-clipboard.
+clipboard. Flows that run through the MCP server never use the simulator's clipboard, only the text that the flow
+copied itself.
 
 #### Device commands
 
@@ -1012,7 +1015,8 @@ What the server will not do, whatever a tool call says:
   Every pattern is bounded and linear: a 1 MB hostile string goes through the redactor in well under 100 ms (tested). Artifact paths are relative to the workspace.
 - `deja_exec_batch` runs `evalScript` and `${...}` but without HTTP, and refuses `runScript`. Its result has the
   `console.log` lines in `scriptLogs`. Scripts of workspace flows may use HTTP. In every MCP flow, `openBrowser`
-  follows the rules of `openLink` (Web only, on the configured origin), and airplane mode commands are refused.
+  follows the rules of `openLink` (Web only, on the configured origin), airplane mode commands are refused, and
+  clipboard commands use only the text that the flow copied itself, never the device's clipboard.
 - One writer per store: a second `deja_run`, `deja_remember` or `deja_explore` while one is running is
   refused at once with `error.code` `STORE_LOCKED`. `deja_list` and `deja_inspect` never take the lock.
   Run one `deja mcp --store <id>` per device.
