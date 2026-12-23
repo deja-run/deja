@@ -134,6 +134,8 @@ struct GoalClosureInfo {
     /// The part of `closure_files` that path globs of rules are matched against: files and links to
     /// files. `flows/*` must not match a linked directory `flows/shared`.
     rule_files: Vec<String>,
+    /// Symlinks on the way that are outside the workspace, as absolute paths.
+    external_links: BTreeSet<PathBuf>,
     /// Front-matter `tags`, or `None` when a header cannot be read (then any tag might match).
     header_tags: Option<Vec<String>>,
 }
@@ -176,43 +178,45 @@ pub async fn resolve_and_select_goals(
 
     let git_state = collect_git_changes(&config.workspace_root, base_ref, env, cancel).await?;
 
-    let (fallback_all, fallback_reason, changed_files_count, changed_ws_files) = match git_state {
-        Ok(changes) => {
-            let count = changes.total_changed_count();
-            if let Some(reason) = detect_fallback_all_trigger(&changes, config, &fallback_globs) {
-                (true, Some(reason), count, changes.changed_ws_files)
-            } else {
-                (false, None, count, changes.changed_ws_files)
-            }
-        }
-        Err(reason) => (true, Some(reason), 0, BTreeSet::new()),
+    let (changed_files_count, changes) = match git_state {
+        Ok(changes) => (
+            changes.total_changed_count(),
+            match detect_fallback_all_trigger(&changes, config, &fallback_globs) {
+                Some(reason) => Err(reason),
+                None => Ok(changes),
+            },
+        ),
+        Err(reason) => (0, Err(reason)),
     };
 
     if cancel.is_cancelled() {
         return Err(ChangedFromError::Cancelled);
     }
 
-    if fallback_all {
-        let selected: Vec<(Goal, SelectionReason)> = candidate_goals
-            .iter()
-            .cloned()
-            .map(|g| (g, SelectionReason::FallbackAll))
-            .collect();
-        let summary = BatchSelectionSummary {
-            base_ref: base_ref.to_string(),
-            fallback_all: true,
-            fallback_reason,
-            changed_files_count,
-            selected_count: selected.len(),
-            skipped_count: 0,
-            skipped_goals: Vec::new(),
-        };
-        return Ok(SelectionOutcome { selected, summary });
-    }
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err(reason) => {
+            let selected: Vec<(Goal, SelectionReason)> = candidate_goals
+                .iter()
+                .cloned()
+                .map(|g| (g, SelectionReason::FallbackAll))
+                .collect();
+            let summary = BatchSelectionSummary {
+                base_ref: base_ref.to_string(),
+                fallback_all: true,
+                fallback_reason: Some(reason),
+                changed_files_count,
+                selected_count: selected.len(),
+                skipped_count: 0,
+                skipped_goals: Vec::new(),
+            };
+            return Ok(SelectionOutcome { selected, summary });
+        }
+    };
 
     let selection = select_affected_goals(
         candidate_goals,
-        &changed_ws_files,
+        &changes,
         config,
         consumer,
         opened_stores,
@@ -245,7 +249,7 @@ struct SelectedAndSkipped {
 #[allow(clippy::too_many_arguments)]
 fn select_affected_goals(
     candidate_goals: &[Goal],
-    changed_ws_files: &BTreeSet<String>,
+    changes: &GitChangeSet,
     config: &LoadedConfig,
     consumer: Option<&ConsumerFlows>,
     opened_stores: &[Arc<SqliteWalkStore>],
@@ -253,8 +257,23 @@ fn select_affected_goals(
     affected_source_rules: &[CompiledAffectedSourceRule],
     always_include_rules: &[CompiledAlwaysInclude],
 ) -> SelectedAndSkipped {
+    let changed_ws_files = &changes.changed_ws_files;
     let changed_ws_spelling: HashSet<String> =
         changed_ws_files.iter().map(|p| spelling_key(p)).collect();
+    let changed_repo_spelling: HashSet<String> = changes
+        .changed_repo_files
+        .iter()
+        .map(|p| spelling_key(p))
+        .collect();
+    let repo_root = std::fs::canonicalize(&changes.repo_toplevel).ok();
+    // Links outside the repository, such as `/var` on macOS, are not part of any change.
+    let external_link_changed = |link: &PathBuf| match &repo_root {
+        Some(root) if link.starts_with(root) => root_relative(root, link).is_none_or(|path| {
+            matches_path_set(&path, &changes.changed_repo_files, &changed_repo_spelling)
+        }),
+        Some(_) => false,
+        None => true,
+    };
 
     // Preload manifest map once in manifest mode, or stored walks once in classic mode.
     let target_filter = GoalTargetFilter::from_config(config);
@@ -329,7 +348,7 @@ fn select_affected_goals(
         // Precedence 3: Any closure file matches `changed_ws_files` (exact or NFC/case spelling key).
         let closure_changed = info.closure_files.iter().any(|path| {
             changed_ws_files.contains(path) || changed_ws_spelling.contains(&spelling_key(path))
-        });
+        }) || info.external_links.iter().any(external_link_changed);
         if closure_changed {
             selected.push((goal.clone(), SelectionReason::ChangedClosure));
             continue;
@@ -453,6 +472,7 @@ fn resolve_goal_closure_info(
         Some(GoalClosureInfo {
             closure_files: tracked.files,
             rule_files: tracked.rule_files,
+            external_links: tracked.external_links,
             header_tags,
         })
     } else {
@@ -526,6 +546,7 @@ fn resolve_goal_closure_info(
         Some(GoalClosureInfo {
             closure_files: tracked.files,
             rule_files: tracked.rule_files,
+            external_links: tracked.external_links,
             header_tags,
         })
     }
@@ -540,6 +561,8 @@ struct TrackedFiles {
     files: Vec<String>,
     /// `files` without symlinks to directories.
     rule_files: Vec<String>,
+    /// Links outside the workspace, as absolute paths with a canonical parent.
+    external_links: BTreeSet<PathBuf>,
 }
 
 /// Adds what git would report for closure files reached through symlinks: every link on the way (a
@@ -547,11 +570,13 @@ struct TrackedFiles {
 /// path cannot be resolved inside the workspace.
 ///
 /// An absolute link may name the workspace by an alias, such as `/var` for `/private/var` on macOS. A
-/// link outside the workspace is only accepted if it leads to the workspace or a directory above it.
+/// link outside the workspace is only accepted if it leads to the workspace or a directory above it. It is
+/// listed in `external_links`, because it can be a tracked file of the same repository.
 fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Option<TrackedFiles> {
     let root = std::fs::canonicalize(workspace_root).ok()?;
     let mut out = files.clone();
     let mut directory_links = BTreeSet::new();
+    let mut external_links = BTreeSet::new();
     for file in &files {
         let mut current = root.clone();
         let mut hops = 0;
@@ -576,7 +601,9 @@ fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Optio
                     directory_links.insert(link.clone());
                 }
                 out.insert(link);
-            } else if !root.starts_with(&resolved) {
+            } else if root.starts_with(&resolved) {
+                external_links.insert(current.clone());
+            } else {
                 return None;
             }
             let target = std::fs::read_link(&current).ok()?;
@@ -588,6 +615,7 @@ fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Optio
     Some(TrackedFiles {
         rule_files: out.difference(&directory_links).cloned().collect(),
         files: out.into_iter().collect(),
+        external_links,
     })
 }
 
@@ -1207,6 +1235,7 @@ mod tests {
         let info = |header_tags| GoalClosureInfo {
             closure_files: vec!["flows/a.yaml".to_string()],
             rule_files: vec!["flows/a.yaml".to_string()],
+            external_links: BTreeSet::new(),
             header_tags,
         };
         let matches = |tags| affected_source_rule_matches_goal(&rules[0], &goal, &info(tags));
@@ -1278,10 +1307,9 @@ mod tests {
 
         for root in [&ws, &base.join("alias/ws")] {
             let resolve = |file: &str| with_symlink_targets(root, BTreeSet::from([file.into()]));
-            assert_eq!(
-                resolve("flows/a.yaml").unwrap().files,
-                vec!["a.yaml", "flows/a.yaml"]
-            );
+            let aliased = resolve("flows/a.yaml").unwrap();
+            assert_eq!(aliased.files, vec!["a.yaml", "flows/a.yaml"]);
+            assert_eq!(aliased.external_links, BTreeSet::from([base.join("alias")]));
             assert_eq!(resolve("flows/b.yaml"), None);
         }
         std::fs::remove_dir_all(&base).unwrap();

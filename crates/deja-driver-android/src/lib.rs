@@ -17,8 +17,8 @@ pub use adb::{
     map_android_permission_action, map_android_permissions, parse_adb_devices_l,
     parse_android_runtime_sdk, parse_device_epoch_ms, parse_display_bounds, parse_keyguard_showing,
     parse_requested_runtime_permissions, parse_resolved_activity, parse_wakefulness, parse_wm_size,
-    resolve_device_lock_key, shell_quote, validate_extra_key, validate_media_paths,
-    validate_open_link_url, validate_package_id,
+    resolve_device_lock_key, server_scoped_serial, shell_quote, validate_extra_key,
+    validate_media_paths, validate_open_link_url, validate_package_id,
 };
 pub use apk::{extract_apk_package_id, extract_apk_package_id_from_path};
 pub use cache::{

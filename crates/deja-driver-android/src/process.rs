@@ -168,7 +168,7 @@ pub struct DeviceLockHolder {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// `adb` serial that the holder uses. The same phone has another one over Wi-Fi than over USB.
+    /// [`crate::server_scoped_serial`] of the serial that the holder uses. The same phone has another one over Wi-Fi than over USB.
     pub device: String,
 }
 

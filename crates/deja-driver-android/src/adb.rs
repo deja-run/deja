@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::LaunchArgumentValue;
 use deja_flow::UiSize;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -76,8 +77,52 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     }
 }
 
+/// The ADB server that `env` selects, or `None` for the default one on this computer. Different spellings
+/// of one endpoint give the same result.
+fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
+    const DEFAULT_PORT: &str = "5037";
+    let var = |name: &str| env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+    // Like `adb`, which ignores the other two variables if this one is set.
+    let (host, port) = match var("ADB_SERVER_SOCKET") {
+        Some(socket) => {
+            let Some(address) = socket.strip_prefix("tcp:") else {
+                return Some(socket.to_string());
+            };
+            let is_port = |text: &str| text.parse::<u16>().is_ok();
+            match address.rsplit_once(':') {
+                Some((host, port)) if is_port(port) => (host, port),
+                None if is_port(address) => ("localhost", address),
+                _ => (address, DEFAULT_PORT),
+            }
+        }
+        None => (
+            var("ANDROID_ADB_SERVER_ADDRESS").unwrap_or("localhost"),
+            var("ANDROID_ADB_SERVER_PORT").unwrap_or(DEFAULT_PORT),
+        ),
+    };
+    let host = match host.to_ascii_lowercase() {
+        host if ["127.0.0.1", "::1", "[::1]"].contains(&host.as_str()) => "localhost".to_string(),
+        host => host,
+    };
+    (host != "localhost" || port != DEFAULT_PORT).then(|| format!("tcp:{host}:{port}"))
+}
+
+/// `serial` with the ADB server it belongs to, for use in locks. Every server can have its own
+/// `emulator-5554`; other serials name one device wherever they are used. With the default server, the
+/// result is `serial` itself.
+#[must_use]
+pub fn server_scoped_serial(serial: &str, env: &BTreeMap<String, String>) -> String {
+    match custom_adb_server(env) {
+        Some(server) if serial.starts_with("emulator-") => {
+            let digest = hex::encode(Sha256::digest(server.as_bytes()));
+            format!("{serial}@{}", &digest[..16])
+        }
+        _ => serial.to_string(),
+    }
+}
+
 /// [`device_lock_key`] of a device that no driver exists for yet. Only a wireless transport needs `adb`
-/// for this: an emulator locks by its serial, and a USB serial is the hardware serial.
+/// for this: an emulator locks by its [`server_scoped_serial`], and a USB serial is the hardware serial.
 pub async fn resolve_device_lock_key(
     serial: &str,
     env: &BTreeMap<String, String>,
@@ -85,7 +130,7 @@ pub async fn resolve_device_lock_key(
 ) -> Result<String> {
     let serial = validate_serial(serial)?;
     if serial.starts_with("emulator-") {
-        return Ok(device_lock_key(&serial, None));
+        return Ok(device_lock_key(&server_scoped_serial(&serial, env), None));
     }
     if !is_wireless_or_tcp_serial(&serial) {
         return Ok(device_lock_key(&serial, Some(&serial)));
@@ -1942,6 +1987,50 @@ mod tests {
                 super::device_lock_key(serial, hardware)
             );
         }
+    }
+
+    #[test]
+    fn emulator_locks_are_separate_per_adb_server() {
+        let scoped = |serial: &str, vars: &[(&str, &str)]| {
+            let env = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            super::server_scoped_serial(serial, &env)
+        };
+        let emulator = |vars: &[(&str, &str)]| scoped("emulator-5554", vars);
+        for default in [
+            &[][..],
+            &[("ANDROID_ADB_SERVER_PORT", "5037")],
+            &[("ANDROID_ADB_SERVER_ADDRESS", "127.0.0.1")],
+            &[("ADB_SERVER_SOCKET", "tcp:5037")],
+            &[
+                ("ADB_SERVER_SOCKET", "tcp:localhost:5037"),
+                ("ANDROID_ADB_SERVER_PORT", "5038"),
+            ],
+        ] {
+            assert_eq!(emulator(default), "emulator-5554", "{default:?}");
+        }
+        let other_port = emulator(&[("ANDROID_ADB_SERVER_PORT", "5038")]);
+        assert_eq!(
+            other_port,
+            emulator(&[("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5038")])
+        );
+        let keys = std::collections::BTreeSet::from([
+            emulator(&[]),
+            other_port,
+            emulator(&[("ANDROID_ADB_SERVER_ADDRESS", "build-host")]),
+            emulator(&[("ADB_SERVER_SOCKET", "localfilesystem:/tmp/adb.sock")]),
+        ]);
+        assert_eq!(keys.len(), 4);
+        for key in &keys {
+            assert_eq!(crate::validate_serial(key).unwrap(), *key);
+        }
+        // A phone is the same one on every server.
+        assert_eq!(
+            scoped("R5CT123", &[("ANDROID_ADB_SERVER_PORT", "5038")]),
+            "R5CT123"
+        );
     }
 
     #[test]

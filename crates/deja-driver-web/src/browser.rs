@@ -530,38 +530,29 @@ impl ManagedBrowser {
             shut_down: false,
         };
 
-        let wait_res: Result<String> = tokio::select! {
+        /// How the startup ended, unless it was cancelled, timed out or printed a bad URL.
+        enum Startup {
+            Ready(String),
+            Exited(Option<i32>),
+        }
+        let startup_deadline = tokio::time::Instant::now() + opts.startup_timeout;
+        let startup: Result<Startup> = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(WebDriverError::Cancelled),
-            timed = tokio::time::timeout(opts.startup_timeout, async {
+            timed = tokio::time::timeout_at(startup_deadline, async {
                 tokio::select! {
                     biased;
                     ws_res = ws_rx => match ws_res {
-                        Ok(res) => res,
+                        Ok(res) => res.map(Startup::Ready),
                         Err(_) => {
                             // A dying process closes stderr shortly before it can be reaped.
                             let exited = tokio::time::timeout(EARLY_EXIT_WAIT, browser.child.wait());
                             let status = exited.await.ok().and_then(|res| res.ok()?.code());
-                            Err(WebDriverError::BrowserExitedEarly {
-                                status,
-                                stderr_tail: browser.stderr_tail_string(),
-                            })
+                            Ok(Startup::Exited(status))
                         }
                     },
                     exit_res = browser.child.wait() => {
-                        let status = exit_res.ok().and_then(|s| s.code());
-                        // Let the stderr task read what is left. A helper process that is still alive
-                        // can keep the pipe open, so this is bounded too.
-                        let deadline = Instant::now() + EARLY_EXIT_WAIT;
-                        while browser.stderr_task.as_ref().is_some_and(|task| !task.is_finished())
-                            && Instant::now() < deadline
-                        {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        Err(WebDriverError::BrowserExitedEarly {
-                            status,
-                            stderr_tail: browser.stderr_tail_string(),
-                        })
+                        Ok(Startup::Exited(exit_res.ok().and_then(|s| s.code())))
                     }
                 }
             }) => match timed {
@@ -576,6 +567,24 @@ impl ManagedBrowser {
                     ),
                 }),
             },
+        };
+        let wait_res = match startup {
+            Ok(Startup::Ready(ws_url)) => Ok(ws_url),
+            Ok(Startup::Exited(status)) => {
+                // Outside the startup timeout, which must not replace the exit that was seen.
+                let deadline = startup_deadline.min(tokio::time::Instant::now() + EARLY_EXIT_WAIT);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(WebDriverError::Cancelled),
+                    () = browser.wait_for_stderr_end(deadline) => {
+                        Err(WebDriverError::BrowserExitedEarly {
+                            status,
+                            stderr_tail: browser.stderr_tail_string(),
+                        })
+                    }
+                }
+            }
+            Err(err) => Err(err),
         };
 
         match wait_res {
@@ -592,6 +601,19 @@ impl ManagedBrowser {
                 browser.terminate_now().await;
                 Err(err)
             }
+        }
+    }
+
+    /// Lets the stderr task read what is left after the browser exited. A helper process that is still
+    /// alive can keep the pipe open, so this ends at `deadline` at the latest.
+    async fn wait_for_stderr_end(&self, deadline: tokio::time::Instant) {
+        while self
+            .stderr_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

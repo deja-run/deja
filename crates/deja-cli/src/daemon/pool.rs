@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use deja_driver_android::server_scoped_serial;
 use deja_driver_web::ScreenSize;
 use deja_flow::PlatformDriver;
 use sha2::{Digest, Sha256};
@@ -45,7 +46,8 @@ impl GateKey {
             },
             "android" => Self {
                 platform: "android".to_string(),
-                device: ctx.device.trim().to_string(),
+                // As in the device lock, whose holder record names the device to release.
+                device: server_scoped_serial(ctx.device.trim(), &ctx.env),
                 web_session_key: None,
             },
             "web" => Self {

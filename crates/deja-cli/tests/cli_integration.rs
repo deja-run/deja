@@ -13533,6 +13533,60 @@ async fn regression_deja121_main_flow_link_uses_subflows_next_to_the_real_file()
     assert_eq!(skipped().await, json!(["other"]));
 }
 
+/// The alias is tracked by the repository but outside the workspace. Before and after it is repointed, it
+/// leads to a file of the workspace, and none of these files changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_deja121_r1_repointed_repository_alias_selects_the_goal() {
+    use std::os::unix::fs::symlink;
+    let repo = TempWs::new("deja121-repo-alias");
+    let ws = repo.path.join("apps/mobile");
+    for dir in ["build", "flows", "mobile"] {
+        fs::create_dir_all(ws.join(dir)).unwrap();
+    }
+    fs::write(ws.join("build/App.bin"), b"build-v1").unwrap();
+    for (rel, text) in [
+        ("main.yaml", "one"),
+        ("mobile/main.yaml", "two"),
+        ("flows/other.yaml", "other"),
+    ] {
+        let yaml = format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: {text:?}\n- assertVisible: Done\n"
+        );
+        fs::write(ws.join(rel), yaml).unwrap();
+    }
+    let alias = repo.path.join("alias");
+    symlink("apps", &alias).unwrap();
+    symlink(
+        "../../../alias/mobile/main.yaml",
+        ws.join("flows/main.yaml"),
+    )
+    .unwrap();
+    seed_manifest_at_dir(
+        &ws,
+        &[("aliased", "main.yaml"), ("other", "flows/other.yaml")],
+    );
+    let manifest = fs::read_to_string(ws.join("deja.walks.json")).unwrap();
+    let manifest = manifest.replace("\"main.yaml\"", "\"flows/main.yaml\"");
+    fs::write(ws.join("deja.walks.json"), manifest).unwrap();
+    write_deja80_config(&ws, None);
+    repo.write("unrelated.txt", "a");
+    let base = init_git_repo_and_commit_all(&repo.path, "base");
+
+    repo.write("unrelated.txt", "b");
+    let report = deja80_run_all_changed_from(&ws, &base).await;
+    assert_eq!(
+        report["selection"]["skippedGoals"],
+        json!(["aliased", "other"])
+    );
+
+    fs::remove_file(&alias).unwrap();
+    symlink("apps/mobile", &alias).unwrap();
+    let report = deja80_run_all_changed_from(&ws, &base).await;
+    assert_eq!(report["selection"]["fallbackAll"], false, "{report}");
+    assert_eq!(report["selection"]["skippedGoals"], json!(["other"]));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn regression_deja121_workspace_path_with_a_newline_keeps_its_prefix() {
