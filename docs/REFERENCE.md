@@ -226,7 +226,9 @@ request fails.
 
 **Secrets.** Reports, logs and errors hide the values of secret-like names, also when a script sets
 them (`output.token`) or gets them from a server (`{"token": ...}`). Déjà cannot recognize a secret that a script
-has changed, for example by splitting it, so do not do that in `console.log` or in a selector.
+has changed, for example by splitting it, so do not do that in `console.log` or in a selector. If `output` holds
+a `Proxy`, a getter, more than 10,000 values or more than 16 levels, Déjà cannot look for secrets in all of it.
+Log lines and error messages of scripts are then replaced by a note.
 
 #### Clipboard and random input
 

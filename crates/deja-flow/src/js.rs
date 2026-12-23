@@ -8,7 +8,7 @@
 //! regular expression, is abandoned together with its thread, so a flow never hangs on it.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
@@ -69,6 +69,11 @@ const MAX_RAW_DIAGNOSTIC_CHARS: usize = 64 * 1024;
 /// Values looked at when searching `output` for secrets.
 const MAX_SECRET_SCAN_VALUES: usize = 10_000;
 const MAX_SECRET_SCAN_DEPTH: usize = 16;
+
+/// Replaces the log lines and the error message of a script when `output` may hold secrets that the
+/// search did not see, so that redaction would not find them.
+const OMITTED_DIAGNOSTIC: &str = "script diagnostic omitted: output contains a Proxy, a getter, or \
+    too many values, so it cannot be scanned for secrets without side effects";
 
 const PRELUDE: &str = include_str!("js_prelude.js");
 
@@ -479,13 +484,19 @@ fn run_engine(http: &Arc<dyn ScriptHttpClient>, queue: &mpsc::Receiver<Job>) {
             requests: 0,
             logs: Vec::new(),
             secrets: BTreeSet::new(),
+            incomplete_scan: false,
         }));
         let result = match engine {
             Ok(ref mut engine) => engine.evaluate(&job),
             Err(ref message) => Err(ScriptError::Limit(message.clone())),
         };
         let host = HOST.take();
-        let (logs, secrets) = host.map_or_else(Default::default, |host| (host.logs, host.secrets));
+        let (mut logs, secrets, incomplete_scan) = host.map_or_else(Default::default, |host| {
+            (host.logs, host.secrets, host.incomplete_scan)
+        });
+        if incomplete_scan && !logs.is_empty() {
+            logs = vec![OMITTED_DIAGNOSTIC.to_string()];
+        }
         // An interrupted script leaves the engine in an undefined state, so do not use it again.
         let stop = job.limits.is_over();
         let _ = job.reply.send(Reply {
@@ -506,6 +517,8 @@ struct Host {
     requests: usize,
     logs: Vec<String>,
     secrets: BTreeSet<String>,
+    /// Whether `output` may hold secrets that are not in `secrets`.
+    incomplete_scan: bool,
 }
 
 thread_local! {
@@ -585,7 +598,10 @@ impl Engine {
 
         self.run_in_new_realm(job).map_err(|failure| match failure {
             Failure::Interrupted => job.limits.error(),
-            Failure::Error(error) => script_error(&error, job.file.as_deref()),
+            Failure::Error(error) => {
+                let omit = with_host(|host| host.incomplete_scan).unwrap_or(true);
+                script_error(&error, job.file.as_deref(), omit)
+            }
         })
     }
 
@@ -596,7 +612,12 @@ impl Engine {
         let result = self.run(job);
 
         // `output = {...}` replaces the shared object. Also after an error, which can show its values.
-        let replacement = data_property(&global, &PropertyKey::from(JsString::from("output")))
+        let output = data_property(&global, &PropertyKey::from(JsString::from("output")));
+        if output.is_none() {
+            // A getter, which could return anything.
+            let _ = with_host(|host| host.incomplete_scan = true);
+        }
+        let replacement = output
             .and_then(|output| output.as_object())
             .filter(|output| !JsObject::equals(output, &self.output));
         self.collect_secrets(&self.output.clone());
@@ -719,8 +740,11 @@ impl Engine {
 
     fn collect_secrets(&mut self, output: &JsObject) {
         let mut scan = SecretScan::default();
-        scan.visit_js(&output.clone().into(), None, 0, &mut self.context);
-        let _ = with_host(|host| host.secrets.append(&mut scan.found));
+        scan.visit_js(output, &mut self.context);
+        let _ = with_host(|host| {
+            host.secrets.append(&mut scan.found);
+            host.incomplete_scan |= scan.incomplete;
+        });
     }
 }
 
@@ -751,8 +775,9 @@ impl From<JsError> for Failure {
     }
 }
 
-/// Turns `error` into one message, with the line for script files.
-fn script_error(error: &JsError, file: Option<&str>) -> ScriptError {
+/// Turns `error` into one message, with the line for script files. With `omit`, a text that the script
+/// chose is left out.
+fn script_error(error: &JsError, file: Option<&str>, omit: bool) -> ScriptError {
     // `Error: text (path:line:column)`, then one line for each stack frame.
     let full = error.to_string();
     let message = full.split("\n    at ").next().unwrap_or(&full).trim();
@@ -772,8 +797,14 @@ fn script_error(error: &JsError, file: Option<&str>) -> ScriptError {
         .as_native()
         .is_some_and(JsNativeError::is_runtime_limit)
     {
+        // This text is always from the engine.
         return ScriptError::Limit(message);
     }
+    let message = if omit {
+        OMITTED_DIAGNOSTIC.to_string()
+    } else {
+        message
+    };
     let Some(file) = file else {
         return ScriptError::Failed(message);
     };
@@ -931,7 +962,8 @@ impl Host {
 #[derive(Default)]
 struct SecretScan {
     found: BTreeSet<String>,
-    visited: usize,
+    /// Whether there may be more secrets, in values that the search could not or did not look at.
+    incomplete: bool,
 }
 
 impl SecretScan {
@@ -959,37 +991,53 @@ impl SecretScan {
         }
     }
 
-    /// Never runs JavaScript: a getter or a proxy could change something or send requests.
-    fn visit_js(
-        &mut self,
-        value: &JsValue,
-        floor: Option<usize>,
-        depth: usize,
-        context: &mut Context,
-    ) {
-        self.visited += 1;
-        if self.visited > MAX_SECRET_SCAN_VALUES || depth > MAX_SECRET_SCAN_DEPTH {
-            return;
-        }
-        let Some(object) = value.as_object() else {
-            if (value.is_string() || value.is_number())
-                && let Ok(text) = value.to_string(context)
-            {
-                self.add(&text.to_std_string_lossy(), floor);
-            }
-            return;
-        };
-        if JsProxy::from_object(object.clone()).is_ok() {
-            return;
-        }
-        for key in object.own_property_keys(context).unwrap_or_default() {
-            let name = match &key {
-                PropertyKey::String(name) => name.to_std_string_lossy(),
-                PropertyKey::Index(index) => index.get().to_string(),
-                PropertyKey::Symbol(_) => continue,
+    /// Searches `output`. Never runs JavaScript: a getter or a proxy could change something or send
+    /// requests. Finding one of them makes the search incomplete.
+    fn visit_js(&mut self, output: &JsObject, context: &mut Context) {
+        // Values near the top come first, so each object is first seen at its smallest depth.
+        let mut queue = VecDeque::from([(JsValue::from(output.clone()), None, 0)]);
+        let mut queued = 1;
+        // The lowest floor each object was searched with. Objects can contain themselves.
+        let mut searched = HashMap::<JsObject, Option<usize>>::new();
+        while let Some((value, floor, depth)) = queue.pop_front() {
+            let Some(object) = value.as_object() else {
+                if (value.is_string() || value.is_number())
+                    && let Ok(text) = value.to_string(context)
+                {
+                    self.add(&text.to_std_string_lossy(), floor);
+                }
+                continue;
             };
-            if let Some(field) = data_property(&object, &key) {
-                self.visit_js(&field, secret_floor(&name).or(floor), depth + 1, context);
+            if let Some(before) = searched.get(&object)
+                && floor.is_none_or(|floor| before.is_some_and(|before| before <= floor))
+            {
+                continue;
+            }
+            searched.insert(object.clone(), floor);
+            if JsProxy::from_object(object.clone()).is_ok() {
+                self.incomplete = true;
+                continue;
+            }
+            let Ok(keys) = object.own_property_keys(context) else {
+                self.incomplete = true;
+                continue;
+            };
+            for key in keys {
+                if depth == MAX_SECRET_SCAN_DEPTH || queued == MAX_SECRET_SCAN_VALUES {
+                    self.incomplete = true;
+                    break;
+                }
+                let Some(field) = data_property(&object, &key) else {
+                    self.incomplete = true;
+                    continue;
+                };
+                let name = match &key {
+                    PropertyKey::String(name) => name.to_std_string_lossy(),
+                    PropertyKey::Index(index) => index.get().to_string(),
+                    PropertyKey::Symbol(_) => String::new(),
+                };
+                queued += 1;
+                queue.push_back((field, secret_floor(&name).or(floor), depth + 1));
             }
         }
     }
@@ -1444,5 +1492,105 @@ mod tests {
         )
         .await;
         assert_eq!(js.text("output.calls").await, "0");
+    }
+
+    /// Asserts that neither the logs nor the error of `source` show `secret_proxy_12345`.
+    async fn assert_hides_the_secret(js: &mut Scripts, source: &str) {
+        let Evaluation { result, logs } = js.run_file(source, Some("s/a.js")).await;
+        assert_eq!(logs, [OMITTED_DIAGNOSTIC], "{source}");
+        let expected = format!("s/a.js:1: {OMITTED_DIAGNOSTIC}");
+        assert_eq!(result, Err(ScriptError::Failed(expected)), "{source}");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_are_left_out_when_output_cannot_be_searched() {
+        let secret = "{ apiToken: 'secret_proxy_12345' }";
+        for (setup, value) in [
+            (
+                format!("output.secret = new Proxy({secret}, {{}})"),
+                "output.secret.apiToken",
+            ),
+            (
+                format!("output = new Proxy({secret}, {{}})"),
+                "output.apiToken",
+            ),
+            (
+                format!("output.a = [{{ b: new Proxy({secret}, {{}}) }}]"),
+                "output.a[0].b.apiToken",
+            ),
+            (
+                format!("output[Symbol.iterator] = new Proxy({secret}, {{}})"),
+                "output[Symbol.iterator].apiToken",
+            ),
+            (
+                "output.a = { get apiToken() { return 'secret_proxy_12345' } }".to_string(),
+                "output.a.apiToken",
+            ),
+            (
+                format!(
+                    "const all = {secret};
+                    Object.defineProperty(globalThis, 'output', {{ get: () => all }})"
+                )
+                .replace('\n', " "),
+                "output.apiToken",
+            ),
+            (
+                format!("let o = {secret}; for (let i = 0; i < 20; i++) o = {{ o }}; output.o = o"),
+                "(() => { let o = output; while (o.o) o = o.o; return o.apiToken })()",
+            ),
+            (
+                format!("output.list = Array(20000).fill(0); output.list.push({secret})"),
+                "output.list[20000].apiToken",
+            ),
+        ] {
+            let mut js = Scripts::new();
+            let source = format!("{setup}; console.log({value}); throw new Error({value})");
+            assert_hides_the_secret(&mut js, &source).await;
+        }
+
+        // `output` keeps the proxy, so a later script can show the secret, too.
+        let mut js = Scripts::new();
+        js.text(&format!("output = new Proxy({secret}, {{}}); 1"))
+            .await;
+        assert_hides_the_secret(
+            &mut js,
+            "console.log(output.apiToken); throw output.apiToken",
+        )
+        .await;
+
+        // The search does not call the traps, and the script itself uses none here.
+        let mut js = Scripts::new();
+        let source = format!(
+            "globalThis.calls = output.calls = {{ count: 0 }};
+            const trap = () => {{ calls.count++; throw new Error('trap') }};
+            const traps = {{ get: trap, has: trap, ownKeys: trap, getOwnPropertyDescriptor: trap,
+                getPrototypeOf: trap }};
+            const secret = {secret};
+            output.secret = new Proxy(secret, traps);
+            console.log(secret.apiToken); throw new Error(secret.apiToken)"
+        );
+        let texts = format!("{:?}", js.run_file(&source, None).await);
+        assert!(!texts.contains("secret_proxy_12345"), "{texts}");
+        assert_eq!(js.text("output.calls.count").await, "0");
+    }
+
+    #[tokio::test]
+    async fn functions_and_cycles_in_output_do_not_hide_diagnostics() {
+        let mut js = Scripts::new();
+        let source = "const shared = {};
+            shared.self = shared;
+            shared.value = 'secret_shared_12345';
+            output.first = shared;
+            output.token = shared;
+            output.page = { open: function () {}, close: () => 1, Item: class { a() {} } };
+            console.log('a line');
+            throw new Error('a reason')";
+        let evaluation = js.run_file(source, None).await;
+        assert_eq!(evaluation.logs, ["a line"]);
+        assert_eq!(
+            evaluation.result,
+            Err(ScriptError::Failed("Error: a reason".to_string()))
+        );
+        assert_eq!(redacted(&js, "secret_shared_12345"), "<redacted-secret>");
     }
 }

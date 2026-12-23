@@ -21,7 +21,7 @@ pub(crate) enum Segment<'a> {
 /// Like in Maestro, `\${...}` is an escape for the literal text `${...}`. A `${` that is never closed
 /// is literal text too.
 pub(crate) fn segments(input: &str) -> Vec<Segment<'_>> {
-    let mut expressions = Expressions::new(input);
+    let expressions = Expressions::new(input);
     let mut out = Vec::new();
     let mut literal_start = 0;
     let mut from = 0;
@@ -87,162 +87,235 @@ pub(crate) fn is_identifier(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Expressions of one text that may turn out to have no end before only braces count.
-///
-/// Every such expression costs a scan to the end of the text, so without a limit a text full of them
-/// would take quadratic time.
-const MAX_FAILED_SCANS: usize = 4;
-
-/// Finds the `}` that closes an expression, in linear time for all expressions of `input` together.
-struct Expressions<'a> {
-    input: &'a str,
-    last_brace: Option<usize>,
-    /// Known in advance, so that many expressions or `//` do not each search the rest of the text.
-    last_line_break: Option<usize>,
-    failed_scans: usize,
-    /// For every `{`, the index of its `}` when only the braces count. Empty until it is needed.
-    braces: Vec<Option<usize>>,
+/// What closes an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Close {
+    /// The `}` at this index.
+    At(usize),
+    /// The text ends too early.
+    Missing,
+    /// Never, because a string, template, comment, or regular expression in it has no end.
+    Broken,
 }
 
-impl<'a> Expressions<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            input,
-            last_brace: input.rfind('}'),
-            last_line_break: input.rfind('\n'),
-            failed_scans: 0,
+/// For one index of the text: what closes the expression around it, for everything that the byte
+/// there could be a part of.
+///
+/// The indexes of the arrays are whether a `/` would start a regular expression instead of dividing
+/// the value before it, and whether the last token was a `.`.
+#[derive(Clone, Copy)]
+struct Row {
+    code: [[Close; 2]; 2],
+    block_comment: [[Close; 2]; 2],
+    line_comment: [[Close; 2]; 2],
+    single_quoted: Close,
+    double_quoted: Close,
+    template: Close,
+    regex: Close,
+    /// Inside the `[...]` of a regular expression.
+    regex_class: Close,
+}
+
+impl Row {
+    const END: Self = Self {
+        code: [[Close::Missing; 2]; 2],
+        block_comment: [[Close::Broken; 2]; 2],
+        line_comment: [[Close::Missing; 2]; 2],
+        single_quoted: Close::Broken,
+        double_quoted: Close::Broken,
+        template: Close::Broken,
+        regex: Close::Broken,
+        regex_class: Close::Broken,
+    };
+
+    /// Code after a value, such as a name or `)`.
+    fn after_value(&self) -> Close {
+        self.code[0][0]
+    }
+
+    /// Code where a value must follow, such as after `(` or `=`.
+    fn before_value(&self) -> Close {
+        self.code[1][0]
+    }
+}
+
+/// Finds the `}` that closes an expression, past the braces in strings, templates, comments, and
+/// regular expressions.
+///
+/// One pass from the end of the text to its start finds it for all expressions together. Looking for
+/// each one alone could read the same text again for every `${` that is never closed.
+struct Expressions {
+    /// The first `${`. No text before it matters.
+    start: usize,
+    /// For every `{` from `start` to the last `}` of the text, what closes it when it is code.
+    closes: Vec<Close>,
+    /// The same when only the braces count.
+    braces: Vec<Option<usize>>,
+    /// Every `{` of a `${` that has an end, in order.
+    complete: Vec<usize>,
+}
+
+impl Expressions {
+    fn new(input: &str) -> Self {
+        let start = input.find("${").unwrap_or(input.len());
+        // Nothing after the last `}` can be closed.
+        let end = input.rfind('}').map_or(0, |last| last + 1);
+        let mut expressions = Self {
+            start,
+            closes: Vec::new(),
             braces: Vec::new(),
+            complete: Vec::new(),
+        };
+        if start < end {
+            let last_line_break = input.rfind('\n');
+            expressions.find_closes(&input.as_bytes()[..end], last_line_break);
+            expressions.find_braces(&input.as_bytes()[..end]);
         }
+        expressions
     }
 
     /// The end of the expression whose `{` is at `open`.
-    fn end(&mut self, open: usize) -> Option<usize> {
-        if self.last_brace.is_none_or(|last| last < open) {
-            return None;
+    fn end(&self, open: usize) -> Option<usize> {
+        let index = open.checked_sub(self.start)?;
+        let close = *self.closes.get(index)?;
+        if let Close::At(end) = close {
+            return Some(end);
         }
-        if self.failed_scans < MAX_FAILED_SCANS {
-            if let Some(end) = expression_end(self.input.as_bytes(), open + 1, self.last_line_break)
-            {
-                return Some(end);
-            }
-            self.failed_scans += 1;
-        }
-        // Broken JavaScript, for example with an open string. The error should still name all of it.
-        if self.braces.is_empty() {
-            self.braces = matching_braces(self.input.as_bytes());
-        }
-        self.braces[open]
+        // Not valid JavaScript, for example with an open string. The error should still name all of
+        // it. But a `${` that is only text must not hide a complete expression after it.
+        let end = self.braces[index]?;
+        let next = self.complete.partition_point(|other| *other <= open);
+        let hides_another = self.complete.get(next).is_some_and(|other| *other < end);
+        (close == Close::Broken || !hides_another).then_some(end)
     }
-}
 
-fn matching_braces(bytes: &[u8]) -> Vec<Option<usize>> {
-    let mut ends = vec![None; bytes.len()];
-    let mut open = Vec::new();
-    for (i, byte) in bytes.iter().enumerate() {
-        match byte {
-            b'{' => open.push(i),
-            b'}' => {
-                if let Some(start) = open.pop() {
-                    ends[start] = Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    ends
-}
-
-/// The index of the `}` that closes the JavaScript starting at `start`, past the braces in strings,
-/// templates, comments, and regular expressions. `last_line_break` is the last one in all of `bytes`.
-fn expression_end(bytes: &[u8], start: usize, last_line_break: Option<usize>) -> Option<usize> {
-    #[derive(PartialEq)]
-    enum Scope {
-        Braces,
-        Template,
-    }
-    let mut scopes = vec![Scope::Braces];
-    // Whether a `/` would start a regular expression here instead of dividing the value before it.
-    let mut regex_allowed = true;
-    let mut after_dot = false;
-    let mut i = start;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if scopes.last() == Some(&Scope::Template) {
+    fn find_braces(&mut self, bytes: &[u8]) {
+        self.braces = vec![None; bytes.len() - self.start];
+        let mut open = Vec::new();
+        for (i, byte) in bytes.iter().enumerate().skip(self.start) {
             match byte {
-                b'\\' => i += 1,
-                b'`' => {
-                    scopes.pop();
-                    regex_allowed = false;
-                }
-                b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                    scopes.push(Scope::Braces);
-                    regex_allowed = true;
-                    i += 1;
+                b'{' => open.push(i),
+                b'}' => {
+                    if let Some(start) = open.pop() {
+                        self.braces[start - self.start] = Some(i);
+                    }
                 }
                 _ => {}
             }
-            i += 1;
-            continue;
         }
-        if byte.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if is_word_byte(byte) {
-            let len = bytes[i..].iter().take_while(|b| is_word_byte(**b)).count();
-            regex_allowed = !after_dot && is_operator_word(&bytes[i..i + len]);
-            after_dot = false;
-            i += len;
-            continue;
-        }
-        let next = bytes.get(i + 1);
-        match byte {
-            b'\\' => i += 1,
-            b'{' => {
-                scopes.push(Scope::Braces);
-                regex_allowed = true;
-            }
-            b'}' => {
-                scopes.pop();
-                if scopes.is_empty() {
-                    return Some(i);
-                }
-                regex_allowed = false;
-            }
-            b'`' => scopes.push(Scope::Template),
-            b'\'' | b'"' => {
-                i = quoted_end(bytes, i)?;
-                regex_allowed = false;
-            }
-            b'/' if next == Some(&b'*') => {
-                let body = i + 2;
-                i = body + bytes[body..].windows(2).position(|w| w == b"*/")? + 1;
-                // A comment is like a space.
-                i += 1;
-                continue;
-            }
-            b'/' if next == Some(&b'/') => {
-                // Without a line break this cannot be a comment that ends before the `}`.
-                i += if last_line_break.is_some_and(|last| last > i) {
-                    bytes[i..].iter().take_while(|b| **b != b'\n').count()
-                } else {
-                    2
-                };
-                continue;
-            }
-            b'/' if regex_allowed => {
-                i = regex_end(bytes, i)?;
-                regex_allowed = false;
-            }
-            // `a++ / 2` divides, and before `++a` nothing changes.
-            b'+' | b'-' if next == Some(&byte) => i += 1,
-            b')' | b']' | b'.' => regex_allowed = false,
-            _ => regex_allowed = true,
-        }
-        after_dot = byte == b'.';
-        i += 1;
     }
-    None
+
+    /// `last_line_break` is the last one of the whole text, which can be longer than `bytes`.
+    fn find_closes(&mut self, bytes: &[u8], last_line_break: Option<usize>) {
+        let start = self.start;
+        self.closes = vec![Close::Missing; bytes.len() - start];
+        // `after_value()` and `template` of every row, to go on after a nested `}`.
+        let mut values = vec![Close::Missing; bytes.len() - start + 1];
+        let mut templates = vec![Close::Broken; bytes.len() - start + 1];
+        let go_on = |close: Close, rows: &[Close]| match close {
+            Close::At(end) => rows[end + 1 - start],
+            other => other,
+        };
+        // The rows of the next byte, of the one after it, and of the end of the word at the next byte.
+        let (mut next, mut second, mut word) = (Row::END, Row::END, Row::END);
+        let mut word_end = bytes.len();
+        for i in (start..bytes.len()).rev() {
+            let byte = bytes[i];
+            let next_byte = bytes.get(i + 1).copied();
+            // Most bytes change nothing: spaces in code, and most of a string or comment.
+            let mut row = next;
+            match byte {
+                _ if is_word_byte(byte) => {
+                    if !next_byte.is_some_and(is_word_byte) {
+                        word = next;
+                        word_end = i + 1;
+                    }
+                    let name = &bytes[i..word_end];
+                    // Not a keyword after a `.`.
+                    row.code = [false, true].map(|value_follows| {
+                        let operator = is_operator_word(name, !value_follows);
+                        [word.code[usize::from(operator)][0], word.after_value()]
+                    });
+                    if byte == b'$' && next_byte == Some(b'{') {
+                        row.template = go_on(second.before_value(), &templates);
+                        if matches!(self.closes[i + 1 - start], Close::At(_)) {
+                            self.complete.push(i + 1);
+                        }
+                    }
+                }
+                b'\n' => {
+                    row.line_comment = next.code;
+                    row.regex = Close::Broken;
+                    row.regex_class = Close::Broken;
+                }
+                _ if byte.is_ascii_whitespace() => {}
+                b'\\' => {
+                    row.code = second.code.map(|[code, _]| [code; 2]);
+                    row.single_quoted = second.single_quoted;
+                    row.double_quoted = second.double_quoted;
+                    row.template = second.template;
+                    row.regex = second.regex;
+                    row.regex_class = second.regex_class;
+                }
+                b'\'' => {
+                    row.code = [[next.single_quoted; 2]; 2];
+                    row.single_quoted = next.after_value();
+                }
+                b'"' => {
+                    row.code = [[next.double_quoted; 2]; 2];
+                    row.double_quoted = next.after_value();
+                }
+                b'`' => {
+                    row.code = [[next.template; 2]; 2];
+                    row.template = next.after_value();
+                }
+                b'{' => {
+                    let close = next.before_value();
+                    self.closes[i - start] = close;
+                    row.code = [[go_on(close, &values); 2]; 2];
+                }
+                b'}' => row.code = [[Close::At(i); 2]; 2],
+                b'/' => {
+                    row.code = match next_byte {
+                        Some(b'*') => second.block_comment,
+                        // Without a line break this cannot be a comment that ends before the `}`.
+                        Some(b'/') if last_line_break.is_some_and(|last| last > i) => {
+                            second.line_comment
+                        }
+                        Some(b'/') => second.code,
+                        _ => [[next.before_value(); 2], [next.regex; 2]],
+                    };
+                    // The flags are then read like a word.
+                    row.regex = next.after_value();
+                }
+                b'*' if next_byte == Some(b'/') => {
+                    row.code = [[next.before_value(); 2]; 2];
+                    // A comment is like a space.
+                    row.block_comment = second.code;
+                }
+                // `a++ / 2` divides, and before `++a` nothing changes.
+                b'+' | b'-' if next_byte == Some(byte) => {
+                    row.code = second.code.map(|[code, _]| [code; 2]);
+                }
+                b'.' => row.code = [[next.code[0][1]; 2]; 2],
+                b')' => row.code = [[next.after_value(); 2]; 2],
+                b']' => {
+                    row.code = [[next.after_value(); 2]; 2];
+                    row.regex_class = next.regex;
+                }
+                b'[' => {
+                    row.code = [[next.before_value(); 2]; 2];
+                    row.regex = next.regex_class;
+                }
+                _ => row.code = [[next.before_value(); 2]; 2],
+            }
+            values[i - start] = row.after_value();
+            templates[i - start] = row.template;
+            second = next;
+            next = row;
+        }
+        self.complete.reverse();
+    }
 }
 
 /// Part of a name, a keyword, or a number.
@@ -250,15 +323,18 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
 }
 
-/// Keywords that a value follows.
-fn is_operator_word(word: &[u8]) -> bool {
+/// Whether `word` is a keyword that a value follows. `after_value` is whether a value is before it.
+fn is_operator_word(word: &[u8], after_value: bool) -> bool {
+    // A name in most places. Only in `for (const a of b)` it comes directly after another name.
+    if word == b"of" {
+        return after_value;
+    }
     matches!(
         word,
         b"return"
             | b"typeof"
             | b"void"
             | b"in"
-            | b"of"
             | b"case"
             | b"new"
             | b"delete"
@@ -269,39 +345,6 @@ fn is_operator_word(word: &[u8]) -> bool {
             | b"await"
             | b"yield"
     )
-}
-
-/// The index of the `/` that ends the regular expression starting at `open`. Its flags are then read
-/// like a word.
-fn regex_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut in_class = false;
-    let mut i = open + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b'\n' => return None,
-            b'[' => in_class = true,
-            b']' => in_class = false,
-            b'/' if !in_class => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The index of the quote that ends the string literal starting at `open`.
-fn quoted_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut i = open + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b if b == bytes[open] => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -367,6 +410,10 @@ mod tests {
             "`a` / 2 + '/}'",
             "/a/ / 2 + '/}'",
             "$x / 2 + '/}'",
+            // `of` is a name, except in a loop.
+            "of / 2 + '/}'.length",
+            "(of) + of / 2 + '/}'.length",
+            "((a) => { for (const b of /}/.exec(a)) return b })('}')",
         ] {
             assert_eq!(expression(&format!("${{{source}}}")), source);
         }
@@ -388,25 +435,75 @@ mod tests {
     }
 
     #[test]
+    fn finds_expressions_after_many_that_are_not_closed() {
+        let complete = Segment::Expression {
+            source: "'}{'",
+            raw: "${'}{'}",
+        };
+        for count in [1, 3, 4, 5, 6, 50] {
+            let open = "${".repeat(count);
+            let text = format!("{open}${{'}}{{'}}");
+            assert_eq!(segments(&text), [Segment::Literal(&open), complete]);
+        }
+        // The last `}` closes the fourth `${`, which then contains the fifth.
+        assert_eq!(
+            segments("${${${${${'}{'}}"),
+            [
+                Segment::Literal("${${${"),
+                Segment::Expression {
+                    source: "${'}{'}",
+                    raw: "${${'}{'}}",
+                },
+            ]
+        );
+        // Without the quotes, the first `${` would have an end.
+        assert_eq!(
+            segments("${ ${'{}}'}"),
+            [
+                Segment::Literal("${ "),
+                Segment::Expression {
+                    source: "'{}}'",
+                    raw: "${'{}}'}",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn broken_expressions_are_kept_whole_for_the_error() {
+        for source in ["'", "it's ${NAME}", "a /* b", "`a", "/[/", "a // b"] {
+            // The line break lets `//` hide the `}`.
+            let text = format!("${{{source}}}\nb");
+            let raw = &text[..text.len() - 2];
+            assert_eq!(
+                segments(&text),
+                [Segment::Expression { source, raw }, Segment::Literal("\nb")]
+            );
+        }
+    }
+
+    #[test]
     fn unusual_texts_take_linear_time() {
         const COUNT: usize = 20_000;
-        for (part, end, found) in [
-            ("${", "", 0),
-            ("${", "}", 1),
-            ("${a}", "", COUNT),
-            ("${a / 1}", "\n", COUNT),
-            ("${'", "}", 1),
-            ("${/*", "}", 1),
-            ("${/[", "}", 1),
-            ("${`", "}", 1),
-            ("${(/", "}", 1),
-            ("${/*}", "", COUNT),
-            ("${'", "", 0),
-            ("//", "}", 1),
-            ("//", "\n}", 1),
+        for (start, part, count, end, found) in [
+            ("", "${", COUNT, "", 0..=0),
+            ("", "${", COUNT, "}", 1..=1),
+            ("", "${", COUNT, "${'}{'}", 1..=1),
+            ("", "${NAME}", 2 * COUNT, "", 2 * COUNT..=2 * COUNT),
+            ("", "${a / 1}", COUNT, "\n", COUNT..=COUNT),
+            ("", "${'", COUNT, "}", 0..=1),
+            ("", "${/*", COUNT, "}", 1..=1),
+            ("", "${/*", COUNT, "*/ a", 0..=0),
+            ("", "${/[", COUNT, "}", 1..=1),
+            ("", "${`", COUNT, "}", 0..=1),
+            ("", "${(/", COUNT, "}", 1..=1),
+            ("", "${/*}", COUNT, "", COUNT..=COUNT),
+            ("", "${'", COUNT, "", 0..=0),
+            ("${", "//", COUNT, "}", 1..=1),
+            ("${", "//", COUNT, "\n}", 1..=1),
+            ("${", "a", 5 * COUNT, "}", 1..=1),
         ] {
-            let start = if part == "//" { "${" } else { "" };
-            let text = format!("{start}{}{end}", part.repeat(COUNT));
+            let text = format!("{start}{}{end}", part.repeat(count));
             // The fastest of three, so that a busy computer does not matter.
             let fastest = (0..3)
                 .map(|_| {
@@ -416,16 +513,13 @@ mod tests {
                         .filter(|segment| !matches!(segment, Segment::Literal(_)))
                         .count();
                     let elapsed = started.elapsed();
-                    assert!(
-                        closed >= found.min(1) && closed <= found.max(1),
-                        "{part}: {closed}"
-                    );
+                    assert!(found.contains(&closed), "{part}{end}: {closed}");
                     elapsed
                 })
                 .min()
                 .unwrap();
             // Quadratic time would be several seconds.
-            let limit = if (part, end) == ("${", "") { 50 } else { 250 };
+            let limit = if part == "${" { 50 } else { 250 };
             assert!(fastest.as_millis() < limit, "{part}{end}: {fastest:?}");
         }
     }
