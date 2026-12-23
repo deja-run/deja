@@ -30,16 +30,16 @@ const SECS_PER_DAY: i64 = 86_400;
 /// How often runs of one goal pass, and how long they take.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GoalStats {
-    goal: String,
-    goal_key: String,
+pub(crate) struct GoalStats {
+    pub(crate) goal: String,
+    pub(crate) goal_key: String,
     runs: usize,
     passed: usize,
-    flaky: usize,
-    failed: usize,
+    pub(crate) flaky: usize,
+    pub(crate) failed: usize,
     /// `passed / runs`; a flaky run is not a pass.
     pass_rate: f64,
-    flake_rate: f64,
+    pub(crate) flake_rate: f64,
     median_duration_ms: u64,
     p95_duration_ms: u64,
 }
@@ -447,7 +447,7 @@ fn budget_lines(checks: &[BudgetCheck], budgets: Budgets) -> Vec<String> {
 }
 
 /// Goals with the lowest pass rate first.
-fn goal_stats(events: &[StoredRunEvent]) -> Vec<GoalStats> {
+pub(crate) fn goal_stats(events: &[StoredRunEvent]) -> Vec<GoalStats> {
     let mut by_goal: BTreeMap<&str, Vec<&StoredRunEvent>> = BTreeMap::new();
     for event in events {
         by_goal.entry(&event.goal_key).or_default().push(event);
@@ -544,12 +544,12 @@ fn step_stats(events: &[StoredRunEvent]) -> Vec<StepStats> {
 }
 
 /// Rounded to four decimals, enough for a percentage with two.
-fn rate(part: usize, total: usize) -> f64 {
+pub(crate) fn rate(part: usize, total: usize) -> f64 {
     (part as f64 / total as f64 * 10_000.0).round() / 10_000.0
 }
 
 /// Median of non-empty sorted `values`.
-fn median(values: &[u64]) -> u64 {
+pub(crate) fn median(values: &[u64]) -> u64 {
     let mid = values.len() / 2;
     if values.len() % 2 == 1 {
         values[mid]

@@ -1,5 +1,6 @@
 //! Clap command-line definition for `deja`.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
@@ -70,6 +71,9 @@ pub enum Commands {
 
     /// Show, search, compare, or clear the map of screens and actions that runs recorded.
     Graph(GraphArgs),
+
+    /// Show runs, the UI graph, traces and screenshots in a local web dashboard. Read-only.
+    Serve(ServeArgs),
 
     /// Find a way to a goal in the running app, write it as a flow, and verify that flow.
     Explore(ExploreArgs),
@@ -772,6 +776,44 @@ pub struct StatsArgs {
     /// passed runs before it.
     #[arg(long, value_name = "PCT", value_parser = parse_percent)]
     pub budget_regression_pct: Option<f64>,
+}
+
+/// Arguments for `deja serve`.
+#[derive(Args)]
+pub struct ServeArgs {
+    /// Address to listen on; port `0` picks a free one. Anything but loopback needs a token.
+    #[arg(long, value_name = "IP:PORT", default_value = "127.0.0.1:7788", value_parser = parse_bind)]
+    pub bind: SocketAddr,
+
+    /// Open the dashboard in the default browser.
+    #[arg(long)]
+    pub open: bool,
+
+    /// Require `Authorization: Bearer <SECRET>` on `/api/*`. Other users of this computer can see
+    /// arguments, so prefer the variable `DEJA_SERVE_TOKEN`.
+    #[arg(long, value_name = "SECRET")]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("bind", &self.bind)
+            .field("open", &self.open)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// An IP address with a port. Of names, only `localhost` is known, since a lookup could lead anywhere.
+fn parse_bind(raw: &str) -> Result<SocketAddr, String> {
+    let address = match raw.strip_prefix("localhost:") {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => raw.to_string(),
+    };
+    address
+        .parse()
+        .map_err(|_| "expected an IP address and a port, such as 127.0.0.1:7788".to_string())
 }
 
 /// Arguments for `deja graph <command>`.

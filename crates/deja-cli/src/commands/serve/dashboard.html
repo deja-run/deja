@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Déjà dashboard</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f5f6f8; --panel: #ffffff; --line: #d9dde3; --text: #1b1f26; --dim: #5b6472;
+  --accent: #2459d6; --select: #e4ebfd; --stage: #e9ecf1; --series: #257de0;
+  --pass: #17723c; --fail: #bd2130; --flaky: #8a5300; --skip: #6d6250; --hit: #d6007a;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14171c; --panel: #1c2027; --line: #333a45; --text: #e7eaef; --dim: #a0a9b8;
+  --accent: #8fb0ff; --select: #28344f; --stage: #0f1115; --series: #338ced;
+  --pass: #5fd08a; --fail: #ff8087; --flaky: #f0b45c; --skip: #c7b48f; --hit: #ff5db1;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button[aria-selected="true"], button[aria-pressed="true"] { background: var(--select); border-color: var(--accent); color: var(--accent); }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { font-size: 16px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 10px; overflow-wrap: anywhere; }
+h3 { font-size: 13px; margin: 16px 0 6px; }
+nav { display: flex; flex-wrap: wrap; gap: 6px; }
+.grow { flex: 1; }
+main { padding: 20px; max-width: 1600px; margin: 0 auto; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; min-width: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tiles .card { margin: 0; }
+.tile-value { font-size: 26px; font-weight: 600; }
+.columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 16px; }
+.columns .card { margin: 0; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 500; color: var(--dim); }
+th, td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+td { overflow-wrap: anywhere; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; overflow-wrap: normal; }
+.nowrap { white-space: nowrap; overflow-wrap: normal; }
+.dim { color: var(--dim); }
+.passed { color: var(--pass); } .failed { color: var(--fail); } .flaky { color: var(--flaky); } .skipped { color: var(--skip); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.bar input[type="search"] { flex: 1; min-width: 0; }
+.error { border-color: var(--fail); }
+.spark { position: relative; margin-top: 6px; }
+.spark svg { display: block; width: 100%; height: 44px; overflow: visible; }
+.tip { position: absolute; bottom: 100%; padding: 3px 8px; background: var(--text); color: var(--bg); border-radius: 5px; font-size: 12px; white-space: nowrap; pointer-events: none; transform: translateX(-50%); }
+.split { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
+.list { max-height: 74vh; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.item { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 8px; overflow-wrap: anywhere; }
+.item small { display: block; color: var(--dim); }
+.detail { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(220px, 1.2fr) minmax(260px, 1.4fr); gap: 16px; align-items: start; }
+.stage { background: var(--stage); border-radius: 8px; padding: 12px; display: grid; place-items: center; min-height: 200px; }
+.screen { position: relative; }
+.screen img { display: block; max-width: 100%; max-height: 62vh; }
+.target { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border: 3px solid var(--hit); border-radius: 50%; box-shadow: 0 0 0 1px #fff; pointer-events: none; }
+.target::before, .target::after { content: ""; position: absolute; background: var(--hit); box-shadow: 0 0 0 1px #fff; }
+.target::before { left: -11px; top: 10px; width: 44px; height: 2px; }
+.target::after { left: 10px; top: -11px; width: 2px; height: 44px; }
+.lit { position: absolute; border: 2px solid var(--accent); pointer-events: none; }
+pre { margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; }
+.tree { font: 12px/1.5 ui-monospace, Menlo, monospace; max-height: 55vh; overflow: auto; }
+.node { padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+.node:hover { background: var(--select); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pair.over { grid-template-columns: minmax(0, 420px); isolation: isolate; }
+.pair.over figure { grid-area: 1 / 1; margin: 0; }
+.pair.over figure + figure { mix-blend-mode: difference; }
+.pair.over figcaption { display: none; }
+figure { margin: 0; min-width: 0; }
+figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px solid var(--line); }
+@media (max-width: 1000px) { .split, .detail { grid-template-columns: minmax(0, 1fr); } .list { max-height: 40vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Déjà</h1>
+  <span id="app" class="dim"></span>
+  <nav id="tabs" role="tablist" aria-label="Dashboard"></nav>
+  <span class="grow"></span>
+  <button id="refresh" type="button">Refresh</button>
+  <button id="theme" type="button"></button>
+</header>
+<main>
+  <form id="login" class="card" hidden>
+    <h2>This dashboard needs a token</h2>
+    <p id="login-note" class="dim">It is the value of <code>DEJA_SERVE_TOKEN</code> or <code>--token</code>. This tab keeps it until you close it.</p>
+    <div class="bar">
+      <input id="token" type="password" autocomplete="off" aria-label="Token" required>
+      <button type="submit">Continue</button>
+    </div>
+  </form>
+  <div id="view" role="tabpanel" aria-live="polite"></div>
+</main>
+<script>
+"use strict";
+(() => {
+  const byId = (id) => document.getElementById(id);
+  const view = byId("view");
+  const SVG = "http://www.w3.org/2000/svg";
+  const LAUNCH = "launch";
+
+  // Everything the API returns is untrusted, so it only ever becomes text or an attribute value.
+  const make = (tag, className, ...children) => {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    element.append(...children.filter((child) => child !== null && child !== undefined && child !== "")
+      .map((child) => child instanceof Node ? child : String(child)));
+    return element;
+  };
+  const svg = (tag, attributes) => {
+    const element = document.createElementNS(SVG, tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+    return element;
+  };
+  const button = (label, onClick, className) => {
+    const element = make("button", className, label);
+    element.type = "button";
+    element.addEventListener("click", onClick);
+    return element;
+  };
+  const card = (title, ...children) => make("section", "card", title && make("h2", "", title), ...children);
+  const empty = (text) => make("p", "dim", text);
+  const duration = (ms) => ms === null || ms === undefined ? "–"
+    : ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`
+    : `${Math.floor(ms / 60000)} min ${Math.round(ms % 60000 / 1000)} s`;
+  const percent = (rate) => rate === null || rate === undefined ? "–" : `${Math.round(rate * 1000) / 10}%`;
+  const time = (value) => {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value ?? "") : date.toLocaleString();
+  };
+  const GLYPHS = { passed: "✓", failed: "✕", flaky: "~", skipped: "–" };
+  const badge = (status) => make("span", `nowrap ${Object.hasOwn(GLYPHS, status) ? status : "dim"}`,
+    `${Object.hasOwn(GLYPHS, status) ? `${GLYPHS[status]} ` : ""}${status}`);
+  /** `columns` are `[title, className, cell(row)]`. */
+  const table = (rows, columns, none) => {
+    if (!rows.length) return empty(none);
+    const head = make("tr", "", ...columns.map(([title, className]) => {
+      const cell = make("th", className, title);
+      cell.scope = "col";
+      return cell;
+    }));
+    const body = rows.map((row) => make("tr", "", ...columns.map(([, className, cell]) => make("td", className, cell(row)))));
+    return make("div", "scroll", make("table", "", make("thead", "", head), make("tbody", "", ...body)));
+  };
+  const input = (placeholder, onInput) => {
+    const element = make("input");
+    element.type = "search";
+    element.placeholder = placeholder;
+    element.setAttribute("aria-label", placeholder);
+    element.addEventListener("input", onInput);
+    return element;
+  };
+  const copyButton = (label, text) => {
+    const element = button(label, async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        element.textContent = "Copied";
+      } catch {
+        // Browsers allow the clipboard only on HTTPS and localhost.
+        const area = make("textarea");
+        area.value = text;
+        document.body.append(area);
+        area.select();
+        element.textContent = document.execCommand("copy") ? "Copied" : "Could not copy";
+        area.remove();
+      }
+      setTimeout(() => { element.textContent = label; }, 1500);
+    });
+    return element;
+  };
+
+  // API
+  const storage = (area, name, value) => {
+    try {
+      if (value === undefined) return area().getItem(name);
+      area().setItem(name, value);
+    } catch { /* blocked by the browser */ }
+    return null;
+  };
+  let token = storage(() => sessionStorage, "deja-token");
+  class Unauthorized extends Error {}
+  const request = async (path) => {
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const response = await fetch(path, { headers, cache: "no-store" });
+    if (response.status === 401) throw new Unauthorized("The token was not accepted.");
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(body?.error?.message ?? `The server answered ${response.status}.`);
+    }
+    return response;
+  };
+  const get = async (path) => (await request(path)).json();
+  /** An image request cannot carry the token, so with one the picture is fetched and inlined. */
+  const picture = (artifact, alt, onMissing) => {
+    const image = make("img");
+    image.alt = alt;
+    const missing = () => { image.hidden = true; onMissing?.(); };
+    image.addEventListener("error", missing);
+    const url = `/api/artifacts/${artifact.split("/").map(encodeURIComponent).join("/")}`;
+    if (!token) {
+      image.loading = "lazy";
+      image.src = url;
+      return image;
+    }
+    const load = async () => {
+      try {
+        const blob = await (await request(url)).blob();
+        const reader = new FileReader();
+        reader.addEventListener("load", () => { image.src = reader.result; });
+        reader.readAsDataURL(blob);
+      } catch { missing(); }
+    };
+    image.width = 200;
+    image.addEventListener("load", () => image.removeAttribute("width"));
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      load();
+    });
+    observer.observe(image);
+    return image;
+  };
+
+  // Overview
+  const sparkline = (points, name) => {
+    const box = make("div", "spark");
+    const values = points.map((point) => point.value);
+    const [width, height, pad] = [200, 44, 5];
+    const top = Math.max(1, ...values);
+    const x = (at) => points.length < 2 ? width / 2 : pad + at * (width - 2 * pad) / (points.length - 1);
+    const y = (value) => height - pad - value / top * (height - 2 * pad);
+    const drawing = svg("svg", { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: "none", role: "img",
+      "aria-label": `${name} per day, from ${duration(values[0])} to ${duration(values.at(-1))}` });
+    const line = { fill: "none", stroke: "var(--series)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" };
+    drawing.append(svg("polyline", { ...line, points: points.map((point, at) => `${x(at)},${y(point.value)}`).join(" ") }));
+    // A line of no length with round ends stays a circle however wide the drawing is.
+    const dot = svg("path", { ...line, "stroke-width": 8 });
+    const mark = (at) => dot.setAttribute("d", `M${x(at)} ${y(values[at])}h0.001`);
+    mark(points.length - 1);
+    drawing.append(dot);
+    const tip = make("div", "tip");
+    tip.hidden = true;
+    box.append(drawing, tip);
+    box.addEventListener("pointermove", (event) => {
+      const area = box.getBoundingClientRect();
+      const share = (event.clientX - area.left) / area.width * width;
+      const at = Math.max(0, Math.min(points.length - 1, Math.round((share - pad) / (width - 2 * pad) * (points.length - 1))));
+      mark(at);
+      tip.textContent = `${points[at].date}: ${duration(values[at])}`;
+      tip.style.left = `${x(at) / width * 100}%`;
+      tip.hidden = false;
+    });
+    box.addEventListener("pointerleave", () => { tip.hidden = true; mark(points.length - 1); });
+    return box;
+  };
+  const tile = (name, value, note, extra) => make("section", "card",
+    make("div", "dim", name), make("div", "tile-value", value), make("div", "dim", note), extra);
+  const failedStep = (run) => {
+    const step = run.failedSteps.at(-1);
+    if (!step) return "";
+    const place = step.flowFile ? ` at ${step.flowFile}${step.flowLine ? `:${step.flowLine}` : ""}` : "";
+    return `${step.command}${place}`;
+  };
+  const change = (run) => {
+    const value = run.durationChangePct;
+    if (value === null) return "";
+    return `${value > 0 ? "▲ +" : value < 0 ? "▼ " : ""}${value}%`;
+  };
+  const PAGE = 25;
+  const runsCard = (days) => {
+    const body = make("div");
+    const position = make("span", "dim");
+    let offset = 0;
+    let status = "";
+    const show = guard(async () => {
+      const page = await get(`/api/runs?days=${days}&limit=${PAGE}&offset=${offset}&status=${status}`);
+      body.replaceChildren(table(page.runs, [
+        ["Status", "", (run) => badge(run.status)],
+        ["Goal", "", (run) => run.goal],
+        ["Started", "nowrap", (run) => time(run.createdAt)],
+        ["Duration", "num", (run) => duration(run.durationMs)],
+        ["Since last pass", "num", change],
+        ["Failure", "", (run) => [run.failureCategory, failedStep(run)].filter(Boolean).join(": ")],
+        ["Runtime", "", (run) => run.runtime],
+      ], "No runs."));
+      position.textContent = page.total ? `${offset + 1}–${offset + page.runs.length} of ${page.total}` : "";
+      newer.disabled = offset === 0;
+      older.disabled = offset + PAGE >= page.total;
+    }, body);
+    const newer = button("Newer", () => { offset = Math.max(0, offset - PAGE); show(); });
+    const older = button("Older", () => { offset += PAGE; show(); });
+    const filters = ["", "passed", "flaky", "failed"].map((value) => {
+      const element = button(value || "all", () => {
+        status = value;
+        offset = 0;
+        for (const other of filters) other.setAttribute("aria-pressed", String(other === element));
+        show();
+      });
+      element.setAttribute("aria-pressed", String(value === status));
+      return element;
+    });
+    show();
+    return card("Recent runs", make("div", "bar", ...filters, make("span", "grow"), position, newer, older), body);
+  };
+  let days = 30;
+  const overview = async () => {
+    const data = await get(`/api/overview?days=${days}`);
+    byId("app").textContent = `${data.appId} · ${data.platform}`;
+    const { runs, graph } = data;
+    const points = (key) => data.trend.map((day) => ({ date: day.date, value: day[key] }));
+    const trend = (key, name) => data.trend.length ? sparkline(points(key), name) : null;
+    const range = make("select");
+    range.setAttribute("aria-label", "Period");
+    for (const value of [7, 30, 90, 365]) {
+      const option = make("option", "", `Last ${value} days`);
+      option.value = String(value);
+      option.selected = value === days;
+      range.append(option);
+    }
+    range.addEventListener("change", () => { days = Number(range.value); render(); });
+    const daily = make("details", "", make("summary", "", "Numbers per day"), table(data.trend, [
+      ["Day", "nowrap", (day) => day.date], ["Runs", "num", (day) => day.total],
+      ["Passed", "num", (day) => day.passed], ["Flaky", "num", (day) => day.flaky], ["Failed", "num", (day) => day.failed],
+      ["P50", "num", (day) => duration(day.p50DurationMs)], ["P95", "num", (day) => duration(day.p95DurationMs)],
+    ], "No runs."));
+    return [
+      make("div", "bar", range),
+      make("div", "tiles",
+        tile("Pass rate", percent(runs.passRate), `${runs.passed} of ${runs.total} runs`),
+        tile("Flake rate", percent(runs.flakeRate), `${runs.flaky} flaky, ${runs.failed} failed`),
+        tile("P50 duration", duration(runs.p50DurationMs), "median of all runs", trend("p50DurationMs", "P50 duration")),
+        tile("P95 duration", duration(runs.p95DurationMs), "95 of 100 runs are faster", trend("p95DurationMs", "P95 duration")),
+        tile("Remembered walks", data.walks, "in the local store"),
+        tile("UI graph", graph.screens, `screens, ${graph.actions} actions, ${graph.unexplored} unexplored`)),
+      card("", daily),
+      make("div", "columns",
+        card("Flaky and failing goals", table(data.flakyGoals, [
+          ["Goal", "", (goal) => goal.goal], ["Runs", "num", (goal) => goal.runs],
+          ["Flaky", "num", (goal) => `${goal.flaky} (${percent(goal.flakeRate)})`], ["Failed", "num", (goal) => goal.failed],
+          ["P95", "num", (goal) => duration(goal.p95DurationMs)],
+        ], "Every goal passed every time.")),
+        card("Recent failures", table(data.recentFailures, [
+          ["Goal", "", (run) => run.goal], ["Class", "nowrap", (run) => run.failureCategory],
+          ["Step", "", failedStep], ["When", "nowrap", (run) => time(run.createdAt)],
+        ], "No failures."))),
+      make("div", "", make("br"), runsCard(days)),
+    ];
+  };
+
+  // UI graph
+  const graphView = async () => {
+    const { graph, mermaid, frontier } = await get("/api/graph");
+    if (!graph.nodes.length) return [card("UI graph", empty("No screens yet. Every deja run or deja explore records the ones it sees."))];
+    const unexplored = new Map(frontier.map((entry) => [entry.screenFingerprint, entry.elements]));
+    const nodes = new Map(graph.nodes.map((node) => [node.screenFingerprint, node]));
+    const title = (id) => id === LAUNCH ? "App launch" : nodes.get(id)?.title || id.slice(0, 8);
+    const isLoop = (edge) => edge.fromScreen === edge.toScreen;
+    // A failed action stays on its screen, so its failures are on another edge than its successes.
+    const actionKey = (edge) => JSON.stringify([edge.fromScreen, edge.actionKind, edge.selector]);
+    const actions = new Map();
+    for (const edge of graph.edges) {
+      const stats = actions.get(actionKey(edge)) ?? { worked: 0, failed: 0 };
+      if (!isLoop(edge)) stats.worked += edge.successCount;
+      stats.failed += edge.failureCount;
+      actions.set(actionKey(edge), stats);
+    }
+    const success = (edge) => {
+      const { worked, failed } = actions.get(actionKey(edge));
+      const good = isLoop(edge) ? edge.successCount : worked;
+      return good + failed ? good / (good + failed) : null;
+    };
+    const outgoing = (id) => graph.edges.filter((edge) => edge.fromScreen === id);
+    const ids = graph.nodes.toSorted((a, b) => b.visitCount - a.visitCount).map((node) => node.screenFingerprint);
+    if (outgoing(LAUNCH).length) ids.unshift(LAUNCH);
+
+    const list = make("div", "list");
+    const detail = make("div");
+    let selected = ids[0];
+    const link = (id) => button(title(id), () => select(id), "link");
+    const action = (edge) => `${edge.actionKind}${edge.label || edge.selector ? ` “${edge.label || edge.selector}”` : ""}`;
+    const renderList = () => {
+      const query = search.value.trim().toLowerCase();
+      const shown = ids.filter((id) => !query || [title(id), id, ...(nodes.get(id)?.elements ?? []).flatMap((el) => [el.id, el.label])]
+        .some((text) => text?.toLowerCase().includes(query)));
+      list.replaceChildren(...shown.map((id) => {
+        const visits = nodes.has(id) ? `${nodes.get(id).visitCount} visits · ` : "";
+        const row = button("", () => select(id), "item");
+        row.append(title(id), make("small", "", `${visits}${outgoing(id).length} actions · ${unexplored.get(id)?.length ?? 0} unexplored`));
+        row.setAttribute("aria-pressed", String(id === selected));
+        return row;
+      }));
+      if (!shown.length) list.append(empty("No screen matches."));
+    };
+    const select = (id) => {
+      selected = id;
+      renderList();
+      const node = nodes.get(id);
+      const left = unexplored.get(id) ?? [];
+      detail.replaceChildren(
+        card(title(id),
+          node && make("p", "dim", `${id.slice(0, 12)} · ${node.visitCount} visits · last seen ${time(node.lastSeenAt)} · build ${node.lastBuildFingerprint.slice(0, 12)}`),
+          make("h3", "", "Actions from here"),
+          table(outgoing(id), [
+            ["Action", "", action],
+            ["Leads to", "", (edge) => isLoop(edge) ? make("span", "dim", "stays here") : link(edge.toScreen)],
+            ["Success", "num", (edge) => percent(success(edge))],
+            ["OK / failed", "num", (edge) => `${edge.successCount} / ${edge.failureCount}`],
+            ["Average", "num", (edge) => duration(edge.avgDurationMs)],
+          ], "No action from this screen was recorded."),
+          make("h3", "", "Ways here"),
+          table(graph.edges.filter((edge) => edge.toScreen === id && !isLoop(edge)), [
+            ["From", "", (edge) => link(edge.fromScreen)], ["Action", "", action],
+            ["Success", "num", (edge) => percent(success(edge))],
+          ], "None recorded.")),
+        card(`Unexplored elements: ${left.length}`, table(left, [
+          ["Role", "", (el) => el.role], ["Label", "", (el) => el.label], ["Id", "", (el) => el.id],
+        ], "Every known control was used.")),
+      );
+    };
+    const search = input("Search screens and elements", renderList);
+    select(selected);
+    const open = [...unexplored.values()].reduce((sum, elements) => sum + elements.length, 0);
+    return [
+      make("div", "bar", make("span", "", `${graph.nodes.length} screens, ${graph.edges.length} actions, ${open} unexplored elements`),
+        make("span", "grow"), copyButton("Copy as Mermaid", mermaid)),
+      make("div", "split", make("section", "card", make("div", "bar", search), list), detail),
+    ];
+  };
+
+  // Traces
+  const fixPanel = (data) => {
+    const packet = data.fixPacket;
+    if (!packet) return empty(data.trace.passed ? "The run passed; there is nothing to fix." : "No failure evidence was saved for this run.");
+    const failure = `deja fix .deja/reports/failures/${data.id}`;
+    return make("div", "",
+      make("p", "", make("strong", "", packet.category), ` · ${percent(packet.confidence)} sure · `, packet.repairableFlow ? "the flow can be repaired" : "no safe flow repair is known"),
+      make("p", "", packet.errorSummary),
+      make("h3", "", "Next command"), make("pre", "", packet.recommendedCommand),
+      make("div", "bar", copyButton("Copy command", packet.recommendedCommand), copyButton("Copy deja fix", failure),
+        copyButton("Copy packet", data.fixMarkdown), copyButton("Copy as JSON", JSON.stringify(packet, null, 2))),
+      packet.proposedPatch && make("div", "", make("h3", "", "Proposed patch, not run yet"), make("pre", "", packet.proposedPatch.contents)),
+      make("h3", "", "Similar elements on the screen"),
+      table(packet.candidateReplacements, [
+        ["Text", "", (el) => el.text], ["Id", "", (el) => el.id], ["Role", "", (el) => el.role], ["Match", "num", (el) => percent(el.score)],
+      ], "None."),
+      packet.codeSearchHints.length ? make("div", "", make("h3", "", "Search the code for"), make("pre", "", packet.codeSearchHints.join("\n"))) : null);
+  };
+  const traceDetail = (data) => {
+    const { trace } = data;
+    const steps = make("div", "list");
+    const stage = make("div", "stage");
+    const caption = make("p", "dim");
+    const panel = make("div");
+    let current = trace.steps.find((step) => step.index === trace.failingStep) ?? trace.steps[0];
+    let tab = data.fixPacket ? "Fix" : "Step";
+    let query = "";
+    const longest = Math.max(1, ...trace.steps.map((step) => step.durationMs));
+    let screen = null;
+    const place = (element, frame, tree) => {
+      element.style.left = `${frame.x / tree.viewportWidth * 100}%`;
+      element.style.top = `${frame.y / tree.viewportHeight * 100}%`;
+      element.style.width = `${frame.width / tree.viewportWidth * 100}%`;
+      element.style.height = `${frame.height / tree.viewportHeight * 100}%`;
+    };
+    const showStage = () => {
+      const tap = current?.tapPoint;
+      const none = () => { screen = null; stage.replaceChildren(empty("No screenshot for this step.")); };
+      caption.textContent = tap ? `Right before the gesture at ${Math.round(tap.x)}, ${Math.round(tap.y)}` : "";
+      if (!current?.screenshot) { none(); return; }
+      const frame = make("div", "screen");
+      screen = frame;
+      frame.append(picture(`${data.artifactBase}/${current.screenshot}`, `Screen of step ${current.index}`, () => { if (screen === frame) none(); }));
+      if (tap) {
+        const target = make("div", "target");
+        target.style.left = `${tap.x / tap.viewportWidth * 100}%`;
+        target.style.top = `${tap.y / tap.viewportHeight * 100}%`;
+        frame.append(target);
+      }
+      stage.replaceChildren(frame);
+    };
+    const treePanel = () => {
+      const tree = current?.hierarchy;
+      if (!tree) return empty("No hierarchy for this step.");
+      const rows = make("div", "tree");
+      const fill = () => {
+        query = search.value;
+        const wanted = query.trim().toLowerCase();
+        rows.replaceChildren();
+        for (const node of tree.nodes) {
+          const parts = [node.id && `#${node.id}`, node.label && `"${node.label}"`, node.value && `= ${node.value}`,
+            ...["disabled", "focused", "selected"].filter((flag) => node[flag]).map((flag) => `[${flag}]`)].filter(Boolean);
+          if (wanted && ![node.type, ...parts].join(" ").toLowerCase().includes(wanted)) continue;
+          const row = make("div", "node", make("span", "dim", node.type || "Element"), " ", parts.join(" "));
+          row.style.marginLeft = `${wanted ? 0 : Math.min(node.depth, 24) * 10}px`;
+          if (node.frame) {
+            let box = null;
+            row.addEventListener("mouseenter", () => {
+              if (!screen) return;
+              box = make("div", "lit");
+              place(box, node.frame, tree);
+              screen.append(box);
+            });
+            row.addEventListener("mouseleave", () => box?.remove());
+          }
+          rows.append(row);
+        }
+        rows.append(make("p", "dim", `${rows.childElementCount} of ${tree.totalNodes} elements`));
+      };
+      const search = input("Search type, id, label or value", fill);
+      search.value = query;
+      fill();
+      return make("div", "", make("div", "bar", search), rows);
+    };
+    const stepPanel = () => {
+      const source = current?.flowFile && `${current.flowFile}${current.flowLine ? `:${current.flowLine}` : ""}`;
+      const facts = current ? [["Step", current.index], ["Command", current.command], ["Status", badge(current.status)],
+        ["Attempt", current.attempt], ["Source", source], ["Start", duration(current.startedAtMs)], ["Duration", duration(current.durationMs)],
+        ["Failure class", current.error?.category]].filter(([, value]) => value) : [];
+      const block = (name, text) => text ? make("div", "", make("h3", "", name), make("pre", "", text)) : null;
+      return make("div", "", table(facts, [["", "dim nowrap", ([name]) => name], ["", "", ([, value]) => value]], "No steps."),
+        block("Error", current?.error?.message), block("Run errors", trace.errors?.join("\n")),
+        block("Script log", trace.logs?.join("\n")), block("Crash report", trace.crashReport));
+    };
+    const PANELS = { Fix: () => fixPanel(data), Step: stepPanel, Hierarchy: treePanel };
+    const tabs = Object.keys(PANELS).map((name) => button(name, () => { tab = name; showPanel(); }));
+    const showPanel = () => {
+      for (const element of tabs) element.setAttribute("aria-pressed", String(element.textContent === tab));
+      panel.replaceChildren(PANELS[tab]());
+    };
+    const rows = trace.steps.map((step) => {
+      const row = button("", () => { current = step; if (tab === "Fix") tab = "Step"; show(); }, "item");
+      const length = make("div");
+      length.style.cssText = `height:3px;margin-top:4px;min-width:2px;border-radius:2px;background:var(--${step.status === "failed" ? "fail" : "series"});width:${step.durationMs / longest * 100}%`;
+      row.append(badge(step.status), ` ${step.index}. ${step.command}`,
+        make("small", "", `${duration(step.durationMs)}${step.attempt > 1 ? ` · attempt ${step.attempt}` : ""}`), length);
+      return row;
+    });
+    steps.append(...rows);
+    const show = () => {
+      rows.forEach((row, at) => row.setAttribute("aria-pressed", String(trace.steps[at] === current)));
+      showStage();
+      showPanel();
+    };
+    show();
+    const about = [trace.outcome, duration(trace.durationMs), trace.platform, trace.runtime, trace.startedAt && time(trace.startedAt)];
+    return card(trace.goal, make("p", "dim", about.filter(Boolean).join(" · ")),
+      make("div", "detail", steps, make("div", "", stage, caption), make("div", "", make("div", "bar", ...tabs), panel)));
+  };
+  const traceName = (entry) => entry.goal ?? entry.id;
+  const tracesView = async () => {
+    const list = make("div", "list");
+    const detail = make("div");
+    const entries = [];
+    let selected = null;
+    const open = guard(async (id) => {
+      selected = id;
+      renderList();
+      const data = await get(`/api/traces/${encodeURIComponent(id)}`);
+      if (selected === id) detail.replaceChildren(traceDetail(data));
+    }, detail);
+    const renderList = () => {
+      const query = search.value.trim().toLowerCase();
+      list.replaceChildren(...entries.filter((entry) => `${traceName(entry)} ${entry.id}`.toLowerCase().includes(query)).map((entry) => {
+        const row = button("", () => open(entry.id), "item");
+        const kinds = [entry.hasTrace && "trace", entry.hasFailure && "failure"].filter(Boolean).join(" + ");
+        row.append(badge(entry.passed === null ? "unreadable" : entry.passed ? "passed" : "failed"), ` ${traceName(entry)}`,
+          make("small", "", `${time(entry.modifiedUnixMs)} · ${kinds} · ${duration(entry.durationMs)}`));
+        row.setAttribute("aria-pressed", String(entry.id === selected));
+        return row;
+      }));
+    };
+    const more = button("Load more", guard(() => load(), detail));
+    const load = async () => {
+      const page = await get(`/api/traces?offset=${entries.length}`);
+      entries.push(...page.traces);
+      more.hidden = entries.length >= page.total || !page.traces.length;
+      renderList();
+    };
+    const search = input("Search loaded runs", renderList);
+    await load();
+    if (!entries.length) return [card("Traces", empty("No traces or failures yet. deja run <goal> --trace records every step; a failed run always leaves evidence."))];
+    open(entries[0].id);
+    return [make("div", "split", make("section", "card", make("div", "bar", search), list, more), detail)];
+  };
+
+  // Screenshots
+  const shotsView = async () => {
+    const [{ sets }, { traces }] = await Promise.all([get("/api/shots"), get("/api/traces?limit=50")]);
+    // A source is one column: the screens of a set in one theme, or of a trace. Equal keys are compared.
+    const sources = [];
+    for (const set of sets) {
+      const themes = new Set(set.shots.flatMap((shot) => shot.images.map((image) => image.theme)));
+      for (const theme of themes) {
+        const screens = new Map();
+        for (const shot of set.shots) {
+          const image = shot.images.find((candidate) => candidate.theme === theme);
+          if (image) screens.set(`${shot.flow} / ${shot.name}`, { artifact: image.artifact, baseline: image.baseline, themes: shot.lightVsDark });
+        }
+        sources.push({ label: `${set.id} · ${theme}`, set: set.id, load: async () => screens });
+      }
+    }
+    for (const entry of traces) {
+      sources.push({ label: `${entry.hasTrace ? "trace" : "failure"} · ${traceName(entry)} · ${time(entry.modifiedUnixMs)}`, load: async () => {
+        const data = await get(`/api/traces/${encodeURIComponent(entry.id)}`);
+        return new Map(data.trace.steps.filter((step) => step.screenshot)
+          .map((step) => [`Attempt ${step.attempt}, step ${step.index}`, { artifact: `${data.artifactBase}/${step.screenshot}` }]));
+      } });
+    }
+    if (!sources.length) return [card("Screenshots", empty("No screenshots yet. deja shots <flow> --themes light,dark collects them."))];
+    const choose = (label, at) => {
+      const element = make("select");
+      element.setAttribute("aria-label", label);
+      element.style.maxWidth = "42vw";
+      sources.forEach((source, index) => {
+        const option = make("option", "", source.label);
+        option.value = String(index);
+        element.append(option);
+      });
+      element.value = String(at);
+      element.addEventListener("change", () => show());
+      return element;
+    };
+    // Light and dark of the newest set, or the two newest sets.
+    const left = choose("Left", 0);
+    const right = choose("Right", Math.min(1, sources.length - 1));
+    const overlay = make("input");
+    overlay.type = "checkbox";
+    overlay.addEventListener("change", () => show());
+    const body = make("div");
+    const share = (diff) => {
+      const value = diff?.changedPct;
+      return typeof value === "number" ? `${value}% of pixels changed` : null;
+    };
+    let turn = 0;
+    const show = guard(async () => {
+      const mine = ++turn;
+      const [a, b] = [sources[left.value], sources[right.value]];
+      const [before, after] = await Promise.all([a.load(), b.load()]);
+      if (mine !== turn) return;
+      const keys = [...new Set([...before.keys(), ...after.keys()])];
+      const column = (key, source, screen) => make("figure", "", make("figcaption", "dim", source.label),
+        screen ? picture(screen.artifact, `${key}, ${source.label}`) : empty("Not in this set."));
+      body.replaceChildren(...keys.map((key) => {
+        const [x, y] = [before.get(key), after.get(key)];
+        const notes = [a !== b && a.set && a.set === b.set && share(x?.themes) && `light and dark: ${share(x.themes)}`,
+          share(y?.baseline) && `right, since its baseline: ${share(y.baseline)}`].filter(Boolean).join(" · ");
+        return card(key, notes && make("p", "dim", notes),
+          make("div", overlay.checked && x && y ? "pair over" : "pair", column(key, a, x), column(key, b, y)));
+      }));
+      if (!keys.length) body.append(card("", empty("These have no screenshots.")));
+    }, body);
+    show();
+    return [make("div", "bar", left, "and", right, make("label", "", overlay, " Overlay the difference (black is equal)")), body];
+  };
+
+  // Navigation
+  const VIEWS = { overview: ["Overview", overview], graph: ["UI graph", graphView], traces: ["Traces & fixes", tracesView], shots: ["Screenshots", shotsView] };
+  const problem = (error, into) => {
+    if (error instanceof Unauthorized) {
+      if (token) byId("login-note").textContent = error.message;
+      byId("login").hidden = false;
+      view.replaceChildren();
+      byId("token").focus();
+      return;
+    }
+    const box = card("This could not be loaded", make("p", "", error.message));
+    box.classList.add("error");
+    into.replaceChildren(box);
+  };
+  function guard(action, into) {
+    return async (...args) => {
+      try { await action(...args); } catch (error) { problem(error, into); }
+    };
+  }
+  const currentTab = () => {
+    const name = location.hash.slice(1);
+    return Object.hasOwn(VIEWS, name) ? name : "overview";
+  };
+  let turn = 0;
+  const render = guard(async () => {
+    const mine = ++turn;
+    const name = currentTab();
+    for (const tab of byId("tabs").children) tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+    byId("login").hidden = true;
+    const content = await VIEWS[name][1]();
+    if (mine === turn) view.replaceChildren(...content);
+  }, view);
+  for (const [name, [label]] of Object.entries(VIEWS)) {
+    const tab = button(label, () => { if (currentTab() === name) render(); else location.hash = name; });
+    tab.dataset.tab = name;
+    tab.setAttribute("role", "tab");
+    byId("tabs").append(tab);
+  }
+  addEventListener("hashchange", render);
+  byId("refresh").addEventListener("click", render);
+  byId("login").addEventListener("submit", (event) => {
+    event.preventDefault();
+    token = byId("token").value.trim();
+    byId("token").value = "";
+    storage(() => sessionStorage, "deja-token", token);
+    render();
+  });
+
+  const setTheme = (theme) => {
+    document.documentElement.dataset.theme = theme;
+    byId("theme").textContent = theme === "dark" ? "Light theme" : "Dark theme";
+  };
+  setTheme(storage(() => localStorage, "deja-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  byId("theme").addEventListener("click", () => {
+    setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+    storage(() => localStorage, "deja-theme", document.documentElement.dataset.theme);
+  });
+  render();
+})();
+</script>
+</body>
+</html>

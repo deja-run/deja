@@ -218,6 +218,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         Some(Commands::Graph(ref args)) => {
             commands::graph::run(args, explicit_config, cli.json, effective_deps)
         }
+        Some(Commands::Serve(ref args)) => {
+            commands::serve::run(args, explicit_config, cli.json, effective_deps).await
+        }
         Some(Commands::Explore(ref args)) => {
             commands::explore::run(args, explicit_config, cli.json, effective_deps).await
         }

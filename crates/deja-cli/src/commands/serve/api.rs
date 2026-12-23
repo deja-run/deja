@@ -1,0 +1,557 @@
+//! The JSON API of `deja serve`. Every answer goes through the project's redaction as a whole, right
+//! before it is sent.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use deja_core::audit::p95;
+use deja_core::{UiTransitionGraph, format_fix_markdown};
+use deja_explore::{diagnose_failure, load_failure};
+use deja_store::{
+    RunEventFilter, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, StoreError, StoredRunEvent,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::files::{DejaDir, Refusal};
+use super::http::Response;
+use crate::commands::stats::{goal_stats, median, rate};
+use crate::config::LoadedConfig;
+use crate::fs_safe::read_to_string_nofollow_bounded;
+use crate::output::RedactionContext;
+use crate::trace::{TRACE_JSON, load, redact_document};
+
+const API_SCHEMA_VERSION: u32 = 1;
+const SECS_PER_DAY: i64 = 86_400;
+const DEFAULT_DAYS: u32 = 30;
+const MAX_DAYS: u32 = 36_500;
+const DEFAULT_PAGE: u32 = 50;
+const MAX_PAGE: u32 = 200;
+const MAX_LISTED_FAILURES: usize = 10;
+const MAX_FLAKY_GOALS: usize = 10;
+const MAX_SHOT_SETS: usize = 50;
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Relative to `.deja/`.
+const TRACES: &str = "reports/traces";
+const FAILURES: &str = "reports/failures";
+/// Where screenshot sets are, directly or one directory below. The first is the default of `deja shots`.
+const SHOTS: [&str; 2] = ["shots", "reports/shots"];
+
+type Query = [(String, String)];
+
+struct ApiError {
+    status: u16,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self::new(500, err.code(), err.to_string())
+    }
+}
+
+impl From<Refusal> for ApiError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Invalid => Self::new(400, "INVALID_PATH", "this is not a plain relative path"),
+            Refusal::Forbidden => Self::new(403, "FORBIDDEN", "this file is not served"),
+            Refusal::NotFound => Self::new(404, "NOT_FOUND", "there is no such file"),
+        }
+    }
+}
+
+pub(super) struct Api {
+    config: LoadedConfig,
+    redaction: RedactionContext,
+    files: DejaDir,
+}
+
+impl Api {
+    pub(super) fn new(config: LoadedConfig, redaction: RedactionContext) -> Self {
+        Self {
+            files: DejaDir::new(&config.workspace_root),
+            config,
+            redaction,
+        }
+    }
+
+    /// `path` is decoded.
+    pub(super) fn answer(&self, path: &str, query: &Query) -> Response {
+        let route = path.strip_prefix("/api/").unwrap_or_default();
+        let result = match route.split_once('/') {
+            Some(("artifacts", file)) => match self.files.read_png(file) {
+                Ok(bytes) => return Response::png(bytes),
+                Err(refusal) => Err(refusal.into()),
+            },
+            Some(("traces", id)) => self.trace(id),
+            Some(_) => Err(unknown_route()),
+            None => match route {
+                "overview" => self.overview(query),
+                "runs" => self.runs(query),
+                "graph" => self.graph(),
+                "traces" => self.traces(query),
+                "shots" => Ok(self.shots()),
+                _ => Err(unknown_route()),
+            },
+        };
+        match result {
+            Ok(mut value) => {
+                value["schemaVersion"] = json!(API_SCHEMA_VERSION);
+                Response::json(200, &self.redaction.redact_json(&value))
+            }
+            Err(err) => Response::error(
+                err.status,
+                err.code,
+                &self.redaction.redact_str(&err.message),
+            ),
+        }
+    }
+
+    fn store(&self) -> Result<SqliteWalkStore, StoreError> {
+        SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&self.config.workspace_root))
+    }
+
+    /// Runs of the configured app in the last `days`, oldest first.
+    fn events(
+        &self,
+        store: &SqliteWalkStore,
+        days: u32,
+    ) -> Result<Vec<StoredRunEvent>, StoreError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        store.list_run_events(&RunEventFilter {
+            app_id: &self.config.app_id,
+            platform: &self.config.platform,
+            adapter: self.config.adapter.as_deref(),
+            browser: self.config.browser.as_deref(),
+            goal: None,
+            since_unix_secs: Some(now - i64::from(days) * SECS_PER_DAY),
+        })
+    }
+
+    /// Redacted here already: a secret has to go before texts are combined or normalized.
+    fn load_graph(&self, store: &SqliteWalkStore) -> Result<UiTransitionGraph, StoreError> {
+        let graph = store.load_graph(&self.config.app_id, &self.config.platform, None)?;
+        Ok(graph.redacted(&|text| self.redaction.redact_str(text)))
+    }
+
+    /// Whether a file name can be sent as it is. One that redaction would change could not be asked for
+    /// afterwards, so such files are left out.
+    fn is_public(&self, name: &str) -> bool {
+        self.redaction.redact_str(name) == name
+    }
+
+    fn overview(&self, query: &Query) -> Result<Value, ApiError> {
+        let days = number(query, "days", DEFAULT_DAYS, 1, MAX_DAYS)?;
+        let store = self.store()?;
+        let events = self.events(&store, days)?;
+        let graph = self.load_graph(&store)?;
+        let walks = store.list_walks()?;
+
+        let mut goals = goal_stats(&events);
+        goals.retain(|goal| goal.flaky + goal.failed > 0);
+        goals.sort_by(|a, b| {
+            let by_rate = b.flake_rate.total_cmp(&a.flake_rate);
+            by_rate.then_with(|| (b.flaky, b.failed).cmp(&(a.flaky, a.failed)))
+        });
+        goals.truncate(MAX_FLAKY_GOALS);
+        for goal in &mut goals {
+            goal.goal_key = self.redaction.redact_goal_key(&goal.goal);
+        }
+
+        let failures: Vec<Value> = self
+            .run_rows(&events)
+            .into_iter()
+            .filter(|run| run["status"] == RunEventStatus::Failed.as_str())
+            .take(MAX_LISTED_FAILURES)
+            .collect();
+
+        let mut by_day: BTreeMap<&str, Vec<&StoredRunEvent>> = BTreeMap::new();
+        for run in &events {
+            let day = run.event.created_at.get(..10).unwrap_or_default();
+            by_day.entry(day).or_default().push(run);
+        }
+        let trend: Vec<Value> = by_day
+            .into_iter()
+            .map(|(day, runs)| {
+                let mut summary = summarize(&runs);
+                summary["date"] = json!(day);
+                summary
+            })
+            .collect();
+
+        Ok(json!({
+            "appId": self.config.app_id,
+            "platform": self.config.platform,
+            "days": days,
+            "walks": walks.len(),
+            "runs": summarize(&events.iter().collect::<Vec<_>>()),
+            "trend": trend,
+            "flakyGoals": goals,
+            "recentFailures": failures,
+            "graph": {
+                "screens": graph.nodes.len(),
+                "actions": graph.edges.len(),
+                "unexplored": unexplored(&graph),
+            },
+        }))
+    }
+
+    /// Newest first. A passed run is compared with the passed run of the same goal before it.
+    fn run_rows(&self, events: &[StoredRunEvent]) -> Vec<Value> {
+        let mut previous: HashMap<&str, u64> = HashMap::new();
+        let mut rows: Vec<Value> = events
+            .iter()
+            .map(|run| {
+                let event = &run.event;
+                let before = (event.status == RunEventStatus::Passed)
+                    .then(|| previous.insert(&run.goal_key, event.duration_ms))
+                    .flatten();
+                let change = before.filter(|before| *before > 0).map(|before| {
+                    let change = (event.duration_ms as f64 / before as f64 - 1.0) * 100.0;
+                    (change * 10.0).round() / 10.0
+                });
+                let steps: Vec<Value> = event
+                    .failed_steps
+                    .iter()
+                    .map(|step| {
+                        json!({
+                            "attempt": step.attempt,
+                            "failureCategory": step.failure_category,
+                            "flowFile": step.flow_file,
+                            "flowLine": step.flow_line,
+                            "stepIndex": step.step_index,
+                            "command": step.command,
+                            "durationMs": step.duration_ms,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "goal": run.goal,
+                    "goalKey": self.redaction.redact_goal_key(&run.goal),
+                    "status": event.status.as_str(),
+                    "flaky": event.status == RunEventStatus::Flaky,
+                    "failureCategory": event.failure_category,
+                    "runtime": event.runtime,
+                    "createdAt": event.created_at,
+                    "durationMs": event.duration_ms,
+                    "previousDurationMs": before,
+                    "durationChangePct": change,
+                    "failedSteps": steps,
+                })
+            })
+            .collect();
+        rows.reverse();
+        rows
+    }
+
+    fn runs(&self, query: &Query) -> Result<Value, ApiError> {
+        let days = number(query, "days", DEFAULT_DAYS, 1, MAX_DAYS)?;
+        let status = param(query, "status").filter(|status| !status.is_empty());
+        if status.is_some_and(|status| !matches!(status, "passed" | "flaky" | "failed")) {
+            return Err(bad_query("`status` must be passed, flaky or failed"));
+        }
+        let mut rows = self.run_rows(&self.events(&self.store()?, days)?);
+        rows.retain(|row| status.is_none_or(|status| row["status"] == status));
+        page(query, "runs", rows, |row| row)
+    }
+
+    fn graph(&self) -> Result<Value, ApiError> {
+        let graph = self.load_graph(&self.store()?)?;
+        let frontier: Vec<Value> = graph
+            .nodes
+            .iter()
+            .map(|node| {
+                json!({
+                    "screenFingerprint": node.screen_fingerprint,
+                    "elements": graph.frontier_candidates(&node.screen_fingerprint),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "graph": graph,
+            "mermaid": graph.to_mermaid(),
+            "frontier": frontier,
+        }))
+    }
+
+    /// One entry per run, newest first. A run can have a trace, evidence of its failure, or both.
+    fn traces(&self, query: &Query) -> Result<Value, ApiError> {
+        struct Entry {
+            id: String,
+            modified: SystemTime,
+            has_trace: bool,
+            has_failure: bool,
+        }
+        let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
+        for (parent, is_trace) in [(TRACES, true), (FAILURES, false)] {
+            for (id, modified) in self.files.directories(parent) {
+                if !self.is_public(&id) {
+                    continue;
+                }
+                let entry = entries.entry(id.clone()).or_insert(Entry {
+                    id,
+                    modified,
+                    has_trace: false,
+                    has_failure: false,
+                });
+                entry.modified = entry.modified.max(modified);
+                entry.has_trace |= is_trace;
+                entry.has_failure |= !is_trace;
+            }
+        }
+        let mut entries: Vec<Entry> = entries.into_values().collect();
+        entries.sort_by(|a, b| (b.modified, &b.id).cmp(&(a.modified, &a.id)));
+        // Only the entries of this page are read.
+        page(query, "traces", entries, |entry| {
+            let head = self.trace_head(&entry.id, entry.has_trace);
+            let modified = entry.modified.duration_since(UNIX_EPOCH);
+            json!({
+                "id": entry.id,
+                "hasTrace": entry.has_trace,
+                "hasFailure": entry.has_failure,
+                "modifiedUnixMs": modified.map_or(0, |time| time.as_millis() as u64),
+                "goal": head.as_ref().map(|head| &head.goal),
+                "outcome": head.as_ref().map(|head| &head.outcome),
+                "passed": head.as_ref().map(|head| head.passed),
+                "durationMs": head.as_ref().map(|head| head.duration_ms),
+            })
+        })
+    }
+
+    /// `None` if the files cannot be read.
+    fn trace_head(&self, id: &str, has_trace: bool) -> Option<TraceHead> {
+        if has_trace {
+            let path = self.files.resolve(&format!("{TRACES}/{id}/{TRACE_JSON}"));
+            let head = path.ok().and_then(|path| {
+                let text = read_to_string_nofollow_bounded(&path, MAX_JSON_BYTES).ok()?;
+                serde_json::from_str(&text).ok()
+            });
+            if head.is_some() {
+                return head;
+            }
+        }
+        let dir = self.files.resolve_dir(&format!("{FAILURES}/{id}")).ok()?;
+        let doc = load::load(&dir, &self.config.workspace_root).ok()?.doc;
+        Some(TraceHead {
+            goal: doc.goal,
+            outcome: doc.outcome,
+            passed: doc.passed,
+            duration_ms: doc.duration_ms,
+        })
+    }
+
+    fn trace(&self, id: &str) -> Result<Value, ApiError> {
+        // The id is one directory name.
+        if id.contains('/') {
+            return Err(Refusal::Invalid.into());
+        }
+        let failure = self.files.resolve_dir(&format!("{FAILURES}/{id}"));
+        let sources = [
+            (TRACES, self.files.resolve_dir(&format!("{TRACES}/{id}"))),
+            (FAILURES, failure.clone()),
+        ];
+        let mut problem = None;
+        let mut loaded = None;
+        for (parent, dir) in sources {
+            let result = dir.map_err(ApiError::from).and_then(|dir| {
+                load::load(&dir, &self.config.workspace_root)
+                    .map_err(|err| ApiError::new(500, "INVALID_TRACE", err))
+            });
+            match result {
+                Ok(trace) => {
+                    loaded = Some((parent, trace.doc));
+                    break;
+                }
+                // Anything says more than that one of the two does not exist.
+                Err(err) if problem.is_none() || err.status != 404 => problem = Some(err),
+                Err(_) => {}
+            }
+        }
+        let Some((parent, mut doc)) = loaded else {
+            return Err(problem.unwrap_or_else(|| Refusal::NotFound.into()));
+        };
+        for step in &mut doc.steps {
+            step.screenshot = step.screenshot.take().filter(|name| self.is_public(name));
+        }
+        redact_document(&mut doc, &self.redaction);
+
+        let packet = failure.ok().and_then(|dir| {
+            let root = &self.config.workspace_root;
+            let bundle = load_failure(root, Some(&dir)).ok()?;
+            let redact = |value: &Value| self.redaction.redact_json(value);
+            Some(diagnose_failure(root, &bundle, &redact))
+        });
+        Ok(json!({
+            "id": id,
+            "artifactBase": format!("{parent}/{id}"),
+            "trace": doc,
+            "fixMarkdown": packet.as_ref().map(format_fix_markdown),
+            "fixPacket": packet,
+        }))
+    }
+
+    /// The results of `deja shots`, newest first.
+    fn shots(&self) -> Value {
+        let mut dirs = Vec::new();
+        for root in SHOTS {
+            dirs.push(root.to_string());
+            let children = self.files.directories(root);
+            dirs.extend(
+                children
+                    .into_iter()
+                    .map(|(name, _)| format!("{root}/{name}")),
+            );
+        }
+        let mut sets: Vec<(SystemTime, Value)> = dirs
+            .into_iter()
+            .filter(|dir| self.is_public(dir))
+            .filter_map(|dir| {
+                let path = self.files.resolve(&format!("{dir}/shots.json")).ok()?;
+                let modified = path.metadata().and_then(|meta| meta.modified());
+                let text = read_to_string_nofollow_bounded(&path, MAX_JSON_BYTES).ok()?;
+                let report: Value = serde_json::from_str(&text).ok()?;
+                let set = self.shot_set(&dir, &report)?;
+                Some((modified.unwrap_or(UNIX_EPOCH), set))
+            })
+            .collect();
+        sets.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+        sets.truncate(MAX_SHOT_SETS);
+        let sets: Vec<Value> = sets.into_iter().map(|(_, set)| set).collect();
+        json!({ "sets": sets })
+    }
+
+    fn shot_set(&self, dir: &str, report: &Value) -> Option<Value> {
+        if report["kind"] != "deja-shots" {
+            return None;
+        }
+        let shots: Vec<Value> = report["shots"]
+            .as_array()?
+            .iter()
+            .map(|shot| {
+                let images: Vec<Value> = shot["images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|image| {
+                        // Only data, so it is checked again when the file is asked for.
+                        let artifact = image["path"].as_str()?.strip_prefix(".deja/")?;
+                        self.is_public(artifact).then(|| {
+                            json!({
+                                "theme": image["theme"],
+                                "artifact": artifact,
+                                "baseline": image["baseline"],
+                            })
+                        })
+                    })
+                    .collect();
+                json!({
+                    "flow": shot["flow"],
+                    "name": shot["name"],
+                    "lightVsDark": shot["lightVsDark"],
+                    "images": images,
+                })
+            })
+            .collect();
+        Some(json!({
+            "id": dir,
+            "passed": report["passed"],
+            "runtime": report["runtime"],
+            "shots": shots,
+        }))
+    }
+}
+
+/// The few fields of a `trace.json` that the list needs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceHead {
+    goal: String,
+    outcome: String,
+    passed: bool,
+    duration_ms: u64,
+}
+
+fn unknown_route() -> ApiError {
+    ApiError::new(404, "NOT_FOUND", "there is no such page")
+}
+
+fn bad_query(message: impl Into<String>) -> ApiError {
+    ApiError::new(400, "INVALID_QUERY", message)
+}
+
+fn param<'a>(query: &'a Query, name: &str) -> Option<&'a str> {
+    let (_, value) = query.iter().find(|(key, _)| key == name)?;
+    Some(value)
+}
+
+fn number(query: &Query, name: &str, default: u32, min: u32, max: u32) -> Result<u32, ApiError> {
+    let Some(raw) = param(query, name) else {
+        return Ok(default);
+    };
+    raw.parse()
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+        .ok_or_else(|| bad_query(format!("`{name}` must be a number from {min} to {max}")))
+}
+
+/// The part of `items` that `limit` and `offset` select, under the key `name`.
+fn page<T>(
+    query: &Query,
+    name: &str,
+    items: Vec<T>,
+    show: impl FnMut(T) -> Value,
+) -> Result<Value, ApiError> {
+    let limit = number(query, "limit", DEFAULT_PAGE, 1, MAX_PAGE)?;
+    let offset = number(query, "offset", 0, 0, u32::MAX)?;
+    let total = items.len();
+    let shown: Vec<Value> = items
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(show)
+        .collect();
+    let mut value = json!({"total": total, "limit": limit, "offset": offset});
+    value[name] = json!(shown);
+    Ok(value)
+}
+
+/// Counts, rates and durations as in `deja stats`. Rates and durations are null without runs.
+fn summarize(runs: &[&StoredRunEvent]) -> Value {
+    let count = |status| runs.iter().filter(|run| run.event.status == status).count();
+    let (passed, flaky) = (count(RunEventStatus::Passed), count(RunEventStatus::Flaky));
+    let mut durations: Vec<u64> = runs.iter().map(|run| run.event.duration_ms).collect();
+    durations.sort_unstable();
+    let has_runs = !runs.is_empty();
+    json!({
+        "total": runs.len(),
+        "passed": passed,
+        "flaky": flaky,
+        "failed": count(RunEventStatus::Failed),
+        "passRate": has_runs.then(|| rate(passed, runs.len())),
+        "flakeRate": has_runs.then(|| rate(flaky, runs.len())),
+        "p50DurationMs": has_runs.then(|| median(&durations)),
+        "p95DurationMs": p95(&durations),
+    })
+}
+
+/// How many elements no action has used yet, over all screens.
+fn unexplored(graph: &UiTransitionGraph) -> usize {
+    let nodes = graph.nodes.iter();
+    nodes
+        .map(|node| graph.frontier_candidates(&node.screen_fingerprint).len())
+        .sum()
+}
