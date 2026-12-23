@@ -1626,6 +1626,7 @@ async fn no_daemon_flag_and_env_bypass_daemon_completely() {
         doctor_probes: Arc::new(NoopDoctorProbes),
         cancel: CancellationToken::new(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     let code1 = run_cli_from_args(
         [
@@ -1656,6 +1657,7 @@ async fn no_daemon_flag_and_env_bypass_daemon_completely() {
         doctor_probes: Arc::new(NoopDoctorProbes),
         cancel: CancellationToken::new(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     let code2 = run_cli_from_args(["deja", "run", "smoke", "--json"], &deps2).await;
     assert_eq!(code2, 0, "stderr={}", buf2.lock().unwrap().stderr);
@@ -1700,6 +1702,7 @@ async fn no_daemon_flag_and_env_bypass_daemon_completely() {
         doctor_probes: Arc::new(NoopDoctorProbes),
         cancel: fg_cancel.clone(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     let fg_task = tokio::spawn(async move {
         run_cli_from_args(
@@ -2333,6 +2336,7 @@ async fn regression_r1_f2_f3_uncooperative_lock_holder_refuses_unverified_sigter
         doctor_probes: Arc::new(NoopDoctorProbes),
         cancel: CancellationToken::new(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
 
     // Must NOT send SIGTERM to our own test process, and MUST exit 1 with `stopped: false`!
@@ -3078,6 +3082,7 @@ async fn deja99_missing_keyboard_focus_survives_the_daemon_and_reaches_the_repor
         doctor_probes: Arc::new(NoopDoctorProbes),
         cancel: CancellationToken::new(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     let code = run_cli_from_args(
         [

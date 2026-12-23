@@ -14,9 +14,14 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `--audit <a11y,layout,perf|all>` for `deja run` and `deja test` finds small tap targets, missing labels, duplicate ids, clipped and overlapping controls, slow steps and slower runs, without extra device calls. `--audit-strict` exits `1` on errors.
 - `deja stats --budget-ms` and `--budget-regression-pct` exit `10` when the latest passed run of a goal is too slow.
 - `deja shots` runs flows and collects their screenshots, with an offline HTML contact sheet, light and dark themes, a clean status bar (both iOS) and a comparison with an earlier run.
+- `--record-net <cassette>`, `--replay-net <cassette>`, `--net-fault <rule>` and `--offline` for `deja test` and `deja run` record, replay or break an app's HTTP traffic with a built-in local proxy. Credentials are removed from cassettes. HTTPS tunnels cannot be recorded, and iOS and Android apps have to use the proxy themselves.
+- `deja net proxy` runs that proxy on its own, and `deja net inspect` shows what a cassette holds.
+- `deja checkpoints list` and `deja checkpoints prune`.
 
 ### Changed
 
+- Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
+- Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed

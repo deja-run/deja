@@ -15,7 +15,12 @@
 //!
 //! Checkpoints are keyed by the caller's salt (engine version, platform, build fingerprint),
 //! the driver's device/runtime scope, the app id, the prefix steps, every file the prefix
-//! subflow transitively references, and the run's environment, so any change replays cold.
+//! subflow transitively references, the run's environment, and the settings of the run that can
+//! change what the app shows or stores, so any change replays cold.
+//!
+//! The store is bounded: publishing a checkpoint removes the ones that were not used for longer than
+//! [`CheckpointLimits::ttl`], and then the least recently used ones above
+//! [`CheckpointLimits::max_bytes`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -26,7 +31,7 @@ use deja_core::FlowReferenceKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::driver::UiHierarchy;
+use crate::driver::{UiHierarchy, UiNode};
 use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
 use crate::template::has_expression;
 
@@ -39,6 +44,44 @@ pub struct CheckpointSettings {
     pub salt: String,
     /// How long a relaunch on saved state may take to reach the recorded screen.
     pub verify_wait: Duration,
+    /// Settings of the run that can change what the app shows or stores, such as disabled animations
+    /// or a network replay. They are part of every key.
+    pub execution: BTreeMap<String, String>,
+    /// Environment values that differ on every run although nothing changed, such as the port of the
+    /// network proxy. A variable with exactly this value is left out of the key, so `execution` must
+    /// describe what it stands for.
+    pub volatile_env: BTreeMap<String, String>,
+    /// How much the store may keep.
+    pub limits: CheckpointLimits,
+}
+
+/// How much a checkpoint store may keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointLimits {
+    /// Total size of all checkpoints.
+    pub max_bytes: u64,
+    /// How long a checkpoint stays after it was last used.
+    pub ttl: Duration,
+}
+
+impl CheckpointLimits {
+    pub const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+    pub const DEFAULT_TTL_DAYS: u64 = 7;
+
+    /// A TTL of `days` days.
+    #[must_use]
+    pub const fn days(days: u64) -> Duration {
+        Duration::from_secs(days.saturating_mul(24 * 60 * 60))
+    }
+}
+
+impl Default for CheckpointLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+            ttl: Self::days(Self::DEFAULT_TTL_DAYS),
+        }
+    }
 }
 
 impl CheckpointSettings {
@@ -51,6 +94,9 @@ impl CheckpointSettings {
             dir,
             salt,
             verify_wait: Self::DEFAULT_VERIFY_WAIT,
+            execution: BTreeMap::new(),
+            volatile_env: BTreeMap::new(),
+            limits: CheckpointLimits::default(),
         }
     }
 }
@@ -393,6 +439,10 @@ pub(crate) struct KeyInputs<'a> {
     /// Workspace-relative `/` path to sha256 of every file the prefix subflow references.
     pub files: &'a BTreeMap<String, String>,
     pub env: &'a BTreeMap<String, String>,
+    /// See [`CheckpointSettings::execution`].
+    pub execution: &'a BTreeMap<String, String>,
+    /// See [`CheckpointSettings::volatile_env`].
+    pub volatile_env: &'a BTreeMap<String, String>,
 }
 
 /// Deterministic 64-hex checkpoint key. Environment values are hashed, never stored.
@@ -406,7 +456,7 @@ pub(crate) fn checkpoint_key(inputs: &KeyInputs<'_>) -> Result<String, String> {
         hasher.update((value.len() as u64).to_le_bytes());
         hasher.update(value.as_bytes());
     };
-    field("v", "deja-checkpoint-v1");
+    field("v", "deja-checkpoint-v2");
     field("salt", inputs.salt);
     field("scope", inputs.scope);
     field("app", inputs.app_id);
@@ -415,7 +465,14 @@ pub(crate) fn checkpoint_key(inputs: &KeyInputs<'_>) -> Result<String, String> {
         field("file", path);
         field("sha", sha);
     }
+    for (k, v) in inputs.execution {
+        field("execk", k);
+        field("execv", v);
+    }
     for (k, v) in inputs.env {
+        if inputs.volatile_env.get(k) == Some(v) {
+            continue;
+        }
         field("envk", k);
         field("envv", v);
     }
@@ -444,25 +501,87 @@ fn hex(bytes: &[u8]) -> String {
 /// enabled, checked, selected and hittable state, rounded frames, and the direct parent.
 /// Subtrees without any such text are ignored, since a dismissed keyboard can leave
 /// empty windows behind; anything else that differs replays cold.
+///
+/// A screen with fewer than [`SPARSE_LABELS`] such elements, for example one made of icons, could look
+/// like many others. There, the visible elements without text that a selector can still find count
+/// too; see [`is_unlabelled_target`].
+const SPARSE_LABELS: usize = 5;
+
+/// Size in points that positions of elements without text are rounded to.
+const BOUNDS_BUCKET: f64 = 8.0;
+
+fn has_selector_text(node: &UiNode) -> bool {
+    let filled = |text: &Option<String>| text.as_deref().is_some_and(|text| !text.is_empty());
+    !node.identifier.is_empty()
+        || !node.label.is_empty()
+        || !node.title.is_empty()
+        || filled(&node.value)
+        || filled(&node.placeholder_value)
+}
+
+fn is_window(node: &UiNode) -> bool {
+    let is = |name: &str| node.element_type.eq_ignore_ascii_case(name);
+    is("Application") || is("Window")
+}
+
+/// Whether an element without text is on the screen and can be told apart by its type, position, state
+/// or index. Plain containers only count once they have a state, because the ones that a dismissed
+/// keyboard leaves behind must not.
+fn is_unlabelled_target(node: &UiNode) -> bool {
+    let visible = node.visible_frame.as_ref().unwrap_or(&node.frame);
+    let has_state = node.checked || node.selected || node.has_focus;
+    let is_container = node.element_type.is_empty()
+        || ["Other", "View", "Group"]
+            .iter()
+            .any(|name| node.element_type.eq_ignore_ascii_case(name));
+    !has_selector_text(node)
+        && !is_window(node)
+        && node.is_on_screen
+        && visible.width > 0.0
+        && visible.height > 0.0
+        && (has_state || !is_container)
+}
+
+/// Adds the unlabelled targets of `hierarchy` to a signature: type, state, rounded position, and index
+/// among the elements of the same type in the same parent.
+fn hash_unlabelled_targets(hierarchy: &UiHierarchy, hasher: &mut Sha256) {
+    let mut siblings: BTreeMap<(Option<usize>, &str), u64> = BTreeMap::new();
+    for node in &hierarchy.nodes {
+        let index = siblings
+            .entry((node.parent_index, node.element_type.as_str()))
+            .or_default();
+        let sibling_index = *index;
+        *index += 1;
+        if !is_unlabelled_target(node) {
+            continue;
+        }
+        hasher.update(b"unlabelled");
+        hasher.update((node.element_type.len() as u64).to_le_bytes());
+        hasher.update(node.element_type.as_bytes());
+        hasher.update([
+            u8::from(node.enabled),
+            u8::from(node.checked),
+            u8::from(node.selected),
+            u8::from(node.has_focus),
+        ]);
+        hasher.update(sibling_index.to_le_bytes());
+        let frame = &node.frame;
+        for v in [frame.x, frame.y, frame.width, frame.height] {
+            hasher.update(((v / BOUNDS_BUCKET).round() as i64).to_le_bytes());
+        }
+    }
+}
+
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
     use std::collections::{HashMap, HashSet};
 
-    let by_index: HashMap<usize, &crate::driver::UiNode> =
-        hierarchy.nodes.iter().map(|n| (n.index, n)).collect();
+    let by_index: HashMap<usize, &UiNode> = hierarchy.nodes.iter().map(|n| (n.index, n)).collect();
     // Keep every labelled node and all of its ancestors, so direct parent/child relationships
     // (which `childOf`/`containsChild` selectors read) are compared exactly. Only subtrees with
     // no labelled node at all, such as windows a dismissed keyboard leaves behind, are dropped.
     let mut kept: HashSet<usize> = HashSet::new();
     for node in &hierarchy.nodes {
-        let has_text = !node.identifier.is_empty()
-            || !node.label.is_empty()
-            || !node.title.is_empty()
-            || node.value.as_deref().is_some_and(|v| !v.is_empty())
-            || node
-                .placeholder_value
-                .as_deref()
-                .is_some_and(|v| !v.is_empty());
-        if !has_text {
+        if !has_selector_text(node) {
             continue;
         }
         let mut cursor = Some(node.index);
@@ -523,6 +642,14 @@ pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
         {
             hasher.update(v.to_le_bytes());
         }
+    }
+    let labelled = hierarchy
+        .nodes
+        .iter()
+        .filter(|node| node.is_on_screen && has_selector_text(node) && !is_window(node))
+        .count();
+    if labelled < SPARSE_LABELS {
+        hash_unlabelled_targets(hierarchy, &mut hasher);
     }
     hex(&hasher.finalize())
 }
@@ -650,6 +777,16 @@ impl CheckpointStore {
         self.dir.join(key)
     }
 
+    /// Marks `key` as just used, so that eviction takes older checkpoints first.
+    pub fn touch(&self, key: &str) {
+        let manifest = self.entry(key).join(MANIFEST_FILE);
+        if fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.is_file())
+            && let Ok(file) = fs::File::options().write(true).open(&manifest)
+        {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+
     pub fn lookup(&self, key: &str) -> Lookup {
         let entry = self.entry(key);
         let Ok(meta) = fs::symlink_metadata(&entry) else {
@@ -741,9 +878,253 @@ impl CheckpointStore {
         }
     }
 
+    /// Enforces `limits` after `published` was saved.
+    pub fn evict(&self, limits: CheckpointLimits, published: &str) -> Result<PruneReport, String> {
+        prune_store(&self.dir, PruneScope::Limits(limits), Some(published))
+    }
+
     pub fn discard(staging: &Path) {
         let _ = fs::remove_dir_all(staging);
     }
+}
+
+/// Whether a listed checkpoint can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckpointEntryStatus {
+    /// Holds a verified snapshot.
+    Ready,
+    /// Remembers that this prefix cannot be checkpointed.
+    Unverifiable,
+    /// Damaged or not a checkpoint. The next eviction removes it.
+    Corrupt,
+}
+
+/// One entry of a checkpoint store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointEntry {
+    pub key: String,
+    pub status: CheckpointEntryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub size_bytes: u64,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: u64,
+}
+
+/// What [`prune_checkpoints`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneScope {
+    /// Every entry and leftover.
+    All,
+    /// What is over the limits, damaged entries, and old leftovers.
+    Limits(CheckpointLimits),
+}
+
+/// Result of [`prune_checkpoints`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    /// Keys of the removed entries.
+    pub removed: Vec<String>,
+    /// Number of removed leftovers of interrupted runs.
+    pub removed_leftovers: usize,
+    pub freed_bytes: u64,
+    pub kept: usize,
+    pub kept_bytes: u64,
+    /// Number of entries and leftovers that could not be removed.
+    pub failed: usize,
+}
+
+/// Prefixes of names that only exist while a run works on the store.
+const LEFTOVER_PREFIXES: [&str; 3] = [".tmp-", ".trash-", ".owner-probe-"];
+
+/// A younger leftover may belong to a run that is still going.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// Whether `name` is one that [`checkpoint_key`] makes. Nothing else in the directory is ours.
+fn is_checkpoint_key(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Lists the checkpoints in `dir`, most recently used first. A missing directory has none.
+pub fn list_checkpoints(dir: &Path) -> Result<Vec<CheckpointEntry>, String> {
+    Ok(scan_store(dir)?.map_or_else(Vec::new, |contents| contents.entries))
+}
+
+/// Removes checkpoints from `dir`. Nothing outside `dir` is ever touched: `dir` itself must be a real
+/// directory, only names that Déjà makes are considered, and symbolic links are never followed.
+pub fn prune_checkpoints(dir: &Path, scope: PruneScope) -> Result<PruneReport, String> {
+    prune_store(dir, scope, None)
+}
+
+struct StoreContents {
+    entries: Vec<CheckpointEntry>,
+    leftovers: Vec<(PathBuf, SystemTime)>,
+}
+
+fn scan_store(dir: &Path) -> Result<Option<StoreContents>, String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot stat checkpoint dir: {err}")),
+    };
+    if !meta.is_dir() {
+        return Err("checkpoint dir is not a real directory".to_string());
+    }
+    let mut contents = StoreContents {
+        entries: Vec::new(),
+        leftovers: Vec::new(),
+    };
+    let listing = fs::read_dir(dir).map_err(|err| format!("cannot read checkpoint dir: {err}"))?;
+    for item in listing.filter_map(Result::ok) {
+        let name = item.file_name().to_string_lossy().into_owned();
+        // Does not follow a symbolic link. The item is gone if another run just removed it.
+        let Ok(meta) = item.metadata() else { continue };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if is_checkpoint_key(&name) {
+            contents
+                .entries
+                .push(describe_entry(&item.path(), name, &meta, modified));
+        } else if LEFTOVER_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            contents.leftovers.push((item.path(), modified));
+        }
+    }
+    contents
+        .entries
+        .sort_by(|a, b| (b.last_used_at_ms, &a.key).cmp(&(a.last_used_at_ms, &b.key)));
+    Ok(Some(contents))
+}
+
+fn describe_entry(
+    path: &Path,
+    key: String,
+    meta: &fs::Metadata,
+    modified: SystemTime,
+) -> CheckpointEntry {
+    let manifest_path = path.join(MANIFEST_FILE);
+    let manifest_meta = meta
+        .is_dir()
+        .then(|| fs::symlink_metadata(&manifest_path).ok())
+        .flatten()
+        .filter(fs::Metadata::is_file);
+    let manifest = manifest_meta
+        .as_ref()
+        .and_then(|_| fs::read(&manifest_path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
+        .filter(|manifest| manifest.version == MANIFEST_VERSION);
+    let has_state = || fs::symlink_metadata(path.join(STATE_DIR)).is_ok_and(|state| state.is_dir());
+    let status = match &manifest {
+        Some(m) if m.status == ManifestStatus::Unverifiable => CheckpointEntryStatus::Unverifiable,
+        Some(m) if m.screen_hash.is_some() && has_state() => CheckpointEntryStatus::Ready,
+        _ => CheckpointEntryStatus::Corrupt,
+    };
+    let last_used = manifest_meta
+        .and_then(|meta| meta.modified().ok())
+        .unwrap_or(modified);
+    CheckpointEntry {
+        size_bytes: size_without_links(path, meta),
+        created_at_ms: manifest
+            .as_ref()
+            .map_or_else(|| epoch_ms(modified), |m| m.created_at_ms),
+        last_used_at_ms: epoch_ms(last_used),
+        app_id: manifest.map(|m| m.app_id),
+        key,
+        status,
+    }
+}
+
+/// Size of all files under `path`. Symbolic links count as themselves.
+fn size_without_links(path: &Path, meta: &fs::Metadata) -> u64 {
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0_u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(listing) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in listing.filter_map(Result::ok) {
+            match item.metadata() {
+                Ok(meta) if meta.is_dir() => pending.push(item.path()),
+                Ok(meta) => total = total.saturating_add(meta.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Deletes `path` without following it when it is a symbolic link.
+fn remove_no_follow(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        // Does not follow links inside the directory either.
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// [`prune_checkpoints`] that never removes the entry `protected`, which was just published.
+fn prune_store(
+    dir: &Path,
+    scope: PruneScope,
+    protected: Option<&str>,
+) -> Result<PruneReport, String> {
+    let mut report = PruneReport::default();
+    let Some(contents) = scan_store(dir)? else {
+        return Ok(report);
+    };
+    let now = SystemTime::now();
+    for (path, modified) in contents.leftovers {
+        let is_old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= LEFTOVER_GRACE);
+        if scope == PruneScope::All || is_old {
+            match remove_no_follow(&path) {
+                Ok(()) => report.removed_leftovers += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => report.failed += 1,
+            }
+        }
+    }
+
+    // The most recently used entries come first, so the size limit takes the oldest ones. The protected
+    // entry counts before all others.
+    let mut entries = contents.entries;
+    entries.sort_by_key(|entry| Some(entry.key.as_str()) != protected);
+    let now_ms = epoch_ms(now);
+    for entry in entries {
+        let evict = match scope {
+            PruneScope::All => true,
+            _ if Some(entry.key.as_str()) == protected => false,
+            PruneScope::Limits(limits) => {
+                let unused_ms = u128::from(now_ms.saturating_sub(entry.last_used_at_ms));
+                entry.status == CheckpointEntryStatus::Corrupt
+                    || unused_ms >= limits.ttl.as_millis()
+                    || report.kept_bytes.saturating_add(entry.size_bytes) > limits.max_bytes
+            }
+        };
+        if evict {
+            // Hide it first, so that no run finds half an entry.
+            let trash = dir.join(format!(".trash-{}-{}", entry.key, unique_suffix()));
+            let removed = fs::rename(dir.join(&entry.key), &trash);
+            match removed.and_then(|()| remove_no_follow(&trash)) {
+                Ok(()) => {
+                    report.freed_bytes = report.freed_bytes.saturating_add(entry.size_bytes);
+                    report.removed.push(entry.key);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => report.failed += 1,
+            }
+        } else {
+            report.kept += 1;
+            report.kept_bytes = report.kept_bytes.saturating_add(entry.size_bytes);
+        }
+    }
+    Ok(report)
 }
 
 fn private_dir_builder() -> fs::DirBuilder {
@@ -801,8 +1182,11 @@ pub(crate) fn ready_manifest(app_id: &str, screen_hash: &str) -> Manifest {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    epoch_ms(SystemTime::now())
+}
+
+fn epoch_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -936,6 +1320,11 @@ mod tests {
             [("l.yaml".to_string(), "bb".to_string())].into();
         let env: BTreeMap<String, String> = [("K".to_string(), "v".to_string())].into();
         let other_env: BTreeMap<String, String> = [("K".to_string(), "w".to_string())].into();
+        let execution: BTreeMap<String, String> =
+            [("network".to_string(), "live".to_string())].into();
+        let replayed: BTreeMap<String, String> =
+            [("network".to_string(), "replay:aa".to_string())].into();
+        let none = BTreeMap::new();
         let base = KeyInputs {
             salt: "s",
             scope: "ios:u:r",
@@ -943,6 +1332,8 @@ mod tests {
             prefix_steps: &steps,
             files: &files,
             env: &env,
+            execution: &execution,
+            volatile_env: &none,
         };
         let k = checkpoint_key(&base).expect("key");
         assert_eq!(k.len(), 64);
@@ -969,10 +1360,31 @@ mod tests {
                 env: &other_env,
                 ..base
             },
+            KeyInputs {
+                execution: &replayed,
+                ..base
+            },
+            KeyInputs {
+                execution: &none,
+                ..base
+            },
         ];
         for v in &variants {
             assert_ne!(checkpoint_key(v).expect("key"), k);
         }
+
+        // A new proxy port on every run must not change the key, but the user's own value must.
+        let with_env = |env: &BTreeMap<String, String>, volatile: &BTreeMap<String, String>| {
+            checkpoint_key(&KeyInputs {
+                env,
+                volatile_env: volatile,
+                ..base
+            })
+            .expect("key")
+        };
+        assert_eq!(with_env(&env, &env), with_env(&other_env, &other_env));
+        assert_eq!(with_env(&env, &env), with_env(&none, &none));
+        assert_ne!(with_env(&other_env, &env), with_env(&env, &env));
     }
 
     #[test]
@@ -991,10 +1403,20 @@ mod tests {
                 prefix_steps: steps,
                 files: &empty,
                 env: &empty,
+                execution: &empty,
+                volatile_env: &empty,
             })
             .expect("key")
         };
         assert_eq!(key(&flow.steps), key(&moved.steps));
+
+        let launch = |permission: &str| {
+            parse(&format!(
+                "appId: a\n---\n- launchApp:\n    permissions:\n      camera: {permission}\n"
+            ))
+            .steps
+        };
+        assert_ne!(key(&launch("allow")), key(&launch("deny")));
     }
 
     #[test]
@@ -1038,7 +1460,7 @@ mod tests {
 
     #[test]
     fn screen_signature_ignores_empty_containers_and_geometry() {
-        use crate::driver::{UiNode, UiRect};
+        use crate::driver::UiRect;
         let node = |ty: &str, id: &str, label: &str| UiNode {
             element_type: ty.to_string(),
             identifier: id.to_string(),
@@ -1194,5 +1616,212 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sparse_screens_compare_elements_without_text() {
+        use crate::driver::UiRect;
+        let icon = |index: usize, x: f64| UiNode {
+            element_type: "Button".to_string(),
+            index,
+            parent_index: Some(0),
+            is_on_screen: true,
+            enabled: true,
+            frame: UiRect::new(x, 40.0, 48.0, 48.0),
+            ..UiNode::default()
+        };
+        let app = UiNode {
+            element_type: "Application".to_string(),
+            label: "Shop".to_string(),
+            is_on_screen: true,
+            ..UiNode::default()
+        };
+        let sig = |nodes: &[UiNode]| {
+            screen_signature(&UiHierarchy {
+                nodes: nodes.to_vec(),
+                ..UiHierarchy::default()
+            })
+        };
+        let base = [app, icon(1, 0.0), icon(2, 80.0)];
+        let reference = sig(&base);
+        let changed = |change: fn(&mut UiNode)| {
+            let mut nodes = base.clone();
+            change(&mut nodes[2]);
+            sig(&nodes)
+        };
+        assert_ne!(changed(|n| n.element_type = "Image".into()), reference);
+        assert_ne!(changed(|n| n.enabled = false), reference);
+        assert_ne!(changed(|n| n.selected = true), reference);
+        assert_ne!(changed(|n| n.frame.x = 160.0), reference);
+        assert_ne!(changed(|n| n.is_on_screen = false), reference);
+        assert_eq!(changed(|n| n.frame.x = 81.0), reference, "within a bucket");
+        assert_ne!(sig(&base[..2]), reference);
+
+        // What a dismissed keyboard leaves behind still does not count.
+        let mut with_window = base.to_vec();
+        for (index, element_type) in [(3, "Window"), (4, "Other")] {
+            let mut node = icon(index, 0.0);
+            node.element_type = element_type.to_string();
+            with_window.push(node);
+        }
+        assert_eq!(sig(&with_window), reference);
+
+        // With enough labels, those alone decide.
+        let mut labelled = base.to_vec();
+        for index in 3..3 + SPARSE_LABELS {
+            let mut node = icon(index, 0.0);
+            node.label = format!("Item {index}");
+            labelled.push(node);
+        }
+        let before = sig(&labelled);
+        labelled[2].selected = true;
+        assert_eq!(sig(&labelled), before);
+    }
+
+    struct TempStore {
+        root: PathBuf,
+        store: CheckpointStore,
+    }
+
+    impl TempStore {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("deja-ckpt-{name}-{}", unique_suffix()));
+            let store = CheckpointStore::open(&root.join("checkpoints")).expect("open");
+            Self { root, store }
+        }
+
+        fn dir(&self) -> &Path {
+            &self.store.dir
+        }
+
+        /// Publishes a checkpoint of about `size` bytes that was last used `age` ago.
+        fn publish(&self, key: &str, size: usize, age: Duration) {
+            let staging = self.store.staging(key).expect("staging");
+            fs::create_dir(staging.join(STATE_DIR)).expect("state");
+            fs::write(staging.join(STATE_DIR).join("db"), vec![0; size]).expect("db");
+            self.store
+                .commit(key, &staging, &ready_manifest("a.b", "hash"))
+                .expect("commit");
+            set_age(&self.dir().join(key).join(MANIFEST_FILE), age);
+        }
+
+        fn keys(&self) -> Vec<String> {
+            let entries = list_checkpoints(self.dir()).expect("list");
+            entries.into_iter().map(|entry| entry.key).collect()
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        fs::File::open(path)
+            .and_then(|file| file.set_modified(SystemTime::now() - age))
+            .expect("set age");
+    }
+
+    fn key(digit: char) -> String {
+        digit.to_string().repeat(64)
+    }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    #[test]
+    fn eviction_removes_unused_and_then_least_recently_used_checkpoints() {
+        let temp = TempStore::new("lru");
+        temp.publish(&key('a'), 10_000, HOUR * 24 * 8);
+        temp.publish(&key('b'), 10_000, HOUR * 3);
+        temp.publish(&key('c'), 10_000, HOUR * 2);
+        temp.publish(&key('d'), 10_000, HOUR);
+        assert_eq!(temp.keys(), [key('d'), key('c'), key('b'), key('a')]);
+
+        // Using the oldest one that is still valid saves it.
+        temp.store.touch(&key('b'));
+        let limits = CheckpointLimits {
+            max_bytes: 25_000,
+            ..CheckpointLimits::default()
+        };
+        let report = prune_checkpoints(temp.dir(), PruneScope::Limits(limits)).expect("prune");
+        assert_eq!(report.removed, [key('c'), key('a')]);
+        assert_eq!((report.kept, report.failed), (2, 0));
+        assert!(report.freed_bytes >= 20_000 && report.kept_bytes <= 25_000);
+        assert_eq!(temp.keys(), [key('b'), key('d')]);
+
+        // A run never evicts what it just published, even when that alone is too large.
+        let none = CheckpointLimits {
+            max_bytes: 0,
+            ..limits
+        };
+        temp.store.evict(none, &key('d')).expect("evict");
+        assert_eq!(temp.keys(), [key('d')]);
+        prune_checkpoints(temp.dir(), PruneScope::All).expect("prune");
+        assert!(temp.keys().is_empty());
+    }
+
+    #[test]
+    fn eviction_cleans_leftovers_and_damaged_entries_but_nothing_else() {
+        let temp = TempStore::new("orphans");
+        temp.publish(&key('a'), 10, Duration::ZERO);
+        let old = temp.store.staging("old").expect("staging");
+        fs::write(old.join("x"), "x").expect("write");
+        set_age(&old, HOUR * 2);
+        let active = temp.store.staging("active").expect("staging");
+        fs::create_dir(temp.dir().join(key('b'))).expect("damaged");
+        fs::write(temp.dir().join("notes.txt"), "mine").expect("notes");
+
+        let limits = PruneScope::Limits(CheckpointLimits::default());
+        let report = prune_checkpoints(temp.dir(), limits).expect("prune");
+        assert_eq!(report.removed, [key('b')]);
+        assert_eq!(report.removed_leftovers, 1);
+        assert!(!old.exists() && active.exists());
+
+        prune_checkpoints(temp.dir(), PruneScope::All).expect("prune");
+        let left: Vec<_> = fs::read_dir(temp.dir())
+            .expect("read")
+            .map(|item| item.expect("item").file_name())
+            .collect();
+        assert_eq!(left, ["notes.txt"]);
+
+        let missing = temp.root.join("missing");
+        assert_eq!(list_checkpoints(&missing), Ok(Vec::new()));
+        assert_eq!(
+            prune_checkpoints(&missing, PruneScope::All),
+            Ok(PruneReport::default())
+        );
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_never_follows_symbolic_links() {
+        use std::os::unix::fs::symlink;
+        let temp = TempStore::new("links");
+        let outside = temp.root.join("outside");
+        fs::create_dir(&outside).expect("outside");
+        fs::write(outside.join("precious"), vec![0; 50_000]).expect("precious");
+
+        temp.publish(&key('a'), 10, Duration::ZERO);
+        symlink(
+            &outside,
+            temp.dir().join(key('a')).join(STATE_DIR).join("l"),
+        )
+        .expect("link");
+        symlink(&outside, temp.dir().join(key('b'))).expect("link");
+        symlink(&outside, temp.dir().join(".tmp-x")).expect("link");
+        let entries = list_checkpoints(temp.dir()).expect("list");
+        assert!(entries.iter().all(|entry| entry.size_bytes < 10_000));
+
+        let report = prune_checkpoints(temp.dir(), PruneScope::All).expect("prune");
+        assert_eq!((report.removed.len(), report.removed_leftovers), (2, 1));
+        assert_eq!(report.failed, 0);
+        assert!(outside.join("precious").exists());
+
+        let linked = temp.root.join("linked");
+        symlink(&outside, &linked).expect("link");
+        assert!(prune_checkpoints(&linked, PruneScope::All).is_err());
+        assert!(list_checkpoints(&linked).is_err());
     }
 }

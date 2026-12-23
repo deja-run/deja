@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod changed_from;
+pub mod checkpoints;
 pub mod completions;
 pub mod daemon;
 pub mod doctor;
@@ -15,6 +16,7 @@ pub mod list;
 pub mod manifest;
 pub mod mcp;
 pub mod migrate;
+pub mod net;
 pub mod remember;
 pub mod run;
 pub mod run_batch;

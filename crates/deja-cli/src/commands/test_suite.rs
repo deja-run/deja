@@ -17,7 +17,7 @@ use deja_flow::{
 };
 
 use crate::CliDeps;
-use crate::cli::{AuditArgs, RunArgs, TestArgs};
+use crate::cli::{AuditArgs, NetFlags, RunArgs, TestArgs};
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
@@ -310,6 +310,7 @@ fn plan(
     config.env = env;
     config.env_overrides = env_overrides;
     config.audit = args.audit.settings();
+    config.attach_net(deps.net.clone());
 
     // Every flow counts here, also those that tags or `--shard` leave out below.
     let inputs = SuiteInputs::collect(&suite, &config, |flow| {
@@ -422,6 +423,8 @@ fn plan(
         fallback_all_on: Vec::new(),
         verify: false,
         checkpoints: args.checkpoints,
+        // The proxy already runs, and reaches the batch through the config.
+        net: NetFlags::default(),
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),

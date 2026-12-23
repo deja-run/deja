@@ -24,6 +24,8 @@ const MAX_REDIRECTS: usize = 10;
 #[derive(Debug, Default)]
 pub struct ReqwestScriptHttpClient {
     client: OnceLock<Client>,
+    /// Sends everything through this proxy, so that a replayed run is offline in its scripts too.
+    proxy: Option<String>,
 }
 
 impl ScriptHttpClient for ReqwestScriptHttpClient {
@@ -65,11 +67,25 @@ impl ScriptHttpClient for ReqwestScriptHttpClient {
 }
 
 impl ReqwestScriptHttpClient {
+    #[must_use]
+    pub fn new(proxy: Option<String>) -> Self {
+        Self {
+            client: OnceLock::new(),
+            proxy,
+        }
+    }
+
     fn client(&self) -> Result<&Client, String> {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = Client::builder()
+        let mut builder = Client::builder();
+        if let Some(proxy) = &self.proxy {
+            let proxy = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|_| "the proxy address is invalid".to_string())?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
             // Every call has its own runtime, and a connection cannot outlive the one it is from.
             .pool_max_idle_per_host(0)

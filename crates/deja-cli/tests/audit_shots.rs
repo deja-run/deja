@@ -377,6 +377,7 @@ async fn deja(ws: &Workspace, device: &Device, args: &[&str]) -> (u8, CapturedOu
         doctor_probes: Arc::new(RealDoctorProbes),
         cancel: device.cancel_on_launch.clone().unwrap_or_default(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     let args: Vec<String> = std::iter::once("deja")
         .chain(args.iter().copied())

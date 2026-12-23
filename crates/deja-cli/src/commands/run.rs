@@ -510,6 +510,7 @@ pub async fn run(
 
     config.env_overrides = parse_env_args(&args.env).unwrap_or_default();
     config.audit = args.audit.settings();
+    config.attach_net(deps.net.clone());
     note_ad_hoc_run(&config, deps);
     let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,

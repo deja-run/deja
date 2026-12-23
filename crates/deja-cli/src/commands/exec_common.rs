@@ -41,6 +41,7 @@ use crate::fs_safe::{
     lexical_normalize, path_inside, read_to_string_nofollow_bounded, resolve_with_nearest_ancestor,
     write_atomic_confined, write_atomic_nofollow_excl,
 };
+use crate::net_proxy::NET_PROXY_ENV;
 use crate::output::{
     CliRunReport, RedactionContext, emit_summary, failure_category_wire, format_cli_summary_line,
     format_error_summary_line, native_engine_report, print_human_run_report,
@@ -625,14 +626,24 @@ pub fn checkpoint_settings_for(
     if config.installed_app || !(requested || config.checkpoints_requested) {
         return None;
     }
-    let home_override = deps
-        .env
-        .get("DEJA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(Path::new);
-    let home = deja_driver_ios::resolve_deja_home(home_override).ok()?;
-    Some(deja_flow::CheckpointSettings::new(
-        home.join("checkpoints"),
+    if config
+        .net
+        .as_ref()
+        .is_some_and(|net| !net.allows_checkpoints)
+    {
+        deps.output.writeln_stderr(
+            "deja note: checkpoints are off, because skipped steps would change what this cassette records or replays",
+        );
+        return None;
+    }
+    let dir = checkpoints_dir(deps).ok()?;
+    let limits = checkpoint_limits(deps).unwrap_or_else(|err| {
+        deps.output
+            .writeln_stderr(&format!("deja warning: {err}; using the default"));
+        deja_flow::CheckpointLimits::default()
+    });
+    let mut settings = deja_flow::CheckpointSettings::new(
+        dir,
         format!(
             "{}\n{}\n{}\n{}",
             env!("CARGO_PKG_VERSION"),
@@ -640,7 +651,94 @@ pub fn checkpoint_settings_for(
             config.app_id,
             build_fingerprint
         ),
-    ))
+    );
+    settings.limits = limits;
+    settings.execution = checkpoint_execution_settings(config, deps);
+    if let Some(net) = &config.net {
+        settings.volatile_env = [NET_PROXY_ENV, "HTTP_PROXY", "HTTPS_PROXY"]
+            .map(|name| (name.to_string(), net.proxy_url.clone()))
+            .into();
+    }
+    Some(settings)
+}
+
+/// `$DEJA_HOME/checkpoints`, whether it exists or not.
+pub fn checkpoints_dir(deps: &CliDeps) -> Result<PathBuf, String> {
+    let home_override = deps
+        .env
+        .get("DEJA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(Path::new);
+    deja_driver_ios::resolve_deja_home(home_override)
+        .map(|home| home.join("checkpoints"))
+        .map_err(|err| err.to_string())
+}
+
+/// The limits from `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS`, or the defaults.
+pub fn checkpoint_limits(deps: &CliDeps) -> Result<deja_flow::CheckpointLimits, String> {
+    use deja_flow::CheckpointLimits;
+    let number = |name: &str, default: u64| match deps.env.get(name).map(|raw| raw.trim()) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| format!("`{name}` must be a whole number (got {raw:?})")),
+    };
+    Ok(CheckpointLimits {
+        max_bytes: number(
+            "DEJA_CHECKPOINTS_MAX_BYTES",
+            CheckpointLimits::DEFAULT_MAX_BYTES,
+        )?,
+        ttl: CheckpointLimits::days(number(
+            "DEJA_CHECKPOINTS_TTL_DAYS",
+            CheckpointLimits::DEFAULT_TTL_DAYS,
+        )?),
+    })
+}
+
+/// Everything besides the flow and the build that can change what the app shows or stores.
+fn checkpoint_execution_settings(
+    config: &LoadedConfig,
+    deps: &CliDeps,
+) -> BTreeMap<String, String> {
+    let mut settings = BTreeMap::from([
+        (
+            "disableAnimations".to_string(),
+            config.disable_animations.to_string(),
+        ),
+        ("headless".to_string(), format!("{:?}", config.headless)),
+        (
+            "screenSize".to_string(),
+            config
+                .screen_size
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        ),
+        (
+            "network".to_string(),
+            config
+                .net
+                .as_ref()
+                .map_or_else(|| "live".to_string(), |net| net.signature.clone()),
+        ),
+    ]);
+    // Language and time zone of the run, and what `simctl` hands to the app.
+    for (name, value) in &deps.env {
+        if matches!(name.as_str(), "LANG" | "LANGUAGE" | "TZ")
+            || name.starts_with("LC_")
+            || name.starts_with("SIMCTL_CHILD_")
+        {
+            settings.insert(format!("env.{name}"), value.clone());
+        }
+    }
+    settings
+}
+
+/// Removes an inherited proxy address. Only a network flag of this command may set one.
+#[must_use]
+pub fn without_net_proxy(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.remove(NET_PROXY_ENV);
+    env
 }
 
 /// One-line human summary of how a run used checkpoints, for stderr.
@@ -666,6 +764,10 @@ pub fn build_driver_context(
     timeout_ms: u64,
     expected_build_fingerprint: Option<String>,
 ) -> DriverContext {
+    let mut env = without_net_proxy(deps.env.clone());
+    if let Some(net) = &config.net {
+        env.insert(NET_PROXY_ENV.to_string(), net.proxy_url.clone());
+    }
     DriverContext {
         platform: config.platform.clone(),
         device: config.device.clone().unwrap_or_default(),
@@ -685,7 +787,7 @@ pub fn build_driver_context(
         headless: config.headless,
         screen_size: config.screen_size.clone(),
         timeout_ms,
-        env: deps.env.clone(),
+        env,
         staged_build: None,
         resolved_runtime: None,
     }
@@ -760,9 +862,11 @@ pub fn parse_env_args(raw: &[String]) -> Result<BTreeMap<String, String>, String
 /// Says that a `deja run` with `-e` is not recorded as a validation.
 pub fn note_ad_hoc_run(config: &LoadedConfig, deps: &CliDeps) {
     if config.is_ad_hoc() {
-        deps.output.writeln_stderr(
-            "deja note: a run with `-e` does not count for `deja gate` and does not update the manifest",
-        );
+        deps.output.writeln_stderr(if config.net.is_some() {
+            "deja note: a run with a network flag does not count for `deja gate` and does not update the manifest"
+        } else {
+            "deja note: a run with `-e` does not count for `deja gate` and does not update the manifest"
+        });
     }
 }
 
@@ -870,7 +974,9 @@ pub async fn execute_single_attempt(
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();
-    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::new(
+        config.net.as_ref().map(|net| net.proxy_url.clone()),
+    ));
     exec_cfg.capture_final_screenshot = output.capture_final_screenshot;
     exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
@@ -1520,5 +1626,94 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_settings_separate_networks_and_read_the_limits() {
+        use crate::commands::net::NetSession;
+        let dir = std::env::temp_dir().join(format!(
+            "deja-ckpt-settings-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.bin"), "app").unwrap();
+        fs::write(
+            dir.join("deja.config.json"),
+            json!({
+                "workspaceRoot": ".",
+                "platform": "ios",
+                "appId": "com.example.shop",
+                "adapter": "maestro-ios/v1",
+                "buildPath": "App.bin",
+                "device": "00000000-0000-0000-0000-000000000001"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut deps = CliDeps::real(CancellationToken::new());
+        deps.env = BTreeMap::from([
+            ("DEJA_HOME".to_string(), dir.display().to_string()),
+            ("LANG".to_string(), "de_DE".to_string()),
+            ("SIMCTL_CHILD_FLAG".to_string(), "on".to_string()),
+            ("OTHER".to_string(), "x".to_string()),
+            (NET_PROXY_ENV.to_string(), "http://stale".to_string()),
+        ]);
+        deps.output = crate::output::OutputSink::captured().0;
+        let config = load_config(&LoadConfigOptions {
+            cwd: &dir,
+            explicit_config: None,
+            capability: CommandCapability::Execute,
+            device_override: None,
+            build_override: None,
+            env: &deps.env,
+        })
+        .unwrap();
+        let with_net = |port: u16, signature: &str, allows_checkpoints: bool| {
+            let mut config = config.clone();
+            config.attach_net(Some(Arc::new(NetSession {
+                proxy_url: format!("http://127.0.0.1:{port}"),
+                signature: signature.to_string(),
+                allows_checkpoints,
+            })));
+            config
+        };
+        let settings = |config: &LoadedConfig| checkpoint_settings_for(config, &deps, true, "fp");
+
+        let live = settings(&config).unwrap();
+        assert_eq!(live.execution["network"], "live");
+        assert_eq!(live.execution["env.LANG"], "de_DE");
+        assert_eq!(live.execution["env.SIMCTL_CHILD_FLAG"], "on");
+        assert!(!live.execution.contains_key("env.OTHER"));
+        assert_eq!(live.limits, deja_flow::CheckpointLimits::default());
+
+        // Only the network itself counts, not the port of its proxy.
+        let first = settings(&with_net(1, "replay:aa", true)).unwrap();
+        let second = settings(&with_net(2, "replay:aa", true)).unwrap();
+        assert_ne!(first.execution, live.execution);
+        assert_eq!(first.execution, second.execution);
+        assert_eq!(first.volatile_env["HTTP_PROXY"], "http://127.0.0.1:1");
+        assert!(settings(&with_net(1, "live", false)).is_none());
+
+        let mut calm = config.clone();
+        calm.disable_animations = !config.disable_animations;
+        assert_ne!(settings(&calm).unwrap().execution, live.execution);
+
+        // An inherited address never reaches a driver.
+        let env = |config: &LoadedConfig| build_driver_context(config, &deps, 1, None).env;
+        assert!(!env(&config).contains_key(NET_PROXY_ENV));
+        assert_eq!(
+            env(&with_net(1, "live", true))[NET_PROXY_ENV],
+            "http://127.0.0.1:1"
+        );
+
+        deps.env
+            .insert("DEJA_CHECKPOINTS_MAX_BYTES".to_string(), "5".to_string());
+        deps.env
+            .insert("DEJA_CHECKPOINTS_TTL_DAYS".to_string(), "2".to_string());
+        let limits = checkpoint_limits(&deps).unwrap();
+        assert_eq!(limits.max_bytes, 5);
+        assert_eq!(limits.ttl, deja_flow::CheckpointLimits::days(2));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
