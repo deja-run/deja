@@ -17,7 +17,8 @@ create a GitHub release on your own. Everything below describes the steps for wh
 
 The release notes are the version's section of [`CHANGELOG.md`](../CHANGELOG.md), followed by the
 commit the binaries were built from. Without such a section, only that last part is posted.
-[`scripts/release-notes.sh`](../scripts/release-notes.sh) writes them.
+[`scripts/release-notes.sh`](../scripts/release-notes.sh) writes them. A manual run for an older tag
+without these scripts leaves out `install.sh` and posts only the last part.
 
 ## Cut a release (only when Sean asks)
 

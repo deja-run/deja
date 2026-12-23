@@ -58,16 +58,22 @@ impl OutputSink {
     }
 
     pub fn write_stdout(&self, text: &str) {
+        let _ = self.try_write_stdout(text);
+    }
+
+    /// Like [`Self::write_stdout`], but reports a closed pipe, a full disk or another write error.
+    pub fn try_write_stdout(&self, text: &str) -> io::Result<()> {
         match self {
             Self::Stdio => {
                 let mut out = io::stdout().lock();
-                let _ = out.write_all(text.as_bytes());
-                let _ = out.flush();
+                out.write_all(text.as_bytes())?;
+                out.flush()
             }
             Self::Captured(buf) => {
                 if let Ok(mut guard) = buf.lock() {
                     guard.stdout.push_str(text);
                 }
+                Ok(())
             }
         }
     }

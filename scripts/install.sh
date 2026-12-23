@@ -1,9 +1,12 @@
 #!/bin/sh
 # Install the deja binary from a GitHub release and verify it against SHA256SUMS.
 #
-#   curl -fsSL https://github.com/deja-run/deja/releases/latest/download/install.sh | sh
+#   install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/download/install.sh)" &&
+#     printf '%s\n' "$install_sh" | sh
 #
-# Options (environment variables, set on `sh`, not on `curl`):
+# `curl ... | sh` would hide a failed download: `sh` exits 0 on empty input.
+#
+# Options (environment variables, set on `sh`: `... | DEJA_INSTALL_DIR=/opt/bin sh`):
 #   DEJA_VERSION      version to install, for example 0.3.0 (default: the latest release)
 #   DEJA_INSTALL_DIR  where to put `deja` (default: $HOME/.local/bin)
 #
@@ -72,9 +75,11 @@ main() {
     fail "sha256sum or shasum is required"
 
   platform="$(detect_platform)"
-  version="${DEJA_VERSION:-}"
-  version="${version#v}"
-  if [ -n "$version" ]; then check_version "$version"; fi
+  version=""
+  if [ -n "${DEJA_VERSION:-}" ]; then
+    version="${DEJA_VERSION#v}"
+    check_version "$version"
+  fi
 
   install_dir="${DEJA_INSTALL_DIR:-}"
   if [ -z "$install_dir" ]; then

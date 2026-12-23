@@ -36,13 +36,14 @@ Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAM
 
 ## Install
 
-### One line
+### Install script
 
 ```sh
-curl -fsSL https://github.com/deja-run/deja/releases/latest/download/install.sh | sh
+install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/download/install.sh)" &&
+  printf '%s\n' "$install_sh" | sh
 ```
 
-This works from the first release after 0.3.0; until then, use one of the options below. [`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `curl ... | DEJA_INSTALL_DIR=/opt/bin sh`.
+This works from the first release after 0.3.0; until then, use one of the options below. [`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
 
 ### Pinned, for CI
 

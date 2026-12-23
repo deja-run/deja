@@ -607,6 +607,19 @@ fn completions_print_a_script_for_every_shell() {
 }
 
 #[test]
+fn completions_fail_when_stdout_cannot_be_written() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = deja_bin()
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not write completions"));
+}
+
+#[test]
 fn subprocess_version_help_guide_engine_install_and_usage_errors() {
     let ver = deja_bin().arg("--version").output().unwrap();
     assert_eq!(ver.status.code(), Some(0));

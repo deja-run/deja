@@ -72,7 +72,7 @@ release 1.2.3
 release 1.3.0-rc.1
 cp "$site/download/v1.2.3/SHA256SUMS" "$site/latest/download/SHA256SUMS"
 
-# install <os> <arch> [VAR=value...]: run the installer as `curl | sh` does. Returns its status.
+# install <os> <arch> [VAR=value...]: run the installer from stdin, as users do. Returns its status.
 install() {
   os="$1" arch="$2"
   shift 2
@@ -119,6 +119,8 @@ refuses "no binary for Linux aarch64" Linux aarch64
 refuses "no binary for Darwin x86_64" Darwin x86_64
 refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=../../evil
 refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=1.2/3
+refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=v
+[ ! -s "$work/log" ] || die "a bad version still downloaded something"
 refuses "could not download" Linux x86_64 DEJA_VERSION=9.9.9
 echo "echo tampered" >>"$site/download/v1.2.3/deja-1.2.3-linux-x64"
 refuses "checksum mismatch for deja-1.2.3-linux-x64" Linux x86_64
