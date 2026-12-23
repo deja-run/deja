@@ -32,8 +32,8 @@ pub use contracts::{
     SCREEN_FINGERPRINT_VERSION, SemanticLookupReason, SemanticLookupReport, SemanticLookupStatus,
     SemanticSelectedWalk, SourceDiff, StaleBuildPolicy, StoredFlowFile, StoredValidation,
     StoredWalk, VERIFIED_SUBFLOW_SCHEMA_VERSION, WALK_RESULT_SCHEMA_VERSION, WalkFailure,
-    WalkIdentity, WalkOrigin, WalkValidation, evaluate_gate_from_records, gate_passed,
-    normalize_goal, trim_es_whitespace,
+    WalkIdentity, WalkOrigin, WalkValidation, evaluate_gate_from_records, failure_signature,
+    gate_passed, normalize_goal, trim_es_whitespace,
 };
 pub use error::CoreError;
 pub use fingerprint::{
@@ -62,8 +62,9 @@ pub use manifest::{
     parse_walk_manifest, serialize_walk_manifest,
 };
 pub use redaction::{
-    KEY_FLOOR, PASSWORD_FLOOR, ProviderKeyRedactor, Redactor, create_redactor, is_key_like_name,
-    provider_key_redactor, redact_json, secret_floor,
+    KEY_FLOOR, PASSWORD_FLOOR, ProviderKeyRedactor, Redactor, create_redactor, is_json_secret_key,
+    is_key_like_name, provider_key_redactor, redact_combined, redact_json, redact_json_combined,
+    secret_floor,
 };
 pub use secret_scan::{
     MIN_FORBIDDEN_VALUE_LENGTH, bytes_hold_forbidden_value, holds_forbidden_value,
@@ -75,7 +76,10 @@ pub use semantic::{
     LocalLexicalEmbeddingProvider, canonical_goal_tokens, cosine_similarity,
     goals_are_contradictory, has_adversarial_goal_marker,
 };
-pub use yaml::{MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlValue, parse_yaml_documents};
+pub use yaml::{
+    LocatedDocument, MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlCursor, YamlValue,
+    parse_yaml_documents, parse_yaml_documents_located,
+};
 
 #[cfg(test)]
 mod tests {

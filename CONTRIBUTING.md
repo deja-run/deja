@@ -15,7 +15,7 @@ cd deja
 cargo fetch --locked
 ```
 
-The checks below need no device, emulator, or model credentials. Running the live iOS Simulator spike requires macOS and Xcode; see the Quick start in [README.md](README.md) and [docs/REFERENCE.md](docs/REFERENCE.md).
+The checks below need no device, emulator, or model credentials. See [docs/REFERENCE.md](docs/REFERENCE.md) for how each command behaves.
 
 ## Checks
 
@@ -33,6 +33,18 @@ cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-ch
 `deja-repo-check --require-clean --check-chart` fails if the checkout has any untracked or modified
 files, broken local Markdown links, secret/path leaks, or an out-of-date `docs/results-chart.svg`,
 so commit (or remove) everything first.
+
+### Live iOS test
+
+This test needs macOS and Xcode. Create a simulator for it, and delete it afterwards. Never use one that another task is using, and never run `simctl shutdown all`.
+
+```sh
+UDID=$(xcrun simctl create deja com.apple.CoreSimulator.SimDeviceType.iPhone-17)
+xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b
+DEJA_IOS_TEST_UDID="$UDID" \
+  cargo test --locked -p deja-driver-ios --test ios_simulator_spike -- --ignored --nocapture --test-threads=1
+xcrun simctl delete "$UDID"
+```
 
 ## Pull requests
 

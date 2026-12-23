@@ -128,9 +128,11 @@ struct MockDriver {
     hierarchies: Arc<Mutex<Vec<UiHierarchy>>>,
     launch_count: Arc<AtomicUsize>,
     shutdown_count: Arc<AtomicUsize>,
+    clipboard_calls: Arc<AtomicUsize>,
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
+    daemon_backed: bool,
 }
 
 impl MockDriver {
@@ -143,10 +145,17 @@ impl MockDriver {
             hierarchies: Arc::new(Mutex::new(hierarchies)),
             launch_count: Arc::new(AtomicUsize::new(0)),
             shutdown_count: Arc::new(AtomicUsize::new(0)),
+            clipboard_calls: Arc::new(AtomicUsize::new(0)),
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
+            daemon_backed: false,
         }
+    }
+
+    fn daemon_backed(mut self) -> Self {
+        self.daemon_backed = true;
+        self
     }
 
     fn with_blocking_launch(mut self, started: Arc<Notify>, unblock: Arc<Notify>) -> Self {
@@ -164,6 +173,27 @@ impl MockDriver {
 impl PlatformDriver for MockDriver {
     fn platform(&self) -> &'static str {
         "ios"
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Some("from the host".to_string())) })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        _text: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.clipboard_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn is_daemon_backed(&self) -> bool {
+        self.daemon_backed
     }
 
     fn capabilities(&self) -> &DriverCapabilities {
@@ -465,6 +495,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         verification_timeout_ms: 15_000,
         retries: 0,
         crash_report_grace_ms: 0,
+        action_fail_fast_min_wait_ms: None,
         crash_report_dir: None,
         disable_animations: true,
         stale_build: None,
@@ -475,6 +506,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         explore_backend_available: false,
         headless: None,
         screen_size: None,
+        script_http: Arc::new(deja_flow::NoScriptHttp),
     }
 }
 
@@ -1237,6 +1269,11 @@ async fn group3_tools_confinement_and_batch_execution() {
         "appId: com.evil.app\n---\n- launchApp\n",
         "url: https://evil.example\n---\n- launchApp\n",
         "- runScript: hack.js\n",
+        "- openBrowser: https://example.com\n",
+        "- setAirplaneMode: enabled\n",
+        "- toggleAirplaneMode\n",
+        "- launchApp:\n    appId: \"${'com.evil' + '.app'}\"\n",
+        "- takeScreenshot: \"${'../' + 'escape'}\"\n",
     ]
     .into_iter()
     .enumerate()
@@ -1940,6 +1977,134 @@ async fn regression_r1_f2_mcp_screenshots_confined_to_dedicated_dir_and_no_clobb
         "original-bytes",
         "existing screenshot file must remain untouched"
     );
+
+    client.close_and_join().await;
+}
+
+/// Answers every request with the same body.
+#[derive(Debug)]
+struct FixedHttp(&'static str);
+
+impl deja_flow::ScriptHttpClient for FixedHttp {
+    fn send(
+        &self,
+        _request: &deja_flow::ScriptHttpRequest,
+        _cancel: &CancellationToken,
+    ) -> Result<deja_flow::ScriptHttpResponse, String> {
+        Ok(deja_flow::ScriptHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: self.0.to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn scripts_run_in_batches_without_network_and_in_workspace_flows_with_it() {
+    let ws = TempWs::new("scripts");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/login.js",
+        "output.token = json(http.get('http://127.0.0.1/login').body).token\n",
+    );
+    ws.write(
+        "flows/scripted.yaml",
+        "appId: dev.deja.mcp.test\n---\n- runScript: login.js\n- assertTrue: ${output.token == 'none'}\n- assertVisible: ${output.token}\n",
+    );
+    let mut config = default_config(&ws, Some(build_file));
+    config.script_http = Arc::new(FixedHttp(r#"{"token": "fetched-token-123"}"#));
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), MockDriver::new(vec![])));
+    let mut client = McpTestClient::spawn(
+        config,
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let resp = client
+        .call_tool(
+            json!(1),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${output.n = 20 + 1; console.log('n is ' + output.n)}\"\n- assertTrue: ${output.n == 21}\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], true, "{resp}");
+    assert_eq!(content["scriptLogs"], json!(["n is 21"]));
+
+    let resp = client
+        .call_tool(
+            json!(2),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${http.get('http://127.0.0.1/')}\"\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], false, "{resp}");
+    assert_eq!(content["failedStep"]["command"], "evalScript", "{resp}");
+
+    // The token is a secret that only the script knows, and the step that fails right after it.
+    let resp = client
+        .call_tool(
+            json!(3),
+            "deja_remember",
+            json!({"goal": "log in", "flow": "flows/scripted.yaml"}),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let text = resp.to_string();
+    assert!(text.contains("assertTrue"), "{resp}");
+    assert!(!text.contains("fetched-token-123"), "{resp}");
+
+    client.close_and_join().await;
+}
+
+/// The Simulator app can sync its clipboard with the host's.
+#[tokio::test]
+async fn mcp_flows_never_use_the_device_clipboard() {
+    let ws = TempWs::new("clipboard");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let header = "appId: dev.deja.mcp.test\n---\n";
+    let own_text = "- setClipboard: Hello\n- pasteText\n- copyTextFrom: Home\n- pasteText\n- assertTrue: ${maestro.copiedText == 'Home'}\n- assertVisible: Home\n";
+    ws.write("flows/own.yaml", &format!("{header}{own_text}"));
+    ws.write(
+        "flows/paste.yaml",
+        &format!("{header}- pasteText\n- assertVisible: Home\n"),
+    );
+    let screen = make_hierarchy("dev.deja.mcp.test", vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![screen]);
+    let clipboard_calls = driver.clipboard_calls.clone();
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let calls = [
+        ("deja_exec_batch", json!({"steps": own_text}), true),
+        ("deja_exec_batch", json!({"steps": "- pasteText\n"}), false),
+        (
+            "deja_remember",
+            json!({"goal": "use own text", "flow": "flows/own.yaml"}),
+            true,
+        ),
+        (
+            "deja_remember",
+            json!({"goal": "paste", "flow": "flows/paste.yaml"}),
+            false,
+        ),
+    ];
+    for (id, (tool, arguments, passes)) in calls.into_iter().enumerate() {
+        let resp = client.call_tool(json!(id + 1), tool, arguments).await;
+        let text = resp.to_string();
+        assert_eq!(text.contains("nothing to paste"), !passes, "{resp}");
+        if passes {
+            assert_ne!(resp["result"]["isError"], true, "{resp}");
+        }
+        assert!(!text.contains("from the host"), "{resp}");
+    }
+    assert_eq!(clipboard_calls.load(Ordering::SeqCst), 0);
 
     client.close_and_join().await;
 }
@@ -3640,4 +3805,291 @@ async fn regression_r3_f6_remember_requires_explicit_entry_flow_header() {
         "web flow with url: header should succeed: {w_ok}"
     );
     web_client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn regression_deja78_daemon_lease_release_forces_reinstall_on_next_call() {
+    // A released daemon lease lets another client lease the same warm simulator and install a
+    // different build, so MCP must not trust its remembered fingerprint on the next tool call.
+    let ws = TempWs::new("d78-reinstall");
+    let build_file = ws.write_bytes("build/App.bin", b"binary-v1");
+    ws.write(
+        "flows/basic.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible: Home\n",
+    );
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![tree]).daemon_backed();
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let install_count = factory.install_count.clone();
+    let shutdown_count = factory.driver.shutdown_count.clone();
+
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory.clone(),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let rem = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Open home", "flow": "flows/basic.yaml"}),
+        )
+        .await;
+    assert_eq!(rem["result"]["isError"], false, "remember failed: {rem}");
+    assert_eq!(install_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        shutdown_count.load(Ordering::SeqCst),
+        1,
+        "daemon lease must be released after the tool call"
+    );
+
+    for (id, expected) in [(2, 2), (3, 3)] {
+        let run = client
+            .call_tool(json!(id), "deja_run", json!({"goal": "Open home"}))
+            .await;
+        assert_eq!(run["result"]["isError"], false, "run failed: {run}");
+        assert_eq!(
+            install_count.load(Ordering::SeqCst),
+            expected,
+            "each call after a released daemon lease must reinstall the build"
+        );
+    }
+
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn regression_r2_f2_cancelled_queued_request_does_not_wait_for_lock_holder() {
+    // A request cancelled while queued behind `exec_mutex` never acquired the lock, so it must
+    // answer immediately instead of re-taking the lock for lease cleanup after the holder finishes.
+    let ws = TempWs::new("r2-queued-cancel");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let launch_started = Arc::new(Notify::new());
+    let unblock_launch = Arc::new(Notify::new());
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(1, "ready", "Ready")]);
+    let driver = MockDriver::new(vec![tree])
+        .with_blocking_launch(launch_started.clone(), unblock_launch.clone());
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    // 1. Request 1 takes `exec_mutex` and blocks in launchApp.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), launch_started.notified())
+        .await
+        .expect("first launch should start");
+
+    // 2. Request 2 queues behind the lock, then is cancelled.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 2 }
+        }))
+        .await;
+
+    // 3. The cancellation answers while request 1 still holds the lock.
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("queued request cancellation must not wait for the lock holder");
+    assert_eq!(cancelled["id"], 2);
+    assert_eq!(cancelled["error"]["code"], -32800);
+
+    unblock_launch.notify_one();
+    let first = client.recv().await;
+    assert_eq!(first["id"], 1);
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn deja100_run_remember_and_inline_payloads_locate_the_failing_step() {
+    let ws = TempWs::new("deja100");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/two.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible:\n    text: One\n    timeout: 40\n- assertVisible:\n    text: Two\n    timeout: 40\n",
+    );
+    let tree = |labels: &[&str]| {
+        let nodes = labels.iter().enumerate();
+        make_hierarchy(
+            TEST_APP_ID,
+            nodes.map(|(i, l)| make_node(i, l, l)).collect(),
+        )
+    };
+    // Launch 1 (remember) passes. Launches 2 and 3 (run) and 4 and 5 (remember) miss `One` first
+    // and `Two` second, so the two attempts of each call fail at different steps.
+    let trees = [
+        tree(&["One", "Two"]),
+        tree(&["Nothing"]),
+        tree(&["One", "Nothing"]),
+    ];
+    let mut driver = MockDriver::new(vec![trees[0].clone()]);
+    let script = driver.hierarchies.clone();
+    driver = driver.with_on_launch(Arc::new(move |n| {
+        let tree = match n {
+            1 => &trees[0],
+            n if n % 2 == 0 => &trees[1],
+            _ => &trees[2],
+        };
+        *script.lock().unwrap() = vec![tree.clone()];
+    }));
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let at = |file: &str, index: usize, line: usize| {
+        json!({
+            "stepIndex": index,
+            "command": "assertVisible",
+            "kind": "assertion_failed",
+            "flowFile": file,
+            "flowLine": line
+        })
+    };
+    let latest = || -> Value {
+        let text = fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let ok = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Two", "flow": "flows/two.yaml"}),
+        )
+        .await;
+    assert_eq!(ok["result"]["isError"], false, "{ok}");
+    assert!(
+        ok["result"]["structuredContent"]
+            .get("failedStep")
+            .is_none()
+    );
+    assert!(latest().get("failedStep").is_none());
+    // Without a manifest a replay runs the stored copy, so that is the file it names.
+    let stored = latest()["yamlPath"].as_str().unwrap().to_string();
+
+    // `deja_run` reports attempt 1, which also supplies `failure`.
+    let run = client
+        .call_tool(
+            json!(2),
+            "deja_run",
+            json!({"goal": "Two", "rerunFailed": true}),
+        )
+        .await;
+    let sc = &run["result"]["structuredContent"];
+    assert_eq!(sc["outcome"], "flaky", "{run}");
+    assert_eq!(sc["failure"], sc["attempts"][0]["failure"]);
+    assert_eq!(sc["failedStep"], at(&stored, 1, 4));
+    assert_eq!(latest()["failedStep"], at(&stored, 1, 4));
+
+    // `deja_remember` reports the last attempt, which also supplies `failure`.
+    let rem = client
+        .call_tool(
+            json!(3),
+            "deja_remember",
+            json!({"goal": "Other", "flow": "flows/two.yaml", "retries": 1}),
+        )
+        .await;
+    let sc = &rem["result"]["structuredContent"];
+    assert_eq!(sc["passed"], false, "{rem}");
+    assert_eq!(sc["failure"], sc["attempts"][1]["failure"]);
+    assert_eq!(sc["failedStep"], at("flows/two.yaml", 2, 7));
+    assert_eq!(latest()["failedStep"], at("flows/two.yaml", 2, 7));
+
+    // Inline YAML has lines but no file; array steps have neither.
+    let inline = json!({
+        "stepIndex": 1,
+        "command": "assertVisible",
+        "kind": "assertion_failed",
+        "flowLine": 2
+    });
+    let mut array = inline.clone();
+    array.as_object_mut().unwrap().remove("flowLine");
+    let steps = [
+        (
+            json!("- scroll\n- assertVisible:\n    text: Absent\n    timeout: 40\n"),
+            inline,
+        ),
+        (
+            json!(["scroll", {"assertVisible": {"text": "Absent", "timeout": 40}}]),
+            array,
+        ),
+    ];
+    for (i, (steps, expected)) in steps.into_iter().enumerate() {
+        let batch = client
+            .call_tool(json!(10 + i), "deja_exec_batch", json!({"steps": steps}))
+            .await;
+        let sc = &batch["result"]["structuredContent"];
+        assert_eq!(sc["passed"], false, "{batch}");
+        assert_eq!(sc["failedStep"], expected, "{batch}");
+    }
+    let pass = client
+        .call_tool(json!(20), "deja_exec_batch", json!({"steps": "- scroll\n"}))
+        .await;
+    let sc = &pass["result"]["structuredContent"];
+    assert_eq!(sc["passed"], true, "{pass}");
+    assert!(sc.get("failedStep").is_none());
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn deja100_failed_step_flow_file_is_redacted() {
+    let ws = TempWs::new("deja100-secret");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/hunter2-secret.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible:\n    text: Absent\n    timeout: 40\n",
+    );
+    let driver = MockDriver::new(vec![make_hierarchy(
+        TEST_APP_ID,
+        vec![make_node(0, "a", "A")],
+    )]);
+    let mut cfg = default_config(&ws, Some(build_file));
+    cfg.forbidden_values = vec!["hunter2-secret".to_string()];
+    let mut client = McpTestClient::spawn(
+        cfg,
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let rem = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Secret", "flow": "flows/hunter2-secret.yaml"}),
+        )
+        .await;
+    let sc = &rem["result"]["structuredContent"];
+    assert_eq!(
+        sc["failedStep"]["flowFile"], "flows/<redacted-fixture-value>.yaml",
+        "{rem}"
+    );
+    assert!(!rem.to_string().contains("hunter2"), "{rem}");
+    let latest = fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap();
+    assert!(latest.contains("failedStep") && !latest.contains("hunter2"));
+    client.close_and_join().await;
 }

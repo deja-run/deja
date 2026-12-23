@@ -61,7 +61,7 @@ const DIRECT_OWNER_RULES: &[(&str, &[&str])] = &[
         &["rusqlite", "libsqlite3-sys", "sqlite-wasm-rs"],
     ),
     ("deja-driver-web", &["tokio-tungstenite", "tungstenite"]),
-    ("deja-cli", &["clap", "tracing-subscriber"]),
+    ("deja-cli", &["clap", "clap_complete", "tracing-subscriber"]),
 ];
 
 #[derive(Debug, Clone)]
@@ -162,6 +162,7 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "duct",
             "xshell",
             "clap",
+            "clap_complete",
             "tracing",
             "tracing-subscriber",
         ],
@@ -171,6 +172,7 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "tokio-tungstenite",
             "tungstenite",
             "clap",
+            "clap_complete",
             "tracing-subscriber",
         ],
         "deja-flow" => &[
@@ -182,6 +184,7 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "tokio-tungstenite",
             "tungstenite",
             "clap",
+            "clap_complete",
             "tracing-subscriber",
         ],
         "deja-driver-ios" | "deja-driver-android" => &[
@@ -191,6 +194,7 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "tokio-tungstenite",
             "tungstenite",
             "clap",
+            "clap_complete",
             "tracing-subscriber",
         ],
         "deja-driver-web" => &[
@@ -198,12 +202,14 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "libsqlite3-sys",
             "sqlite-wasm-rs",
             "clap",
+            "clap_complete",
             "tracing-subscriber",
         ],
         "deja-explore" | "deja-mcp" => &[
             "tokio-tungstenite",
             "tungstenite",
             "clap",
+            "clap_complete",
             "tracing-subscriber",
         ],
         _ => &[],
@@ -969,6 +975,7 @@ fn rejects_invalid_store_flow_lateral_edges() {
 fn rejects_forbidden_external_deps_in_other_crates() {
     let cases = [
         ("deja-explore", "clap", false),
+        ("deja-mcp", "clap_complete", false),
         ("deja-explore", "rusqlite", false),
         ("deja-mcp", "reqwest", false),
         ("deja-driver-ios", "tokio-tungstenite", false),

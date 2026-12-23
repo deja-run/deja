@@ -1,0 +1,14 @@
+{
+  "environment": "Apple Silicon, iPhone 17 Simulator, iOS 27.2",
+  "dejaVersion": "0.3.0",
+  "notes": "3-run average on the same app build and simulators; 7 passing SwiftUI E2E flows; 2-shard wall time averaged 3m 40s vs 6m 50s on plain Maestro's slower shard (1.86x faster); Déjà runs natively with zero JVM.",
+  "flows": [
+    { "name": "update-required", "maestroSeconds": 18.4, "dejaSeconds": 11.5 },
+    { "name": "smoke", "maestroSeconds": 19.8, "dejaSeconds": 12.7 },
+    { "name": "onboarding", "maestroSeconds": 25.8, "dejaSeconds": 14.2 },
+    { "name": "today", "maestroSeconds": 53.7, "dejaSeconds": 30.8 },
+    { "name": "delete-account", "maestroSeconds": 93.4, "dejaSeconds": 57.7 },
+    { "name": "sign-in", "maestroSeconds": 91.4, "dejaSeconds": 43.7 },
+    { "name": "reveal", "maestroSeconds": 244.2, "dejaSeconds": 161.7 }
+  ]
+}

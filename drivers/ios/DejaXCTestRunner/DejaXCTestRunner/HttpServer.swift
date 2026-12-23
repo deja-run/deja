@@ -19,8 +19,12 @@ struct HttpResponse {
         return HttpResponse(status: status, body: data)
     }
 
-    static func jsonError(status: Int, message: String) -> HttpResponse {
-        json(status, object: ["error": message])
+    static func jsonError(status: Int, message: String, errorCode: String? = nil) -> HttpResponse {
+        var object = ["error": message]
+        if let errorCode {
+            object["errorCode"] = errorCode
+        }
+        return json(status, object: object)
     }
 
     var reasonPhrase: String {
@@ -30,7 +34,9 @@ struct HttpResponse {
         case 401: return "Unauthorized"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
+        case 409: return "Conflict"
         case 413: return "Payload Too Large"
+        case 422: return "Unprocessable Entity"
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
         case 501: return "Not Implemented"

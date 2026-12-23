@@ -23,10 +23,40 @@ pub enum StepFailureKind {
     ParseOrConfinement,
     LimitExceeded,
     AppCrash,
+    /// Text input had no focused element. Classified as `unknown`; a crash signal still wins.
+    #[serde(rename = "no_keyboard_focus")]
+    NoKeyboardFocus,
     AssertionFailed,
     SelectorNotFound,
     NavigationFailed,
+    /// A script is invalid or threw an error.
+    ScriptError,
     Other,
+}
+
+/// Where the failing step is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepSource {
+    /// Workspace-relative `/` path of the flow file; `None` for flows run from a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_file: Option<String>,
+    /// 1-based line of the step in that file; `None` when the step has no line of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_line: Option<u32>,
+}
+
+/// Compact, message-free summary of a failing step for machine-readable reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedStepReport {
+    pub step_index: usize,
+    pub command: String,
+    pub kind: StepFailureKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_line: Option<u32>,
 }
 
 /// Structured context captured for the first failing step in a flow execution.
@@ -44,6 +74,22 @@ pub struct FailedStepContext {
     pub visible_context: Option<VisibleContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_signal: Option<DriverCrashSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StepSource>,
+}
+
+impl FailedStepContext {
+    #[must_use]
+    pub fn to_report(&self) -> FailedStepReport {
+        let source = self.source.clone().unwrap_or_default();
+        FailedStepReport {
+            step_index: self.step_index,
+            command: self.command.clone(),
+            kind: self.kind,
+            flow_file: source.flow_file,
+            flow_line: source.flow_line,
+        }
+    }
 }
 
 /// Input to [`FailureClassifier::classify`].
@@ -67,11 +113,11 @@ impl FailureClassifier {
     /// 2. timeout -> `FailureCategory::Timeout` (`repair_eligible: false`)
     /// 3. cancelled / unsupported / transport / parse / limit -> `FailureCategory::Runner`
     /// 4. crash signal -> `FailureCategory::AppCrash` (`repair_eligible: false`)
-    /// 5. `assertVisible` (text OR ID-only) & `assertNotVisible` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
+    /// 5. `assertVisible` (text OR ID-only), `assertNotVisible` & `assertTrue` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
     /// 6. `extendedWaitUntil` -> `FailureCategory::Timeout` (`repair_eligible: false`)
-    /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`) -> `FailureCategory::Selector` (`repair_eligible: true`)
-    /// 8. `launchApp` / `openLink` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
-    /// 9. anything else -> `FailureCategory::Unknown` (`repair_eligible: false`)
+    /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`/`copyTextFrom`) -> `FailureCategory::Selector` (`repair_eligible: true`)
+    /// 8. `launchApp` / `openLink` / `openBrowser` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
+    /// 9. anything else, including `NoKeyboardFocus` and `ScriptError` -> `FailureCategory::Unknown` (`repair_eligible: false`)
     ///
     /// Always sets `advisory: true`.
     #[must_use]
@@ -138,7 +184,7 @@ impl FailureClassifier {
         if let Some(step) = input.failed_step {
             let category = match (step.command.as_str(), step.kind) {
                 (
-                    "assertVisible" | "assertNotVisible",
+                    "assertVisible" | "assertNotVisible" | "assertTrue",
                     StepFailureKind::AssertionFailed | StepFailureKind::SelectorNotFound,
                 ) => FailureCategory::ProductAssertion,
                 (
@@ -148,10 +194,11 @@ impl FailureClassifier {
                     | StepFailureKind::Timeout,
                 ) => FailureCategory::Timeout,
                 (
-                    "tapOn" | "longPressOn" | "doubleTapOn" | "scrollUntilVisible" | "swipe",
+                    "tapOn" | "longPressOn" | "doubleTapOn" | "scrollUntilVisible" | "swipe"
+                    | "copyTextFrom",
                     StepFailureKind::SelectorNotFound,
                 ) => FailureCategory::Selector,
-                ("launchApp" | "openLink", StepFailureKind::NavigationFailed) => {
+                ("launchApp" | "openLink" | "openBrowser", StepFailureKind::NavigationFailed) => {
                     FailureCategory::Navigation
                 }
                 _ => FailureCategory::Unknown,

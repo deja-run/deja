@@ -6,7 +6,8 @@ use std::time::Instant;
 use deja_core::{
     CoreError, KEY_FLOOR, MIN_FORBIDDEN_VALUE_LENGTH, PASSWORD_FLOOR, bytes_hold_forbidden_value,
     create_redactor, holds_forbidden_value, is_key_like_name, json_holds_forbidden_value,
-    provider_key_redactor, redact_json, secret_floor, spellings, validate_forbidden_values,
+    provider_key_redactor, redact_combined, redact_json, redact_json_combined, secret_floor,
+    spellings, validate_forbidden_values,
 };
 use serde_json::json;
 
@@ -91,14 +92,49 @@ fn secret_scan_enforces_min_length_and_detects_all_encoded_spellings() {
 // create_redactor & redact_json
 
 #[test]
+fn redactor_ignores_relative_and_bare_root_paths() {
+    let text = r"configuration file not found: ./deja.config.json (see ../docs, /etc/hosts, C:\x)";
+    for root in [
+        "", ".", "..", "./", "../app", "app", "/", "//", "/.", "/..", r"C:\", "C:/", "C:",
+    ] {
+        assert_eq!(
+            create_redactor(root, None, &[]).redact(text),
+            text,
+            "{root:?}"
+        );
+        assert_eq!(
+            create_redactor("", Some(root), &[]).redact(text),
+            text,
+            "home {root:?}"
+        );
+    }
+
+    for root in [
+        "/Users/example/app",
+        "/app",
+        r"C:\work\app",
+        r"\\server\share",
+    ] {
+        assert_eq!(
+            create_redactor(root, None, &[]).redact(&format!("open {root}/deja.config.json")),
+            "open <workspace>/deja.config.json"
+        );
+        assert_eq!(
+            create_redactor(".", Some(root), &[]).redact(&format!("in {root}.")),
+            "in <home>."
+        );
+    }
+}
+
+#[test]
 fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
     let redactor = create_redactor(
         "/work/repo",
-        Some("/home/tester"),
+        Some("/home/example"),
         &["hunter2-fixture".into()],
     );
     assert_eq!(
-        redactor.redact("file /work/repo/a.yaml home /home/tester val hunter2-fixture"),
+        redactor.redact("file /work/repo/a.yaml home /home/example val hunter2-fixture"),
         "file <workspace>/a.yaml home <home> val <redacted-fixture-value>"
     );
 
@@ -110,7 +146,7 @@ fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
             "apiSecret": "top-secret",
             "authToken": "tok-value",
             "credential": "cred-value",
-            "safe": "/home/tester/file",
+            "safe": "/home/example/file",
             "count": 42,
         },
         "items": ["/work/repo/x"]
@@ -125,6 +161,269 @@ fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
     assert_eq!(redacted["nested"]["safe"], "<home>/file");
     assert_eq!(redacted["nested"]["count"], 42);
     assert_eq!(redacted["items"][0], "<workspace>/x");
+}
+
+#[test]
+fn redactor_hides_overlapping_values_completely() {
+    const HIDDEN: &str = "<redacted-fixture-value>";
+    let cases: &[(&[&str], &str, &str)] = &[
+        // Overlapping values: the longest one covers only a part of the first one.
+        (
+            &["blue-sample", "green-sample", "sample green-sample"],
+            "blue-sample green-sample",
+            "#",
+        ),
+        (
+            &["blue-sample", "green-sample", "sample green-sample"],
+            "a blue-sample b green-sample c",
+            "a # b # c",
+        ),
+        // A value that starts with, or contains, another one.
+        (
+            &["tok_abc", "suffix", "tok_abc_longer_suffix", "", "tok_abc"],
+            "a tok_abc_longer_suffix b tok_abc c suffix",
+            "a # b # c #",
+        ),
+        // Adjacent values do not overlap, so each one gets its own placeholder.
+        (&["left-one", "right-two"], "left-oneright-two.", "##."),
+        (&["left-one"], "left-oneleft-one", "##"),
+        // Matches of one value that overlap each other, also with multi-byte characters.
+        (&["abcab"], "x abcabcab y", "x # y"),
+        (&["éaé"], "ü éaéaé ü", "ü # ü"),
+        // Paths are replaced first.
+        (&["blue-sample"], "/work/repo/blue-sample", "<workspace>/#"),
+        (&["blue-sample"], "nothing to hide", "nothing to hide"),
+    ];
+    for (values, text, expected) in cases {
+        let mut values: Vec<String> = values.iter().map(ToString::to_string).collect();
+        for _ in 0..2 {
+            let redacted = create_redactor("/work/repo", None, &values).redact(text);
+            assert_eq!(redacted, expected.replace('#', HIDDEN), "{values:?}");
+            assert!(!redacted.contains("blue-"), "{redacted}");
+            values.reverse();
+        }
+    }
+}
+
+/// Compares with a plain search that marks every byte of every occurrence.
+#[test]
+fn redactor_hides_exactly_the_bytes_of_all_occurrences() {
+    let mut state = 7_u32;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) as usize % below
+    };
+    for _ in 0..4_000 {
+        let mut word = |max_len: usize| -> String {
+            (0..=random(max_len))
+                .map(|_| ['a', 'b', 'é', '😀'][random(4)])
+                .collect()
+        };
+        let text = word(40);
+        let values = [word(2), word(4), word(6)];
+
+        let mut hidden = vec![false; text.len()];
+        // Whether a span goes on from the byte before, so that spans that only touch stay separate.
+        let mut joined = vec![false; text.len()];
+        for value in &values {
+            for (start, _) in text.char_indices() {
+                if text[start..].starts_with(value.as_str()) {
+                    hidden[start..start + value.len()].fill(true);
+                    joined[start + 1..start + value.len()].fill(true);
+                }
+            }
+        }
+        let mut expected = String::new();
+        for (index, ch) in text.char_indices() {
+            if !hidden[index] {
+                expected.push(ch);
+            } else if !joined[index] {
+                expected.push_str("<redacted-fixture-value>");
+            }
+        }
+        let redacted = create_redactor("", None, &values).redact(&text);
+        assert_eq!(redacted, expected, "{text:?} {values:?}");
+    }
+}
+
+#[test]
+fn dense_overlapping_values_collapse_quickly() {
+    let text = "a".repeat(1024 * 1024);
+    let values = ["aaaa", "aaaaa", "aaaaaa"].map(String::from);
+    let redactor = create_redactor("", None, &values);
+    let provider = provider_key_redactor([("API_TOKEN", "aaaaaaaa"), ("DB_PASSWORD", "aaaa")]);
+
+    let started = Instant::now();
+    assert_eq!(redactor.redact(&text), "<redacted-fixture-value>");
+    assert_eq!(provider.redact(&text), "<redacted-secret>");
+    assert_eq!(
+        redact_combined(&redactor, &provider, &text),
+        "<redacted-secret>"
+    );
+    let elapsed = started.elapsed();
+    println!("dense redaction took {elapsed:?}");
+    assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+}
+
+/// The secret matches at almost every byte, so a search that starts again after each match would compare
+/// 250 million bytes.
+#[test]
+fn long_repeated_values_collapse_quickly() {
+    for unit in ["a", "ab", "é"] {
+        let repeat = |len: usize| unit.repeat(len / unit.len());
+        let text = repeat(64 * 1024);
+        let redactor = create_redactor("", None, &[repeat(4 * 1024)]);
+        let provider = provider_key_redactor([("API_TOKEN", repeat(4 * 1024 - 2))]);
+        // The fastest of a few runs, so that a busy machine does not matter.
+        let fastest = |redact: &dyn Fn() -> String, expected: &str| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert_eq!(redact(), expected);
+                    started.elapsed().as_millis()
+                })
+                .min()
+                .unwrap()
+        };
+        let took = [
+            fastest(&|| redactor.redact(&text), "<redacted-fixture-value>"),
+            fastest(&|| provider.redact(&text), "<redacted-secret>"),
+        ];
+        println!("{unit}: {took:?} ms");
+        assert!(took.iter().all(|&ms| ms < 200), "{unit}: {took:?} ms");
+    }
+}
+
+#[test]
+fn combined_redaction_finds_everything_before_it_hides_anything() {
+    const FIXTURE: &str = "<redacted-fixture-value>";
+    const SECRET: &str = "<redacted-secret>";
+    let key = format!("sk-{}", "a1b2c3d4".repeat(4));
+    let token = "A".repeat(24);
+    let long = "0123456789".repeat(150);
+    // (fixture values, environment secret, text, expected); `#` is a fixture value, `$` is a secret.
+    let cases: &[(&[&str], &str, &str, &str)] = &[
+        // Fixture values that reach into the scheme of a URL.
+        (
+            &["blue-sample", "sample postgres"],
+            "",
+            "blue-sample postgres://user:supersecretpw@db.example.com",
+            "#://user:$@db.example.com",
+        ),
+        (
+            &["postgres://user:super"],
+            "",
+            "x postgres://user:supersecretpw@db.example.com",
+            "x $@db.example.com",
+        ),
+        // One value is glued to the scheme of a URL, which is then too long to be one or starts with a
+        // digit, and another value covers the `://`.
+        (
+            &["sample-0123456789-0123456789-0123456789-"],
+            "postgres://us",
+            "sample-0123456789-0123456789-0123456789-postgres://user:supersecretpw@db.example.com",
+            "#$er:$@db.example.com",
+        ),
+        (
+            &["1-blue-"],
+            "res://us",
+            "1-blue-postgres://user:supersecretpw@db",
+            "#postg$er:$@db",
+        ),
+        (
+            &["res://us"],
+            "1-blue-x",
+            "1-blue-xpostgres://user:supersecretpw@db",
+            "$postg#er:$@db",
+        ),
+        (
+            &["1-blue-", "res://us"],
+            "",
+            "1-blue-postgres://user:supersecretpw@db",
+            "#postg#er:$@db",
+        ),
+        // One value covers the `://`, and another one a `/` in the password.
+        (
+            &["b/c"],
+            "res://us",
+            "postgres://user:ab/cd@db.example.com",
+            "postg$er:$@db.example.com",
+        ),
+        // A fixture value and an environment secret that overlap, in both orders.
+        (
+            &["left-shared"],
+            "shared-right",
+            "a left-shared-right b",
+            "a $ b",
+        ),
+        (
+            &["shared-right"],
+            "left-shared",
+            "a left-shared-right b",
+            "a $ b",
+        ),
+        (
+            &["inner"],
+            "outer-inner-outer",
+            "a outer-inner-outer b",
+            "a $ b",
+        ),
+        // A fixture value inside a bearer token.
+        (&["AAAA"], "", &format!("bearer {token}."), "bearer $"),
+        // These match only after the value before or in them is hidden.
+        (&["fixture-1"], "", &format!("fixture-1{key}"), "#$"),
+        (&[], "env-secret-1", &format!("env-secret-1{key}"), "$$"),
+        (
+            &["b/c"],
+            "",
+            "postgres://user:ab/cd@db.example.com",
+            "postgres://user:$@db.example.com",
+        ),
+        // A hidden value does not use up the length limit of a URL password.
+        (
+            &[],
+            &long,
+            &format!("postgres://user:ab{long}cd@db.example.com"),
+            "postgres://user:$@db.example.com",
+        ),
+        // A key shape that takes in an environment secret and a scheme.
+        (
+            &[],
+            "env-secret-1",
+            &format!("{key}env-secret-1postgres://user:pw@db.example.com"),
+            "$://user:$@db.example.com",
+        ),
+        // Without an overlap each one keeps its own placeholder.
+        (
+            &["fixture-1"],
+            "env-secret-1",
+            "/work/repo/fixture-1 env-secret-1 fixture-1env-secret-1",
+            "<workspace>/# $ #$",
+        ),
+        (
+            &["fixture-1"],
+            "env-secret-1",
+            "nothing here",
+            "nothing here",
+        ),
+    ];
+    for (values, env_secret, text, expected) in cases {
+        let values: Vec<String> = values.iter().map(ToString::to_string).collect();
+        let redactor = create_redactor("/work/repo", None, &values);
+        let provider = provider_key_redactor([("API_TOKEN", env_secret)]);
+        let expected = expected.replace('#', FIXTURE).replace('$', SECRET);
+        assert_eq!(redact_combined(&redactor, &provider, text), expected);
+
+        let json = redact_json_combined(
+            &json!({"list": [text], "password": "plain", "count": 1}),
+            &redactor,
+            &provider,
+        );
+        assert_eq!(
+            json,
+            json!({"list": [expected], "password": "<redacted>", "count": 1})
+        );
+    }
 }
 
 // =============================================================================================
@@ -419,4 +718,16 @@ fn redactor_stays_linear_on_1mb_hostile_strings() {
         }
     }
     assert!(slow.is_empty(), "slow hostile redaction cases: {slow:?}");
+}
+
+#[test]
+fn secrets_found_later_join_those_of_the_environment() {
+    let provider = provider_key_redactor([("API_TOKEN", "from-the-environment")]);
+    let extended = provider.with_secrets(["fetched-token"]);
+    let text = "from-the-environment fetched-token shown";
+    let hidden = extended.redact(text);
+    assert!(!hidden.contains("from-the-environment"), "{hidden}");
+    assert!(!hidden.contains("fetched-token"), "{hidden}");
+    assert!(hidden.ends_with(" shown"), "{hidden}");
+    assert!(provider.redact(text).contains("fetched-token"));
 }

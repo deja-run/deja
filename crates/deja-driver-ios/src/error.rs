@@ -62,6 +62,10 @@ pub enum IosDriverError {
         body: String,
     },
 
+    /// `inputText` was refused because nothing on screen had keyboard focus; no text was typed.
+    #[error("agent endpoint `{endpoint}` could not type: {message}")]
+    NoKeyboardFocus { endpoint: String, message: String },
+
     #[error("agent failed to start: {0}")]
     AgentStartupFailed(String),
 

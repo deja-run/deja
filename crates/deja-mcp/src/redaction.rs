@@ -6,9 +6,9 @@ use std::path::Path;
 
 use deja_core::{
     ProviderKeyRedactor, Redactor, StoredWalk, create_redactor, normalize_goal,
-    provider_key_redactor, redact_json,
+    provider_key_redactor, redact_combined, redact_json_combined,
 };
-use deja_flow::VisibleContext;
+use deja_flow::{RuntimeSecrets, VisibleContext};
 use serde_json::Value;
 
 /// Combined path, fixture/secret literal, JSON key-name, and provider-key redactor.
@@ -19,6 +19,15 @@ pub struct RedactionContext {
 }
 
 impl RedactionContext {
+    /// `self`, which also hides the secrets that scripts found while a flow ran.
+    #[must_use]
+    pub fn with_runtime_secrets(&self, secrets: &RuntimeSecrets) -> Self {
+        Self {
+            redactor: self.redactor.clone(),
+            provider: secrets.add_to(&self.provider),
+        }
+    }
+
     /// Construct a [`RedactionContext`] from workspace root, optional home directory, configured
     /// forbidden secret values, and process environment variables.
     #[must_use]
@@ -51,7 +60,7 @@ impl RedactionContext {
     /// Redact an arbitrary text string through both configured and provider-key redactors.
     #[must_use]
     pub fn redact_str(&self, text: &str) -> String {
-        self.provider.redact(&self.redactor.redact(text))
+        redact_combined(&self.redactor, &self.provider, text)
     }
 
     /// Derive a safe exported `goalKey` by redacting `raw_goal` BEFORE `normalize_goal` lowercasing,
@@ -82,29 +91,21 @@ impl RedactionContext {
     /// fixture + provider patterns).
     #[must_use]
     pub fn redact_json(&self, value: &Value) -> Value {
-        let first = redact_json(value, &self.redactor);
-        self.redact_json_keys_and_provider_pass(&first)
+        let redacted = redact_json_combined(value, &self.redactor, &self.provider);
+        self.redact_json_keys(redacted)
     }
 
-    fn redact_json_keys_and_provider_pass(&self, value: &Value) -> Value {
+    fn redact_json_keys(&self, value: Value) -> Value {
         match value {
-            Value::String(s) => Value::String(self.provider.redact(s)),
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|item| self.redact_json_keys_and_provider_pass(item))
-                    .collect(),
-            ),
-            Value::Object(map) => {
-                let mut out = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map {
-                    let redacted_key = self.redact_str(k);
-                    let redacted_val = self.redact_json_keys_and_provider_pass(v);
-                    out.insert(redacted_key, redacted_val);
-                }
-                Value::Object(out)
-            }
-            other => other.clone(),
+            Value::Array(items) => items
+                .into_iter()
+                .map(|item| self.redact_json_keys(item))
+                .collect(),
+            Value::Object(map) => map
+                .into_iter()
+                .map(|(key, entry)| (self.redact_str(&key), self.redact_json_keys(entry)))
+                .collect(),
+            other => other,
         }
     }
 }
@@ -122,4 +123,35 @@ fn slugify_for_redaction(lower: &str) -> String {
         slug.pop();
     }
     slug
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixture value covers the scheme of a URL with a password, and a fixture value overlaps an
+    /// environment secret.
+    #[test]
+    fn redaction_hides_secrets_that_overlap_fixture_values() {
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "shared-right-part".to_string())]);
+        let redaction = RedactionContext::new(
+            Path::new("/tmp/ws"),
+            None,
+            &["blue-sample", "sample postgres", "left-part-shared"].map(String::from),
+            &env,
+        );
+        for (text, expected) in [
+            (
+                "blue-sample postgres://user:supersecretpw@db.example.com",
+                "<redacted-fixture-value>://user:<redacted-secret>@db.example.com",
+            ),
+            ("a left-part-shared-right-part b", "a <redacted-secret> b"),
+        ] {
+            assert_eq!(redaction.redact_str(text), expected);
+            let json = redaction.redact_json(&serde_json::json!({"steps": [{"text": text}]}));
+            assert_eq!(json, serde_json::json!({"steps": [{"text": expected}]}));
+            let json = redaction.redact_json(&serde_json::json!({text: 1}));
+            assert_eq!(json, serde_json::json!({expected: 1}));
+        }
+    }
 }

@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
@@ -60,10 +61,74 @@ impl SimulatorLockGuard {
 
 impl Drop for SimulatorLockGuard {
     fn drop(&mut self) {
+        // Clear the holder record before unlocking so it never outlives this lock (an older Déjà
+        // taking the lock next would not rewrite it).
+        let _ = self.file.set_len(0);
         // Explicitly unlock the open file description before closing so concurrent `fork()`
         // calls in sibling threads cannot delay lock release until `O_CLOEXEC` runs at `exec`.
         let _ = self.file.unlock();
     }
+}
+
+/// Upper bound on bytes read back from a simulator lock file's holder record.
+const MAX_LOCK_HOLDER_BYTES: u64 = 4096;
+
+static LOCK_OWNER_NOTE: OnceLock<String> = OnceLock::new();
+
+/// Sets this process's opaque simulator-lock owner note (for example `daemon:<socket path>`).
+///
+/// Every simulator lock this process acquires records `{"pid", "owner"}` in the lock file so a
+/// process that finds the simulator busy can say who holds it, or ask an idle holder to release it.
+/// Only the first call takes effect.
+pub fn set_simulator_lock_owner_note(note: impl Into<String>) {
+    let _ = LOCK_OWNER_NOTE.set(note.into());
+}
+
+/// Who holds a simulator lock, as recorded in its lock file by the holder.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SimulatorLockHolder {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Reads the holder record of `<locks_dir>/<udid>.lock`. Returns `None` when the file is missing,
+/// empty, oversized, or not a valid record (for example written by an older Déjà).
+pub fn read_simulator_lock_holder_in_dir(
+    locks_dir: &Path,
+    udid: &str,
+) -> Option<SimulatorLockHolder> {
+    use std::io::Read;
+    let canonical = validate_udid(udid).ok()?;
+    let file = File::open(locks_dir.join(format!("{canonical}.lock"))).ok()?;
+    let mut buf = String::new();
+    file.take(MAX_LOCK_HOLDER_BYTES)
+        .read_to_string(&mut buf)
+        .ok()?;
+    serde_json::from_str(buf.trim()).ok()
+}
+
+/// [`read_simulator_lock_holder_in_dir`] in the default [`resolve_simulator_locks_dir`].
+pub fn read_simulator_lock_holder(udid: &str) -> Option<SimulatorLockHolder> {
+    let dir = resolve_simulator_locks_dir().ok()?;
+    read_simulator_lock_holder_in_dir(&dir, udid)
+}
+
+fn write_lock_holder(file: &File) {
+    use std::io::{Seek, SeekFrom, Write};
+    let holder = SimulatorLockHolder {
+        pid: std::process::id(),
+        owner: LOCK_OWNER_NOTE.get().cloned(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&holder) else {
+        return;
+    };
+    let mut f = file;
+    // Best effort: the lock itself is what matters; the record only improves diagnostics.
+    let _ = f.set_len(0);
+    let _ = f.seek(SeekFrom::Start(0));
+    let _ = f.write_all(&bytes);
+    let _ = f.flush();
 }
 
 /// Resolves the per-user simulator locks directory independent of `$DEJA_HOME`:
@@ -124,23 +189,47 @@ pub fn acquire_simulator_lock_in_dir(locks_dir: &Path, udid: &str) -> Result<Sim
     }
 
     let lock_path = locks_dir.join(format!("{canonical}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|source| IosDriverError::Io {
-            context: format!("open simulator lock {}", lock_path.display()),
-            source,
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    // Never follow a symlink: the holder record is written into this file, so a linked `.lock`
+    // could otherwise overwrite an unrelated file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path).map_err(|source| IosDriverError::Io {
+        context: format!("open simulator lock {}", lock_path.display()),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| IosDriverError::Io {
+        context: format!("stat simulator lock {}", lock_path.display()),
+        source,
+    })?;
+    // A hard link would share its inode with another path that the holder record would overwrite.
+    #[cfg(unix)]
+    let single_link = {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    };
+    #[cfg(not(unix))]
+    let single_link = true;
+    if !meta.file_type().is_file() || !single_link {
+        return Err(IosDriverError::InvalidPath(format!(
+            "simulator lock must be a regular, single-link file: {}",
+            lock_path.display()
+        )));
+    }
 
     match file.try_lock() {
-        Ok(()) => Ok(SimulatorLockGuard {
-            file,
-            lock_path,
-            udid: canonical,
-        }),
+        Ok(()) => {
+            write_lock_holder(&file);
+            Ok(SimulatorLockGuard {
+                file,
+                lock_path,
+                udid: canonical,
+            })
+        }
         Err(TryLockError::WouldBlock) => Err(IosDriverError::SimulatorBusy { udid: canonical }),
         Err(TryLockError::Error(source)) => Err(IosDriverError::Io {
             context: format!("acquire simulator lock {}", lock_path.display()),
@@ -647,7 +736,8 @@ pub struct ManagedXcodebuild {
     developer_dir: Option<OsString>,
     shut_down: bool,
     // Declared LAST so even on unexpected Drop it releases only after all cleanup completes.
-    sim_lock: Option<SimulatorLockGuard>,
+    // A caller may hold another clone to keep ownership a little longer.
+    sim_lock: Option<Arc<SimulatorLockGuard>>,
 }
 
 impl ManagedXcodebuild {
@@ -658,7 +748,7 @@ impl ManagedXcodebuild {
         xctestrun_path: PathBuf,
         env_path: Option<OsString>,
         developer_dir: Option<OsString>,
-        sim_lock: Option<SimulatorLockGuard>,
+        sim_lock: Option<Arc<SimulatorLockGuard>>,
     ) -> Self {
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         Self {
@@ -680,6 +770,11 @@ impl ManagedXcodebuild {
 
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
+    }
+
+    /// Another handle to the simulator lock, so a caller can keep ownership past [`Self::shutdown`].
+    pub fn sim_lock(&self) -> Option<Arc<SimulatorLockGuard>> {
+        self.sim_lock.clone()
     }
 
     /// Gracefully terminates the entire `xcodebuild` process group (`SIGTERM` -> 1500ms ->
@@ -848,11 +943,65 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const TARGET_UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
     const OTHER_UDID: &str = "DA910389-DF0B-4254-BB78-7164E0E27609";
     const SYNTHETIC_CROSS_HOME_UDID: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn lock_records_holder_pid_readable_while_busy() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "deja-lock-holder-test-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).is_none());
+
+        let guard = acquire_simulator_lock_in_dir(&dir, TARGET_UDID).expect("lock");
+        assert!(matches!(
+            acquire_simulator_lock_in_dir(&dir, TARGET_UDID),
+            Err(IosDriverError::SimulatorBusy { .. })
+        ));
+        let holder =
+            super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).expect("holder record");
+        assert_eq!(holder.pid, std::process::id());
+
+        // A symlinked `.lock` is refused and its target is never written.
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim.txt");
+            std::fs::write(&target, b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(format!("{OTHER_UDID}.lock"))).unwrap();
+            assert!(acquire_simulator_lock_in_dir(&dir, OTHER_UDID).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+
+        // A hard-linked `.lock` is refused and the other path's contents survive.
+        #[cfg(unix)]
+        {
+            let other = dir.join("shared.txt");
+            std::fs::write(&other, b"shared").unwrap();
+            let third = "CA555783-AC7E-46E3-B749-34F9499B2C2B";
+            std::fs::hard_link(&other, dir.join(format!("{third}.lock"))).unwrap();
+            assert!(acquire_simulator_lock_in_dir(&dir, third).is_err());
+            assert_eq!(std::fs::read(&other).unwrap(), b"shared");
+        }
+
+        // An unparseable record (for example from an older Deja) reads as unknown.
+        drop(guard);
+        assert!(
+            super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).is_none(),
+            "the holder record is cleared on unlock"
+        );
+        std::fs::write(dir.join(format!("{TARGET_UDID}.lock")), b"garbage").unwrap();
+        assert!(super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn validate_udid_accepts_and_uppercases_valid_uuid() {
@@ -1072,7 +1221,7 @@ mod tests {
             xctestrun_path,
             Some(OsString::from("/nonexistent-empty-path")),
             None,
-            Some(sim_lock),
+            Some(Arc::new(sim_lock)),
         );
 
         // Give the shell a moment to install `trap '' TERM`, then cancel `shutdown()` mid-flight.
@@ -1106,6 +1255,52 @@ mod tests {
         acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID)
             .expect("simulator lock must be released after Drop completes");
 
+        let _ = std::fs::remove_dir_all(&deja_home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloned_sim_lock_keeps_simulator_owned_after_shutdown() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let deja_home =
+            std::env::temp_dir().join(format!("deja-managed-lock-{}-{nanos}", std::process::id()));
+        let run_dir = deja_home.join("run");
+        std::fs::create_dir_all(&run_dir).expect("create run_dir");
+        let locks_dir = deja_home.join("locks");
+        let sim_lock = acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID).expect("lock sim");
+
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_process_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn child");
+        let child_pid = child.id().expect("child pid");
+        let mut managed = ManagedXcodebuild::new(
+            child,
+            TARGET_UDID.to_string(),
+            run_dir.clone(),
+            run_dir.join(format!("{TARGET_UDID}.xctestrun")),
+            Some(OsString::from("/nonexistent-empty-path")),
+            None,
+            Some(Arc::new(sim_lock)),
+        );
+
+        let held = managed.sim_lock().expect("live session holds the lock");
+        managed.shutdown().await.expect("shutdown");
+        drop(managed);
+        assert!(!super::unix_signals::is_pid_alive(child_pid));
+        assert!(matches!(
+            acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID),
+            Err(IosDriverError::SimulatorBusy { .. })
+        ));
+
+        drop(held);
+        acquire_simulator_lock_in_dir(&locks_dir, TARGET_UDID).expect("lock is free again");
         let _ = std::fs::remove_dir_all(&deja_home);
     }
 

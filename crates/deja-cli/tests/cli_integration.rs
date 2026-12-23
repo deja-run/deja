@@ -1,6 +1,6 @@
 //! Comprehensive deterministic CLI integration tests (subprocess + mock-driver in-process).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,6 +109,17 @@ struct MockDriver {
     crash_signal: Arc<Mutex<Option<DriverCrashSignal>>>,
     on_launch: Option<OnLaunchHook>,
     on_ensure_session: Option<OnEnsureSessionHook>,
+    no_keyboard_focus: bool,
+    screenshot: MockScreenshot,
+}
+
+#[derive(Clone)]
+enum MockScreenshot {
+    Png,
+    Fails,
+    Hangs,
+    /// The user cancels the run while the screenshot is being taken.
+    Cancels(CancellationToken),
 }
 
 impl MockDriver {
@@ -128,6 +139,8 @@ impl MockDriver {
             crash_signal: Arc::new(Mutex::new(None)),
             on_launch: None,
             on_ensure_session: None,
+            no_keyboard_focus: false,
+            screenshot: MockScreenshot::Png,
         }
     }
 
@@ -346,7 +359,14 @@ impl PlatformDriver for MockDriver {
         _text: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            if self.no_keyboard_focus {
+                return Err(DriverError::NoKeyboardFocus {
+                    detail: "no focused text field".to_string(),
+                });
+            }
+            Ok(())
+        })
     }
 
     fn erase_text<'a>(
@@ -388,7 +408,21 @@ impl PlatformDriver for MockDriver {
         _app_id: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        Box::pin(async { Ok(b"\x89PNG\r\n\x1a\n".to_vec()) })
+        Box::pin(async {
+            match &self.screenshot {
+                MockScreenshot::Png => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+                MockScreenshot::Fails => Err(DriverError::Transport {
+                    operation: "take_screenshot".to_string(),
+                    detail: "the app is not running".to_string(),
+                    transient: false,
+                }),
+                MockScreenshot::Hangs => std::future::pending().await,
+                MockScreenshot::Cancels(run) => {
+                    run.cancel();
+                    std::future::pending().await
+                }
+            }
+        })
     }
 
     fn check_app_crash<'a>(
@@ -550,6 +584,42 @@ fn default_probes() -> Arc<dyn DoctorProbes> {
 // ===========================================================================
 
 #[test]
+fn completions_print_a_script_for_every_shell() {
+    for (shell, marker) in [
+        ("bash", "complete -F _deja"),
+        ("zsh", "#compdef deja"),
+        ("fish", "complete -c deja"),
+        ("elvish", "edit:completion:arg-completer[deja]"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let out = deja_bin().args(["completions", shell]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{shell}");
+        assert!(out.stderr.is_empty(), "{shell}");
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains(marker), "{shell} script lacks `{marker}`");
+        assert!(script.contains("remember"), "{shell} lacks subcommands");
+    }
+    for args in [&["completions"][..], &["completions", "tcsh"]] {
+        let out = deja_bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn completions_fail_when_stdout_cannot_be_written() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = deja_bin()
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not write completions"));
+}
+
+#[test]
 fn subprocess_version_help_guide_engine_install_and_usage_errors() {
     let ver = deja_bin().arg("--version").output().unwrap();
     assert_eq!(ver.status.code(), Some(0));
@@ -559,7 +629,16 @@ fn subprocess_version_help_guide_engine_install_and_usage_errors() {
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
     for cmd in [
-        "run", "remember", "list", "inspect", "manifest", "gate", "doctor", "migrate", "guide",
+        "run",
+        "remember",
+        "list",
+        "inspect",
+        "manifest",
+        "gate",
+        "doctor",
+        "migrate",
+        "guide",
+        "completions",
     ] {
         assert!(help_text.contains(cmd), "help missing subcommand `{cmd}`");
     }
@@ -1538,11 +1617,16 @@ async fn run_flaky_retry_persists_flaky_failure_and_redacts_visible_context_and_
     ]);
     let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
 
-    let (deps, cap) = make_deps(
+    let (mut deps, cap) = make_deps(
         &ws.path,
         factory,
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code = run_cli_from_args(
         [
@@ -2012,6 +2096,7 @@ async fn regression_r1_f1_ios_bundle_validation_rejects_non_app_missing_plist_mi
         timeout_ms: 5_000,
         env: BTreeMap::new(),
         staged_build: None,
+        resolved_runtime: None,
     };
 
     // 1. Plain regular file (`build/App.bin`) rejected with exit 2.
@@ -2563,11 +2648,16 @@ async fn regression_r1_f5_multi_retry_preserves_v1_summary_grammar_while_keeping
         miss_tree,
         hit_tree,
     ]);
-    let (deps, cap) = make_deps(
+    let (mut deps, cap) = make_deps(
         &ws.path,
         Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code = run_cli_from_args(
         [
@@ -2708,11 +2798,16 @@ async fn regression_r1_f6_crash_probe_runs_once_normally_and_falls_back_when_flo
             detail: Some("SIGABRT".to_string()),
         });
     let calls_b = Arc::clone(&driver_b.crash_probe_calls);
-    let (deps_b, cap_b) = make_deps(
+    let (mut deps_b, cap_b) = make_deps(
         &ws.path,
         Arc::new(MockFactory::new(Some("ios-27.2"), driver_b)),
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps_b.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code_b =
         run_cli_from_args(["deja", "run", "crash probe fallback", "--json"], &deps_b).await;
@@ -3099,6 +3194,7 @@ async fn regression_r2_f1_ios_bundle_staging_binds_install_to_fingerprinted_buil
         timeout_ms: 5_000,
         env: BTreeMap::new(),
         staged_build: None,
+        resolved_runtime: None,
     };
     let drift_err = RealDriverFactory
         .install_app(&drift_ctx, &cancel)
@@ -6337,6 +6433,7 @@ async fn batch_verify_serializes_manifest_commits_across_shards_and_real_factory
         timeout_ms: 5_000,
         env: BTreeMap::new(),
         staged_build: None,
+        resolved_runtime: None,
     };
     let staged = RealDriverFactory
         .prepare_batch_build(&base_ctx, &cancel)
@@ -7590,6 +7687,7 @@ async fn web_real_driver_factory_runtime_create_install_doctor_and_invalid_devic
         timeout_ms: 30_000,
         env: env.clone(),
         staged_build: None,
+        resolved_runtime: None,
     };
 
     let cancel = CancellationToken::new();
@@ -7993,6 +8091,7 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
         timeout_ms: 30_000,
         env: env.clone(),
         staged_build: None,
+        resolved_runtime: None,
     };
     let cancel = CancellationToken::new();
     let rt = RealDriverFactory
@@ -8676,4 +8775,2282 @@ fn regression_r2_f8_invalid_mcp_store_arg_not_echoed_to_stderr() {
         !stderr.contains(&secret_store_path) && !stderr.contains("secret-home"),
         "raw rejected --store path must never be echoed to stderr: {stderr}"
     );
+}
+
+// ===========================================================================
+// DEJA-99 / DEJA-100: failing step location in reports
+// ===========================================================================
+
+fn write_diagnostics_ws(ws: &TempWs, flow: &str) {
+    ws.write_build("build/App.bin", b"v1");
+    ws.write(
+        "deja.config.json",
+        &json!({
+            "workspaceRoot": ".",
+            "platform": "ios",
+            "appId": TEST_APP_ID,
+            "adapter": "maestro-ios/v1",
+            "buildPath": "build/App.bin",
+            "device": TEST_UDID
+        })
+        .to_string(),
+    );
+    ws.write("flows/checkout.yaml", flow);
+}
+
+async fn run_with(
+    ws: &TempWs,
+    driver: &MockDriver,
+    args: &[&str],
+) -> (u8, deja_cli::output::CapturedOutput) {
+    run_cancellable(ws, driver, args, CancellationToken::new()).await
+}
+
+async fn run_cancellable(
+    ws: &TempWs,
+    driver: &MockDriver,
+    args: &[&str],
+    cancel: CancellationToken,
+) -> (u8, deja_cli::output::CapturedOutput) {
+    let (mut deps, cap) = make_deps(
+        &ws.path,
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver.clone())),
+        default_probes(),
+        cancel,
+    );
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
+    );
+    let code = run_cli_from_args(args.iter().copied(), &deps).await;
+    let out = cap.lock().unwrap().clone();
+    (code, out)
+}
+
+#[tokio::test]
+async fn deja100_failed_step_comes_from_the_attempt_that_supplies_failure() {
+    let ws = TempWs::new("deja100-run");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn:\n    id: buy_btn\n- assertVisible:\n    text: Done\n    timeout: 40\n",
+    );
+    ws.write("goals.txt", "batch\n");
+
+    // Launches 0 to 2 pass (one `remember` per goal). After that each run gets two attempts: the
+    // first misses `buy_btn` (step 1), the second misses `Done` (step 2).
+    let buy = node_with_label("buy_btn", "Buy");
+    let trees = [
+        vec![buy.clone(), node_with_label("done", "Done")],
+        vec![node_with_label("other", "Other")],
+        vec![buy],
+    ]
+    .map(|nodes| hierarchy_with_nodes(TEST_APP_ID, nodes));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let mut driver = MockDriver::new(vec![trees[0].clone()]);
+    let (script, counter) = (driver.hierarchies.clone(), launches.clone());
+    driver = driver.with_on_launch(Arc::new(move |_| {
+        let tree = match counter.fetch_add(1, Ordering::SeqCst) {
+            0..=2 => &trees[0],
+            n if n % 2 == 1 => &trees[1],
+            _ => &trees[2],
+        };
+        *script.lock().unwrap() = vec![tree.clone()];
+    }));
+
+    for goal in ["checkout", "batch", "human"] {
+        let (code, out) = run_with(
+            &ws,
+            &driver,
+            &[
+                "deja",
+                "remember",
+                goal,
+                "--flow",
+                "flows/checkout.yaml",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{out:?}");
+        let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert!(rep.get("failedStep").is_none(), "a pass has no failedStep");
+    }
+
+    // Without a manifest a replay runs the stored copy, so that is the file it names.
+    let expected = |rep: &Value| {
+        json!({
+            "stepIndex": 1,
+            "command": "tapOn",
+            "kind": "selector_not_found",
+            "flowFile": rep["yamlPath"],
+            "flowLine": 4
+        })
+    };
+
+    // Attempt 1 fails at step 1 and attempt 2 at step 2; the report describes attempt 1.
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "run", "checkout", "--rerun-failed", "--json"],
+    )
+    .await;
+    assert_eq!(code, 7, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["failure"], rep["attempts"][0]["failure"]);
+    assert_ne!(rep["failure"], rep["attempts"][1]["failure"]);
+    assert!(rep["yamlPath"].is_string());
+    assert_eq!(rep["failedStep"], expected(&rep));
+    assert!(rep["failure"].get("failedStep").is_none());
+    assert!(rep["attempts"][0].get("failedStep").is_none());
+    let latest: Value = serde_json::from_str(
+        &fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(latest["failedStep"], expected(&rep));
+
+    // Batch goals carry the same field in their embedded report.
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &[
+            "deja",
+            "run",
+            "--goals",
+            "goals.txt",
+            "--rerun-failed",
+            "--json",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    let goal = &rep["goals"][0]["report"];
+    assert_eq!(goal["failedStep"], expected(goal), "{rep}");
+
+    // Human output prints the location under the failure line; the summary line is unaffected.
+    let (_, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "run", "human", "--rerun-failed", "--summary"],
+    )
+    .await;
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    let stored = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("  flow: "))
+        .expect("flow line");
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("  failure: "))
+        .expect("failure line");
+    assert_eq!(
+        lines[at + 1],
+        format!("  at: {stored}:4 (step index 1)"),
+        "{}",
+        out.stdout
+    );
+    let summary = lines.last().unwrap();
+    assert!(summary.starts_with("deja-summary v=1 outcome=flaky "));
+    assert!(!summary.contains(".yaml") && !summary.contains("index"));
+}
+
+#[tokio::test]
+async fn deja99_missing_keyboard_focus_reports_unknown_and_is_not_repairable() {
+    let ws = TempWs::new("deja99-focus");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- inputText: hello\n",
+    );
+    let mut driver = MockDriver::new(vec![hierarchy_with_nodes(
+        TEST_APP_ID,
+        vec![node_with_label("email", "Email")],
+    )]);
+    driver.no_keyboard_focus = true;
+
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &[
+            "deja",
+            "remember",
+            "checkout",
+            "--flow",
+            "flows/checkout.yaml",
+            "--summary",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["outcome"], "failed");
+    assert_eq!(rep["failure"]["category"], "unknown");
+    assert_eq!(rep["failure"]["repairEligible"], false);
+    assert_eq!(
+        rep["failedStep"],
+        json!({
+            "stepIndex": 1,
+            "command": "inputText",
+            "kind": "no_keyboard_focus",
+            "flowFile": "flows/checkout.yaml",
+            "flowLine": 4
+        })
+    );
+    assert!(
+        out.stderr.contains("outcome=failed") && out.stderr.contains(" failure=unknown "),
+        "{}",
+        out.stderr
+    );
+}
+
+// ===========================================================================
+// Failure evidence and `deja stats`
+// ===========================================================================
+
+const CHECKOUT_FLOW: &str = "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn:\n    id: buy_btn\n- assertVisible:\n    text: Done\n    timeout: 40\n";
+
+/// What one launch of the app shows, in terms of [`CHECKOUT_FLOW`].
+#[derive(Clone, Copy)]
+enum Launch {
+    Passes,
+    /// Fails at step 1 (line 4), `tapOn`.
+    MissesButton,
+    /// Fails at step 2 (line 6), `assertVisible`.
+    MissesDone,
+}
+
+/// A driver whose successive launches show `launches`.
+fn scripted_driver(launches: &[Launch]) -> MockDriver {
+    let buy = node_with_label("buy_btn", "Buy");
+    let trees: Vec<UiHierarchy> = launches
+        .iter()
+        .map(|launch| match launch {
+            Launch::Passes => vec![buy.clone(), node_with_label("done", "Done")],
+            Launch::MissesButton => vec![node_with_label("other", "Signed in as hunter2-secret")],
+            Launch::MissesDone => vec![buy.clone()],
+        })
+        .map(|nodes| hierarchy_with_nodes(TEST_APP_ID, nodes))
+        .collect();
+    let driver = MockDriver::new(vec![trees[0].clone()]);
+    let script = driver.hierarchies.clone();
+    let next = AtomicUsize::new(0);
+    driver.with_on_launch(Arc::new(move |_| {
+        let tree = trees[next.fetch_add(1, Ordering::SeqCst)].clone();
+        *script.lock().unwrap() = vec![tree];
+    }))
+}
+
+fn write_evidence_ws(ws: &TempWs, extra: Value) {
+    write_diagnostics_ws(ws, CHECKOUT_FLOW);
+    let path = ws.path.join("deja.config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["secrets"] = json!(["hunter2-secret"]);
+    for (key, value) in extra.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    fs::write(path, config.to_string()).unwrap();
+}
+
+async fn run_json(ws: &TempWs, driver: &MockDriver, args: &[&str]) -> (u8, Value) {
+    let (code, out) = run_with(ws, driver, args).await;
+    let json = serde_json::from_str(&out.stdout).unwrap_or_else(|err| panic!("{err}: {out:?}"));
+    (code, json)
+}
+
+const REMEMBER: &[&str] = &[
+    "deja",
+    "remember",
+    "checkout",
+    "--flow",
+    "flows/checkout.yaml",
+    "--json",
+];
+
+/// Failure evidence in `artifacts` as `(kind, attempt)`, after checking that every file exists.
+fn evidence(ws: &TempWs, artifacts: &Value) -> Vec<(String, u64)> {
+    artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| !artifact["attempt"].is_null())
+        .map(|artifact| {
+            let path = artifact["path"].as_str().unwrap();
+            assert!(path.starts_with(".deja/reports/failures/"), "{path}");
+            assert!(ws.path.join(path).is_file(), "missing {path}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                let file = ws.path.join(path);
+                let run = file.parent().unwrap();
+                assert_eq!(mode(&file), 0o600, "{path}");
+                assert_eq!(mode(run), 0o700, "{path}");
+                assert_eq!(mode(run.parent().unwrap()), 0o700, "{path}");
+            }
+            (
+                artifact["kind"].as_str().unwrap().to_string(),
+                artifact["attempt"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn read_evidence(ws: &TempWs, artifacts: &Value, kind: &str) -> Vec<u8> {
+    let artifact = artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {artifacts}"));
+    fs::read(ws.path.join(artifact["path"].as_str().unwrap())).unwrap()
+}
+
+fn all_kinds(attempt: u64) -> Vec<(String, u64)> {
+    ["failure-screenshot", "failure-hierarchy", "failure-trace"]
+        .map(|kind| (kind.to_string(), attempt))
+        .to_vec()
+}
+
+#[tokio::test]
+async fn failed_flow_without_screenshot_steps_keeps_evidence() {
+    let ws = TempWs::new("evidence");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesButton, Launch::Passes]);
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 1, "{rep}");
+    let artifacts = &rep["artifacts"];
+    assert_eq!(evidence(&ws, artifacts), all_kinds(1));
+    assert!(read_evidence(&ws, artifacts, "failure-screenshot").starts_with(b"\x89PNG"));
+
+    let raw = read_evidence(&ws, artifacts, "failure-hierarchy");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let hierarchy: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(hierarchy["attempt"], 1);
+    assert_eq!(hierarchy["hierarchy"]["nodes"][0]["identifier"], "other");
+
+    let raw = read_evidence(&ws, artifacts, "failure-trace");
+    assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+    let trace: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(trace["attempt"], 1);
+    assert_eq!(trace["failedStep"], rep["failedStep"]);
+    assert_eq!(trace["failedStep"]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(trace["failedStep"]["flowLine"], 4);
+    assert_eq!(trace["command"], "tapOn");
+    assert_eq!(trace["failureCategory"], "selector");
+    assert_eq!(trace["errorCode"], "selector_not_found");
+    assert_eq!(trace["errorMessage"], rep["errors"][0]);
+    assert_eq!(trace["visibleContext"], rep["visibleContext"]);
+    assert!(trace["durationMs"].is_u64());
+    assert!(trace.get("crashReportPath").is_none());
+
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 0, "{rep}");
+    assert!(evidence(&ws, &rep["artifacts"]).is_empty());
+}
+
+#[tokio::test]
+async fn flaky_runs_keep_the_first_attempts_evidence() {
+    let ws = TempWs::new("evidence-flaky");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "batch\n");
+    let driver = scripted_driver(&[
+        Launch::Passes,
+        Launch::Passes,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::MissesDone,
+        Launch::MissesButton,
+        Launch::Passes,
+    ]);
+    // A failed walk is not replayed again, so every run below needs its own goal.
+    for goal in ["checkout", "both", "batch"] {
+        let mut remember = REMEMBER.to_vec();
+        remember[2] = goal;
+        assert_eq!(run_json(&ws, &driver, &remember).await.0, 0);
+    }
+
+    let mut single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    assert_eq!(rep["attempts"][1]["passed"], true);
+    assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1));
+    assert_eq!(
+        evidence(&ws, &rep["attempts"][0]["artifacts"]),
+        all_kinds(1)
+    );
+
+    // Both attempts failed, differently: both keep their evidence.
+    single[2] = "both";
+    let (code, rep) = run_json(&ws, &driver, &single).await;
+    assert_eq!(code, 7, "{rep}");
+    let both = [all_kinds(1), all_kinds(2)].concat();
+    assert_eq!(evidence(&ws, &rep["artifacts"]), both);
+
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let (code, rep) = run_json(&ws, &driver, &batch).await;
+    assert_eq!(code, 7, "{rep}");
+    let goal = &rep["goals"][0]["report"];
+    assert_eq!(evidence(&ws, &goal["artifacts"]), all_kinds(1));
+}
+
+#[tokio::test]
+async fn crash_evidence_survives_a_failed_screenshot() {
+    // The second case finds the crash only in the probe that runs after the flow timed out.
+    for late_probe in [false, true] {
+        for screenshot in [MockScreenshot::Fails, MockScreenshot::Hangs] {
+            if late_probe && matches!(screenshot, MockScreenshot::Hangs) {
+                continue;
+            }
+            let ws = TempWs::new("evidence-crash");
+            write_evidence_ws(
+                &ws,
+                json!({
+                    "crashReportDirectory": "crashes", "verificationTimeoutMs": 1200,
+                    "secrets": ["hunter2-secret", "4815162342"],
+                }),
+            );
+            // The escapes hide the secret from anything that reads the raw text.
+            ws.write(
+                "crashes/App.ips",
+                "{\"app_name\":\"App\"}\n{\n  \"note\": \"as \\u0068unter2\\u002dsecret\",\n  \"nested\": [{\"authToken\": \"abc123\"}],\n  \"hunter2-secret\": 1,\n  \"pin\": 4815162342\n}\n",
+            );
+            let mut driver =
+                scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
+                    source: CrashSignalSource::CrashReport,
+                    report_file: Some("App.ips".to_string()),
+                    process: Some("App".to_string()),
+                    detail: None,
+                });
+            driver.screenshot = screenshot.clone();
+            if late_probe {
+                driver = driver.with_crash_probe_delay_first(Duration::from_secs(5));
+            }
+
+            let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+            assert_eq!(code, 1, "{rep}");
+            assert_eq!(rep["failure"]["category"], "app_crash", "{rep}");
+            assert_eq!(rep["failure"]["crash"]["reportFile"], "App.ips");
+            let artifacts = &rep["artifacts"];
+            assert_eq!(
+                evidence(&ws, artifacts),
+                ["failure-hierarchy", "failure-trace", "crash-report"]
+                    .map(|kind| (kind.to_string(), 1))
+            );
+            let report = read_evidence(&ws, artifacts, "crash-report");
+            let report = String::from_utf8(report).unwrap();
+            let (header, payload) = report.split_once('\n').unwrap();
+            assert_eq!(header, r#"{"app_name":"App"}"#);
+            let payload: Value = serde_json::from_str(payload).unwrap();
+            assert!(!payload.to_string().contains("hunter2"), "{payload}");
+            assert!(payload["note"].as_str().unwrap().starts_with("as "));
+            assert_eq!(payload["nested"][0]["authToken"], "<redacted>");
+            assert_eq!(payload["<redacted-fixture-value>"], "<redacted>");
+            assert_eq!(payload["pin"], "[REDACTED]");
+            assert!(!payload.to_string().contains("4815162342"), "{payload}");
+            let trace: Value =
+                serde_json::from_slice(&read_evidence(&ws, artifacts, "failure-trace")).unwrap();
+            assert_eq!(trace["failureCategory"], "app_crash");
+            let copy = rep["failure"]["rawArtifactPath"].as_str().unwrap();
+            assert!(copy.ends_with("/failure-attempt-1-crash.ips"), "{copy}");
+            assert_eq!(trace["crashReportPath"], copy);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_crash_reports_are_not_copied() {
+    for ips in [
+        "Process: App\nnote: hunter2-secret\n",
+        "{\"app_name\":\"App\"}\nThread 0: hunter2-secret\n",
+        "{}\n{}\n{}\n",
+        "\"hunter2-secret\"\n",
+        "",
+    ] {
+        let ws = TempWs::new("evidence-ips");
+        write_evidence_ws(&ws, json!({"crashReportDirectory": "crashes"}));
+        ws.write("crashes/App.ips", ips);
+        let driver = scripted_driver(&[Launch::MissesButton]).with_crash(DriverCrashSignal {
+            source: CrashSignalSource::CrashReport,
+            report_file: Some("App.ips".to_string()),
+            process: Some("App".to_string()),
+            detail: None,
+        });
+        let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+        assert_eq!(code, 1, "{rep}");
+        assert_eq!(rep["failure"]["category"], "app_crash", "{rep}");
+        assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1), "{ips:?}");
+        assert!(rep["failure"]["rawArtifactPath"].is_null(), "{rep}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn evidence_directories_with_open_permissions_are_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TempWs::new("evidence-mode");
+    write_evidence_ws(&ws, json!({}));
+    let dir = ws.path.join(".deja/reports/failures");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let driver = scripted_driver(&[Launch::MissesButton]);
+    let (_, rep) = run_json(&ws, &driver, REMEMBER).await;
+    // `evidence` checks the modes.
+    assert_eq!(evidence(&ws, &rep["artifacts"]), all_kinds(1));
+}
+
+/// Every evidence file or directory on disk, listed in a report or not.
+fn evidence_on_disk(ws: &TempWs) -> Vec<PathBuf> {
+    fs::read_dir(ws.path.join(".deja/reports/failures"))
+        .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn cancelled_runs_leave_no_evidence() {
+    let single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    for args in [&single[..], &batch[..]] {
+        // Cancelled by the second attempt's launch, after the first attempt saved its evidence.
+        for in_retry in [true, false] {
+            let ws = TempWs::new("evidence-cancel");
+            write_evidence_ws(&ws, json!({"crashReportDirectory": "crashes"}));
+            ws.write("goals.txt", "checkout\n");
+            ws.write("crashes/App.ips", "{}\n{}\n");
+            let mut driver =
+                scripted_driver(&[Launch::Passes, Launch::MissesButton, Launch::MissesButton]);
+            assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+            driver = driver.with_crash(DriverCrashSignal {
+                source: CrashSignalSource::CrashReport,
+                report_file: Some("App.ips".to_string()),
+                process: Some("App".to_string()),
+                detail: None,
+            });
+
+            let cancel = CancellationToken::new();
+            let saved_before_cancel = Arc::new(AtomicUsize::new(0));
+            if in_retry {
+                let show = driver.on_launch.clone().unwrap();
+                let (cancel, saved) = (cancel.clone(), saved_before_cancel.clone());
+                let (failures, launches) =
+                    (ws.path.join(".deja/reports/failures"), AtomicUsize::new(0));
+                driver = driver.with_on_launch(Arc::new(move |app| {
+                    show(app);
+                    if launches.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let run = fs::read_dir(&failures).unwrap().next().unwrap().unwrap();
+                        let files = fs::read_dir(run.path()).unwrap().count();
+                        saved.store(files, Ordering::SeqCst);
+                        cancel.cancel();
+                    }
+                }));
+            } else {
+                driver.screenshot = MockScreenshot::Cancels(cancel.clone());
+            }
+
+            let started = std::time::Instant::now();
+            let (code, out) = run_cancellable(&ws, &driver, args, cancel.clone()).await;
+            assert_ne!(code, 0, "{out:?}");
+            assert!(cancel.is_cancelled());
+            assert!(started.elapsed() < Duration::from_secs(3), "stops at once");
+            assert_eq!(
+                saved_before_cancel.load(Ordering::SeqCst),
+                if in_retry { 4 } else { 0 }
+            );
+            assert_eq!(evidence_on_disk(&ws), Vec::<PathBuf>::new(), "{args:?}");
+            assert!(!out.stdout.contains("reports/failures"), "{}", out.stdout);
+        }
+    }
+}
+
+/// Everything in the run's evidence directory that the run did not create stays there.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_deletes_only_files_the_run_created() {
+    let ws = TempWs::new("evidence-siblings");
+    write_evidence_ws(&ws, json!({}));
+    let mut driver = scripted_driver(&[Launch::Passes, Launch::MissesButton, Launch::MissesButton]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+
+    let siblings = [
+        "failure-attempt-1-notes.txt",
+        "failure-attempt-9.png",
+        ".failure-attempt-1.png.tmp",
+        "notes.txt",
+    ];
+    // Same name as a file of this run, but no longer the file it wrote.
+    let replaced = "failure-attempt-1-trace.json";
+    let cancel = CancellationToken::new();
+    let show = driver.on_launch.clone().unwrap();
+    let launches = AtomicUsize::new(0);
+    let (stop, failures) = (cancel.clone(), ws.path.join(".deja/reports/failures"));
+    driver = driver.with_on_launch(Arc::new(move |app| {
+        show(app);
+        if launches.fetch_add(1, Ordering::SeqCst) == 1 {
+            let run = fs::read_dir(&failures).unwrap().next().unwrap().unwrap();
+            assert_eq!(fs::read_dir(run.path()).unwrap().count(), 3);
+            for name in siblings {
+                fs::write(run.path().join(name), "theirs").unwrap();
+            }
+            let incoming = run.path().join("incoming");
+            fs::write(&incoming, "theirs").unwrap();
+            fs::rename(&incoming, run.path().join(replaced)).unwrap();
+            stop.cancel();
+        }
+    }));
+    let args = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let (_, out) = run_cancellable(&ws, &driver, &args, cancel.clone()).await;
+    assert!(cancel.is_cancelled(), "{out:?}");
+
+    let runs = evidence_on_disk(&ws);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let mut left: Vec<String> = fs::read_dir(&runs[0])
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert_eq!(fs::read(entry.path()).unwrap(), b"theirs");
+            entry.file_name().into_string().unwrap()
+        })
+        .collect();
+    left.sort();
+    let mut expected = [&siblings[..], &[replaced]].concat();
+    expected.sort_unstable();
+    assert_eq!(left, expected);
+}
+
+/// SQLite finds a write-ahead log by path, so a hard link to a database does not see runs that are
+/// only in the log.
+#[cfg(unix)]
+#[tokio::test]
+async fn stats_prefer_the_hard_link_that_has_the_write_ahead_log() {
+    let ws = TempWs::new("stats-wal");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::MissesDone]);
+    let in_store = [REMEMBER, &["--store", "live"]].concat();
+    assert_eq!(run_json(&ws, &driver, &in_store).await.0, 1);
+
+    let stores = ws.path.join(".deja/memory/stores");
+    let db = |id: &str| stores.join(id).join("walks.sqlite");
+    let wal = |id: &str| stores.join(id).join("walks.sqlite-wal");
+    let link = |from: &str, to: &str| {
+        fs::create_dir(stores.join(to)).unwrap();
+        fs::hard_link(db(from), db(to)).unwrap();
+    };
+    // One sorts before the store and one after it.
+    link("live", "alias");
+    link("live", "zalias");
+
+    // An open writer keeps its commit in the log.
+    let writer =
+        SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path).with_store_id("live"))
+            .unwrap();
+    let identity = WalkIdentity {
+        goal: "checkout".to_string(),
+        app_id: TEST_APP_ID.to_string(),
+        platform: "ios".to_string(),
+        flow_schema_version: "maestro/v1".to_string(),
+        build_fingerprint: "a".repeat(64),
+        adapter: Some("maestro-ios/v1".to_string()),
+        browser: None,
+    };
+    let event = deja_store::RunEvent {
+        status: deja_store::RunEventStatus::Passed,
+        failure_category: None,
+        runtime: None,
+        duration_ms: 5,
+        created_at: deja_store::now_iso8601(),
+        failed_steps: Vec::new(),
+    };
+    writer.record_run_event(&identity, &event).unwrap();
+    assert!(fs::metadata(wal("live")).unwrap().len() > 0);
+
+    let runs = |ids: &'static [&'static str]| {
+        let (ws, driver) = (&ws, &driver);
+        async move {
+            let mut args = vec!["deja", "stats", "--json"];
+            args.extend(ids.iter().flat_map(|id| ["--store", id]));
+            run_json(ws, driver, &args).await
+        }
+    };
+    let check = async |ids: &'static [&'static str], store: &str| {
+        let (code, rep) = runs(ids).await;
+        assert_eq!(code, 0, "{ids:?}: {rep}");
+        assert_eq!(rep["goals"][0]["runs"], 2, "{ids:?}: {rep}");
+        assert_eq!(rep["stores"], json!([store]), "{ids:?}");
+    };
+    check(&["live"], "live").await;
+    check(&["live", "alias"], "live").await;
+    check(&["alias", "live"], "live").await;
+    check(&["zalias", "live", "alias"], "live").await;
+
+    // The same after a crash, which leaves the log without a `-shm` file.
+    fs::create_dir(stores.join("crashed")).unwrap();
+    fs::copy(db("live"), db("crashed")).unwrap();
+    fs::copy(wal("live"), wal("crashed")).unwrap();
+    link("crashed", "before");
+    check(&["before", "crashed"], "crashed").await;
+    check(&["crashed", "before"], "crashed").await;
+
+    // Links to one log are fine; two different logs are ambiguous.
+    fs::hard_link(wal("crashed"), wal("before")).unwrap();
+    check(&["crashed", "before"], "before").await;
+    fs::remove_file(wal("before")).unwrap();
+    fs::copy(wal("crashed"), wal("before")).unwrap();
+    for ids in [&["crashed", "before"], &["before", "crashed"]] {
+        let (code, rep) = runs(ids).await;
+        assert_ne!(code, 0, "{rep}");
+        let message = rep["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`before` and `crashed` are links to one database"),
+            "{message}"
+        );
+    }
+    writer.close();
+    // Closing moved the commit into the database, so every link has it.
+    check(&["live", "alias"], "alias").await;
+}
+
+#[tokio::test]
+async fn stats_aggregate_passed_flaky_and_failed_runs() {
+    let ws = TempWs::new("stats");
+    write_evidence_ws(&ws, json!({}));
+    ws.write("goals.txt", "checkout\n");
+    let driver = scripted_driver(&[
+        Launch::MissesDone, // remember: failed, stores no walk
+        Launch::Passes,     // remember: passed
+        Launch::Passes,     // run: passed
+        Launch::MissesButton,
+        Launch::Passes, // run: flaky
+        Launch::Passes, // remember: passed, so the walk can be replayed again
+        Launch::MissesButton,
+        Launch::MissesButton, // batch run: failed twice at the same step
+        Launch::MissesDone,   // remember another goal: failed
+    ]);
+
+    let stats = ["deja", "stats", "--json"];
+    let (code, empty) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0);
+    assert_eq!(empty["goals"], json!([]));
+
+    let rerun = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    let mut other = REMEMBER.to_vec();
+    other[2] = "Buy as hunter2-secret";
+    for (args, expected) in [
+        (REMEMBER, 1),
+        (REMEMBER, 0),
+        (&rerun[..], 0),
+        (&rerun[..], 7),
+        (REMEMBER, 0),
+        (&batch[..], 1),
+    ] {
+        let (code, rep) = run_json(&ws, &driver, args).await;
+        assert_eq!(code, expected, "{args:?}: {rep}");
+    }
+
+    let (code, rep) = run_json(&ws, &driver, &stats).await;
+    assert_eq!(code, 0, "{rep}");
+    assert_eq!(rep["schemaVersion"], 1);
+    assert_eq!(rep["days"], 30);
+    assert_eq!(rep["platform"], "ios");
+    let goal = &rep["goals"][0];
+    assert_eq!(rep["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(goal["goalKey"], "checkout");
+    for (field, expected) in [
+        ("runs", json!(6)),
+        ("passed", json!(3)),
+        ("flaky", json!(1)),
+        ("failed", json!(2)),
+        ("passRate", json!(0.5)),
+        ("flakeRate", json!(0.1667)),
+    ] {
+        assert_eq!(goal[field], expected, "{field}: {rep}");
+    }
+    let (median, p95) = (&goal["medianDurationMs"], &goal["p95DurationMs"]);
+    assert!(median.as_u64().unwrap() <= p95.as_u64().unwrap());
+
+    let steps = rep["topFailingSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{rep}");
+    let stored_flow = steps[0]["flowFile"].as_str().unwrap();
+    assert!(stored_flow.starts_with(".deja/flows/"), "{stored_flow}");
+    assert_eq!(
+        steps[0],
+        json!({
+            "goal": "checkout", "goalKey": "checkout", "flowFile": stored_flow, "flowLine": 4,
+            "stepIndex": 1, "command": "tapOn", "failures": 2, "flakyRuns": 1, "failedRuns": 1,
+            "failureCategory": "selector",
+        })
+    );
+    assert_eq!(steps[1]["flowFile"], "flows/checkout.yaml");
+    assert_eq!(steps[1]["flowLine"], 6);
+    assert_eq!(steps[1]["failures"], 1);
+
+    // Filters, human output, and usage errors.
+    let limited = [
+        "deja",
+        "stats",
+        "--limit",
+        "1",
+        "--goal",
+        " Checkout ",
+        "--json",
+    ];
+    let (_, rep) = run_json(&ws, &driver, &limited).await;
+    assert_eq!(rep["goals"][0]["runs"], 6);
+    assert_eq!(rep["topFailingSteps"].as_array().unwrap().len(), 1);
+    let (_, rep) = run_json(&ws, &driver, &["deja", "stats", "--goal", "nope", "--json"]).await;
+    assert_eq!(rep["goals"], json!([]));
+    let (code, out) = run_with(&ws, &driver, &["deja", "stats"]).await;
+    assert_eq!(code, 0);
+    assert!(
+        out.stdout
+            .contains("checkout | 6 runs | 3 passed, 1 flaky, 2 failed | pass 50.0% | flake 16.7%"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains(&format!(
+            "{stored_flow}:4 | step 1 | tapOn | 2 runs (1 flaky, 1 failed) | selector"
+        )),
+        "{}",
+        out.stdout
+    );
+    for bad in [
+        ["deja", "stats", "--days", "0"],
+        ["deja", "stats", "--limit", "0"],
+        ["deja", "stats", "--store", "../x"],
+        ["deja", "stats", "--goal", " "],
+    ] {
+        assert_eq!(run_with(&ws, &driver, &bad).await.0, 2, "{bad:?}");
+    }
+
+    // Other stores are read only on request, and secrets in goals stay out of the output.
+    other.extend(["--store", "shard-b"]);
+    let (code, rep) = run_json(&ws, &driver, &other).await;
+    assert_eq!(
+        (code, &rep["outcome"]),
+        (1, &json!("product-regression")),
+        "{rep}"
+    );
+    let (code, out) = run_with(
+        &ws,
+        &driver,
+        &["deja", "stats", "--store", "shard-b", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{out:?}");
+    assert!(!out.stdout.contains("hunter2"), "{}", out.stdout);
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["goals"][0]["failed"], 1);
+
+    // Two ids for one database count its runs once.
+    let stores = ws.path.join(".deja/memory/stores");
+    fs::create_dir(stores.join("alias")).unwrap();
+    fs::hard_link(
+        stores.join("shard-b/walks.sqlite"),
+        stores.join("alias/walks.sqlite"),
+    )
+    .unwrap();
+    // Names this store only where file names ignore case; elsewhere it has no runs.
+    let aliases = ["shard-b", "alias", "SHARD-B"];
+    for alias in aliases {
+        let args = [
+            "deja", "stats", "--store", "shard-b", "--store", alias, "--json",
+        ];
+        let (code, rep) = run_json(&ws, &driver, &args).await;
+        assert_eq!(code, 0, "{rep}");
+        assert_eq!(rep["goals"][0]["runs"], 1, "{alias}: {rep}");
+        assert_eq!(rep["topFailingSteps"][0]["failures"], 1, "{alias}: {rep}");
+    }
+}
+
+// ===========================================================================
+// `deja test`, tags and `-e`, and `deja runner`
+// ===========================================================================
+
+fn write_suite_config(ws: &TempWs, extra: Value) {
+    let mut config = json!({
+        "workspaceRoot": ".",
+        "platform": "ios",
+        "appId": TEST_APP_ID,
+        "adapter": "maestro-ios/v1",
+        "buildPath": "build/App.bin",
+        "device": TEST_UDID,
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    ws.write_build("build/App.bin", b"build-v1");
+    ws.write("deja.config.json", &config.to_string());
+}
+
+/// A flow that types `text`, which the mock logs, and has the extra header lines in `header`.
+fn write_suite_flow(ws: &TempWs, rel: &str, header: &str, text: &str) {
+    ws.write(
+        rel,
+        &format!(
+            "appId: {TEST_APP_ID}\n{header}---\n- launchApp\n- inputText: {text:?}\n- assertVisible: Done\n"
+        ),
+    );
+}
+
+async fn run_deja(
+    ws: &TempWs,
+    factory: &Arc<BatchMockFactory>,
+    argv: &[&str],
+) -> (u8, deja_cli::output::CapturedOutput) {
+    let (deps, captured) = make_deps(
+        &ws.path,
+        Arc::clone(factory) as Arc<dyn DriverFactory>,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+    let code = run_cli_from_args(argv, &deps).await;
+    let out = captured.lock().unwrap().clone();
+    (code, out)
+}
+
+fn typed(factory: &BatchMockFactory) -> Vec<String> {
+    let mut log = factory.executed_log.lock().unwrap();
+    log.drain(..).map(|(_, text)| text).collect()
+}
+
+#[tokio::test]
+async fn test_runs_a_single_flow_without_a_manifest_and_records_stats() {
+    let ws = TempWs::new("suite-single");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "flows/Login.yaml", "", "login");
+    write_suite_flow(&ws, "flows/other.yaml", "", "other");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", "flows/Login.yaml", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["login"]);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["command"], "test");
+    assert_eq!(report["mode"], "suite");
+    assert_eq!(report["counts"]["passed"], 1);
+    assert_eq!(report["goals"][0]["goal"], "flows/Login.yaml");
+    assert_eq!(report["suite"]["path"], "flows/Login.yaml");
+    assert_eq!(report["suite"]["selectedFlows"], 1);
+    assert!(!ws.path.join("deja.walks.json").exists());
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "stats", "--json"]).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+    let stats: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(stats["goals"][0]["goal"], "flows/Login.yaml", "{stats}");
+    assert_eq!(stats["goals"][0]["passed"], 1);
+
+    // Nothing was remembered.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "list", "--json"]).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+    assert!(!out.stdout.contains("Login.yaml"), "{}", out.stdout);
+}
+
+#[tokio::test]
+async fn test_suite_applies_order_tags_env_precedence_and_shard_slices() {
+    let ws = TempWs::new("suite-order");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        ".maestro/config.yaml",
+        "appId: dev.deja.test.app\nflows:\n  - '**/*.yaml'\nincludeTags: [core]\nexcludeTags:\n  - wip\nenv:\n  WHO: workspace\n  GREETING: hi\nexecutionOrder:\n  flowsOrder: [zed, sub/b]\nnotifications:\n  email: [qa@example.com]\n",
+    );
+    write_suite_flow(
+        &ws,
+        ".maestro/a.yaml",
+        "tags: [core]\n",
+        "a ${WHO} ${GREETING}",
+    );
+    write_suite_flow(
+        &ws,
+        ".maestro/sub/b.yaml",
+        "tags: [core, slow]\nenv:\n  WHO: flow\n",
+        "b ${WHO} ${GREETING}",
+    );
+    write_suite_flow(&ws, ".maestro/sub/c.yaml", "tags: [core, wip]\n", "c");
+    // Names no app, so it runs against the workspace's.
+    ws.write(
+        ".maestro/d.yaml",
+        "tags: [nightly]\n---\n- launchApp\n- inputText: d\n- assertVisible: Done\n",
+    );
+    write_suite_flow(&ws, ".maestro/zed.yaml", "tags: [core]\n", "z ${WHO}");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", ".maestro"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        typed(&factory),
+        ["z workspace", "b flow hi", "a workspace hi"]
+    );
+    assert!(out.stderr.contains("notifications"), "{}", out.stderr);
+
+    // The command line wins over both `env` maps, and its tags replace the config's.
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            ".maestro",
+            "-e",
+            "WHO=cli",
+            "--include-tags",
+            "slow,nightly",
+            "--exclude-tags",
+            "none",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["b cli hi", "d"]);
+
+    // Two CI jobs cover the suite exactly once.
+    let mut covered = Vec::new();
+    for shard in ["1/2", "2/2"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "test", ".maestro", "--shard", shard, "--json"],
+        )
+        .await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["suite"]["shard"], shard);
+        assert_eq!(report["suite"]["selectedFlows"], 3);
+        covered.push(typed(&factory));
+    }
+    assert_eq!(
+        covered,
+        [vec!["z workspace", "a workspace hi"], vec!["b flow hi"]]
+    );
+
+    // More jobs than flows: the spare one has nothing to do, which is not a failure.
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", ".maestro", "--shard", "4/4"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("nothing to run"), "{}", out.stderr);
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn test_shards_run_in_parallel_on_the_given_devices_only() {
+    let ws = TempWs::new("suite-shards");
+    write_suite_config(&ws, json!({}));
+    for name in ["a", "b", "c", "d"] {
+        write_suite_flow(&ws, &format!("suite/{name}.yaml"), "", name);
+    }
+    // The first flow on each device waits for the other, so this only ends if they overlap.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let started = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let factory = Arc::new(
+        BatchMockFactory::new(Some("ios-27.2")).with_on_goal(Arc::new(move |device, _, _| {
+            let barrier = Arc::clone(&barrier);
+            let first = started.lock().unwrap().insert(device);
+            Box::pin(async move {
+                if first {
+                    tokio::time::timeout(Duration::from_secs(20), barrier.wait())
+                        .await
+                        .expect("both devices must run at the same time");
+                }
+            })
+        })),
+    );
+    let devices = format!("{TEST_UDID},{TEST_UDID_2}");
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "2",
+            "--devices",
+            &devices,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["shards"].as_array().unwrap().len(), 2);
+    let mut texts = typed(&factory);
+    texts.sort();
+    assert_eq!(texts, ["a", "b", "c", "d"]);
+    assert_eq!(factory.create_calls_by_device.lock().unwrap().len(), 2);
+
+    // Fewer shards than devices: the rest stay unused.
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "1",
+            "--devices",
+            &devices,
+        ],
+    )
+    .await;
+    assert_eq!(code, 0);
+    let used: Vec<String> = factory
+        .create_calls_by_device
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(used, [TEST_UDID]);
+
+    // Too few devices is a usage error, and nothing is started to make up for it.
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for args in [
+        &["deja", "test", "suite", "--shards", "2"][..],
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--shards",
+            "2",
+            "--devices",
+            TEST_UDID,
+        ],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, args).await;
+        assert_eq!(code, 2, "{}", out.stdout);
+        assert!(
+            out.stderr
+                .contains("`--devices` with at least 2 different targets"),
+            "{}",
+            out.stderr
+        );
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+#[tokio::test]
+async fn test_stops_after_a_failure_only_when_asked_to() {
+    let ws = TempWs::new("suite-fail-fast");
+    write_suite_config(&ws, json!({}));
+    let config = |value: &str| {
+        ws.write(
+            "suite/config.yaml",
+            &format!("executionOrder:\n  continueOnFailure: {value}\n"),
+        );
+    };
+    for name in ["a", "b", "c"] {
+        write_suite_flow(&ws, &format!("suite/{name}.yaml"), "", name);
+    }
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("b");
+    let base = ["deja", "test", "suite", "--json", "--step-timeout", "1"];
+
+    for (value, flag, stops) in [
+        ("true", None, false),
+        ("false", None, true),
+        ("true", Some("--fail-fast"), true),
+        ("false", Some("--continue-on-failure"), false),
+    ] {
+        config(value);
+        let argv: Vec<&str> = base.into_iter().chain(flag).collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let expected: &[&str] = if stops { &["a", "b"] } else { &["a", "b", "c"] };
+        assert_eq!(typed(&factory), expected, "{value} {flag:?}");
+        assert_eq!(report["counts"]["failed"], 1);
+        assert_eq!(report["counts"]["skipped"], u8::from(stops));
+        if stops {
+            assert_eq!(
+                report["goals"][2]["errors"][0],
+                "not run because an earlier flow failed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_attempt() {
+    let ws = TempWs::new("suite-reports");
+    write_suite_config(&ws, json!({"secrets": ["configured-secret-1"]}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/flaky.yaml", "", "flaky");
+    ws.write(
+        "suite/login.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: login\n- assertVisible: \"No ${{API_TOKEN}} or configured-secret-1 | here\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("login");
+    factory.add_flaky_goal("flaky");
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "--rerun-failed",
+            "--step-timeout",
+            "1",
+            "-e",
+            "API_TOKEN=tok-cli-9f8e7d6c5b",
+            "--junit",
+            "out/junit.xml",
+            "--report",
+            "out/report.json",
+            "--markdown-summary",
+            "out/summary.md",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+
+    let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+    let report = fs::read_to_string(ws.path.join("out/report.json")).unwrap();
+    let markdown = fs::read_to_string(ws.path.join("out/summary.md")).unwrap();
+    for text in [&junit, &report, &markdown, &out.stdout, &out.stderr] {
+        assert!(!text.contains("tok-cli-9f8e7d6c5b"), "{text}");
+        assert!(!text.contains("configured-secret-1"), "{text}");
+        assert!(!text.contains(&*ws.path.to_string_lossy()), "{text}");
+    }
+    assert!(junit.contains("suite/login.yaml"), "{junit}");
+
+    assert!(markdown.starts_with("## Déjà test: failed\n"), "{markdown}");
+    assert!(
+        markdown.contains("**3 flows**: 1 passed, 1 flaky, 1 failed in "),
+        "{markdown}"
+    );
+    let row = |flow: &str| {
+        let start = format!("| `suite/{flow}` | ");
+        markdown
+            .lines()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("no row for {flow}: {markdown}"))
+            .to_string()
+    };
+    assert!(row("a.yaml").contains("✅ passed"));
+    assert!(row("login.yaml").contains("❌ "), "{markdown}");
+    assert!(
+        row("login.yaml").contains("`suite/login.yaml:5`"),
+        "{markdown}"
+    );
+    assert!(row("flaky.yaml").contains("⚠️ flaky"), "{markdown}");
+
+    // The first attempt's evidence survives the passing rerun, and the table points at it.
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let flaky = &report["goals"][1]["report"];
+    assert_eq!(flaky["attempts"].as_array().unwrap().len(), 2);
+    let evidence: Vec<&str> = flaky["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| artifact["attempt"] == 1)
+        .map(|artifact| artifact["path"].as_str().unwrap())
+        .collect();
+    assert!(!evidence.is_empty(), "{flaky}");
+    for path in &evidence {
+        assert!(ws.path.join(path).is_file(), "{path}");
+        let dir = Path::new(path).parent().unwrap().to_string_lossy();
+        assert!(row("flaky.yaml").contains(&*dir), "{markdown}");
+    }
+
+    // Flaky alone keeps the exit code `deja run` has for it.
+    factory.add_flaky_goal("flaky");
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite/flaky.yaml",
+            "--retries",
+            "1",
+            "--step-timeout",
+            "1",
+        ],
+    )
+    .await;
+    assert_eq!(code, 7, "{}{}", out.stdout, out.stderr);
+}
+
+#[tokio::test]
+async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
+    let ws = TempWs::new("suite-usage");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    write_suite_flow(&ws, "suite/sub/b.yaml", "", "b");
+    ws.write("other-app/config.yaml", "appId: com.example.other\n");
+    write_suite_flow(&ws, "other-app/a.yaml", "", "a");
+    ws.write("bad/config.yaml", "flows: ['../suite/*.yaml']\n");
+    ws.write("empty/notes.txt", "no flows");
+    write_suite_flow(&ws, "broken/a.yaml", "", "a");
+    ws.write(
+        "broken/b.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- noSuchCommand: x\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for (args, expected) in [
+        (&["missing"][..], "missing"),
+        (&["empty"], "flow"),
+        (&["bad"], ".."),
+        (&["other-app"], "com.example.other"),
+        (&["suite", "--include-tags", "nope"], "tag"),
+        (&["suite", "--include-tags", "core,"], "empty tag"),
+        (&["suite", "-e", "NOVALUE"], "no `=`"),
+        (&["suite", "-e", "=tok-hidden"], "empty key"),
+        (&["suite", "--shard", "3/2"], "K/N"),
+        (&["suite", "--platform", "android"], "does not match"),
+        (&["suite", "--device", "iPhone 17"], "UDID"),
+        (&["suite", "--device", ""], "empty"),
+        (
+            &["suite", "--junit", "o.xml", "--markdown-summary", "o.xml"],
+            "same path",
+        ),
+        (&["suite", "--markdown-summary", "suite/a.yaml"], "refusing"),
+        (&["suite", "--report", "deja.config.json"], "refusing"),
+        (&["../"], "outside"),
+    ] {
+        let argv: Vec<&str> = ["deja", "test"].iter().chain(args).copied().collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(expected), "{args:?}: {}", out.stderr);
+        assert!(!out.stderr.contains("tok-hidden"), "{}", out.stderr);
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+    let flow = fs::read_to_string(ws.path.join("suite/a.yaml")).unwrap();
+    assert!(flow.contains("launchApp"), "outputs must not touch flows");
+
+    // A flow Déjà cannot parse fails on its own; the others still run.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "broken"]).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("noSuchCommand"), "{}", out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+
+    // A CI job that only looks at the summary still sees why nothing ran.
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "test", "empty", "--markdown-summary", "summary.md"],
+    )
+    .await;
+    assert_eq!(code, 2);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.starts_with("## Déjà test: error\n"), "{summary}");
+
+    fs::remove_file(ws.path.join("deja.config.json")).unwrap();
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("`buildPath`"), "{}", out.stderr);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_never_follows_a_suite_out_of_the_workspace() {
+    let outside = TempWs::new("suite-outside");
+    write_suite_flow(&outside, "flows/evil.yaml", "", "evil");
+    let ws = TempWs::new("suite-escape");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    std::os::unix::fs::symlink(
+        outside.path.join("flows/evil.yaml"),
+        ws.path.join("suite/evil.yaml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path.join("flows"), ws.path.join("linked")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (_, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(typed(&factory), ["a"], "{}", out.stderr);
+    for path in ["linked", "suite/evil.yaml"] {
+        let (code, out) = run_deja(&ws, &factory, &["deja", "test", path]).await;
+        assert_eq!(code, 2, "{path}: {}", out.stdout);
+    }
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn test_runs_workspace_hooks_around_every_flow() {
+    let ws = TempWs::new("suite-hooks");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/config.yaml",
+        "env:\n  WHO: qa\nonFlowStart:\n  - inputText: \"start ${WHO}\"\nonFlowComplete:\n  - runFlow: shared/done.yaml\n",
+    );
+    ws.write(
+        "suite/shared/done.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- inputText: end\n"),
+    );
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/b.yaml", "", "b");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        typed(&factory),
+        ["start qa", "a", "end", "start qa", "b", "end"]
+    );
+
+    // A hook must not take the run to another app.
+    ws.write(
+        "suite/config.yaml",
+        "onFlowStart:\n  - launchApp: com.example.other\n",
+    );
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2, "{}", out.stdout);
+    assert!(out.stderr.contains("com.example.other"), "{}", out.stderr);
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn run_all_filters_goals_by_tag_and_applies_env() {
+    let ws = TempWs::new("run-all-tags");
+    write_suite_config(
+        &ws,
+        json!({"manifest": "deja.walks.json", "env": {"WHO": "config"}}),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "tags: [core]\n", "a ${WHO}");
+    write_suite_flow(&ws, "flows/b.yaml", "tags: [core, slow]\n", "b ${WHO}");
+    write_suite_flow(&ws, "flows/c.yaml", "", "c ${WHO}");
+    let entry = |goal, flow| (goal, TEST_APP_ID, "ios", "maestro-ios/v1", flow);
+    seed_manifest_walk(
+        &ws,
+        &[
+            entry("goal a", "flows/a.yaml"),
+            entry("goal b", "flows/b.yaml"),
+            entry("goal c", "flows/c.yaml"),
+        ],
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "run",
+            "--all",
+            "--verify",
+            "--include-tags",
+            "core",
+            "--exclude-tags",
+            "slow",
+            "-e",
+            "WHO=cli",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a cli"]);
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &["deja", "run", "goal c", "--verify", "-e", "WHO=one"],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["c one"]);
+
+    for args in [
+        &["deja", "run", "--all", "--include-tags", "nope"][..],
+        &["deja", "run", "goal a", "--include-tags", "core"],
+        &["deja", "run", "goal a", "-e", "WHO"],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, args).await;
+        assert_eq!(code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    assert!(typed(&factory).is_empty());
+}
+
+#[tokio::test]
+async fn runner_commands_refuse_platforms_without_a_runner() {
+    let ws = TempWs::new("runner-android");
+    let factory = Arc::new(BatchMockFactory::new(None));
+    for command in ["cache-key", "warmup"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "runner", command, "--platform", "android", "--json"],
+        )
+        .await;
+        assert_eq!(code, 2, "{}", out.stderr);
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "UNSUPPORTED_PLATFORM");
+    }
+}
+
+#[tokio::test]
+async fn test_never_writes_an_error_report_to_a_refused_path() {
+    let ws = TempWs::new("suite-refused-output");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- addMedia:\n    - photo.png\n- assertVisible: Done\n"
+        ),
+    );
+    ws.write("suite/photo.png", "png bytes");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for flag in ["--markdown-summary", "--junit", "--report"] {
+        let (code, out) = run_deja(
+            &ws,
+            &factory,
+            &["deja", "test", "suite", flag, "suite/photo.png", "--json"],
+        )
+        .await;
+        assert_eq!(code, 2, "{flag}: {}", out.stderr);
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "OUTPUT_PATH_REFUSED", "{flag}");
+        assert_eq!(
+            fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+            "png bytes",
+            "{flag}"
+        );
+    }
+
+    // The other outputs still say what went wrong.
+    let args = [
+        "deja",
+        "test",
+        "suite",
+        "--markdown-summary",
+        "suite/photo.png",
+        "--junit",
+        "junit.xml",
+    ];
+    let (code, _) = run_deja(&ws, &factory, &args).await;
+    assert_eq!(code, 2);
+    let junit = fs::read_to_string(ws.path.join("junit.xml")).unwrap();
+    assert!(junit.contains("photo.png"), "{junit}");
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+        "png bytes"
+    );
+
+    // An error before the suite's files are known leaves every output alone.
+    let (code, _) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja",
+            "test",
+            "suite",
+            "-e",
+            "NOVALUE",
+            "--markdown-summary",
+            "suite/photo.png",
+        ],
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/photo.png")).unwrap(),
+        "png bytes"
+    );
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+#[tokio::test]
+async fn test_protects_flows_it_does_not_select_from_the_configured_junit() {
+    let ws = TempWs::new("suite-configured-junit");
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        // Not finished, so its files cannot be listed by parsing it.
+        &format!("appId: {TEST_APP_ID}\ntags: [wip]\n---\n- runFlow: shared/wip.yaml\n- tapOn: [unclosed\n"),
+    );
+    ws.write(
+        "suite/shared/wip.yaml",
+        "---\n- addMedia:\n    - \"../my photo.png\"\n- {bad\n",
+    );
+    ws.write("suite/my photo.png", "png bytes");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let wip = fs::read_to_string(ws.path.join("suite/wip.yaml")).unwrap();
+
+    for junit in ["suite/wip.yaml", "suite/my photo.png"] {
+        write_suite_config(&ws, json!({ "junit": junit }));
+        for extra in [
+            &["--exclude-tags", "wip"][..],
+            &["--exclude-tags", "wip", "--shard", "2/2"], // nothing to run
+            &["--include-tags", "nope"],
+        ] {
+            let argv: Vec<&str> = ["deja", "test", "suite"]
+                .iter()
+                .chain(extra)
+                .copied()
+                .collect();
+            let (code, out) = run_deja(&ws, &factory, &argv).await;
+            assert_eq!(code, 2, "{junit} {extra:?}: {}{}", out.stdout, out.stderr);
+            assert!(out.stderr.contains("refusing"), "{}", out.stderr);
+            assert_eq!(
+                fs::read_to_string(ws.path.join("suite/wip.yaml")).unwrap(),
+                wip
+            );
+            assert_eq!(
+                fs::read_to_string(ws.path.join("suite/my photo.png")).unwrap(),
+                "png bytes"
+            );
+        }
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // Any path in the suite could be one of its files, and so could an existing file next to it.
+    ws.write("assets/clip.mp4", "video bytes");
+    for junit in ["suite/new.xml", "assets/clip.mp4"] {
+        write_suite_config(&ws, json!({ "junit": junit }));
+        let argv = ["deja", "test", "suite", "--include-tags", "core"];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{junit}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("suite/wip.yaml"), "{}", out.stderr);
+    }
+    assert!(!ws.path.join("suite/new.xml").exists());
+    assert_eq!(
+        fs::read_to_string(ws.path.join("assets/clip.mp4")).unwrap(),
+        "video bytes"
+    );
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // A new file elsewhere is safe. Outside the workspace, so is an existing one, such as the file
+    // behind `$GITHUB_STEP_SUMMARY`.
+    let outside = TempWs::new("suite-step-summary");
+    let summary = outside.write("summary.md", "");
+    write_suite_config(&ws, json!({"junit": "out/junit.xml"}));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--include-tags",
+        "core",
+        "--markdown-summary",
+        summary.to_str().unwrap(),
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(ws.path.join("out/junit.xml").is_file());
+    let summary = fs::read_to_string(&summary).unwrap();
+    assert!(summary.contains("1 passed"), "{summary}");
+
+    // Once all flows can be read, an old report is replaced, also by an early error.
+    write_suite_flow(&ws, "suite/wip.yaml", "tags: [wip]\n", "wip");
+    write_suite_config(&ws, json!({"junit": "out/junit.xml"}));
+    for (tag, expected) in [("core", 0), ("nope", 2)] {
+        let argv = ["deja", "test", "suite", "--include-tags", tag];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, expected, "{}{}", out.stdout, out.stderr);
+        let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+        assert_eq!(junit.contains("match the tags"), expected == 2, "{junit}");
+    }
+}
+
+#[tokio::test]
+async fn test_redacts_secrets_of_subflows_and_hooks() {
+    const SECRETS: [&str; 4] = [
+        "tok-hook-1a2b3c4d",
+        "tok-sub-5e6f7a8b",
+        "tok-step-9c0d1e2f",
+        "tok-live-suffix42",
+    ];
+    let ws = TempWs::new("suite-nested-secrets");
+    write_suite_config(&ws, json!({}));
+    let hooks = "env:\n  SUFFIX: suffix42\nonFlowStart:\n  - runFlow: shared/start.yaml\n";
+    ws.write("suite/config.yaml", hooks);
+    ws.write(
+        "suite/shared/start.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- runFlow: nested.yaml\n"),
+    );
+    ws.write(
+        "suite/shared/nested.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- inputText: hook\n- assertVisible:\n    text: \"${{API_TOKEN}}\"\n    optional: true\n"
+        ),
+    );
+    let flow = |step: &str| {
+        ws.write(
+            "suite/a.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- runFlow:\n    file: shared/sub.yaml\n    env:\n      STEP_TOKEN: tok-step-9c0d1e2f\n{step}"
+            ),
+        );
+    };
+    flow("");
+    let sub = |assertion: &str| {
+        ws.write(
+            "suite/shared/sub.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\nenv:\n  SUB_TOKEN: tok-sub-5e6f7a8b\n  LIVE_TOKEN: tok-live-${{SUFFIX}}\n---\n- inputText: sub\n- assertVisible: \"{assertion}\"\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let outputs = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let assert_hidden = |out: &deja_cli::output::CapturedOutput, files: &[&str]| {
+        let mut texts = vec![out.stdout.clone(), out.stderr.clone()];
+        texts.extend(
+            files
+                .iter()
+                .map(|file| fs::read_to_string(ws.path.join(file)).unwrap()),
+        );
+        for text in texts {
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret} in: {text}");
+            }
+        }
+    };
+
+    // A failing selector that contains the flow's secrets.
+    sub("Missing ${SUB_TOKEN} ${STEP_TOKEN} ${LIVE_TOKEN}");
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Missing <"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    // A failing selector in the hook's subflow.
+    let nested = format!(
+        "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- inputText: hook\n- assertVisible: \"Hook ${{API_TOKEN}}\"\n"
+    );
+    ws.write("suite/shared/nested.yaml", &nested);
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Hook <"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    // An app id built from the secret is refused before the run, and shown in the error.
+    let nested = format!(
+        "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok-hook-1a2b3c4d\n---\n- launchApp: \"com.example.${{API_TOKEN}}\"\n"
+    );
+    ws.write("suite/shared/nested.yaml", &nested);
+    let (code, out) = run_deja(&ws, &factory, &outputs).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("com.example.<"), "{}", out.stderr);
+    assert_hidden(&out, &["junit.xml", "summary.md"]);
+}
+
+#[tokio::test]
+async fn test_runs_scripts_and_hides_the_secrets_they_fetch() {
+    const TOKEN: &str = "fetched-1a2b3c4d5e";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    // Answers both requests of this test.
+    let backend = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let body = format!(r#"{{"token": "{TOKEN}"}}"#);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let ws = TempWs::new("suite-scripts");
+    write_suite_config(&ws, json!({}));
+    let login = "output.token = json(http.get(BACKEND + '/login').body).token\n";
+    ws.write("suite/scripts/login.js", login);
+    let flow = |last: &str| {
+        ws.write(
+            "suite/a.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- launchApp\n- runScript:\n    file: scripts/login.js\n    env:\n      BACKEND: ${{BACKEND}}\n- inputText: \"${{output.token ? 'signed in' : 'no token'}}\"\n- assertVisible: {last}\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let backend_arg = format!("BACKEND={origin}");
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "-e",
+        &backend_arg,
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+    ];
+
+    flow("Done");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["signed in"]);
+
+    flow("Missing ${output.token}");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    backend.join().unwrap();
+    let report = fs::read_to_string(ws.path.join("report.json")).unwrap();
+    assert!(report.contains("Missing <"), "{report}");
+    let junit = fs::read_to_string(ws.path.join("junit.xml")).unwrap();
+    for text in [&out.stdout, &out.stderr, &report, &junit] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+
+    // A script is part of the suite, so a report never replaces it.
+    typed(&factory);
+    let argv = ["deja", "test", "suite", "--junit", "suite/scripts/login.js"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(typed(&factory).is_empty());
+    assert_eq!(
+        fs::read_to_string(ws.path.join("suite/scripts/login.js")).unwrap(),
+        login
+    );
+}
+
+/// A quoted name with spaces and a comment after it cannot be found by looking at the text.
+#[tokio::test]
+async fn test_keeps_media_of_a_malformed_flow_when_no_flow_matches() {
+    let ws = TempWs::new("suite-malformed-media");
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\ntags: [wip]\n---\n- addMedia:\n    - \"my photo.png\" # the avatar\n- tapOn: [unclosed\n"
+        ),
+    );
+    ws.write("suite/my photo.png", "png bytes");
+    let photo = || fs::read_to_string(ws.path.join("suite/my photo.png")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let no_match = ["deja", "test", "suite", "--include-tags", "nope", "--json"];
+    let error_code = |out: &deja_cli::output::CapturedOutput| {
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        error["error"]["code"].as_str().unwrap().to_string()
+    };
+
+    write_suite_config(&ws, json!({}));
+    let (code, out) = run_deja(&ws, &factory, &no_match).await;
+    assert_eq!((code, &*error_code(&out)), (2, "NO_MATCHING_FLOWS"));
+
+    write_suite_config(&ws, json!({"junit": "suite/my photo.png"}));
+    let (code, out) = run_deja(&ws, &factory, &no_match).await;
+    assert_eq!((code, &*error_code(&out)), (2, "OUTPUT_PATH_REFUSED"));
+    assert_eq!(photo(), "png bytes");
+
+    write_suite_config(&ws, json!({}));
+    for flag in ["--junit", "--report", "--markdown-summary"] {
+        let argv: Vec<&str> = no_match
+            .into_iter()
+            .chain([flag, "suite/my photo.png"])
+            .collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!((code, &*error_code(&out)), (2, "OUTPUT_PATH_REFUSED"));
+        assert_eq!(photo(), "png bytes", "{flag}");
+    }
+}
+
+/// A header is resolved in the scope around the flow, so `API_TOKEN` gets the outer `SUFFIX` even
+/// though the same header sets another one.
+#[tokio::test]
+async fn test_redacts_a_secret_made_from_a_variable_its_header_shadows() {
+    const OUTER: &str = "outer-1a2b3c4d5e";
+    let ws = TempWs::new("suite-shadowed-secret");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/config.yaml",
+        "onFlowStart:\n  - runFlow:\n      file: shared/start.yaml\n      env:\n        SUFFIX: outer-1a2b3c4d5e\n",
+    );
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    let hook = |step: &str| {
+        ws.write(
+            "suite/shared/start.yaml",
+            &format!(
+                "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: \"${{SUFFIX}}\"\n  SUFFIX: inner\n---\n- inputText: hook\n- {step}\n"
+            ),
+        );
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let assert_hidden = |out: &deja_cli::output::CapturedOutput, files: &[&str]| {
+        let files = files
+            .iter()
+            .map(|file| fs::read_to_string(ws.path.join(file)).unwrap());
+        for text in files.chain([out.stdout.clone(), out.stderr.clone()]) {
+            assert!(!text.contains(OUTER), "{text}");
+        }
+    };
+
+    hook("assertVisible: \"Token ${API_TOKEN} ${SUFFIX}\"");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let summary = fs::read_to_string(ws.path.join("summary.md")).unwrap();
+    assert!(summary.contains("Token <"), "{summary}");
+    assert!(summary.contains("> inner"), "{summary}");
+    assert_hidden(&out, &["report.json", "junit.xml", "summary.md"]);
+
+    hook("launchApp: \"com.example.${API_TOKEN}\"");
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("com.example.<"), "{}", out.stderr);
+    assert_hidden(&out, &["junit.xml", "summary.md"]);
+}
+
+/// Two flows set `API_TOKEN` to different values, and one value starts with the other.
+#[tokio::test]
+async fn test_redacts_a_secret_that_starts_with_another_one() {
+    let ws = TempWs::new("suite-prefix-secret");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(
+        &ws,
+        "suite/a.yaml",
+        "env:\n  API_TOKEN: tok_abcd\n",
+        "a ${API_TOKEN}",
+    );
+    ws.write(
+        "suite/b.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nenv:\n  API_TOKEN: tok_abcd_longer_suffix\n---\n- assertVisible: \"Token ${{API_TOKEN}}\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--report",
+        "report.json",
+        "--junit",
+        "junit.xml",
+        "--markdown-summary",
+        "summary.md",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    let files = ["report.json", "junit.xml", "summary.md"]
+        .map(|file| fs::read_to_string(ws.path.join(file)).unwrap());
+    assert!(files[2].contains("Token <"), "{}", files[2]);
+    for text in files.iter().chain([&out.stdout, &out.stderr]) {
+        assert!(!text.contains("tok_abcd"), "{text}");
+        assert!(!text.contains("longer_suffix"), "{text}");
+    }
+}
+
+/// The error for a missing file quotes its path, which can hold a secret that redaction does not know.
+#[tokio::test]
+async fn test_output_refusal_does_not_quote_why_a_flow_could_not_be_read() {
+    const CREDENTIAL: &str = "cred-9f8e7d6c5b";
+    let ws = TempWs::new("suite-refusal-secret");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "tags: [core]\n", "a");
+    ws.write(
+        "suite/wip.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\ntags: [wip]\n---\n- addMedia:\n    - \"fixtures/{CREDENTIAL}.png\"\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let plain = [
+        "deja",
+        "test",
+        "suite",
+        "--exclude-tags",
+        "wip",
+        "--report",
+        "suite/report.json",
+    ];
+    let json = [&plain[..], &["--json"]].concat();
+    for argv in [&plain[..], &json] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(code, 2, "{text}");
+        let has_code = text.contains("OUTPUT_PATH_REFUSED");
+        assert_eq!(has_code, argv.contains(&"--json"), "{text}");
+        assert!(text.contains("refusing to write --report"), "{text}");
+        assert!(text.contains("suite/wip.yaml"), "{text}");
+        assert!(text.contains("could not enumerate flow inputs"), "{text}");
+        assert!(!text.contains(CREDENTIAL), "{text}");
+        assert!(!ws.path.join("suite/report.json").exists());
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+#[tokio::test]
+async fn run_with_env_overrides_never_counts_for_the_gate() {
+    let ws = TempWs::new("run-env-gate");
+    write_suite_config(
+        &ws,
+        json!({"manifest": "deja.walks.json", "env": {"WHO": "default"}, "timeoutMs": 2000}),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "", "a ${WHO}");
+    seed_manifest_walk(
+        &ws,
+        &[(
+            "goal a",
+            TEST_APP_ID,
+            "ios",
+            "maestro-ios/v1",
+            "flows/a.yaml",
+        )],
+    );
+    ws.write("goals.txt", "goal a\n");
+    let manifest = || fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let gate = ["deja", "gate", "--goals", "goals.txt"];
+    let single = ["deja", "run", "goal a"];
+    let all = ["deja", "run", "--all"];
+    let with = |base: &[&'static str], extra: &[&'static str]| -> Vec<&'static str> {
+        base.iter().chain(extra).copied().collect()
+    };
+
+    // The flow changed since it was recorded, so a plain `--verify` would update the manifest.
+    write_suite_flow(&ws, "flows/a.yaml", "", "a  ${WHO}");
+    let before = manifest();
+    for base in [&single[..], &all[..]] {
+        let argv = with(base, &["--verify", "-e", "WHO=cli"]);
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), ["a  cli"]);
+        assert!(
+            out.stderr.contains("does not count for `deja gate`"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(manifest(), before, "{argv:?}");
+        let (code, out) = run_deja(&ws, &factory, &gate).await;
+        assert_eq!(code, 10, "{argv:?}: {}{}", out.stdout, out.stderr);
+    }
+
+    // The default values do count, and an override that fails takes nothing back.
+    let (code, out) = run_deja(&ws, &factory, &with(&single, &["--verify"])).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_ne!(manifest(), before);
+    assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0);
+    factory.add_failing_goal("a  broken");
+    for base in [&single[..], &all[..]] {
+        let (code, _) = run_deja(&ws, &factory, &with(base, &["-e", "WHO=broken"])).await;
+        assert_eq!(code, 1);
+        assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0, "{base:?}");
+    }
+
+    // The other way round: a default failure is not covered up by a passing override.
+    factory.add_failing_goal("a  default");
+    assert_eq!(run_deja(&ws, &factory, &single).await.0, 1);
+    for base in [&single[..], &all[..]] {
+        let argv = with(base, &["--verify", "-e", "WHO=cli"]);
+        assert_eq!(run_deja(&ws, &factory, &argv).await.0, 0);
+        assert_eq!(run_deja(&ws, &factory, &gate).await.0, 10, "{base:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_out_flow_may_have_invalid_commands() {
+    let ws = TempWs::new("broken-wip");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "tags: [smoke]\n", "a");
+    write_suite_flow(&ws, "flows/wip.yaml", "tags: [wip]\n", "wip");
+    let entry = |goal, flow| (goal, TEST_APP_ID, "ios", "maestro-ios/v1", flow);
+    seed_manifest_walk(
+        &ws,
+        &[
+            entry("goal a", "flows/a.yaml"),
+            entry("goal wip", "flows/wip.yaml"),
+        ],
+    );
+    ws.write(
+        "flows/wip.yaml",
+        &format!("appId: {TEST_APP_ID}\ntags: [wip]\n---\n- tapOn: [unclosed\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for argv in [
+        &["deja", "test", "flows", "--include-tags", "smoke"][..],
+        &[
+            "deja",
+            "run",
+            "--all",
+            "--verify",
+            "--include-tags",
+            "smoke",
+        ],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), ["a"], "{argv:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_does_not_open_directories_no_pattern_matches() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWs::new("suite-unreadable-sibling");
+    write_suite_config(&ws, json!({}));
+    ws.write("suite/config.yaml", "flows: ['smoke/*.yaml']\n");
+    write_suite_flow(&ws, "suite/smoke/a.yaml", "", "a");
+    write_suite_flow(&ws, "suite/private/b.yaml", "", "b");
+    let private = ws.path.join("suite/private");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+}
+
+#[tokio::test]
+async fn deja112_repeated_timeouts_are_failed_not_flaky() {
+    let ws = TempWs::new("deja112");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- extendedWaitUntil:\n    visible:\n      id: first\n    timeout: 40\n- tapOn:\n    id: buy_btn\n- extendedWaitUntil:\n    visible:\n      id: last\n    timeout: 40\n",
+    );
+    ws.write("goals.txt", "checkout\n");
+
+    let tree = |ids: &[&str]| {
+        let nodes = ids.iter().map(|id| node_with_label(id, id)).collect();
+        hierarchy_with_nodes(TEST_APP_ID, nodes)
+    };
+    let pass = tree(&["first", "buy_btn", "last"]);
+    let first_timeout = tree(&["other"]);
+    let last_timeout = tree(&["first", "buy_btn"]);
+    let selector_miss = tree(&["first"]);
+
+    // One tree per launch; the last one stays.
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mut driver = MockDriver::new(vec![pass.clone()]);
+    let (script, launches) = (driver.hierarchies.clone(), queue.clone());
+    driver = driver.with_on_launch(Arc::new(move |_| {
+        if let Some(tree) = launches.lock().unwrap().pop_front() {
+            *script.lock().unwrap() = vec![tree];
+        }
+    }));
+
+    let remember = [
+        "deja",
+        "remember",
+        "checkout",
+        "--flow",
+        "flows/checkout.yaml",
+        "--json",
+    ];
+    let single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    for (attempts, categories, outcome, exit) in [
+        (
+            [&first_timeout, &last_timeout],
+            ["timeout", "timeout"],
+            "failed",
+            1,
+        ),
+        (
+            [&last_timeout, &first_timeout],
+            ["timeout", "timeout"],
+            "failed",
+            1,
+        ),
+        (
+            [&first_timeout, &selector_miss],
+            ["timeout", "selector"],
+            "flaky",
+            7,
+        ),
+        ([&first_timeout, &pass], ["timeout", ""], "flaky", 7),
+        ([&selector_miss, &pass], ["selector", ""], "flaky", 7),
+    ] {
+        for args in [&single[..], &batch[..]] {
+            // A failed run is not replayed again, so each case starts from a fresh pass.
+            *queue.lock().unwrap() = VecDeque::from([pass.clone()]);
+            let (code, out) = run_with(&ws, &driver, &remember).await;
+            assert_eq!(code, 0, "{out:?}");
+            *queue.lock().unwrap() = attempts.into_iter().cloned().collect();
+            let (code, out) = run_with(&ws, &driver, args).await;
+            assert_eq!(code, exit, "{categories:?} {out:?}");
+            let json: Value = serde_json::from_str(&out.stdout).unwrap();
+            let report = if args == batch {
+                &json["goals"][0]["report"]
+            } else {
+                &json
+            };
+            assert_eq!(report["outcome"], outcome, "{categories:?} {json}");
+            let seen: Vec<&str> = report["attempts"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no attempts: {json}"))
+                .iter()
+                .map(|a| a["failure"]["category"].as_str().unwrap_or(""))
+                .collect();
+            assert_eq!(seen, categories, "{json}");
+        }
+    }
 }

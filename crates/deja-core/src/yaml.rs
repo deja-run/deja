@@ -75,7 +75,8 @@ enum RawNode {
         style: ScalarStyle,
         tag: Option<Tag>,
     },
-    Seq(Vec<Rc<RawNode>>),
+    /// Items paired with the 1-based source line their first event starts on.
+    Seq(Vec<(u32, Rc<RawNode>)>),
     Map(Vec<(Rc<RawNode>, Rc<RawNode>)>),
     Alias(usize),
 }
@@ -477,10 +478,13 @@ impl DocBuilder {
                 validate_yaml_tag(tag.as_deref())?;
                 let mut items = Vec::new();
                 loop {
-                    let (ev, _) = next_event(parser)?;
+                    let (ev, span) = next_event(parser)?;
                     match ev {
                         Event::SequenceEnd => break,
-                        other => items.push(self.parse_node(parser, other, depth + 1)?),
+                        other => {
+                            let line = u32::try_from(span.start.line()).unwrap_or(u32::MAX);
+                            items.push((line, self.parse_node(parser, other, depth + 1)?));
+                        }
                     }
                 }
                 let node = Rc::new(RawNode::Seq(items));
@@ -580,7 +584,7 @@ impl<'a> Evaluator<'a> {
                 let inner: Vec<String> = raw_items
                     .iter()
                     .zip(val_items.iter())
-                    .map(|(r, v)| self.format_collection_key_styled(r, v, depth + 1))
+                    .map(|((_, r), v)| self.format_collection_key_styled(r, v, depth + 1))
                     .collect();
                 format!("[ {} ]", inner.join(", "))
             }
@@ -708,7 +712,7 @@ impl<'a> Evaluator<'a> {
                 }
                 self.charge_bytes(items.len().saturating_mul(std::mem::size_of::<YamlValue>()))?;
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
+                for (_, item) in items {
                     out.push(self.eval(item, depth + 1)?);
                 }
                 Ok(YamlValue::Seq(out))
@@ -860,13 +864,127 @@ fn check_yaml_version_directives(
     Ok(())
 }
 
+/// One evaluated YAML document that also remembers where its sequence items start.
+///
+/// Only documents that passed full evaluation are built, so every alias reachable through
+/// [`LocatedDocument::cursor`] is defined, acyclic, and within the expansion limits.
+#[derive(Debug, Clone)]
+pub struct LocatedDocument {
+    pub value: YamlValue,
+    root: Rc<RawNode>,
+    anchors: HashMap<usize, Rc<RawNode>>,
+}
+
+impl LocatedDocument {
+    /// Cursor at the document root.
+    #[must_use]
+    pub fn cursor(&self) -> YamlCursor<'_> {
+        YamlCursor {
+            node: &self.root,
+            anchors: &self.anchors,
+        }
+    }
+}
+
+/// Borrowed position inside a [`LocatedDocument`].
+///
+/// Aliases are followed one step at a time when a child is requested; nothing is expanded or
+/// copied, so walking a cursor costs no more than the nodes the caller visits.
+#[derive(Debug, Clone, Copy)]
+pub struct YamlCursor<'a> {
+    node: &'a RawNode,
+    anchors: &'a HashMap<usize, Rc<RawNode>>,
+}
+
+impl<'a> YamlCursor<'a> {
+    fn resolve(self, node: &'a RawNode) -> Option<&'a RawNode> {
+        let mut node = node;
+        for _ in 0..=MAX_YAML_DEPTH {
+            match node {
+                RawNode::Alias(anchor_id) => node = self.anchors.get(anchor_id)?,
+                other => return Some(other),
+            }
+        }
+        None
+    }
+
+    fn seq_item(self, i: usize) -> Option<&'a (u32, Rc<RawNode>)> {
+        match self.resolve(self.node)? {
+            RawNode::Seq(items) => items.get(i),
+            _ => None,
+        }
+    }
+
+    /// 1-based source line of sequence item `i`. An aliased item reports the alias's own line.
+    #[must_use]
+    pub fn item_line(self, i: usize) -> Option<u32> {
+        self.seq_item(i).map(|(line, _)| *line)
+    }
+
+    /// Cursor at sequence item `i`.
+    #[must_use]
+    pub fn item(self, i: usize) -> Option<Self> {
+        let (_, node) = self.seq_item(i)?;
+        Some(Self { node, ..self })
+    }
+
+    /// Cursor at the value of an explicitly written mapping key. Keys that only arrive through a
+    /// `<<` merge are not found.
+    #[must_use]
+    pub fn get(self, key: &str) -> Option<Self> {
+        let RawNode::Map(pairs) = self.resolve(self.node)? else {
+            return None;
+        };
+        // Last match wins, like the evaluator (`1:` and `"1":` share one property name).
+        let (_, node) = pairs
+            .iter()
+            .rev()
+            .find(|(raw_key, _)| !is_merge_key(raw_key) && self.key_matches(raw_key, key))?;
+        Some(Self { node, ..self })
+    }
+
+    fn key_matches(self, raw_key: &'a RawNode, key: &str) -> bool {
+        let Some(RawNode::Scalar { value, style, tag }) = self.resolve(raw_key) else {
+            return false;
+        };
+        match resolve_scalar(value, *style, tag.as_ref()) {
+            Ok(YamlValue::String(s)) => s == key,
+            Ok(YamlValue::Null) => key.is_empty(),
+            Ok(YamlValue::Bool(b)) => key == if b { "true" } else { "false" },
+            Ok(YamlValue::Number(n)) => js_number_to_string(n) == key,
+            _ => false,
+        }
+    }
+}
+
 /// Parse every YAML 1.2 document in `contents` with merge-key resolution and unique-key validation.
 ///
 /// Empty or comment-only inputs return `Ok(vec![])`; an explicit empty `---` document returns
 /// `Ok(vec![YamlValue::Null])`, matching `yaml@2.9.1`. Non-1.2 `%YAML` directives fail closed.
 pub fn parse_yaml_documents(contents: &str) -> Result<Vec<YamlValue>, CoreError> {
-    let mut parser = Parser::new_from_str(contents);
     let mut documents = Vec::new();
+    for_each_document(contents, |value, _, _| documents.push(value))?;
+    Ok(documents)
+}
+
+/// Like [`parse_yaml_documents`], but keeps source lines for sequence items.
+pub fn parse_yaml_documents_located(contents: &str) -> Result<Vec<LocatedDocument>, CoreError> {
+    let mut documents = Vec::new();
+    for_each_document(contents, |value, root, anchors| {
+        documents.push(LocatedDocument {
+            value,
+            root,
+            anchors,
+        });
+    })?;
+    Ok(documents)
+}
+
+fn for_each_document(
+    contents: &str,
+    mut emit: impl FnMut(YamlValue, Rc<RawNode>, HashMap<usize, Rc<RawNode>>),
+) -> Result<(), CoreError> {
+    let mut parser = Parser::new_from_str(contents);
     let lines: Vec<&str> = contents.lines().collect();
     let mut prev_doc_end_line: usize = 1;
     let mut budget = EvalBudget::default();
@@ -904,7 +1022,8 @@ pub fn parse_yaml_documents(contents: &str) -> Result<Vec<YamlValue>, CoreError>
                     }
                 };
                 let mut evaluator = Evaluator::new(&builder.anchors, &mut budget);
-                documents.push(evaluator.eval(&raw_doc, 0)?);
+                let value = evaluator.eval(&raw_doc, 0)?;
+                emit(value, raw_doc, builder.anchors);
             }
             other => {
                 return Err(CoreError::YamlParse(format!(
@@ -914,5 +1033,5 @@ pub fn parse_yaml_documents(contents: &str) -> Result<Vec<YamlValue>, CoreError>
         }
     }
 
-    Ok(documents)
+    Ok(())
 }

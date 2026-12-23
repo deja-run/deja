@@ -10,12 +10,16 @@ pub mod process;
 pub mod runner;
 pub mod simctl;
 
-pub use cache::{RunnerBuildArtifact, ToolchainInfo, ensure_runner_built, resolve_deja_home};
+pub use cache::{
+    IosRunnerCacheKey, RunnerBuildArtifact, ToolchainInfo, ensure_runner_built,
+    ios_runner_cache_dir, ios_runner_cache_key, resolve_deja_home, warmup_ios_runner,
+};
 pub use client::{
     AGENT_TOKEN_HEADER, ActKind, ActRequest, ActResponse, ActionResponse, AgentClient,
     AppStateResponse, ElementFrame, HealthResponse, HierarchyNode, HierarchyResponse, KeyRequest,
-    SwipeRequest, TapRequest, TextMatchMode, TypeRequest, WaitForSelectorRequest,
-    WaitForSelectorResponse, WarmupRequest, WarmupResponse, compute_hierarchy_hash,
+    OrientationRequest, SwipeRequest, TapRequest, TextMatchMode, TypeRequest,
+    WaitForSelectorRequest, WaitForSelectorResponse, WarmupRequest, WarmupResponse,
+    compute_hierarchy_hash,
 };
 pub use crash::{
     CrashSearchOptions, MAX_CRASH_REPORT_BYTES, default_crash_report_dir, find_crash_report,
@@ -28,16 +32,19 @@ pub use driver::{
 pub use error::{IosDriverError, Result};
 pub use process::{
     ManagedXcodebuild, RUNNER_BUNDLE_ID, RUNNER_HOST_BUNDLE_ID, RUNNER_XCTRUNNER_BUNDLE_ID,
-    SimulatorLockGuard, acquire_simulator_lock, acquire_simulator_lock_in_dir,
+    SimulatorLockGuard, SimulatorLockHolder, acquire_simulator_lock, acquire_simulator_lock_in_dir,
     find_xcodebuild_test_pids_for_session, find_xcodebuild_test_pids_for_udid,
-    resolve_simulator_locks_dir, send_sigterm_to_pid, sweep_xcodebuild_for_session, validate_udid,
+    read_simulator_lock_holder, read_simulator_lock_holder_in_dir, resolve_simulator_locks_dir,
+    send_sigterm_to_pid, set_simulator_lock_owner_note, sweep_xcodebuild_for_session,
+    validate_udid,
 };
 pub use runner::{IosRunnerConfig, IosRunnerSession};
 pub use simctl::{
     SimDevice, SimRuntime, Simctl, SimctlEnv, clear_app_data_container,
     clear_app_data_container_cancellable, clear_app_group_container_cancellable,
-    find_device_runtime_version, map_privacy_action, map_privacy_service,
-    normalize_ios_runtime_identifier, normalize_runtime_identifier, parse_app_group_containers,
+    find_device_runtime_version, map_privacy_action, map_privacy_permission, map_privacy_service,
+    normalize_ios_runtime_identifier, normalize_runtime_identifier,
+    parse_app_group_container_entries, parse_app_group_containers, validate_app_group_id,
     validate_env_key, validate_launch_arg_key, validate_launch_inputs, validate_media_paths,
     validate_open_link_url,
 };

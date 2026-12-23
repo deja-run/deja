@@ -11,17 +11,18 @@ use deja_core::{
 };
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, BatchJunitAttemptSummary, BatchJunitCase,
-    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_HOLD_SCROLL_MS,
-    DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError, DriverFuture, EnvStack,
-    FailedStepContext, FailureClassifier, FlowExecutionConfig, FlowExecutor, FlowParseError,
-    KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES, ObservationSource, OpenLinkOptions,
-    PlatformDriver, PointSpec, Selector, SelectorError, StepFailureKind, SwipeParams,
-    SynthesizedAttemptsJunitInput, SynthesizedJunitInput, UiHierarchy, UiNode, UiPoint, UiRect,
-    UiSize, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context,
-    count_assertions_in_closure, count_assertions_in_flow_yaml, hash_hierarchy_nodes,
-    merge_junit_suites, parse_flow, prepare_junit, redact_junit, redact_junit_with_redactors,
-    reports_failure, synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit,
-    wait_local, write_errored_junit,
+    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
+    DEFAULT_HOLD_SCROLL_MS, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
+    DriverFuture, EnvStack, FailedStepContext, FailureClassifier, FlowExecutionConfig,
+    FlowExecutor, FlowParseError, KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES,
+    ObservationSource, OpenLinkOptions, PlatformDriver, PointSpec, Selector, SelectorError,
+    StepFailureKind, SwipeParams, SynthesizedAttemptsJunitInput, SynthesizedJunitInput,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest, build_visible_context, count_assertions_in_closure,
+    count_assertions_in_flow_yaml, hash_hierarchy_nodes, merge_junit_suites, parse_flow,
+    prepare_junit, redact_junit, redact_junit_with_redactors, reports_failure,
+    synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit, wait_local,
+    write_errored_junit,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -147,6 +148,8 @@ struct MockState {
     crash_signal: Option<DriverCrashSignal>,
     crash_signals_by_app: BTreeMap<String, DriverCrashSignal>,
     crash_check_delay: Option<Duration>,
+    /// `inputText` fails with `NoKeyboardFocus`.
+    no_keyboard_focus: bool,
     hierarchy_delay: Option<Duration>,
     hierarchy_delays: VecDeque<Duration>,
     fail_hierarchy_once: bool,
@@ -516,11 +519,13 @@ impl PlatformDriver for MockDriver {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .events
-                .push(DriverEvent::InputText(text.to_string()));
+            let mut st = self.state.lock().unwrap();
+            st.events.push(DriverEvent::InputText(text.to_string()));
+            if st.no_keyboard_focus {
+                return Err(DriverError::NoKeyboardFocus {
+                    detail: "no focused text field".to_string(),
+                });
+            }
             Ok(())
         })
     }
@@ -935,6 +940,168 @@ onFlowComplete:
     );
     assert_eq!(outcome.hook_errors.len(), 1);
     assert!(outcome.hook_errors[0].contains("HookAlsoMissing"));
+}
+
+#[tokio::test]
+async fn env_overrides_win_over_every_env_block() {
+    let ws = TempDir::new("env-overrides");
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    fs::write(
+        ws.path().join("child.yaml"),
+        "appId: dev.deja.checkout\nenv:\n  WHO: child\n---\n- inputText: ${WHO} ${OTHER}\n",
+    )
+    .unwrap();
+    let main = ws.path().join("main.yaml");
+    fs::write(
+        &main,
+        "appId: dev.deja.checkout\nenv:\n  WHO: header\n  OTHER: header\n---\n- inputText: ${WHO} ${OTHER}\n- runFlow:\n    file: child.yaml\n    env:\n      WHO: step\n",
+    )
+    .unwrap();
+
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.env.insert("WHO".to_string(), "config".to_string());
+    cfg.env_overrides
+        .insert("WHO".to_string(), "cli".to_string());
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &main, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let typed: Vec<String> = driver
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DriverEvent::InputText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, ["cli header", "cli header"]);
+}
+
+/// Redaction relies on `closure_env` listing exactly what the executor makes of each `env` block.
+#[tokio::test]
+async fn closure_env_lists_the_values_the_executor_uses() {
+    let ws = TempDir::new("closure-env");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write(
+        "main.yaml",
+        "appId: dev.deja.checkout\nenv:\n  A: main-${BASE}\n  BASE: shadow\nonFlowStart:\n  - runFlow:\n      file: child.yaml\n      env:\n        A: start\n---\n- inputText: A=${A}\n- repeat:\n    times: 1\n    commands:\n      - retry:\n          maxRetries: 1\n          env:\n            A: retry-${A}\n            B: ${A}\n          commands:\n            - inputText: A=${A}\n            - inputText: B=${B}\n            - runFlow: child.yaml\n- runFlow: child.yaml\n",
+    );
+    write(
+        "child.yaml",
+        "appId: dev.deja.checkout\nenv:\n  C: ${A}/${CLI}\n  A: child\n  CLI: ignored\n---\n- inputText: C=${C}\n- inputText: A=${A}\n",
+    );
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    let mut cfg = FlowExecutionConfig::new(root.clone());
+    cfg.env.insert("BASE".to_string(), "base".to_string());
+    cfg.env_overrides
+        .insert("CLI".to_string(), "cli".to_string());
+    let closure = deja_core::collect_flow_closure(&root, &root.join("main.yaml")).unwrap();
+    let found = deja_flow::closure_env(&closure, &cfg.env, &cfg.env_overrides);
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &root.join("main.yaml"), &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+
+    let typed: Vec<String> = driver
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DriverEvent::InputText(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            "C=start/cli",
+            "A=child",
+            "A=main-base",
+            "A=retry-main-base",
+            "B=main-base",
+            "C=retry-main-base/cli",
+            "A=child",
+            "C=main-base/cli",
+            "A=child",
+        ]
+    );
+    for text in typed {
+        let (name, value) = text.split_once('=').unwrap();
+        let pair = (name.to_string(), value.to_string());
+        assert!(found.contains(&pair), "{pair:?} not in {found:?}");
+    }
+    // As written, too.
+    assert!(found.contains(&("C".to_string(), "${A}/${CLI}".to_string())));
+}
+
+#[tokio::test]
+async fn a_failing_workspace_hook_points_at_the_workspace_config() {
+    let ws = TempDir::new("workspace-hooks");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    fs::write(
+        root.join("config.yaml"),
+        "onFlowStart:\n  - assertVisible: Missing\nonFlowComplete:\n  - inputText: cleanup\n",
+    )
+    .unwrap();
+    let main = root.join("main.yaml");
+    fs::write(
+        &main,
+        "appId: dev.deja.checkout\n---\n- inputText: never typed\n",
+    )
+    .unwrap();
+    let suite = deja_flow::Suite::plan(
+        &deja_flow::SuiteOptions {
+            workspace_root: &root,
+            path: &root,
+            config_file: None,
+        },
+        &deja_flow::TagFilter::default(),
+    )
+    .unwrap();
+
+    let mut cfg = FlowExecutionConfig::new(root.clone())
+        .with_workspace_hooks(std::sync::Arc::new(suite.hooks.unwrap()));
+    cfg.app_id_override = Some("dev.deja.checkout".to_string());
+    cfg.default_step_timeout = Duration::from_millis(60);
+    let outcome = FlowExecutor::new(cfg)
+        .execute_file(&driver, &main, &CancellationToken::new())
+        .await;
+    assert!(!outcome.passed);
+    let failed = outcome.failed_step.expect("failed step").to_report();
+    assert_eq!(failed.flow_line, Some(2), "{failed:?}");
+    assert!(
+        failed
+            .flow_file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("config.yaml")),
+        "{failed:?}"
+    );
+    // The flow is not run, but the workspace still cleans up.
+    let events = driver.events();
+    assert!(!events.contains(&DriverEvent::InputText("never typed".to_string())));
+    assert!(events.contains(&DriverEvent::InputText("cleanup".to_string())));
 }
 
 // ============================================================================
@@ -1784,20 +1951,11 @@ env:
 async fn unsupported_capabilities_and_commands_fail_closed() {
     // 1. Parser fail-closed checks.
     let unsupported_flows = [
-        ("runScript", "- runScript: login.js\n"),
-        ("evalScript", "- evalScript: ${output.x = 1}\n"),
         ("assertScreenshot", "- assertScreenshot: golden.png\n"),
         ("assertNoDefectsWithAi", "- assertNoDefectsWithAi: {}\n"),
+        ("assertWithAI", "- assertWithAI: looks right\n"),
         ("startRecording", "- startRecording: out.mp4\n"),
-        ("assertTrue", "- assertTrue: ${1 == 1}\n"),
-        (
-            "when.true",
-            "- runFlow:\n    when:\n      true: ${foo == 'bar'}\n    commands:\n      - back\n",
-        ),
-        (
-            "while.true",
-            "- repeat:\n    while:\n      true: ${count < 3}\n    commands:\n      - back\n",
-        ),
+        ("stopRecording", "- stopRecording: out.mp4\n"),
         ("magicTap", "- magicTap: \"Submit\"\n"),
     ];
     for (expected_cmd, yaml) in unsupported_flows {
@@ -1970,6 +2128,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
             failed_app_id: None,
             visible_context: None,
             crash_signal: None,
+            source: None,
         };
         let f = FailureClassifier::classify(&ClassificationInput {
             passed: false,
@@ -1994,6 +2153,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let crash_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -2037,6 +2197,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let nav_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -2060,6 +2221,7 @@ async fn deja52_failure_classifier_precedence_and_assertion_counts() {
         failed_app_id: None,
         visible_context: None,
         crash_signal: None,
+        source: None,
     };
     let wait_classified = FailureClassifier::classify(&ClassificationInput {
         passed: false,
@@ -3015,6 +3177,7 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
     let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
     cfg.default_step_timeout = Duration::from_secs(5);
     cfg.action_fail_fast_settle_polls = Some(3);
+    cfg.action_fail_fast_min_wait = Duration::ZERO;
     let started_tap = Instant::now();
     let tap_out = FlowExecutor::new(cfg.clone())
         .execute_yaml(
@@ -3080,6 +3243,180 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
         started_trunc.elapsed() >= Duration::from_millis(130),
         "truncated screen must not fail fast early: {:?}",
         started_trunc.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja88_tap_waits_for_late_element_on_static_screen() {
+    // DEJA-88: right after launch the screen can look static (identical hashes) while a late
+    // element such as an iOS tab bar has not reached the accessibility tree yet. Settled
+    // fail-fast must not end the wait before `action_fail_fast_min_wait`.
+    let ws = TempDir::new("deja88-late-element");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let yaml = "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n";
+
+    let late_driver = |static_polls: usize| {
+        let driver = MockDriver::full();
+        for _ in 0..static_polls {
+            driver.push_hierarchy(before.clone());
+        }
+        driver.set_screen(after.clone());
+        driver
+    };
+
+    // Default config: six identical target-less polls, then the tab appears -> tap succeeds.
+    let driver = late_driver(6);
+    let cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    assert_eq!(
+        cfg.action_fail_fast_min_wait,
+        DEFAULT_ACTION_FAIL_FAST_MIN_WAIT
+    );
+    let out = FlowExecutor::new(cfg.clone())
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        driver
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Tap(..))),
+        "tap must be dispatched once the late element appears"
+    );
+
+    // Without the floor the same screen sequence fails fast before the tab appears.
+    let mut no_floor = cfg;
+    no_floor.action_fail_fast_min_wait = Duration::ZERO;
+    let out_fast = FlowExecutor::new(no_floor)
+        .execute_yaml(&late_driver(6), yaml, &CancellationToken::new())
+        .await;
+    assert!(!out_fast.passed);
+    assert_eq!(
+        out_fast.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
+    );
+}
+
+#[tokio::test]
+async fn deja88_tap_waits_full_step_timeout_for_target_appearing_after_three_seconds() {
+    // DEJA-88 round 2: a target that first appears between 3 s and the 5 s step timeout must still
+    // be tapped by default, even though the screen looked static for several seconds.
+    let ws = TempDir::new("deja88-late-4s");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let driver = MockDriver::full();
+    {
+        let mut st = driver.state.lock().unwrap();
+        // Eight static reads of 300 ms each plus poll gaps: the target first shows up about
+        // 3.6 s into the 5 s step, after the screen looked static for over 3 s.
+        for _ in 0..8 {
+            st.hierarchy_delays.push_back(Duration::from_millis(300));
+        }
+        st.hierarchy_delay = Some(Duration::ZERO);
+    }
+    for _ in 0..8 {
+        driver.push_hierarchy(before.clone());
+    }
+    driver.set_screen(after);
+
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        started.elapsed() >= Duration::from_millis(3_000),
+        "target appeared late; the run should reflect that: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja88_swipe_from_missing_origin_keeps_settled_fail_fast() {
+    // DEJA-88 round 3: the tap grace period must not change `swipe.from` lookups, which keep
+    // failing fast with `SelectorNotFound` and visible context on a static screen.
+    let ws = TempDir::new("deja88-swipe-fail-fast");
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- swipe:\n    from:\n      id: missing_origin\n    direction: UP\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.passed);
+    assert_eq!(
+        out.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
+    );
+    let failed = out.failed_step.as_ref().expect("failed step");
+    assert_eq!(failed.kind, StepFailureKind::SelectorNotFound);
+    assert!(failed.visible_context.is_some());
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "missing swipe origin should still fail fast, took {:?}",
+        started.elapsed()
     );
 }
 
@@ -4906,4 +5243,644 @@ async fn regression_deja66_r3_f1_screenshot_dir_override_strictly_confines_attem
         ok_out.failed_step
     );
     assert!(attempt_dir.join("nested/ok_shot.png").exists());
+}
+
+fn deja98_field(frame: UiRect, extra: Option<UiNode>) -> UiHierarchy {
+    let mut nodes = vec![node(0, None, "today.answer", "Answer", frame)];
+    nodes.extend(extra);
+    hierarchy_of(nodes)
+}
+
+fn deja98_taps(driver: &MockDriver) -> Vec<(f64, f64)> {
+    driver
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            DriverEvent::Tap(x, y) => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deja98_tap_waits_for_settle_and_taps_settled_frame() {
+    // DEJA-98: right after `launchApp` the target can be found mid-transition. Maestro waits
+    // for the screen to settle before tapping; tapping the first-seen frame let a text field
+    // miss keyboard focus (Blankaday reveal). The tap must land on the settled frame.
+    let ws = TempDir::new("deja98-settle");
+    let moving = deja98_field(UiRect::new(0.0, 900.0, 390.0, 40.0), None);
+    let settled = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    let yaml = "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n";
+
+    let driver = MockDriver::full();
+    driver.push_hierarchy(moving.clone());
+    driver.set_screen(settled.clone());
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+
+    // With the settle turned off the same sequence taps the mid-transition frame, which is
+    // what the fix changes.
+    let driver = MockDriver::full();
+    driver.push_hierarchy(moving);
+    driver.set_screen(settled);
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::ZERO;
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 920.0)]);
+}
+
+#[tokio::test]
+async fn deja98_tap_on_never_settling_screen_still_taps_within_bound() {
+    // A screen that never settles (e.g. a running animation) must not fail or stall the tap:
+    // after `tap_settle_timeout` it taps the last seen frame, as before the settle existed.
+    let ws = TempDir::new("deja98-never-settles");
+    let driver = MockDriver::full();
+    for i in 0..400 {
+        let ticker = node(
+            1,
+            None,
+            "ticker",
+            &format!("tick {i}"),
+            UiRect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        driver.push_hierarchy(deja98_field(
+            UiRect::new(0.0, 200.0, 390.0, 40.0),
+            Some(ticker),
+        ));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "settle must stay bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja98_tap_settle_failure_does_not_fail_the_tap() {
+    // A failed observation during the settle only ends it early; the tap still runs.
+    let ws = TempDir::new("deja98-settle-error");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.push_hierarchy_err("observation blip");
+    driver.set_screen(screen);
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+}
+
+fn deja98_web_button(hittable: bool) -> UiHierarchy {
+    let mut btn = node(
+        0,
+        None,
+        "pay_btn",
+        "Pay now",
+        UiRect::new(100.0, 200.0, 180.0, 48.0),
+    );
+    btn.source = "web".to_string();
+    btn.hittable = hittable;
+    hierarchy_of(vec![btn])
+}
+
+#[tokio::test]
+async fn deja98_web_target_occluded_during_settle_is_not_tapped_at_stale_point() {
+    // Codex R1 F1: a target hittable at lookup but covered by a modal while the screen settles
+    // must not get the stale tap. It is looked up again: `optional` skips it, otherwise the
+    // step fails as an occluded selector.
+    let ws = TempDir::new("deja98-web-occluded");
+    let caps = DriverCapabilities::with([
+        DriverCapability::AccessibilityTree,
+        DriverCapability::CompoundAct,
+    ]);
+    for (yaml, optional) in [
+        (
+            "appId: http://127.0.0.1:4174\n---\n- tapOn:\n    id: pay_btn\n    optional: true\n",
+            true,
+        ),
+        (
+            "appId: http://127.0.0.1:4174\n---\n- tapOn:\n    id: pay_btn\n",
+            false,
+        ),
+    ] {
+        let driver = MockDriver::with_caps("web", caps.clone());
+        driver.push_hierarchy(deja98_web_button(true));
+        driver.set_screen(deja98_web_button(false));
+        let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+        cfg.default_step_timeout = Duration::from_millis(200);
+        let out = FlowExecutor::new(cfg)
+            .execute_yaml(&driver, yaml, &CancellationToken::new())
+            .await;
+        assert_eq!(out.passed, optional, "{:#?}", out.failed_step);
+        assert!(
+            deja98_taps(&driver).is_empty(),
+            "no tap onto the covering modal"
+        );
+        if !optional {
+            assert_eq!(
+                out.failure.as_ref().map(|f| f.category),
+                Some(FailureCategory::Selector)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn deja98_settle_skips_known_hash_for_selectors_that_can_match_disabled_nodes() {
+    // Codex R1 F2: the settle must follow the selector wait's cache rules. A selector that can
+    // match disabled nodes needs full captures, so no settle capture may send `knownHash`.
+    let ws = TempDir::new("deja98-known-hash");
+    let driver = MockDriver::full();
+    let mut field = node(
+        0,
+        None,
+        "today.answer",
+        "Answer",
+        UiRect::new(0.0, 200.0, 390.0, 40.0),
+    );
+    field.enabled = false;
+    driver.set_screen(hierarchy_of(vec![field]));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n    enabled: false\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let known: Vec<_> = driver
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            DriverEvent::Hierarchy { known_hash } => known_hash,
+            _ => None,
+        })
+        .collect();
+    assert!(known.is_empty(), "settle sent knownHash: {known:?}");
+}
+
+#[tokio::test]
+async fn deja98_settle_waits_for_tap_point_not_only_hash() {
+    // Codex R1 F3: `visible_frame` is not hashed, so a clipping animation can move the tap point
+    // while the hash stays the same. The tap must wait until the point itself is stable.
+    let ws = TempDir::new("deja98-visible-frame");
+    let with_visible = |y: f64| {
+        let mut n = node(
+            0,
+            None,
+            "today.answer",
+            "Answer",
+            UiRect::new(0.0, 200.0, 390.0, 400.0),
+        );
+        n.visible_frame = Some(UiRect::new(0.0, y, 390.0, 40.0));
+        hierarchy_of(vec![n])
+    };
+    let driver = MockDriver::full();
+    driver.push_hierarchy(with_visible(500.0));
+    driver.push_hierarchy(with_visible(400.0));
+    driver.set_screen(with_visible(300.0));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+#[tokio::test]
+async fn deja98_settle_lets_an_in_flight_capture_finish_at_the_deadline() {
+    // Codex R1 F4: dropping an in-flight iOS hierarchy request marks the runner dirty and
+    // forces a recycle. A capture still running at the settle deadline must complete.
+    let ws = TempDir::new("deja98-in-flight");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.set_screen(screen);
+    {
+        let mut st = driver.state.lock().unwrap();
+        st.hierarchy_delays.push_back(Duration::ZERO);
+        st.hierarchy_delays.push_back(Duration::from_millis(200));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(50);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let events = driver.events();
+    let tap_at = events
+        .iter()
+        .position(|e| matches!(e, DriverEvent::Tap(..)))
+        .expect("tap dispatched");
+    let captures_before_tap = events[..tap_at]
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::Hierarchy { .. }))
+        .count();
+    assert_eq!(
+        captures_before_tap, 2,
+        "the delayed settle capture completed: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn deja98_reacquired_target_settles_again_before_the_tap() {
+    // Codex R2 F1: when the target briefly leaves the screen during the settle, the target found
+    // again must settle too, within the same deadline, before it is tapped.
+    let ws = TempDir::new("deja98-reacquire");
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    let driver = MockDriver::full();
+    driver.push_hierarchy(at(100.0)); // lookup
+    driver.push_hierarchy(hierarchy_of(vec![node(
+        0,
+        None,
+        "spinner",
+        "Loading",
+        UiRect::new(0.0, 0.0, 10.0, 10.0),
+    )])); // settle: complete capture without the target
+    driver.push_hierarchy(at(600.0)); // second lookup: target back, still moving
+    driver.push_hierarchy(at(400.0));
+    driver.set_screen(at(300.0));
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+#[tokio::test]
+async fn deja98_hung_settle_capture_cannot_hold_the_tap() {
+    // Codex R2 F2: a capture that hangs past the deadline (e.g. a Web CDP request) gets only the
+    // short grace, then the tap is dispatched at the last seen position.
+    let ws = TempDir::new("deja98-hung-capture");
+    let driver = MockDriver::full();
+    let screen = deja98_field(UiRect::new(0.0, 200.0, 390.0, 40.0), None);
+    driver.push_hierarchy(screen.clone());
+    driver.set_screen(screen);
+    {
+        let mut st = driver.state.lock().unwrap();
+        st.hierarchy_delays.push_back(Duration::ZERO);
+        st.hierarchy_delays.push_back(Duration::from_secs(30));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(50);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 220.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "hung capture held the tap: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja98_settle_compares_the_dispatched_relative_point() {
+    // Codex R2 F3: with an explicit relative `point`, the tap lands inside the full frame, so an
+    // animated clip (`visible_frame`) must not keep the settle waiting.
+    let ws = TempDir::new("deja98-relative-point");
+    let driver = MockDriver::full();
+    for i in 0..200 {
+        let mut n = node(
+            0,
+            None,
+            "today.answer",
+            "Answer",
+            UiRect::new(0.0, 200.0, 400.0, 100.0),
+        );
+        n.visible_frame = Some(UiRect::new(0.0, 200.0, 400.0, 10.0 + f64::from(i % 50)));
+        driver.push_hierarchy(hierarchy_of(vec![n]));
+    }
+    let started = Instant::now();
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n    point: \"50%,50%\"\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(200.0, 250.0)]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "settle waited on the clip: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja98_late_target_keeps_its_full_settle() {
+    // Codex R3 F1: the settle budget starts at the first match, so a target that appears late in
+    // the lookup still settles instead of being tapped on its first, still-moving frame.
+    let ws = TempDir::new("deja98-late-settle");
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    let empty = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let driver = MockDriver::full();
+    for _ in 0..6 {
+        driver.push_hierarchy(empty.clone());
+    }
+    driver.push_hierarchy(at(600.0));
+    driver.push_hierarchy(at(400.0));
+    driver.set_screen(at(300.0));
+    {
+        let mut st = driver.state.lock().unwrap();
+        for _ in 0..6 {
+            st.hierarchy_delays.push_back(Duration::from_millis(60));
+        }
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(300);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert_eq!(deja98_taps(&driver), vec![(195.0, 320.0)]);
+}
+
+/// Writes `files` to a workspace, runs `root.yaml` from disk and from a closure snapshot, checks
+/// that both agree on the failing step's source, and returns the outcome.
+async fn deja100_run(
+    files: &[(&str, &str)],
+    driver: &MockDriver,
+) -> deja_flow::FlowExecutionOutcome {
+    let ws = TempDir::new("deja100");
+    for (path, text) in files {
+        let path = ws.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        fs::write(path, text).expect("flow");
+    }
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    let root = ws.path().join("root.yaml");
+    let cancel = CancellationToken::new();
+    let from_disk = FlowExecutor::new(config.clone())
+        .execute_file(driver, &root, &cancel)
+        .await;
+    let closure = collect_flow_closure(
+        &fs::canonicalize(ws.path()).expect("workspace"),
+        &fs::canonicalize(&root).expect("root"),
+    )
+    .expect("closure");
+    let from_snapshot = FlowExecutor::new(config.with_closure_snapshot(&closure))
+        .execute_file(driver, &root, &cancel)
+        .await;
+    assert_eq!(
+        from_disk.failed_step.as_ref().map(|f| &f.source),
+        from_snapshot.failed_step.as_ref().map(|f| &f.source),
+    );
+    from_disk
+}
+
+fn deja100_source(out: &deja_flow::FlowExecutionOutcome) -> (Option<&str>, Option<u32>) {
+    let source = out
+        .failed_step
+        .as_ref()
+        .expect("failed step")
+        .source
+        .as_ref()
+        .expect("source");
+    (source.flow_file.as_deref(), source.flow_line)
+}
+
+#[tokio::test]
+async fn deja100_innermost_failing_step_owns_the_source() {
+    let driver = MockDriver::full();
+    let missing = "- assertVisible: Missing\n";
+    let child_ok = "appId: dev.deja.checkout\n---\n- back\n";
+    let child_fails = format!("appId: dev.deja.checkout\n---\n- back\n\n{missing}");
+    let cases: Vec<(String, String, (&str, u32))> = vec![
+        // Parent step after a passing subflow: the child was popped.
+        (
+            format!("appId: dev.deja.checkout\n---\n- runFlow: sub/child.yaml\n{missing}"),
+            child_ok.to_string(),
+            ("root.yaml", 4),
+        ),
+        // Child step.
+        (
+            "appId: dev.deja.checkout\n---\n- runFlow: sub/child.yaml\n".to_string(),
+            child_fails.clone(),
+            ("sub/child.yaml", 5),
+        ),
+        // Child step reached through retry.
+        (
+            "appId: dev.deja.checkout\n---\n- retry:\n    maxRetries: 1\n    file: sub/child.yaml\n"
+                .to_string(),
+            child_fails,
+            ("sub/child.yaml", 5),
+        ),
+        // Inline blocks.
+        (
+            "appId: dev.deja.checkout\n---\n- repeat:\n    times: 1\n    commands:\n      - runFlow:\n          commands:\n            - back\n            - assertVisible: Missing\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 9),
+        ),
+        // Hooks.
+        (
+            "appId: dev.deja.checkout\nonFlowStart:\n  - assertVisible: Missing\n---\n- back\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 3),
+        ),
+        (
+            "appId: dev.deja.checkout\nonFlowComplete:\n  - back\n  - assertVisible: Missing\n---\n- back\n"
+                .to_string(),
+            child_ok.to_string(),
+            ("root.yaml", 4),
+        ),
+        // A subflow that cannot be parsed is blamed on the step that references it.
+        (
+            "appId: dev.deja.checkout\n---\n- back\n- runFlow: sub/child.yaml\n".to_string(),
+            "appId: dev.deja.checkout\n---\n- noSuchCommand: 1\n".to_string(),
+            ("root.yaml", 4),
+        ),
+    ];
+    for (root, child, (file, line)) in &cases {
+        let out = deja100_run(&[("root.yaml", root), ("sub/child.yaml", child)], &driver).await;
+        assert!(!out.passed);
+        assert_eq!(deja100_source(&out), (Some(*file), Some(*line)), "{root}");
+    }
+}
+
+#[tokio::test]
+async fn deja100_string_flows_have_a_line_but_no_file_and_early_errors_have_neither() {
+    let ws = TempDir::new("deja100-string");
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    let executor = FlowExecutor::new(config);
+    let driver = MockDriver::full();
+    let cancel = CancellationToken::new();
+    let out = executor
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- back\n- assertVisible: Missing\n",
+            &cancel,
+        )
+        .await;
+    assert_eq!(deja100_source(&out), (None, Some(4)));
+
+    let out = executor.execute_yaml(&driver, "- nope: 1\n", &cancel).await;
+    assert_eq!(out.failed_step.expect("failed step").source, None);
+}
+
+#[tokio::test]
+async fn deja100_flow_file_is_redacted() {
+    let ws = TempDir::new("deja100-secret");
+    fs::write(
+        ws.path().join("hunter2-secret.yaml"),
+        "appId: dev.deja.checkout\n---\n- assertVisible: Missing\n",
+    )
+    .expect("flow");
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::ZERO;
+    config.redactor = create_redactor(
+        &ws.path().to_string_lossy(),
+        None,
+        &["hunter2-secret".to_string()],
+    );
+    let out = FlowExecutor::new(config)
+        .execute_file(
+            &MockDriver::full(),
+            Path::new("hunter2-secret.yaml"),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        deja100_source(&out),
+        (Some("<redacted-fixture-value>.yaml"), Some(3))
+    );
+    assert!(
+        !serde_json::to_string(&out)
+            .expect("json")
+            .contains("hunter2")
+    );
+}
+
+#[tokio::test]
+async fn deja99_no_keyboard_focus_is_unknown_unless_the_app_crashed() {
+    let flow = [(
+        "root.yaml",
+        "appId: dev.deja.checkout\n---\n- inputText: hi\n",
+    )];
+    let driver = MockDriver::full();
+    driver.state.lock().unwrap().no_keyboard_focus = true;
+
+    let out = deja100_run(&flow, &driver).await;
+    let step = out.failed_step.as_ref().expect("failed step");
+    assert_eq!(step.kind, StepFailureKind::NoKeyboardFocus);
+    assert_eq!(step.message, "no keyboard focus: no focused text field");
+    let failure = out.failure.expect("failure");
+    assert_eq!(failure.category, FailureCategory::Unknown);
+    assert!(!failure.repair_eligible);
+    assert!(out.crash_probe_completed, "the crash probe must still run");
+
+    driver.state.lock().unwrap().crash_signal = Some(DriverCrashSignal {
+        source: CrashSignalSource::CrashReport,
+        report_file: Some("app.ips".to_string()),
+        process: None,
+        detail: None,
+    });
+    let out = deja100_run(&flow, &driver).await;
+    let failure = out.failure.expect("failure");
+    assert_eq!(failure.category, FailureCategory::AppCrash);
+    assert!(!failure.repair_eligible);
+}
+
+#[tokio::test]
+async fn deja83_missed_waits_and_scrolls_list_similar_ids_first() {
+    let mut nodes: Vec<UiNode> = (0..56)
+        .map(|i| {
+            let frame = UiRect::new(0.0, 10.0 * i as f64, 390.0, 10.0);
+            node(i, None, &format!("post.{i}"), &format!("Post {i}"), frame)
+        })
+        .collect();
+    for (i, name) in ["home", "search", "inbox", "profile"].iter().enumerate() {
+        let frame = UiRect::new(90.0 * i as f64, 800.0, 90.0, 40.0);
+        nodes.push(node(56 + i, None, &format!("tab.{name}"), "", frame));
+    }
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(nodes));
+    for step in [
+        "- assertVisible:\n    id: tab.feed\n",
+        "- scrollUntilVisible:\n    element:\n      id: tab.feed\n    timeout: 3000\n",
+    ] {
+        let root = format!("appId: dev.deja.checkout\n---\n{step}");
+        let out = deja100_run(&[("root.yaml", &root)], &driver).await;
+        let context = out
+            .failed_step
+            .expect("failed step")
+            .visible_context
+            .expect("visible context");
+        assert_eq!(
+            context.items()[..4],
+            ["tab.home", "tab.search", "tab.inbox", "tab.profile"],
+            "{step}"
+        );
+    }
+}
+
+#[test]
+fn junit_redaction_hides_a_url_password_when_a_fixture_value_covers_the_scheme() {
+    let redactor = create_redactor(
+        "/tmp/ws",
+        None,
+        &["blue-sample", "sample postgres"].map(String::from),
+    );
+    let provider = provider_key_redactor(std::iter::empty::<(&str, &str)>());
+    let xml = "<testsuite><testcase name=\"a\"><failure message=\"blue-sample postgres://user:supersecretpw@db.example.com\"/></testcase></testsuite>";
+    let redacted = redact_junit_with_redactors(xml, &redactor, &provider);
+    assert!(redacted.contains("@db.example.com"), "{redacted}");
+    for secret in ["supersecretpw", "blue-", "postgres"] {
+        assert!(!redacted.contains(secret), "{redacted}");
+    }
 }

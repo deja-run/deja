@@ -381,6 +381,21 @@ pub struct WalkFailure {
     pub crash: Option<CrashSignal>,
 }
 
+/// What has to be equal for two failed attempts of a flow to count as the same failure.
+///
+/// A timeout ignores the step: where the flow was when the time ran out varies between attempts, so
+/// two timeouts at different steps are still one consistent failure, not a flaky run.
+#[must_use]
+pub fn failure_signature(
+    failure: Option<&WalkFailure>,
+) -> (Option<FailureCategory>, Option<String>) {
+    match failure {
+        Some(f) if f.category == FailureCategory::Timeout => (Some(f.category), None),
+        Some(f) => (Some(f.category), f.failing_step.clone()),
+        None => (None, None),
+    }
+}
+
 /// Kind of artifact emitted by a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -394,6 +409,14 @@ pub enum ArtifactKind {
     ModelMetrics,
     Junit,
     Manifest,
+    /// Screen when a failed attempt ended (PNG).
+    FailureScreenshot,
+    /// Last UI hierarchy seen in a failed attempt (JSON).
+    FailureHierarchy,
+    /// What failed in an attempt, and where (JSON).
+    FailureTrace,
+    /// Copy of the `.ips` report of a crash that failed an attempt.
+    CrashReport,
 }
 
 /// Artifact path (and optional checksum) recorded on a run report.
@@ -404,6 +427,9 @@ pub struct RunArtifact {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 1-based failed attempt this belongs to; set only on failure evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 /// Non-auto-committed source diff produced by a bounded selector repair.

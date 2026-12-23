@@ -368,11 +368,13 @@ fn exposes_id_of_assert_visible() {
 }
 
 // =============================================================================================
-// All 29 checked-in YAML files across demo/live-evidence/**, spikes/**, and .github/workflows/*.yml
+// Checked-in flow YAML: `spikes/**`, and the retired prototype's `demo/live-evidence/**`. The latter
+// lives in a fixture root that keeps the original relative paths, because closure hashes cover them.
 
 #[test]
 fn all_checked_in_repo_yamls_match_typescript_sha256_goldens() {
-    let root = repo_root();
+    let repo = repo_root();
+    let prototype = repo.join("crates/deja-core/tests/fixtures/prototype-goldens");
     let expected: &[(&str, usize, &str, &str)] = &[
         (
             "demo/live-evidence/android/cold-saved-checkout.yaml",
@@ -527,6 +529,11 @@ fn all_checked_in_repo_yamls_match_typescript_sha256_goldens() {
     ];
 
     for &(rel_path, expected_count, expected_file_hash, expected_closure_hash) in expected {
+        let root = if rel_path.starts_with("demo/") {
+            &prototype
+        } else {
+            &repo
+        };
         let full = root.join(rel_path);
         let contents =
             fs::read_to_string(&full).unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
@@ -539,7 +546,7 @@ fn all_checked_in_repo_yamls_match_typescript_sha256_goldens() {
             "file assertion hash mismatch for {rel_path}"
         );
 
-        let closure = collect_flow_closure(&root, &full)
+        let closure = collect_flow_closure(root, &full)
             .unwrap_or_else(|e| panic!("collect_flow_closure failed on {rel_path}: {e}"));
         let actual_closure_hash = assertions_sha256(&closure)
             .unwrap_or_else(|e| panic!("assertions_sha256 failed on {rel_path}: {e}"));

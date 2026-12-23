@@ -22,11 +22,11 @@ struct Args {
     #[arg(long)]
     require_clean: bool,
 
-    /// Verify `docs/results-chart.svg` matches `demo/live-evidence/` run reports.
+    /// Verify `docs/results-chart.svg` matches the data in `docs/benchmarks/`.
     #[arg(long)]
     check_chart: bool,
 
-    /// Regenerate `docs/results-chart.svg` from `demo/live-evidence/` run reports and exit.
+    /// Regenerate `docs/results-chart.svg` from the data in `docs/benchmarks/` and exit.
     #[arg(long, conflicts_with_all = ["check_chart", "require_clean"])]
     render_chart: bool,
 }

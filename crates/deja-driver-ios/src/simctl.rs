@@ -7,9 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -223,6 +224,20 @@ pub fn map_privacy_service(raw: &str) -> Result<&'static str> {
     }
 }
 
+/// Maps one launch permission onto a `xcrun simctl privacy` service and action (fail-closed).
+///
+/// `None` for `notifications`: flows written for Maestro set it, but `simctl` has no such service.
+pub fn map_privacy_permission(
+    service: &str,
+    action: &str,
+) -> Result<Option<(&'static str, &'static str)>> {
+    let action = map_privacy_action(action)?;
+    if service.trim().eq_ignore_ascii_case("notifications") {
+        return Ok(None);
+    }
+    Ok(Some((map_privacy_service(service)?, action)))
+}
+
 /// Validates media paths for `xcrun simctl addmedia` (non-empty list of existing, regular,
 /// non-symlink UTF-8 file paths that do not start with `-`).
 pub fn validate_media_paths(paths: &[PathBuf]) -> Result<Vec<String>> {
@@ -343,6 +358,27 @@ pub fn validate_launch_inputs(
     Ok(bundle)
 }
 
+const ACCESSIBILITY_DOMAIN: &str = "com.apple.Accessibility";
+const REDUCE_MOTION_KEY: &str = "ReduceMotionEnabled";
+
+/// A simulator's Reduce Motion preference, as stored in `com.apple.Accessibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceMotionState {
+    /// The key was never written, which iOS treats as off.
+    Unset,
+    Off,
+    On,
+}
+
+/// Whether `err` is `defaults` exiting 1 with one of `messages`, i.e. reporting a missing key.
+fn is_missing_default(err: &IosDriverError, messages: &[&str]) -> bool {
+    matches!(
+        err,
+        IosDriverError::CommandFailed { status: Some(1), stderr, .. }
+            if messages.iter().any(|m| stderr.contains(m))
+    )
+}
+
 impl Simctl {
     pub fn new() -> Self {
         Self::default()
@@ -365,6 +401,15 @@ impl Simctl {
     }
 
     async fn run_simctl(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.run_simctl_with_input(args, None).await
+    }
+
+    /// `input` never shows up in logs or errors: it can be a secret.
+    async fn run_simctl_with_input(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> Result<std::process::Output> {
         let mut cmd = self.command();
         cmd.args(args);
         debug!(
@@ -372,13 +417,25 @@ impl Simctl {
             arg_count = args.len(),
             "running xcrun simctl"
         );
-        let output = cmd
-            .output()
-            .await
-            .map_err(|source| IosDriverError::CommandSpawn {
-                program: "xcrun".to_string(),
-                source,
-            })?;
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let spawn_error = |source| IosDriverError::CommandSpawn {
+            program: "xcrun".to_string(),
+            source,
+        };
+        let mut child = cmd.spawn().map_err(spawn_error)?;
+        let stdin = child.stdin.take();
+        let write_input = async move {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                // A command that fails early closes its input; its exit status tells the reason.
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let ((), output) = tokio::join!(write_input, child.wait_with_output());
+        let output = output.map_err(spawn_error)?;
         if !output.status.success() {
             return Err(IosDriverError::CommandFailed {
                 program: "xcrun simctl".to_string(),
@@ -428,9 +485,13 @@ impl Simctl {
         // applying `"all"` first so specific service entries can override it deterministically.
         let mut validated: Vec<(&'static str, &'static str)> = Vec::with_capacity(perms.len());
         for (raw_service, raw_action) in perms {
-            let service = map_privacy_service(raw_service)?;
-            let action = map_privacy_action(raw_action)?;
-            validated.push((service, action));
+            match map_privacy_permission(raw_service, raw_action)? {
+                Some(permission) => validated.push(permission),
+                None => warn!(
+                    "the iOS Simulator cannot preset the `notifications` permission; the app still \
+                     shows the system prompt"
+                ),
+            }
         }
         validated.sort_by_key(|(service, _)| if *service == "all" { 0u8 } else { 1u8 });
 
@@ -462,6 +523,36 @@ impl Simctl {
         Ok(())
     }
 
+    /// Text on the simulator's clipboard, or `None` when it holds none.
+    pub async fn get_clipboard(&self, udid: &str) -> Result<Option<String>> {
+        let canonical = validate_udid(udid)?;
+        let output = self.run_simctl(&["pbpaste", &canonical]).await?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok((!text.is_empty()).then_some(text))
+    }
+
+    pub async fn set_clipboard(&self, udid: &str, text: &str) -> Result<()> {
+        let canonical = validate_udid(udid)?;
+        self.run_simctl_with_input(&["pbcopy", &canonical], Some(text))
+            .await?;
+        Ok(())
+    }
+
+    /// The simulator keeps the location until it is set again or cleared.
+    pub async fn set_location(&self, udid: &str, latitude: f64, longitude: f64) -> Result<()> {
+        let canonical = validate_udid(udid)?;
+        // A range never contains NaN.
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return Err(IosDriverError::InvalidArgument(
+                "latitude must be from -90 to 90 and longitude from -180 to 180".to_string(),
+            ));
+        }
+        let point = format!("{latitude},{longitude}");
+        self.run_simctl(&["location", &canonical, "set", &point])
+            .await?;
+        Ok(())
+    }
+
     /// Enables or disables iOS Simulator Reduce Motion (`com.apple.Accessibility ReduceMotionEnabled`)
     /// so UIKit and SwiftUI respect reduced motion without breaking animation completion callbacks.
     pub async fn set_reduce_motion(&self, udid: &str, enabled: bool) -> Result<()> {
@@ -472,13 +563,82 @@ impl Simctl {
             &canonical,
             "defaults",
             "write",
-            "com.apple.Accessibility",
-            "ReduceMotionEnabled",
+            ACCESSIBILITY_DOMAIN,
+            REDUCE_MOTION_KEY,
             "-int",
             value,
         ])
         .await?;
         Ok(())
+    }
+
+    /// Reads the current Reduce Motion preference. Anything other than `1`, `0`, or a missing key is
+    /// an error, so callers never mistake an unreadable value for a known one.
+    pub async fn read_reduce_motion(&self, udid: &str) -> Result<ReduceMotionState> {
+        let canonical = validate_udid(udid)?;
+        let args = [
+            "spawn",
+            &canonical,
+            "defaults",
+            "read",
+            ACCESSIBILITY_DOMAIN,
+            REDUCE_MOTION_KEY,
+        ];
+        let output = match self.run_simctl(&args).await {
+            Ok(output) => output,
+            Err(err) if is_missing_default(&err, &["Could not find key", "does not exist"]) => {
+                return Ok(ReduceMotionState::Unset);
+            }
+            Err(err) => return Err(err),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        match stdout.trim() {
+            "1" => Ok(ReduceMotionState::On),
+            "0" => Ok(ReduceMotionState::Off),
+            other => Err(IosDriverError::CommandFailed {
+                program: "xcrun simctl".to_string(),
+                args: args.join(" "),
+                status: output.status.code(),
+                stderr: format!("unexpected {REDUCE_MOTION_KEY} value {other:?}"),
+            }),
+        }
+    }
+
+    /// Puts Reduce Motion back to `prior` after [`Self::set_reduce_motion`] turned it on.
+    pub async fn restore_reduce_motion(&self, udid: &str, prior: ReduceMotionState) -> Result<()> {
+        match prior {
+            ReduceMotionState::On => Ok(()),
+            ReduceMotionState::Off => self.set_reduce_motion(udid, false).await,
+            ReduceMotionState::Unset => {
+                let canonical = validate_udid(udid)?;
+                let deleted = self
+                    .run_simctl(&[
+                        "spawn",
+                        &canonical,
+                        "defaults",
+                        "delete",
+                        ACCESSIBILITY_DOMAIN,
+                        REDUCE_MOTION_KEY,
+                    ])
+                    .await;
+                match deleted {
+                    Err(err)
+                        if !is_missing_default(
+                            &err,
+                            &[
+                                "Could not find key",
+                                "does not exist",
+                                "not found",
+                                "There is no",
+                            ],
+                        ) =>
+                    {
+                        Err(err)
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
     }
 
     pub async fn ensure_booted(&self, udid: &str) -> Result<()> {
@@ -705,30 +865,42 @@ impl Simctl {
         let targets = self
             .prepare_clear_state_targets(udid, bundle_id, cancel)
             .await?;
+        wipe_state_targets_cancellable(targets, cancel).await
+    }
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let mut cancel_on_drop = WipeCancelOnDrop::new(Arc::clone(&cancel_flag));
-        let flag_for_worker = Arc::clone(&cancel_flag);
-        let mut handle = tokio::task::spawn_blocking(move || {
-            clear_state_targets_sync(&targets, &flag_for_worker)
-        });
+    /// Terminates `bundle_id` and copies its persistent state (private `data` container
+    /// `Documents/`, `Library/`, `tmp/` plus every App Group container's children except the
+    /// container-manager metadata plist) into the absolute, not-yet-existing directory `dest`.
+    /// See [`snapshot_state_targets`] for the layout.
+    pub async fn snapshot_app_state_cancellable(
+        &self,
+        udid: &str,
+        bundle_id: &str,
+        dest: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let targets = self
+            .prepare_clear_state_targets(udid, bundle_id, cancel)
+            .await?;
+        snapshot_state_targets(&targets, dest, cancel).await
+    }
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                cancel_flag.store(true, Ordering::SeqCst);
-                let _ = handle.await;
-                cancel_on_drop.disarm();
-                Err(IosDriverError::Cancelled)
-            }
-            res = &mut handle => {
-                cancel_on_drop.disarm();
-                res.map_err(|err| {
-                    IosDriverError::InvalidPath(format!("clear_state task failed: {err}"))
-                })??;
-                Ok(())
-            }
-        }
+    /// Terminates `bundle_id`, re-resolves its containers, validates the snapshot at `src`, wipes
+    /// the app state exactly like [`Self::clear_state_cancellable`], then copies the snapshot back.
+    /// Fails before wiping anything when `src` references an App Group the app no longer has.
+    pub async fn restore_app_state_cancellable(
+        &self,
+        udid: &str,
+        bundle_id: &str,
+        src: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let targets = self
+            .prepare_clear_state_targets(udid, bundle_id, cancel)
+            .await?;
+        let copies = plan_restore_copies(&targets, src)?;
+        wipe_state_targets_cancellable(targets, cancel).await?;
+        run_restore_copies(&copies, cancel).await
     }
 
     async fn list_app_group_containers(
@@ -736,7 +908,7 @@ impl Simctl {
         canonical_udid: &str,
         bundle_id: &str,
         cancel: &CancellationToken,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<(String, PathBuf)>> {
         if cancel.is_cancelled() {
             return Err(IosDriverError::Cancelled);
         }
@@ -768,7 +940,37 @@ impl Simctl {
                 stderr: stderr.trim().to_string(),
             });
         }
-        parse_app_group_containers(&String::from_utf8_lossy(&output.stdout))
+        parse_app_group_container_entries(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+/// Wipes `targets` on a blocking worker, cooperatively cancelling it and awaiting its exit BEFORE
+/// returning `IosDriverError::Cancelled` so no background deletion can race a later app launch.
+async fn wipe_state_targets_cancellable(
+    targets: ClearStateTargets,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_on_drop = WipeCancelOnDrop::new(Arc::clone(&cancel_flag));
+    let flag_for_worker = Arc::clone(&cancel_flag);
+    let mut handle =
+        tokio::task::spawn_blocking(move || clear_state_targets_sync(&targets, &flag_for_worker));
+
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            cancel_flag.store(true, Ordering::SeqCst);
+            let _ = handle.await;
+            cancel_on_drop.disarm();
+            Err(IosDriverError::Cancelled)
+        }
+        res = &mut handle => {
+            cancel_on_drop.disarm();
+            res.map_err(|err| {
+                IosDriverError::InvalidPath(format!("clear_state task failed: {err}"))
+            })??;
+            Ok(())
+        }
     }
 }
 
@@ -777,7 +979,8 @@ impl Simctl {
 pub(crate) struct ClearStateTargets {
     pub canonical_udid: String,
     pub data_container: PathBuf,
-    pub group_containers: Vec<PathBuf>,
+    /// `(group_id, container_path)` pairs reported by `get_app_container ... groups`.
+    pub group_containers: Vec<(String, PathBuf)>,
 }
 
 /// Synchronously wipes the private `data` container and every App Group container in `targets`
@@ -791,7 +994,7 @@ pub(crate) fn clear_state_targets_sync(
         &targets.canonical_udid,
         cancelled,
     )?;
-    for group_path in &targets.group_containers {
+    for (_, group_path) in &targets.group_containers {
         clear_app_group_container_cancellable(group_path, &targets.canonical_udid, cancelled)?;
     }
     Ok(())
@@ -821,6 +1024,383 @@ impl Drop for WipeCancelOnDrop {
             self.flag.store(true, Ordering::SeqCst);
         }
     }
+}
+
+const CONTAINER_METADATA_PLIST: &str = ".com.apple.mobile_container_manager.metadata.plist";
+const DATA_CONTAINER_SUBDIRS: [&str; 3] = ["Documents", "Library", "tmp"];
+
+/// Validates an App Group identifier as a safe single path component for checkpoint snapshot
+/// layouts (`groups/<group_id>/`): non-empty, at most 255 bytes, ASCII alphanumerics plus `.`,
+/// `-`, `_`, and never `.` or `..`.
+pub fn validate_app_group_id(group_id: &str) -> Result<()> {
+    let valid = !group_id.is_empty()
+        && group_id.len() <= 255
+        && group_id != "."
+        && group_id != ".."
+        && group_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(IosDriverError::InvalidPath(format!(
+            "unsafe App Group identifier `{group_id}`"
+        )))
+    }
+}
+
+/// Requires `path` to be absolute and, when it exists, to not itself be a symlink (ancestors may
+/// be symlinks, e.g. `/var` -> `/private/var`). Returns its metadata when present.
+fn checkpoint_dir_metadata(path: &Path, what: &str) -> Result<Option<std::fs::Metadata>> {
+    if !path.is_absolute() {
+        return Err(IosDriverError::InvalidPath(format!(
+            "{what} must be an absolute path: {}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(IosDriverError::InvalidPath(format!(
+            "refusing symlink {what} {}",
+            path.display()
+        ))),
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(IosDriverError::Io {
+            context: format!("stat {what} {}", path.display()),
+            source,
+        }),
+    }
+}
+
+/// Like [`checkpoint_dir_metadata`] but additionally requires an existing entry to be a real
+/// directory. Returns `false` when `path` does not exist.
+fn checkpoint_dir_exists(path: &Path, what: &str) -> Result<bool> {
+    match checkpoint_dir_metadata(path, what)? {
+        Some(meta) if meta.is_dir() => Ok(true),
+        Some(_) => Err(IosDriverError::InvalidPath(format!(
+            "{what} is not a directory: {}",
+            path.display()
+        ))),
+        None => Ok(false),
+    }
+}
+
+/// Refuses symlinks, canonicalizes `container_path`, and enforces `verify` confinement.
+fn canonical_confined_container(
+    container_path: &Path,
+    canonical_udid: &str,
+    what: &str,
+    verify: fn(&Path, &str) -> Result<()>,
+) -> Result<PathBuf> {
+    if !checkpoint_dir_exists(container_path, what)? {
+        return Err(IosDriverError::InvalidPath(format!(
+            "{what} does not exist: {}",
+            container_path.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(container_path).map_err(|source| IosDriverError::Io {
+        context: format!("canonicalize {what} {}", container_path.display()),
+        source,
+    })?;
+    verify(&canonical, canonical_udid)?;
+    Ok(canonical)
+}
+
+/// Returns the canonical `<canonical_container>/<name>` subdirectory when it exists as a real,
+/// confined directory, `None` when absent, and an error for symlinks or non-directories.
+fn confined_container_subdir(canonical_container: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let subdir = canonical_container.join(name);
+    if !checkpoint_dir_exists(&subdir, "container subdir")? {
+        return Ok(None);
+    }
+    let canonical_sub = std::fs::canonicalize(&subdir).map_err(|source| IosDriverError::Io {
+        context: format!("canonicalize container subdir {}", subdir.display()),
+        source,
+    })?;
+    if !canonical_sub.starts_with(canonical_container) {
+        return Err(IosDriverError::InvalidPath(format!(
+            "container subdir escaped confinement: {}",
+            canonical_sub.display()
+        )));
+    }
+    Ok(Some(canonical_sub))
+}
+
+/// Creates one snapshot directory owner-only (`0700`): snapshots hold real app data such as
+/// sessions, whatever directory the caller put them in.
+fn create_checkpoint_dir(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|source| IosDriverError::Io {
+        context: format!("create checkpoint directory {}", path.display()),
+        source,
+    })
+}
+
+/// Copies `targets` into the absolute, not-yet-existing directory `dest` (created here; its
+/// parent directories are created when missing) using APFS clones (`/bin/cp -c -R`, which falls
+/// back to a regular copy on non-APFS volumes). Symlinks are copied as links, never followed.
+///
+/// Layout:
+/// - `data/{Documents,Library,tmp}`: the private data container subdirectories that exist.
+/// - `groups/<group_id>/...`: every App Group container's top-level entries except
+///   `.com.apple.mobile_container_manager.metadata.plist`.
+///
+/// On failure (including cancellation) the partially written `dest` is removed best-effort.
+pub(crate) async fn snapshot_state_targets(
+    targets: &ClearStateTargets,
+    dest: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if checkpoint_dir_metadata(dest, "checkpoint destination")?.is_some() {
+        return Err(IosDriverError::InvalidPath(format!(
+            "checkpoint destination already exists: {}",
+            dest.display()
+        )));
+    }
+    let canonical_udid = validate_udid(&targets.canonical_udid)?;
+
+    // Validate and plan every copy before creating anything.
+    let data_container = canonical_confined_container(
+        &targets.data_container,
+        &canonical_udid,
+        "app container",
+        verify_container_confinement,
+    )?;
+    let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for name in DATA_CONTAINER_SUBDIRS {
+        if let Some(sub) = confined_container_subdir(&data_container, name)? {
+            copies.push((sub, dest.join("data").join(name)));
+        }
+    }
+    let mut group_ids = std::collections::BTreeSet::new();
+    for (group_id, group_path) in &targets.group_containers {
+        validate_app_group_id(group_id)?;
+        if !group_ids.insert(group_id.as_str()) {
+            return Err(IosDriverError::InvalidPath(format!(
+                "duplicate App Group identifier `{group_id}` in simctl output"
+            )));
+        }
+        let group_container = canonical_confined_container(
+            group_path,
+            &canonical_udid,
+            "App Group container",
+            verify_app_group_confinement,
+        )?;
+        let entries = std::fs::read_dir(&group_container).map_err(|source| IosDriverError::Io {
+            context: format!("read App Group container {}", group_container.display()),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| IosDriverError::Io {
+                context: format!("iterate App Group container {}", group_container.display()),
+                source,
+            })?;
+            let name = entry.file_name();
+            if name == CONTAINER_METADATA_PLIST {
+                continue;
+            }
+            copies.push((
+                group_container.join(&name),
+                dest.join("groups").join(group_id).join(&name),
+            ));
+        }
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| IosDriverError::Io {
+            context: format!("create checkpoint parent {}", parent.display()),
+            source,
+        })?;
+    }
+    create_checkpoint_dir(dest)?;
+
+    let res = async {
+        create_checkpoint_dir(&dest.join("data"))?;
+        create_checkpoint_dir(&dest.join("groups"))?;
+        for group_id in &group_ids {
+            create_checkpoint_dir(&dest.join("groups").join(group_id))?;
+        }
+        for (src, dst) in &copies {
+            clone_copy(src, dst, cancel).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_dir_all(dest).await;
+    }
+    res
+}
+
+/// A validated restore copy: the contents of `src` (a snapshot directory) go into the existing
+/// or to-be-created confined container directory `dst`.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreCopy {
+    src: PathBuf,
+    dst: PathBuf,
+}
+
+/// Validates the snapshot at `src` against freshly resolved `targets` WITHOUT mutating anything,
+/// returning the copies to run after the wipe. Missing snapshot subdirectories are skipped; a
+/// snapshot App Group the app no longer reports is an error.
+pub(crate) fn plan_restore_copies(
+    targets: &ClearStateTargets,
+    src: &Path,
+) -> Result<Vec<RestoreCopy>> {
+    if !checkpoint_dir_exists(src, "checkpoint source")? {
+        return Err(IosDriverError::InvalidPath(format!(
+            "checkpoint source does not exist: {}",
+            src.display()
+        )));
+    }
+    let canonical_udid = validate_udid(&targets.canonical_udid)?;
+    let data_container = canonical_confined_container(
+        &targets.data_container,
+        &canonical_udid,
+        "app container",
+        verify_container_confinement,
+    )?;
+
+    let mut copies = Vec::new();
+    let data_src = src.join("data");
+    if checkpoint_dir_exists(&data_src, "checkpoint data directory")? {
+        for name in DATA_CONTAINER_SUBDIRS {
+            let sub_src = data_src.join(name);
+            if checkpoint_dir_exists(&sub_src, "checkpoint data subdir")? {
+                copies.push(RestoreCopy {
+                    src: sub_src,
+                    dst: data_container.join(name),
+                });
+            }
+        }
+    }
+
+    let groups_src = src.join("groups");
+    if checkpoint_dir_exists(&groups_src, "checkpoint groups directory")? {
+        let current: BTreeMap<&str, &PathBuf> = targets
+            .group_containers
+            .iter()
+            .map(|(id, path)| (id.as_str(), path))
+            .collect();
+        let entries = std::fs::read_dir(&groups_src).map_err(|source| IosDriverError::Io {
+            context: format!("read checkpoint groups {}", groups_src.display()),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| IosDriverError::Io {
+                context: format!("iterate checkpoint groups {}", groups_src.display()),
+                source,
+            })?;
+            let name = entry.file_name();
+            let group_id = name.to_str().ok_or_else(|| {
+                IosDriverError::InvalidPath(format!(
+                    "non-UTF-8 App Group directory in checkpoint {}",
+                    groups_src.display()
+                ))
+            })?;
+            validate_app_group_id(group_id)?;
+            let group_src = groups_src.join(group_id);
+            if !checkpoint_dir_exists(&group_src, "checkpoint App Group directory")? {
+                continue;
+            }
+            let Some(group_path) = current.get(group_id) else {
+                return Err(IosDriverError::InvalidPath(format!(
+                    "checkpoint App Group `{group_id}` is no longer reported for this app"
+                )));
+            };
+            if std::fs::symlink_metadata(group_src.join(CONTAINER_METADATA_PLIST)).is_ok() {
+                return Err(IosDriverError::InvalidPath(format!(
+                    "checkpoint App Group `{group_id}` must not contain the container metadata plist"
+                )));
+            }
+            let group_container = canonical_confined_container(
+                group_path,
+                &canonical_udid,
+                "App Group container",
+                verify_app_group_confinement,
+            )?;
+            copies.push(RestoreCopy {
+                src: group_src,
+                dst: group_container,
+            });
+        }
+    }
+    Ok(copies)
+}
+
+/// Copies each planned snapshot directory's CONTENTS (`<src>/.`) into its container directory,
+/// creating a missing (already confinement-checked) target directory first.
+pub(crate) async fn run_restore_copies(
+    copies: &[RestoreCopy],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for copy in copies {
+        if !checkpoint_dir_exists(&copy.dst, "restore target")? {
+            create_checkpoint_dir(&copy.dst)?;
+        }
+        clone_copy(&copy.src.join("."), &copy.dst, cancel).await?;
+    }
+    Ok(())
+}
+
+/// Runs `/bin/cp -c -R <src> <dst>` (APFS clone with regular-copy fallback; `-R` without `-H`/`-L`
+/// copies symlinks as links). On cancellation the child is killed AND reaped before returning
+/// `IosDriverError::Cancelled`; dropping the future kills it via `kill_on_drop`.
+async fn clone_copy(src: &Path, dst: &Path, cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(IosDriverError::Cancelled);
+    }
+    debug!("cloning checkpoint entry with /bin/cp -c -R");
+    let mut child = Command::new("/bin/cp")
+        .arg("-c")
+        .arg("-R")
+        .arg(src)
+        .arg(dst)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|source| IosDriverError::CommandSpawn {
+            program: "/bin/cp".to_string(),
+            source,
+        })?;
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr = Vec::new();
+    let waited = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        (status, ()) = async {
+            let drain = async {
+                if let Some(pipe) = stderr_pipe.as_mut() {
+                    let _ = pipe.read_to_end(&mut stderr).await;
+                }
+            };
+            tokio::join!(child.wait(), drain)
+        } => Some(status),
+    };
+    let Some(status) = waited else {
+        let _ = child.kill().await;
+        return Err(IosDriverError::Cancelled);
+    };
+    let status = status.map_err(|source| IosDriverError::Io {
+        context: "wait for /bin/cp".to_string(),
+        source,
+    })?;
+    if !status.success() {
+        return Err(IosDriverError::CommandFailed {
+            program: "/bin/cp".to_string(),
+            args: format!("-c -R {} {}", src.display(), dst.display()),
+            status: status.code(),
+            stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+        });
+    }
+    Ok(())
 }
 
 pub fn parse_runtimes_json(bytes: &[u8]) -> Result<Vec<SimRuntime>> {
@@ -987,16 +1567,25 @@ fn remove_top_level_entry_cancellable(
 /// Parses `xcrun simctl get_app_container <udid> <bundle_id> groups` output (`<group_id>\t<path>`
 /// or `<group_id> <path>` per line) into absolute container paths.
 pub fn parse_app_group_containers(stdout: &str) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+    Ok(parse_app_group_container_entries(stdout)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
+}
+
+/// Like [`parse_app_group_containers`] but keeps each line's App Group identifier, returning
+/// `(group_id, absolute_container_path)` pairs in output order.
+pub fn parse_app_group_container_entries(stdout: &str) -> Result<Vec<(String, PathBuf)>> {
+    let mut entries = Vec::new();
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        let path_part = if let Some((_, rhs)) = line.split_once('\t') {
-            rhs.trim()
+        let (id_part, path_part) = if let Some((lhs, rhs)) = line.split_once('\t') {
+            (lhs.trim(), rhs.trim())
         } else if let Some(idx) = line.find(char::is_whitespace) {
-            line[idx..].trim()
+            (line[..idx].trim(), line[idx..].trim())
         } else {
             return Err(IosDriverError::InvalidPath(format!(
                 "malformed simctl app group container line: {line}"
@@ -1007,9 +1596,9 @@ pub fn parse_app_group_containers(stdout: &str) -> Result<Vec<PathBuf>> {
                 "expected absolute App Group container path, got `{path_part}`"
             )));
         }
-        paths.push(PathBuf::from(path_part));
+        entries.push((id_part.to_string(), PathBuf::from(path_part)));
     }
-    Ok(paths)
+    Ok(entries)
 }
 
 /// Path-confined simulator App Group container wipe with cooperative cancellation.
@@ -1232,9 +1821,9 @@ fn verify_container_confinement(canonical_container: &Path, canonical_udid: &str
 mod tests {
     use super::{
         SimDevice, clear_app_data_container, find_device_runtime_version, map_privacy_action,
-        map_privacy_service, normalize_ios_runtime_identifier, normalize_runtime_identifier,
-        parse_devices_json, parse_runtimes_json, validate_bundle_id, validate_media_paths,
-        validate_open_link_url, verify_png_header,
+        map_privacy_permission, map_privacy_service, normalize_ios_runtime_identifier,
+        normalize_runtime_identifier, parse_devices_json, parse_runtimes_json, validate_bundle_id,
+        validate_media_paths, validate_open_link_url, verify_png_header,
     };
     use std::path::PathBuf;
 
@@ -1329,6 +1918,16 @@ mod tests {
         ] {
             assert_eq!(map_privacy_service(raw).unwrap(), expected, "raw={raw}");
         }
+        assert_eq!(
+            map_privacy_permission("photos", "allow").unwrap(),
+            Some(("photos", "grant"))
+        );
+        assert_eq!(
+            map_privacy_permission("Notifications", "deny").unwrap(),
+            None
+        );
+        assert!(map_privacy_permission("notifications", "maybe").is_err());
+        assert!(map_privacy_permission("bluetooth", "allow").is_err());
         assert!(map_privacy_service("camera-unknown").is_err());
         assert!(map_privacy_service("").is_err());
     }
@@ -1825,6 +2424,193 @@ exit 0
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `Simctl` whose `xcrun` logs its arguments to the returned file, then runs `body`.
+    #[cfg(unix)]
+    fn simctl_with_stub(root: &std::path::Path, body: &str) -> (super::Simctl, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin_dir = root.join("bin");
+        let log_file = root.join("simctl.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let _ = std::fs::remove_file(&log_file);
+        let xcrun = bin_dir.join("xcrun");
+        std::fs::write(
+            &xcrun,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> \"{}\"\n{body}\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let simctl = super::Simctl::with_env(super::SimctlEnv {
+            env_path: Some(bin_dir.into_os_string()),
+            developer_dir: None,
+        });
+        (simctl, log_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_goes_through_standard_input_and_output() {
+        let root = unique_temp_dir("clipboard");
+        let (simctl, log_file) = simctl_with_stub(
+            &root,
+            &format!(
+                "case \"$2\" in\n  pbcopy) /bin/cat > \"{0}\" ;;\n  pbpaste) /bin/cat \"{0}\" ;;\nesac",
+                root.join("pasteboard").display()
+            ),
+        );
+        // Longer than a pipe's buffer.
+        let text = format!("-n caf\u{e9} \u{1f600}\n{}", "x".repeat(200_000));
+        simctl.set_clipboard(TEST_UDID, &text).await.unwrap();
+        assert_eq!(simctl.get_clipboard(TEST_UDID).await.unwrap(), Some(text));
+        simctl.set_clipboard(TEST_UDID, "").await.unwrap();
+        assert_eq!(simctl.get_clipboard(TEST_UDID).await.unwrap(), None);
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            log,
+            format!(
+                "simctl pbcopy {TEST_UDID}\nsimctl pbpaste {TEST_UDID}\n\
+                 simctl pbcopy {TEST_UDID}\nsimctl pbpaste {TEST_UDID}\n"
+            )
+        );
+
+        // A command that ends without reading its input still reports its own error, not the text.
+        let (simctl, _) = simctl_with_stub(&root, "echo 'Invalid device' >&2; exit 1");
+        let err = simctl
+            .set_clipboard(TEST_UDID, &"secret-value ".repeat(50_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid device"), "{err}");
+        assert!(!err.contains("secret-value"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn location_and_permissions_reach_simctl() {
+        let root = unique_temp_dir("location");
+        let (simctl, log_file) = simctl_with_stub(&root, "");
+        simctl
+            .set_location(TEST_UDID, -33.856_8, 0.000_000_1)
+            .await
+            .unwrap();
+        for (latitude, longitude) in [
+            (90.1, 0.0),
+            (0.0, -180.1),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            assert!(
+                simctl
+                    .set_location(TEST_UDID, latitude, longitude)
+                    .await
+                    .is_err()
+            );
+        }
+        let permissions = [("notifications", "allow"), ("photos", "deny")]
+            .map(|(service, action)| (service.to_string(), action.to_string()));
+        simctl
+            .set_permissions(TEST_UDID, "dev.deja.app", &permissions.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            format!(
+                "simctl location {TEST_UDID} set -33.8568,0.0000001\n\
+                 simctl privacy {TEST_UDID} revoke photos dev.deja.app\n"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_reduce_motion_maps_values_missing_keys_and_failures() {
+        use super::ReduceMotionState::{Off, On, Unset};
+
+        let root = unique_temp_dir("read-reduce-motion");
+        for (body, expected) in [
+            ("echo 1", Some(On)),
+            ("echo 0", Some(Off)),
+            (
+                "echo \"Error: Could not find key 'ReduceMotionEnabled' in domain\" >&2; exit 1",
+                Some(Unset),
+            ),
+            (
+                "echo 'The domain/default pair of (a, b) does not exist' >&2; exit 1",
+                Some(Unset),
+            ),
+            ("echo 'does not exist' >&2; exit 2", None),
+            (
+                "echo 'Unable to lookup in current state: Shutdown' >&2; exit 1",
+                None,
+            ),
+            ("echo maybe", None),
+            ("exit 0", None),
+        ] {
+            let (simctl, log) = simctl_with_stub(&root, body);
+            let read = simctl.read_reduce_motion(TEST_UDID).await;
+            assert_eq!(read.as_ref().ok(), expected.as_ref(), "{body}: {read:?}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!(
+                    "simctl spawn {TEST_UDID} defaults read com.apple.Accessibility ReduceMotionEnabled\n"
+                )
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_reduce_motion_writes_deletes_or_does_nothing() {
+        use super::ReduceMotionState::{Off, On, Unset};
+
+        let root = unique_temp_dir("restore-reduce-motion");
+        let key = "com.apple.Accessibility ReduceMotionEnabled";
+
+        let (simctl, log) = simctl_with_stub(&root, "exit 0");
+        simctl.restore_reduce_motion(TEST_UDID, On).await.unwrap();
+        assert!(!log.exists(), "`On` must run no command");
+        simctl.restore_reduce_motion(TEST_UDID, Off).await.unwrap();
+        simctl
+            .restore_reduce_motion(TEST_UDID, Unset)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "simctl spawn {TEST_UDID} defaults write {key} -int 0\nsimctl spawn {TEST_UDID} defaults delete {key}\n"
+            )
+        );
+
+        for missing in [
+            "Could not find key",
+            "does not exist",
+            "Domain not found",
+            "There is no such default",
+        ] {
+            let (simctl, _) = simctl_with_stub(&root, &format!("echo '{missing}' >&2; exit 1"));
+            simctl
+                .restore_reduce_motion(TEST_UDID, Unset)
+                .await
+                .unwrap_or_else(|err| panic!("`{missing}` means already unset: {err}"));
+            assert!(simctl.restore_reduce_motion(TEST_UDID, Off).await.is_err());
+        }
+        let (simctl, _) = simctl_with_stub(&root, "echo 'device is shut down' >&2; exit 1");
+        assert!(
+            simctl
+                .restore_reduce_motion(TEST_UDID, Unset)
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn set_reduce_motion_invokes_simctl_spawn_defaults_write() {
@@ -1870,6 +2656,369 @@ exit 0
         assert!(logged.contains(&format!(
             "simctl spawn {TEST_UDID} defaults write com.apple.Accessibility ReduceMotionEnabled -int 0"
         )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_app_group_container_entries_and_validates_group_ids() {
+        use super::{parse_app_group_container_entries, validate_app_group_id};
+
+        let entries = parse_app_group_container_entries(
+            "group.dev.deja.one\t/sim/AppGroup/A\ngroup.dev.deja.two   /sim/AppGroup/B\n\n",
+        )
+        .expect("parse app group entries");
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "group.dev.deja.one".to_string(),
+                    PathBuf::from("/sim/AppGroup/A")
+                ),
+                (
+                    "group.dev.deja.two".to_string(),
+                    PathBuf::from("/sim/AppGroup/B")
+                ),
+            ]
+        );
+        assert!(parse_app_group_container_entries("").unwrap().is_empty());
+        assert!(parse_app_group_container_entries("no-path").is_err());
+        assert!(parse_app_group_container_entries("group.id\trelative").is_err());
+
+        for ok in ["group.dev.deja.shared", "group.A-b_c.1"] {
+            assert!(validate_app_group_id(ok).is_ok(), "{ok} should be valid");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "group/evil",
+            "../x",
+            "group id",
+            "group\0id",
+            "grüppe",
+        ] {
+            assert!(
+                validate_app_group_id(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(validate_app_group_id(&"a".repeat(256)).is_err());
+    }
+
+    #[cfg(unix)]
+    fn write_fake_container_xcrun(bin_dir: &std::path::Path, data: &std::path::Path, groups: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let xcrun_path = bin_dir.join("xcrun");
+        std::fs::write(
+            &xcrun_path,
+            format!(
+                r#"#!/bin/sh
+if [ "$2" = "get_app_container" ] && [ "$5" = "data" ]; then
+  echo "{data}"
+  exit 0
+fi
+if [ "$2" = "get_app_container" ] && [ "$5" = "groups" ]; then
+  printf '{groups}'
+  exit 0
+fi
+exit 0
+"#,
+                data = data.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn snapshot_and_restore_round_trip_data_and_app_group_containers() {
+        use super::{Simctl, SimctlEnv};
+        use crate::error::IosDriverError;
+        use std::ffi::OsString;
+        use std::os::unix::fs::symlink;
+        use tokio_util::sync::CancellationToken;
+
+        const META: &str = ".com.apple.mobile_container_manager.metadata.plist";
+        const GROUP: &str = "group.dev.deja.shared";
+
+        let root = unique_temp_dir("checkpoint-round-trip");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let devices = root.join("CoreSimulator/Devices").join(TEST_UDID);
+        let data =
+            devices.join("data/Containers/Data/Application/11111111-2222-3333-4444-555555555555");
+        let group =
+            devices.join("data/Containers/Shared/AppGroup/66666666-2222-3333-4444-555555555555");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), b"outside").unwrap();
+
+        std::fs::create_dir_all(data.join("Documents/nested")).unwrap();
+        std::fs::create_dir_all(data.join("Library/Preferences")).unwrap();
+        std::fs::create_dir_all(data.join("tmp")).unwrap();
+        std::fs::write(data.join("Documents/user.txt"), b"v1").unwrap();
+        std::fs::write(data.join("Documents/nested/deep.txt"), b"deep-v1").unwrap();
+        std::fs::write(data.join("Library/Preferences/app.plist"), b"prefs-v1").unwrap();
+        std::fs::write(data.join("tmp/scratch"), b"tmp-v1").unwrap();
+        std::fs::write(data.join(META), b"data-meta").unwrap();
+        symlink(&outside_dir, data.join("Documents/escape_link")).unwrap();
+
+        std::fs::create_dir_all(group.join("Library/Preferences")).unwrap();
+        std::fs::write(group.join("Library/Preferences/group.plist"), b"gprefs-v1").unwrap();
+        std::fs::write(group.join("shared.db"), b"db-v1").unwrap();
+        std::fs::write(group.join(META), b"group-meta-v1").unwrap();
+        symlink(&outside_dir, group.join("root_escape_link")).unwrap();
+
+        write_fake_container_xcrun(
+            &bin_dir,
+            &data,
+            &format!("{GROUP}\\t{}\\n", group.display()),
+        );
+        let simctl = Simctl::with_env(SimctlEnv {
+            env_path: Some(OsString::from(bin_dir.as_os_str())),
+            developer_dir: None,
+        });
+        let cancel = CancellationToken::new();
+        let bundle = "dev.deja.ios.checkout";
+        let snap = root.join("checkpoints/one");
+
+        simctl
+            .snapshot_app_state_cancellable(TEST_UDID, bundle, &snap, &cancel)
+            .await
+            .expect("snapshot app state");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&snap).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the snapshot root must be owner-only");
+        }
+
+        // Layout: data subdirs + group children without the metadata plist.
+        assert_eq!(
+            std::fs::read(snap.join("data/Documents/user.txt")).unwrap(),
+            b"v1"
+        );
+        assert_eq!(
+            std::fs::read(snap.join("data/Library/Preferences/app.plist")).unwrap(),
+            b"prefs-v1"
+        );
+        assert_eq!(
+            std::fs::read(snap.join("data/tmp/scratch")).unwrap(),
+            b"tmp-v1"
+        );
+        assert!(!snap.join("data").join(META).exists());
+        let snap_group = snap.join("groups").join(GROUP);
+        assert_eq!(
+            std::fs::read(snap_group.join("shared.db")).unwrap(),
+            b"db-v1"
+        );
+        assert_eq!(
+            std::fs::read(snap_group.join("Library/Preferences/group.plist")).unwrap(),
+            b"gprefs-v1"
+        );
+        assert!(std::fs::symlink_metadata(snap_group.join(META)).is_err());
+        let snap_root_link = snap_group.join("root_escape_link");
+        assert!(
+            std::fs::symlink_metadata(&snap_root_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&snap_root_link).unwrap(), outside_dir);
+        // Symlinks are copied as links, never followed.
+        let snap_link = snap.join("data/Documents/escape_link");
+        assert!(
+            std::fs::symlink_metadata(&snap_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&snap_link).unwrap(), outside_dir);
+
+        // Existing or relative destinations are refused.
+        assert!(matches!(
+            simctl
+                .snapshot_app_state_cancellable(TEST_UDID, bundle, &snap, &cancel)
+                .await,
+            Err(IosDriverError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            simctl
+                .snapshot_app_state_cancellable(
+                    TEST_UDID,
+                    bundle,
+                    std::path::Path::new("rel/ckpt"),
+                    &cancel
+                )
+                .await,
+            Err(IosDriverError::InvalidPath(_))
+        ));
+
+        // Mutate the live app state after the snapshot.
+        std::fs::write(data.join("Documents/user.txt"), b"v2").unwrap();
+        std::fs::write(data.join("Documents/added.txt"), b"new").unwrap();
+        std::fs::remove_dir_all(data.join("Documents/nested")).unwrap();
+        std::fs::remove_dir_all(data.join("tmp")).unwrap();
+        std::fs::remove_file(group.join("shared.db")).unwrap();
+        std::fs::write(group.join("added-shared"), b"new").unwrap();
+        std::fs::write(group.join(META), b"group-meta-v2").unwrap();
+
+        simctl
+            .restore_app_state_cancellable(TEST_UDID, bundle, &snap, &cancel)
+            .await
+            .expect("restore app state");
+
+        assert_eq!(
+            std::fs::read(data.join("Documents/user.txt")).unwrap(),
+            b"v1"
+        );
+        assert_eq!(
+            std::fs::read(data.join("Documents/nested/deep.txt")).unwrap(),
+            b"deep-v1"
+        );
+        assert!(!data.join("Documents/added.txt").exists());
+        assert!(
+            !data.join("Documents/Documents").exists(),
+            "restore must not nest"
+        );
+        assert_eq!(
+            std::fs::read(data.join("Library/Preferences/app.plist")).unwrap(),
+            b"prefs-v1"
+        );
+        assert!(
+            !data.join("Library/Library").exists(),
+            "restore must not nest"
+        );
+        assert_eq!(std::fs::read(data.join("tmp/scratch")).unwrap(), b"tmp-v1");
+        assert_eq!(std::fs::read(data.join(META)).unwrap(), b"data-meta");
+        let restored_link = data.join("Documents/escape_link");
+        assert!(
+            std::fs::symlink_metadata(&restored_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&restored_link).unwrap(), outside_dir);
+
+        assert_eq!(std::fs::read(group.join("shared.db")).unwrap(), b"db-v1");
+        assert_eq!(
+            std::fs::read(group.join("Library/Preferences/group.plist")).unwrap(),
+            b"gprefs-v1"
+        );
+        assert!(
+            !group.join("Library/Library").exists(),
+            "restore must not nest"
+        );
+        assert!(!group.join("added-shared").exists());
+        let restored_root_link = group.join("root_escape_link");
+        assert!(
+            std::fs::symlink_metadata(&restored_root_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&restored_root_link).unwrap(),
+            outside_dir
+        );
+        assert_eq!(
+            std::fs::read(group.join(META)).unwrap(),
+            b"group-meta-v2",
+            "restore must preserve the live container metadata plist"
+        );
+        assert_eq!(
+            std::fs::read(outside_dir.join("secret.txt")).unwrap(),
+            b"outside"
+        );
+        assert_eq!(std::fs::read_dir(&outside_dir).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_refuses_snapshot_group_missing_from_app_without_wiping() {
+        use super::{Simctl, SimctlEnv};
+        use crate::error::IosDriverError;
+        use std::ffi::OsString;
+        use tokio_util::sync::CancellationToken;
+
+        let root = unique_temp_dir("checkpoint-missing-group");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let devices = root.join("CoreSimulator/Devices").join(TEST_UDID);
+        let data =
+            devices.join("data/Containers/Data/Application/11111111-2222-3333-4444-555555555555");
+        let group =
+            devices.join("data/Containers/Shared/AppGroup/66666666-2222-3333-4444-555555555555");
+        std::fs::create_dir_all(data.join("Documents")).unwrap();
+        std::fs::write(data.join("Documents/live.txt"), b"live").unwrap();
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::write(group.join("live-shared"), b"live").unwrap();
+
+        // Snapshot captured a group the reinstalled app no longer has.
+        let snap = root.join("snap");
+        std::fs::create_dir_all(snap.join("data/Documents")).unwrap();
+        std::fs::write(snap.join("data/Documents/live.txt"), b"old").unwrap();
+        std::fs::create_dir_all(snap.join("groups/group.dev.deja.gone")).unwrap();
+        std::fs::write(snap.join("groups/group.dev.deja.gone/f"), b"old").unwrap();
+
+        write_fake_container_xcrun(
+            &bin_dir,
+            &data,
+            &format!("group.dev.deja.current\\t{}\\n", group.display()),
+        );
+        let simctl = Simctl::with_env(SimctlEnv {
+            env_path: Some(OsString::from(bin_dir.as_os_str())),
+            developer_dir: None,
+        });
+        let cancel = CancellationToken::new();
+        let err = simctl
+            .restore_app_state_cancellable(TEST_UDID, "dev.deja.ios.checkout", &snap, &cancel)
+            .await
+            .expect_err("missing snapshot group must fail");
+        assert!(
+            matches!(&err, IosDriverError::InvalidPath(msg) if msg.contains("group.dev.deja.gone")),
+            "unexpected error: {err:?}"
+        );
+        // Validation happens before the wipe: live state is untouched.
+        assert_eq!(
+            std::fs::read(data.join("Documents/live.txt")).unwrap(),
+            b"live"
+        );
+        assert_eq!(std::fs::read(group.join("live-shared")).unwrap(), b"live");
+
+        // A relative or symlinked source is refused before any wipe as well.
+        assert!(
+            simctl
+                .restore_app_state_cancellable(
+                    TEST_UDID,
+                    "dev.deja.ios.checkout",
+                    std::path::Path::new("rel/snap"),
+                    &cancel
+                )
+                .await
+                .is_err()
+        );
+        let snap_link = root.join("snap-link");
+        std::os::unix::fs::symlink(&snap, &snap_link).unwrap();
+        assert!(
+            simctl
+                .restore_app_state_cancellable(
+                    TEST_UDID,
+                    "dev.deja.ios.checkout",
+                    &snap_link,
+                    &cancel
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(data.join("Documents/live.txt")).unwrap(),
+            b"live"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

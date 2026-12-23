@@ -1,4 +1,6 @@
-use deja_cli::repo_check::{RepoCheckOptions, render_results_chart_svg, validate_repo};
+use deja_cli::repo_check::{
+    RepoCheckOptions, render_results_chart_svg, validate_repo, write_results_chart_svg,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -258,4 +260,57 @@ fn allowlists_only_bounded_prebuilt_android_agent_apk() {
     let other_err = validate_repo(&other_repo.path, RepoCheckOptions::default())
         .expect_err("non-allowlisted .apk must fail");
     assert!(other_err.contains("app/build/app-debug.apk"), "{other_err}");
+}
+
+#[test]
+fn chart_check_follows_the_benchmark_data() {
+    let options = RepoCheckOptions {
+        require_clean: false,
+        check_chart: true,
+    };
+    let repo = TempGitRepo::new("chart");
+    let benchmark = |deja_seconds: &str| {
+        format!(
+            r#"{{"environment":"Test <host>","dejaVersion":"9.9.9","notes":"","flows":[{{"name":"a & b","maestroSeconds":30.0,"dejaSeconds":{deja_seconds}}},{{"name":"c","maestroSeconds":10.0,"dejaSeconds":5.0}}]}}"#
+        )
+    };
+    let data = "docs/benchmarks/ios-maestro-vs-deja.json";
+    repo.write(data, benchmark("15.0").as_bytes());
+    let rows = write_results_chart_svg(&repo.path).expect("render chart");
+    assert_eq!(rows.len(), 2);
+    repo.commit_all("initial");
+    validate_repo(&repo.path, options).expect("fresh chart must pass");
+
+    let svg = fs::read_to_string(repo.path.join("docs/results-chart.svg")).expect("read svg");
+    assert!(
+        svg.contains("20.0 s vs 40.0 s — 2.0x faster, 0 JVM"),
+        "{svg}"
+    );
+    assert!(svg.contains("Déjà 9.9.9"), "{svg}");
+    assert!(
+        svg.contains("a &amp; b") && svg.contains("Test &lt;host>"),
+        "{svg}"
+    );
+
+    repo.write(data, benchmark("10.0").as_bytes());
+    let err = validate_repo(&repo.path, options).expect_err("stale chart must fail");
+    assert!(err.contains("out of date"), "{err}");
+
+    repo.write(data, benchmark("0.0").as_bytes());
+    let err = validate_repo(&repo.path, options).expect_err("zero duration must fail");
+    assert!(err.contains("must be positive"), "{err}");
+}
+
+#[test]
+fn rejects_private_home_paths_in_tracked_files() {
+    let repo = TempGitRepo::new("home-path");
+    // Assembled at run time so that this file passes the scan itself.
+    repo.write(
+        "notes.txt",
+        format!("see /{}/alice/project\n", "Users").as_bytes(),
+    );
+    repo.commit_all("initial");
+    let err = validate_repo(&repo.path, RepoCheckOptions::default())
+        .expect_err("private home path must fail");
+    assert!(err.contains("notes.txt: private home path"), "{err}");
 }
