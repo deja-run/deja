@@ -6,10 +6,11 @@ use std::sync::{Arc, PoisonError};
 
 use deja_core::{
     Goal, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, VerificationReceipt,
-    WalkIdentity, format_receipt_markdown, is_receipt_text,
+    WalkIdentity, WalkManifest, format_receipt_markdown, is_receipt_text,
 };
 use deja_explore::{
-    ReceiptCheckContext, check_receipt, is_healed_closure, manifest_sha256, stored_walk,
+    ReceiptCheckContext, check_receipt, is_healed_closure, manifest_index, manifest_sha256,
+    stored_walk,
 };
 use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601};
 
@@ -306,6 +307,9 @@ async fn verify(
             "the verification was cancelled; no receipt was written".to_string(),
         ));
     }
+    // Loaded before the check that it did not change.
+    let manifest = consumer.as_ref().map(ConsumerFlows::load).transpose();
+    let manifest = manifest.map_err(|err| store_error(&err))?;
     if manifest_hash()? != manifest_before {
         return Err(Stopped(
             EXIT_GATE_CLOSED,
@@ -314,7 +318,13 @@ async fn verify(
         ));
     }
 
-    let receipt = build_receipt(&report, &verification, config, redaction, manifest_before)?;
+    let receipt = build_receipt(
+        &report,
+        &verification,
+        config,
+        redaction,
+        manifest_before.zip(manifest),
+    )?;
     let mut text = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
     text.push('\n');
     let markdown = format_receipt_markdown(&receipt);
@@ -391,7 +401,7 @@ fn build_receipt(
     verification: &Verification,
     config: &LoadedConfig,
     redaction: &RedactionContext,
-    manifest: Option<String>,
+    manifest: Option<(String, WalkManifest)>,
 ) -> Result<VerificationReceipt, Stopped> {
     let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&config.workspace_root))
         .map_err(|err| store_error(&err))?;
@@ -416,8 +426,13 @@ fn build_receipt(
             several.unwrap_or(usize::from(run.core.execution.is_some()))
         });
         let shown = redaction.redact_str(&goal.goal);
+        let goal_redacted = shown != goal.goal;
         goals.push(ReceiptGoalEntry {
-            goal_redacted: shown != goal.goal,
+            goal_redacted,
+            manifest_index: manifest
+                .as_ref()
+                .filter(|_| goal_redacted)
+                .and_then(|(_, manifest)| manifest_index(manifest, &goal.goal, &identity)),
             goal: shown,
             outcome: if goal.passed {
                 RECEIPT_OUTCOME_PASSED.to_string()
@@ -441,7 +456,7 @@ fn build_receipt(
             .first()
             .and_then(|shard| shard.runtime.clone()),
         build_fingerprint: report.build_fingerprint.clone(),
-        manifest_sha256: manifest,
+        manifest_sha256: manifest.map(|(sha256, _)| sha256),
         generated_at: now_iso8601(),
     };
     VerificationReceipt::seal(subject, goals)

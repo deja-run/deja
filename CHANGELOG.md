@@ -43,7 +43,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja init` leaves flows with steps that the platform does not support out of `deja.walks.json`, resolves app IDs from variables, and follows Git's rules for `.gitignore`.
 - UI graph and `deja explore`: runs that only look at a screen are recorded, failures of optional steps count as failures, and installed apps have a graph of their own.
 - Audits: hidden text and web test ids no longer count as labels, typed text is not quoted, and budgets are compared exactly.
-- `deja shots` keeps a `final` screenshot that a hook took, and deletes the screenshots of the last run in `--out`, unless they were edited. `shots.json` has the SHA-256 of each.
+- `deja shots` keeps a `final` screenshot that a hook took, and deletes the screenshots of the last run in `--out`, unless they were edited. It never replaces a file that it did not write. `shots.json` has the SHA-256 of each.
 - `deja heal` refuses a second copy of a configured secret, and secrets never change the fixed words of its JSON report. `deja_heal` over MCP also hides secrets that a flow sets in `env:`.
 - Receipts name a browser only on Web, and can be checked if a goal holds a secret. `deja_verify` over MCP does not delete a file that is not a receipt.
 

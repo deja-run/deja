@@ -820,6 +820,7 @@ async fn goals_with_secrets_are_found_again_but_never_shown() {
             "goal",
             "goalRedacted",
             "healed",
+            "manifestIndex",
             "outcome",
         ];
         assert!(
@@ -848,6 +849,38 @@ async fn goals_with_secrets_are_found_again_but_never_shown() {
     assert_eq!(ran.code, 10, "{ran:?}");
     assert!(ran.out.contains("manifest changed"), "{ran:?}");
     assert!(!ran.out.contains("jack"), "{ran:?}");
+}
+
+#[tokio::test]
+async fn a_receipt_for_one_goal_never_passes_for_one_that_differs_in_a_secret() {
+    let ws = Ws::new();
+    let config = |secret: &str| {
+        ws.config(json!({
+            "manifest": "deja.walks.json", "adapter": "ios-native", "secrets": [secret],
+        }));
+    };
+    let goals = ["save as jane-secret", "save as john-secret"];
+    ws.pin(&goals.map(|goal| (goal, "flows/save.yaml")));
+    ws.write("jane.txt", goals[0]);
+    ws.write("john.txt", goals[1]);
+    config("jane-secret");
+    let ran = ws
+        .deja(&working(), &["verify", "--goals", "jane.txt", "--json"])
+        .await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["goals"][0]["manifestIndex"], 0, "{ran:?}");
+    assert!(!ran.out.contains("jane"), "{ran:?}");
+
+    // Now only the other goal looks like the one in the receipt.
+    config("john-secret");
+    for (required, code) in [("jane.txt", 0), ("john.txt", 10)] {
+        let receipt = ".deja/receipts/latest.json";
+        let args = ["verify", "--check", receipt, "--goals", required, "--json"];
+        let ran = ws.deja(&working(), &args).await;
+        assert_eq!(ran.code, code, "{ran:?}");
+        assert_eq!(ran.out.contains("not in the receipt"), code != 0, "{ran:?}");
+        assert!(!ran.out.contains("john"), "{ran:?}");
+    }
 }
 
 #[tokio::test]

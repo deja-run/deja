@@ -14,7 +14,8 @@ use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, CleanState, ElementChoice, ElementChooser,
     ElementChooserFuture, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
     HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_added_forbidden_values,
-    check_receipt, heal_flow, is_healed_closure, manifest_sha256, resolve_flow,
+    check_receipt, heal_flow, is_healed_closure, manifest_index, manifest_sha256, resolve_flow,
+    stored_closure,
 };
 use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
 use deja_store::{
@@ -671,6 +672,7 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
         };
         let goal = ReceiptGoalEntry {
             goal_redacted: false,
+            manifest_index: None,
             goal: "save a note".to_string(),
             outcome: "passed".to_string(),
             closure_sha256: Some(after.closure_sha256.clone()),
@@ -709,64 +711,67 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
     assert_eq!(check(&good, None).problems.len(), 2);
 }
 
+const JANE: &str = "save as jane-1";
+const JOHN: &str = "save as john-2";
+
+/// A receipt of redacted goals that all look the same, with the flow and the manifest entry of each.
+fn redacted_receipt(
+    manifest_sha256: Option<String>,
+    goals: &[(&FlowClosure, Option<usize>)],
+) -> VerificationReceipt {
+    let subject = ReceiptSubject {
+        app_id: APP.to_string(),
+        platform: "ios".to_string(),
+        adapter: identity("unused").adapter,
+        build_fingerprint: "c".repeat(64),
+        manifest_sha256,
+        generated_at: "2026-10-01T12:00:00Z".to_string(),
+        ..ReceiptSubject::default()
+    };
+    let goals = goals
+        .iter()
+        .map(|(closure, manifest_index)| ReceiptGoalEntry {
+            goal: "save as <redacted-secret>".to_string(),
+            goal_redacted: true,
+            manifest_index: *manifest_index,
+            outcome: "passed".to_string(),
+            assertions_sha256: Some(assertions_sha256(closure).unwrap()),
+            closure_sha256: Some(closure.sha256.clone()),
+            duration_ms: 1,
+            attempts: 1,
+            healed: false,
+        });
+    VerificationReceipt::seal(subject, goals.collect()).unwrap()
+}
+
 #[test]
-fn a_redacted_goal_is_found_by_its_flow_and_refused_if_it_is_not_clear_which_it_is() {
-    let ws = Workspace::with_flow("redacted-goals", FLOW);
-    ws.write("flows/other.yaml", &FLOW.replace("Saved", "Stored"));
+fn a_redacted_goal_never_passes_for_another_entry_of_the_manifest() {
+    let ws = Workspace::with_flow("redacted-manifest", FLOW);
     let options = ConsumerFlowsOptions::new(&ws.0, "deja.walks.json");
     let consumer = ConsumerFlows::new(options).unwrap();
-    let template = manifest_for(&ws).walks.remove(0);
-    let pin = |goals: &[(&str, &str)]| {
-        let mut manifest = manifest_for(&ws);
-        let walks = goals.iter().map(|(goal, flow)| {
-            let closure = ws.closure(flow);
-            let mut walk = template.clone();
-            walk.goal = (*goal).to_string();
-            walk.flow = (*flow).to_string();
-            walk.assertions_sha256 = assertions_sha256(&closure).unwrap();
-            walk.closure_sha256 = closure.sha256;
-            walk
-        });
-        manifest.walks = walks.collect();
-        consumer.write_manifest(&manifest).unwrap();
-    };
-    let redact = |goal: &str| {
-        let hide = |text: String, secret| text.replace(secret, "<redacted-secret>");
-        ["jane-1", "john-2", "jack-3"]
-            .into_iter()
-            .fold(goal.to_string(), hide)
-    };
-    // Always for the current manifest, so that only the goals can be wrong.
-    let receipt = |flows: &[&str]| {
-        let subject = ReceiptSubject {
-            app_id: APP.to_string(),
-            platform: "ios".to_string(),
-            adapter: Some(template.adapter.clone()),
-            build_fingerprint: "c".repeat(64),
-            manifest_sha256: manifest_sha256(&consumer).unwrap(),
-            generated_at: "2026-10-01T12:00:00Z".to_string(),
-            ..ReceiptSubject::default()
-        };
-        let goals = flows.iter().map(|flow| {
-            let closure = ws.closure(flow);
-            ReceiptGoalEntry {
-                goal: "save as <redacted-secret>".to_string(),
-                goal_redacted: true,
-                outcome: "passed".to_string(),
-                assertions_sha256: Some(assertions_sha256(&closure).unwrap()),
-                closure_sha256: Some(closure.sha256),
-                duration_ms: 1,
-                attempts: 1,
-                healed: false,
-            }
-        });
-        VerificationReceipt::seal(subject, goals.collect()).unwrap()
-    };
-    let id = WalkIdentity {
-        adapter: Some(template.adapter.clone()),
-        ..identity("unused")
-    };
-    let check = |receipt: &VerificationReceipt, required: &[&str]| {
+    let id = identity("unused");
+    let mut manifest = manifest_for(&ws);
+    let mut template = manifest.walks.remove(0);
+    template.adapter = id.adapter.clone().unwrap();
+    // The last one is for another target.
+    for goal in [JANE, JOHN, "save as jack-3"] {
+        let mut walk = template.clone();
+        walk.goal = goal.to_string();
+        manifest.walks.push(walk);
+    }
+    manifest.walks[2].adapter = "other".to_string();
+    consumer.write_manifest(&manifest).unwrap();
+    let manifest = consumer.load().unwrap();
+    let index = |goal: &str| manifest_index(&manifest, goal, &id);
+    let (jane, john) = (index(JANE), index(" Save as  john-2"));
+    assert!(jane.is_some() && john.is_some() && jane != john);
+    assert_eq!(index("save as jack-3"), None);
+    let jack = (0..3).find(|i| ![jane, john].contains(&Some(*i)));
+
+    let sha = manifest_sha256(&consumer).unwrap();
+    let flow = ws.closure("flows/save.yaml");
+    let check = |indices: &[Option<usize>], required: &[&str], secret: &str| {
+        let goals: Vec<_> = indices.iter().map(|index| (&flow, *index)).collect();
         let required: Vec<String> = required.iter().map(ToString::to_string).collect();
         let context = ReceiptCheckContext {
             workspace_root: &ws.0,
@@ -774,38 +779,93 @@ fn a_redacted_goal_is_found_by_its_flow_and_refused_if_it_is_not_clear_which_it_
             store: None,
             consumer: Some(&consumer),
             required_goals: Some(&required),
-            redact: &redact,
+            redact: &|goal| goal.replace(secret, "<redacted-secret>"),
         };
-        check_receipt(receipt, &context).problems
+        check_receipt(&redacted_receipt(sha.clone(), &goals), &context).problems
     };
     let ok = Vec::<String>::new();
-    let (save, other) = ("flows/save.yaml", "flows/other.yaml");
-    let (jane, john) = ("save as jane-1", "save as john-2");
-
-    // The same text with different flows: each goal has its own entry.
-    pin(&[(jane, save), (john, other)]);
-    assert_eq!(check(&receipt(&[save, other]), &[jane, john]), ok);
-    let only_jane = receipt(&[save]);
-    assert_eq!(check(&only_jane, &["Save as  jane-1"]), ok);
-    let problems = check(&only_jane, &[john]);
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].contains("not in the receipt"), "{problems:?}");
-
-    // The same flow too: all of them or none.
-    pin(&[(jane, save), (john, save)]);
-    assert_eq!(check(&receipt(&[save, save]), &[jane, john]), ok);
-    for flows in [&[save][..], &[save, save, save]] {
-        let problems = check(&receipt(flows), &[]);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("not clear which"), "{problems:?}");
+    // Whatever is secret here now, also if only the other goal looks like the entry.
+    for secret in ["jane-1", "john-2", "nothing"] {
+        assert_eq!(check(&[jane], &[JANE], secret), ok);
+        assert_eq!(check(&[jane, john], &[JANE, JOHN], secret), ok);
+        for (index, required) in [(jane, JOHN), (john, JANE)] {
+            let problems = check(&[index], &[required], secret);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("not in the receipt"), "{problems:?}");
+        }
+        let unbound = check(&[None], &[], secret);
+        assert!(
+            unbound[0].contains("ambiguous redacted goal"),
+            "{unbound:?}"
+        );
+        for index in [jack, Some(3)] {
+            let wrong = check(&[index], &[], secret);
+            assert!(wrong[0].contains("not a goal for this target"), "{wrong:?}");
+        }
     }
-    let changed = check(&receipt(&[other]), &[]);
-    assert!(changed[0].contains("changed"), "{changed:?}");
+}
 
-    // Nothing here looks like it.
-    pin(&[("save a note", save)]);
-    let unknown = check(&receipt(&[save]), &[]);
+#[test]
+fn a_redacted_goal_of_the_store_is_refused_unless_it_can_only_be_one() {
+    let ws = Workspace::with_flow("redacted-store", FLOW);
+    ws.write("flows/other.yaml", &FLOW.replace("Saved", "Stored"));
+    let store = ws.store();
+    let remember = |goal: &str, flow: &str| {
+        let options = PersistVerifiedCandidateOptions {
+            candidate_path: PathBuf::from(flow),
+            validation: RecordValidationInput::new(true, "2026-05-01T10:00:00Z"),
+            expected_flow_sha256: None,
+            expected_closure_sha256: None,
+            exploration: None,
+            repair_history: None,
+        };
+        let walk = store.persist_verified_candidate(&identity(goal), &options);
+        stored_closure(&ws.0, &walk.unwrap()).unwrap()
+    };
+    let id = identity("unused");
+    let check = |goals: &[&FlowClosure], required: &[&str], secrets: &[&str]| {
+        let goals: Vec<_> = goals.iter().map(|closure| (*closure, None)).collect();
+        let required: Vec<String> = required.iter().map(ToString::to_string).collect();
+        let context = ReceiptCheckContext {
+            workspace_root: &ws.0,
+            identity: &id,
+            store: Some(&store),
+            consumer: None,
+            required_goals: Some(&required),
+            redact: &|goal| {
+                let hide = |text: String, secret: &&str| text.replace(secret, "<redacted-secret>");
+                secrets.iter().fold(goal.to_string(), hide)
+            },
+        };
+        check_receipt(&redacted_receipt(None, &goals), &context).problems
+    };
+    let ok = Vec::<String>::new();
+    let both = ["jane-1", "john-2"];
+
+    let jane = remember(JANE, "flows/save.yaml");
+    assert_eq!(check(&[&jane], &[JANE], &both), ok);
+    let unknown = check(&[&jane], &[], &["john-2"]);
     assert!(unknown[0].contains("not known here"), "{unknown:?}");
+
+    // The same text with another flow.
+    let john = remember(JOHN, "flows/other.yaml");
+    assert_eq!(check(&[&jane, &john], &[JANE, JOHN], &both), ok);
+    let missing = check(&[&jane], &[JOHN], &both);
+    assert!(missing[0].contains("not in the receipt"), "{missing:?}");
+
+    // The same flow: nobody can tell, also if only one of them looks like the entry here.
+    let john = remember(JOHN, "flows/save.yaml");
+    assert_eq!(john.sha256, jane.sha256);
+    for secrets in [&both[..], &["jane-1"], &["john-2"]] {
+        for goals in [&[&jane][..], &[&jane, &john]] {
+            let problems = check(goals, &[], secrets);
+            assert_eq!(problems.len(), goals.len(), "{problems:?}");
+            assert!(
+                problems[0].contains("ambiguous redacted goal"),
+                "{problems:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -837,6 +897,7 @@ fn a_receipt_of_one_browser_never_passes_for_another() {
         };
         let goal = ReceiptGoalEntry {
             goal_redacted: false,
+            manifest_index: None,
             goal: entry.goal.clone(),
             outcome: "passed".to_string(),
             closure_sha256: Some(closure.sha256.clone()),

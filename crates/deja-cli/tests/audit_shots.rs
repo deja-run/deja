@@ -847,6 +847,57 @@ async fn shots_keeps_an_old_screenshot_that_somebody_edited() {
 }
 
 #[tokio::test]
+async fn shots_never_replaces_a_file_that_it_did_not_write() {
+    let ws = Workspace::new("shots-foreign");
+    ws.flow(
+        "flows/a.yaml",
+        "- launchApp\n- takeScreenshot: first\n- takeScreenshot: old\n",
+    );
+    let args = ["shots", "flows/a.yaml", "--out", "out"];
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    assert_eq!(code, 0, "{report}");
+    let read = |path: &str| fs::read(ws.0.join(path)).unwrap();
+    let (first, old, list) = (
+        "out/default/flows-a/first.png",
+        "out/default/flows-a/old.png",
+        "out/shots.json",
+    );
+    let (first_png, old_png, listed) = (read(first), read(old), read(list));
+    let refused = |code: u8, report: Value| {
+        assert_ne!(code, 0, "{report}");
+        assert!(
+            report
+                .to_string()
+                .contains("refusing to replace out/default/flows-a/old.png"),
+            "{report}"
+        );
+        // Not even the files before it.
+        assert_eq!(read(first), first_png);
+    };
+
+    ws.write(old, "edited by hand");
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    refused(code, report);
+    assert_eq!(read(old), b"edited by hand");
+    assert_eq!(read(list), listed);
+
+    // Its own file, but the report does not list it.
+    fs::write(ws.0.join(old), &old_png).unwrap();
+    let mut unlisted = ws.json(list);
+    unlisted["shots"].as_array_mut().unwrap().remove(1);
+    ws.write(list, &unlisted.to_string());
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    refused(code, report);
+    assert_eq!(read(old), old_png);
+    assert_eq!(ws.json(list), unlisted);
+
+    // What the last run wrote is replaced.
+    fs::write(ws.0.join(list), &listed).unwrap();
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    assert_eq!(code, 0, "{report}");
+}
+
+#[tokio::test]
 async fn shots_restores_the_simulator_after_a_failure() {
     let ws = Workspace::new("shots-failure");
     ws.flow(

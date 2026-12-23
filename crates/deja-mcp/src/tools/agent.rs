@@ -5,12 +5,12 @@ use std::io::ErrorKind;
 
 use deja_core::{
     RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, SourceDiff, VerificationReceipt,
-    format_fix_markdown, format_receipt_markdown, is_receipt_text, secret_floor,
+    WalkManifest, format_fix_markdown, format_receipt_markdown, is_receipt_text, secret_floor,
 };
 use deja_explore::{
     ApplyContext, ApplyError, ElementChooser, FAILURES_DIR, FlowName, FlowOwner, HealLimits,
     HealReport, HealRequest, HealStatus, ModelChooser, apply_heal, check_added_forbidden_values,
-    diagnose_failure, heal_flow, is_healed_closure, keep_fixed_words, load_failure,
+    diagnose_failure, heal_flow, is_healed_closure, keep_fixed_words, load_failure, manifest_index,
     manifest_sha256, resolve_flow, stored_closure, stored_walk,
 };
 use deja_flow::closure_env;
@@ -706,6 +706,9 @@ async fn verify(
         None => Ok(None),
     };
     let manifest = manifest_hash()?;
+    let walks = consumer.as_ref().filter(|_| manifest.is_some());
+    let walks = walks.map(ConsumerFlows::load).transpose();
+    let walks = walks.map_err(|err| (err.code(), err.to_string()))?;
 
     // An old receipt must not outlive a verification that does not finish.
     let receipt_path = root.join(RECEIPT_PATH);
@@ -766,8 +769,15 @@ async fn verify(
             }));
         }
         let shown = redaction.redact_str(goal);
+        let goal_redacted = shown != *goal;
+        let index = |walks: &WalkManifest| {
+            let goal = normalize_goal(goal).ok()?;
+            let identity = make_walk_identity(config, &goal, String::new());
+            manifest_index(walks, &goal.text, &identity)
+        };
         entries.push(ReceiptGoalEntry {
-            goal_redacted: shown != *goal,
+            goal_redacted,
+            manifest_index: walks.as_ref().filter(|_| goal_redacted).and_then(index),
             goal: shown,
             outcome: if passed {
                 RECEIPT_OUTCOME_PASSED.to_string()

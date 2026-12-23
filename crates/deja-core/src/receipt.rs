@@ -46,11 +46,15 @@ pub enum ReceiptError {
 pub struct ReceiptGoalEntry {
     /// As shown to people, with secrets redacted.
     pub goal: String,
-    /// Whether redaction changed the text. Such a goal is found again by what is left of its text and by
-    /// its hashes, so several entries can look the same. Nothing in a receipt is made from the secret: it
-    /// could be guessed from a hash.
+    /// Whether redaction changed the text, so that several entries can look the same. Nothing in a receipt
+    /// is made from the secret: it could be guessed from a hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_redacted: bool,
+    /// Which entry of the manifest, from 0, a redacted goal is. Together with
+    /// [`VerificationReceipt::manifest_sha256`] this names the goal without showing it. Missing if the
+    /// text is shown in full, or if the goal is not in a manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_index: Option<usize>,
     /// `passed`, or why it does not count as passed, such as `flaky` or `flow-changed`.
     pub outcome: String,
     /// `None` if the flow could not be read, so it did not run.
@@ -67,7 +71,7 @@ impl ReceiptGoalEntry {
     /// of the goals behind them.
     fn order(&self) -> impl Ord + '_ {
         (
-            (&self.goal, self.goal_redacted),
+            (&self.goal, self.goal_redacted, self.manifest_index),
             (&self.closure_sha256, &self.assertions_sha256),
             (&self.outcome, self.duration_ms, self.attempts, self.healed),
         )
@@ -259,7 +263,16 @@ pub fn verify_receipt_digest(receipt: &VerificationReceipt) -> Result<(), Receip
         return inconsistent("manifestSha256 is not a SHA-256".to_string());
     }
     let mut keys = BTreeSet::new();
+    let mut indices = BTreeSet::new();
     for goal in &receipt.goals {
+        if let Some(index) = goal.manifest_index {
+            if !goal.goal_redacted || receipt.manifest_sha256.is_none() {
+                return inconsistent(format!("goal {:?} needs no manifestIndex", goal.goal));
+            }
+            if !indices.insert(index) {
+                return inconsistent(format!("manifest entry {index} is listed twice"));
+            }
+        }
         let key = normalize_goal(&goal.goal)
             .map_err(|err| ReceiptError::Inconsistent(err.to_string()))?
             .key;
@@ -381,6 +394,7 @@ mod tests {
         ReceiptGoalEntry {
             goal: name.to_string(),
             goal_redacted: false,
+            manifest_index: None,
             outcome: outcome.to_string(),
             closure_sha256: Some("a".repeat(64)),
             assertions_sha256: Some("b".repeat(64)),
@@ -500,6 +514,50 @@ mod tests {
         assert!(verify_receipt_digest(&twice).is_err());
         let json = serde_json::to_string(&receipt(vec![goal("a", "passed", false)])).unwrap();
         assert!(!json.contains("goalRedacted"), "{json}");
+    }
+
+    #[test]
+    fn a_redacted_goal_names_one_entry_of_the_manifest() {
+        let subject = |manifest: bool| ReceiptSubject {
+            platform: "ios".to_string(),
+            build_fingerprint: "c".repeat(64),
+            manifest_sha256: manifest.then(|| "d".repeat(64)),
+            ..ReceiptSubject::default()
+        };
+        let at = |index: usize| ReceiptGoalEntry {
+            goal_redacted: true,
+            manifest_index: Some(index),
+            ..goal("log in as <redacted-secret>", "passed", false)
+        };
+        let sealed = VerificationReceipt::seal(subject(true), vec![at(3), at(1)]).unwrap();
+        let json = serde_json::to_value(&sealed).unwrap();
+        assert_eq!(json["goals"][0]["manifestIndex"], 1);
+        assert_eq!(
+            VerificationReceipt::parse(&json.to_string()).unwrap(),
+            sealed
+        );
+        let mut other = json;
+        other["goals"][0]["manifestIndex"] = 0.into();
+        assert!(matches!(
+            VerificationReceipt::parse(&other.to_string()),
+            Err(ReceiptError::DigestMismatch { .. })
+        ));
+
+        let shown = ReceiptGoalEntry {
+            goal_redacted: false,
+            ..at(1)
+        };
+        for (manifest, goals) in [
+            (true, vec![at(1), at(1)]),
+            (true, vec![shown]),
+            (false, vec![at(1)]),
+        ] {
+            let sealed = VerificationReceipt::seal(subject(manifest), goals);
+            assert!(
+                matches!(sealed, Err(ReceiptError::Inconsistent(_))),
+                "{sealed:?}"
+            );
+        }
     }
 
     #[test]
