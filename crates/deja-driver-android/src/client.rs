@@ -39,7 +39,7 @@ pub struct HealthResponse {
     #[serde(default)]
     pub sdk_int: u32,
     #[serde(default)]
-    pub token_digest: String,
+    pub token_digest: Option<String>,
     #[serde(default)]
     pub display: Option<DisplayBounds>,
 }

@@ -49,7 +49,7 @@ pub fn is_wireless_or_tcp_serial(serial: &str) -> bool {
 
 static MEDIA_NONCE: AtomicU64 = AtomicU64::new(0);
 
-/// Parsed device line from `adb devices -l`.
+/// Parsed device line from `adb devices -l`, optionally enriched with verified `ro.serialno`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
     pub serial: String,
@@ -58,6 +58,54 @@ pub struct AdbDevice {
     pub model: Option<String>,
     pub device: Option<String>,
     pub transport_id: Option<String>,
+    /// Verified `ro.serialno` hardware serial populated by [`Adb::resolve_target_device`] for
+    /// non-emulator physical devices so USB and wireless transports share one lock identity.
+    pub hardware_serial: Option<String>,
+}
+
+/// Computes the canonical advisory lock identity key for an Android target.
+///
+/// Physical devices lock by verified `ro.serialno` (`hw-<ro.serialno>`) so concurrent sessions
+/// addressing the same phone over USB and wireless/TCP ADB contend on the exact same lock file.
+#[must_use]
+pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) -> String {
+    if let Some(hw) = hardware_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("hw-{hw}")
+    } else {
+        transport_serial.to_string()
+    }
+}
+
+/// Parses device wall-clock epoch milliseconds from `date +%s%3N` (12+ digits) or `date +%s`
+/// (9–11 digits, converted to ms). Returns `None` when toybox/toolbox prints literal `%N`/`N`.
+#[must_use]
+pub fn parse_device_epoch_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    if trimmed.len() >= 12 {
+        Some(val)
+    } else if (9..=11).contains(&trimmed.len()) {
+        val.checked_mul(1_000)
+    } else {
+        None
+    }
+}
+
+/// Translates a host epoch timestamp (ms) into device wall-clock time using
+/// `offset_ms = device_epoch_ms - host_epoch_ms`, clamping cleanly to `0..=u64::MAX`.
+#[must_use]
+pub fn apply_clock_offset_ms(host_epoch_ms: u64, offset_ms: i64) -> u64 {
+    let shifted = i128::from(host_epoch_ms) + i128::from(offset_ms);
+    if shifted <= 0 {
+        0
+    } else if shifted >= i128::from(u64::MAX) {
+        u64::MAX
+    } else {
+        shifted as u64
+    }
 }
 
 /// Power wakefulness parsed from `dumpsys power`.
@@ -347,6 +395,7 @@ pub fn parse_adb_devices_l(stdout: &str) -> Vec<AdbDevice> {
             model,
             device,
             transport_id,
+            hardware_serial: None,
         });
     }
     devices
@@ -470,6 +519,118 @@ pub fn parse_android_runtime_sdk(raw_sdk: &str) -> Result<String> {
     Ok(format!("android-{sdk}"))
 }
 
+/// Known platform runtime permissions (API 23–36). Used to recognize runtime entries in
+/// `dumpsys package <pkg>` and as the `all` fallback when the package dump is unavailable.
+const KNOWN_ANDROID_RUNTIME_PERMISSIONS: &[&str] = &[
+    "android.permission.CAMERA",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.READ_CONTACTS",
+    "android.permission.WRITE_CONTACTS",
+    "android.permission.GET_ACCOUNTS",
+    "android.permission.READ_CALENDAR",
+    "android.permission.WRITE_CALENDAR",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.READ_MEDIA_IMAGES",
+    "android.permission.READ_MEDIA_VIDEO",
+    "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.READ_PHONE_STATE",
+    "android.permission.READ_PHONE_NUMBERS",
+    "android.permission.CALL_PHONE",
+    "android.permission.ANSWER_PHONE_CALLS",
+    "android.permission.READ_CALL_LOG",
+    "android.permission.WRITE_CALL_LOG",
+    "android.permission.ADD_VOICEMAIL",
+    "android.permission.USE_SIP",
+    "android.permission.PROCESS_OUTGOING_CALLS",
+    "android.permission.SEND_SMS",
+    "android.permission.RECEIVE_SMS",
+    "android.permission.READ_SMS",
+    "android.permission.RECEIVE_WAP_PUSH",
+    "android.permission.RECEIVE_MMS",
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH_SCAN",
+    "android.permission.BLUETOOTH_ADVERTISE",
+    "android.permission.ACTIVITY_RECOGNITION",
+    "android.permission.NEARBY_WIFI_DEVICES",
+    "android.permission.BODY_SENSORS",
+    "android.permission.BODY_SENSORS_BACKGROUND",
+    "android.permission.UWB_RANGING",
+    "android.permission.RANGING",
+    "android.permission.ACCESS_MEDIA_LOCATION",
+    "android.permission.ACCEPT_HANDOVER",
+];
+
+fn is_known_android_runtime_permission(perm: &str) -> bool {
+    KNOWN_ANDROID_RUNTIME_PERMISSIONS.contains(&perm)
+}
+
+/// Extracts the runtime permissions requested by an installed package from
+/// `dumpsys package <pkg>`, preserving declaration order without duplicates.
+///
+/// A requested permission counts as runtime when it is a known platform runtime permission or
+/// when the device itself lists it under `runtime permissions:` (custom, vendor, or newer-API
+/// permissions). Returns `None` when the dump has no package record.
+#[must_use]
+pub fn parse_requested_runtime_permissions(dumpsys_package: &str) -> Option<Vec<String>> {
+    #[derive(Clone, Copy)]
+    enum Section {
+        Requested,
+        Runtime,
+    }
+
+    let mut has_package = false;
+    let mut requested: Vec<&str> = Vec::new();
+    let mut device_runtime: Vec<&str> = Vec::new();
+    let mut section: Option<(Section, usize)> = None;
+
+    for line in dumpsys_package.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if section.is_some_and(|(_, section_indent)| indent <= section_indent) {
+            section = None;
+        }
+        if let Some((kind, _)) = section {
+            let name = trimmed
+                .split(|c: char| c == ':' || c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            let names = match kind {
+                Section::Requested => &mut requested,
+                Section::Runtime => &mut device_runtime,
+            };
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+            continue;
+        }
+        match trimmed {
+            "requested permissions:" => section = Some((Section::Requested, indent)),
+            "runtime permissions:" => section = Some((Section::Runtime, indent)),
+            _ if trimmed.starts_with("Package [") => has_package = true,
+            _ => {}
+        }
+    }
+
+    has_package.then(|| {
+        requested
+            .into_iter()
+            .filter(|perm| {
+                is_known_android_runtime_permission(perm) || device_runtime.contains(perm)
+            })
+            .map(ToString::to_string)
+            .collect()
+    })
+}
+
 /// Maps Maestro/Déjà permission names onto Android runtime permissions (fail-closed).
 pub fn map_android_permissions(raw_key: &str) -> Result<Vec<String>> {
     let trimmed = raw_key.trim();
@@ -491,21 +652,7 @@ pub fn map_android_permissions(raw_key: &str) -> Result<Vec<String>> {
     }
 
     let mapped: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
-        "all" => &[
-            "android.permission.CAMERA",
-            "android.permission.ACCESS_FINE_LOCATION",
-            "android.permission.ACCESS_COARSE_LOCATION",
-            "android.permission.READ_CONTACTS",
-            "android.permission.WRITE_CONTACTS",
-            "android.permission.READ_CALENDAR",
-            "android.permission.WRITE_CALENDAR",
-            "android.permission.RECORD_AUDIO",
-            "android.permission.POST_NOTIFICATIONS",
-            "android.permission.READ_MEDIA_IMAGES",
-            "android.permission.READ_MEDIA_VIDEO",
-            "android.permission.READ_EXTERNAL_STORAGE",
-            "android.permission.WRITE_EXTERNAL_STORAGE",
-        ],
+        "all" => KNOWN_ANDROID_RUNTIME_PERMISSIONS,
         "camera" => &["android.permission.CAMERA"],
         "location" | "location-always" | "location_always" => &[
             "android.permission.ACCESS_FINE_LOCATION",
@@ -783,10 +930,13 @@ impl Adb {
             });
         }
 
+        let mut found = found;
+
         // Fail-closed `ro.serialno` verification for non-emulator devices (`DEJA-85`).
         // TCP (`host:port`) and wireless debugging mDNS transports (`._adb-tls-connect._tcp`,
         // `._adb._tcp`) use transport IDs distinct from `ro.serialno`, so we still probe
-        // `ro.serialno` to confirm device responsiveness without falsely rejecting them.
+        // `ro.serialno` to confirm device responsiveness and record the verified physical
+        // hardware serial for unified device locking without falsely rejecting wireless transports.
         if !canonical.starts_with("emulator-") {
             let actual_serialno = self.getprop(&canonical, "ro.serialno", cancel).await?;
             let is_network_transport = is_wireless_or_tcp_serial(&canonical);
@@ -798,9 +948,26 @@ impl Adb {
                     actual_serialno,
                 });
             }
+            found.hardware_serial = Some(actual_serialno);
         }
 
         Ok(found)
+    }
+
+    /// Queries the device's current wall-clock epoch time in milliseconds via `date +%s%3N`
+    /// (falling back to `date +%s` on older Android toybox/toolbox builds without `%N`).
+    pub async fn device_epoch_ms(&self, serial: &str, cancel: &CancellationToken) -> Result<u64> {
+        if let Ok(raw_ms) = self.shell(serial, &["date", "+%s%3N"], cancel).await
+            && let Some(ms) = parse_device_epoch_ms(&raw_ms)
+        {
+            return Ok(ms);
+        }
+        let raw_secs = self.shell(serial, &["date", "+%s"], cancel).await?;
+        parse_device_epoch_ms(&raw_secs).ok_or_else(|| {
+            AndroidDriverError::InvalidArgument(format!(
+                "unexpected `date +%s` output on Android device `{serial}`: {raw_secs:?}"
+            ))
+        })
     }
 
     /// Resolves the normalized runtime identifier (`"android-<sdk>"`, `DEJA-55`).
@@ -1030,12 +1197,32 @@ impl Adb {
 
         // Validate all entries up front before mutating any device permission state.
         let mut plan: Vec<(&str, Vec<String>, bool)> = Vec::with_capacity(perms.len());
+        let mut has_all = false;
         for (raw_key, raw_action) in perms {
             let action = map_android_permission_action(raw_action)?;
-            let android_perms = map_android_permissions(raw_key)?;
             let is_all = raw_key.trim().eq_ignore_ascii_case("all");
+            if is_all {
+                has_all = true;
+            }
+            let android_perms = map_android_permissions(raw_key)?;
             plan.push((action, android_perms, is_all));
         }
+
+        // For `all`, act on the runtime permissions the installed APK requests on this device.
+        // The static list is only a fallback for dumps without a package record.
+        if has_all {
+            let dump = self
+                .shell(serial, &["dumpsys", "package", &pkg], cancel)
+                .await?;
+            if let Some(declared) = parse_requested_runtime_permissions(&dump) {
+                for (_, android_perms, is_all) in &mut plan {
+                    if *is_all {
+                        android_perms.clone_from(&declared);
+                    }
+                }
+            }
+        }
+
         // Apply `"all"` first so specific overrides apply deterministically after.
         plan.sort_by_key(|(_, _, is_all)| if *is_all { 0u8 } else { 1u8 });
 
@@ -1045,8 +1232,9 @@ impl Adb {
                     .shell(serial, &["pm", action, &pkg, &perm], cancel)
                     .await;
                 if let Err(err) = res {
-                    if is_all {
-                        // Ignore unrequested/non-runtime permissions when expanding `all`.
+                    if is_all && matches!(err, AndroidDriverError::CommandFailed { .. }) {
+                        // `pm` rejected this permission (unknown on this API level, fixed by
+                        // policy, ...). Cancellation, timeouts, and spawn errors still propagate.
                         debug!(
                             pkg = %pkg,
                             permission = %perm,
@@ -1125,6 +1313,10 @@ impl Adb {
             "am".to_string(),
             "start".to_string(),
             "-W".to_string(),
+            "-a".to_string(),
+            "android.intent.action.MAIN".to_string(),
+            "-c".to_string(),
+            "android.intent.category.LAUNCHER".to_string(),
             "-n".to_string(),
             shell_quote(&component),
         ];
@@ -1194,11 +1386,13 @@ impl Adb {
     pub async fn open_link(
         &self,
         serial: &str,
+        app_id: Option<&str>,
         url: &str,
         browser: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let validated = validate_open_link_url(url)?;
+        let mut browser_component: Option<String> = None;
         if browser {
             let parsed = reqwest::Url::parse(&validated).map_err(|err| {
                 AndroidDriverError::InvalidArgument(format!("invalid URL `{validated}`: {err}"))
@@ -1209,6 +1403,60 @@ impl Adb {
                     "openLink with `browser: true` requires an http or https URL, got `{scheme}`"
                 )));
             }
+            let resolved = self
+                .shell(
+                    serial,
+                    &[
+                        "cmd",
+                        "package",
+                        "resolve-activity",
+                        "--brief",
+                        "-a",
+                        "android.intent.action.VIEW",
+                        "-c",
+                        "android.intent.category.BROWSABLE",
+                        "-d",
+                        "http://example.invalid",
+                    ],
+                    cancel,
+                )
+                .await?;
+            let is_browser = |component: &str| is_browser_component(component, app_id);
+            let component = match parse_resolved_activity(&resolved).filter(|c| is_browser(c)) {
+                Some(component) => component,
+                None => {
+                    // No usable default: Android answered with its chooser or with the app under
+                    // test. Pick the first installed browser instead.
+                    let candidates = self
+                        .shell(
+                            serial,
+                            &[
+                                "cmd",
+                                "package",
+                                "query-activities",
+                                "--brief",
+                                "-a",
+                                "android.intent.action.VIEW",
+                                "-c",
+                                "android.intent.category.BROWSABLE",
+                                "-d",
+                                "http://example.invalid",
+                            ],
+                            cancel,
+                        )
+                        .await?;
+                    parse_activity_components(&candidates)
+                        .find(|c| is_browser(c))
+                        .map(ToString::to_string)
+                        .ok_or_else(|| {
+                            AndroidDriverError::InvalidArgument(format!(
+                                "openLink with `browser: true` found no installed browser (default handler: {})",
+                                resolved.trim()
+                            ))
+                        })?
+                }
+            };
+            browser_component = Some(component);
         }
 
         let mut parts = vec![
@@ -1221,6 +1469,10 @@ impl Adb {
         if browser {
             parts.push("-c".to_string());
             parts.push("android.intent.category.BROWSABLE".to_string());
+        }
+        if let Some(ref component) = browser_component {
+            parts.push("-n".to_string());
+            parts.push(shell_quote(component));
         }
         parts.push("-d".to_string());
         parts.push(shell_quote(&validated));
@@ -1317,17 +1569,28 @@ impl Adb {
 /// Parses `cmd package resolve-activity --brief` output to extract `<pkg>/<activity>`.
 #[must_use]
 pub fn parse_resolved_activity(output: &str) -> Option<String> {
+    parse_activity_components(output)
+        .last()
+        .map(ToString::to_string)
+}
+
+/// Yields every `package/activity` line from `cmd package ... --brief` output, in order.
+fn parse_activity_components(output: &str) -> impl Iterator<Item = &str> {
     output
         .lines()
-        .rev()
         .map(str::trim)
-        .find(|line| {
-            !line.is_empty()
-                && line.contains('/')
-                && !line.starts_with("priority=")
-                && !line.contains(' ')
-        })
-        .map(ToString::to_string)
+        .filter(|line| line.contains('/') && !line.starts_with("priority=") && !line.contains(' '))
+}
+
+/// Whether a component resolved for a generic web URL is a real browser rather than Android's
+/// "Open with" chooser or the app under test.
+fn is_browser_component(component: &str, app_id: Option<&str>) -> bool {
+    component.split_once('/').is_some_and(|(pkg, activity)| {
+        pkg != "android"
+            && !pkg.ends_with(".intentresolver")
+            && !activity.ends_with("ResolverActivity")
+            && app_id.map(str::trim) != Some(pkg)
+    })
 }
 
 /// RAII guard that manages `adb -s <serial> forward tcp:0 tcp:<device_port>` and removes the
@@ -1426,13 +1689,16 @@ impl Drop for AdbForwardGuard {
 /// (`window_animation_scale`, `transition_animation_scale`, `animator_duration_scale`),
 /// zeroes them on attach, and restores exact original values (`null` -> `settings delete global`,
 /// value -> `settings put global`) on both async `restore()` and synchronous `Drop` (`DEJA-85`).
+///
+/// Each setting remains pending until its restoration command succeeds, so partial failure or
+/// cancellation during async `restore()` leaves only the un-restored settings for `Drop`.
 #[derive(Debug)]
 pub struct AnimationScaleGuard {
     adb_path: PathBuf,
     serial: String,
     env: BTreeMap<String, String>,
     originals: Vec<(&'static str, Option<String>)>,
-    restored: bool,
+    pending: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
 }
 
 impl AnimationScaleGuard {
@@ -1461,11 +1727,16 @@ impl AnimationScaleGuard {
             adb_path: adb.path().to_path_buf(),
             serial: canonical.clone(),
             env: adb.env().clone(),
-            originals,
-            restored: false,
+            originals: originals.clone(),
+            pending: std::sync::Mutex::new(Vec::with_capacity(originals.len())),
         };
 
-        for key in ANIMATION_SCALE_KEYS {
+        for (key, orig) in originals {
+            guard
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((key, orig));
             if let Err(err) = adb
                 .shell(&canonical, &["settings", "put", "global", key, "0"], cancel)
                 .await
@@ -1484,14 +1755,15 @@ impl AnimationScaleGuard {
     }
 
     pub async fn restore(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        for (key, orig) in &self.originals {
+        let snapshot = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for (key, orig) in snapshot {
             let mut cmd = Command::new(&self.adb_path);
             match orig {
-                Some(val) => {
+                Some(ref val) => {
                     cmd.args([
                         "-s",
                         &self.serial,
@@ -1520,8 +1792,19 @@ impl AnimationScaleGuard {
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
             apply_adb_env(&mut cmd, &self.env);
-            if let Ok(mut child) = cmd.spawn() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let succeeded = if let Ok(mut child) = cmd.spawn() {
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
+                    Ok(Ok(status)) if status.success()
+                )
+            } else {
+                false
+            };
+            if succeeded {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(k, _)| *k != key);
             }
         }
     }
@@ -1529,14 +1812,15 @@ impl AnimationScaleGuard {
 
 impl Drop for AnimationScaleGuard {
     fn drop(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        for (key, orig) in &self.originals {
+        let remaining = self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for (key, orig) in remaining {
             let mut cmd = std::process::Command::new(&self.adb_path);
             match orig {
-                Some(val) => {
+                Some(ref val) => {
                     cmd.args([
                         "-s",
                         &self.serial,
@@ -1561,7 +1845,16 @@ impl Drop for AnimationScaleGuard {
                 }
             }
             apply_adb_env_std(&mut cmd, &self.env);
-            let _ = run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT);
+            let ok = matches!(
+                run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT),
+                Some(status) if status.success()
+            );
+            if ok {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(k, _)| *k != key);
+            }
         }
     }
 }
@@ -1932,8 +2225,7 @@ esac
         );
         write_exec(&adb_bin, &script);
 
-        let adb = Adb::from_path(adb_bin, BTreeMap::new())
-            .with_timeouts(Duration::from_millis(200), Duration::from_secs(5));
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
         let cancel = CancellationToken::new();
 
         // 1. Wireless mDNS transport ID succeeds when device responds with non-empty ro.serialno.
@@ -1952,8 +2244,11 @@ esac
         ));
 
         // 3. Hung `adb` subprocess times out promptly instead of hanging indefinitely.
+        let fast_timeout_adb = adb
+            .clone()
+            .with_timeouts(Duration::from_millis(250), Duration::from_secs(5));
         let started = std::time::Instant::now();
-        let timeout_err = adb
+        let timeout_err = fast_timeout_adb
             .getprop("HUNG1", "ro.serialno", &cancel)
             .await
             .expect_err("hung adb must time out");
@@ -1978,6 +2273,319 @@ esac
         let install_count = log.lines().filter(|l| l.contains("install -r -g")).count();
         assert_eq!(install_count, 2, "expected initial install + 1 retry");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round2_launcher_intent_browser_target_declared_all_perms_clock_and_partial_anim_restore()
+     {
+        use super::{
+            apply_clock_offset_ms, device_lock_key, parse_device_epoch_ms,
+            parse_requested_runtime_permissions,
+        };
+        use deja_core::LaunchArgumentValue;
+
+        // 1. Lock key parity across USB + wireless transports for the same hardware serial.
+        assert_eq!(
+            device_lock_key("R5CT123", Some("R5CT123")),
+            device_lock_key("adb-R5CT123-abc._adb-tls-connect._tcp", Some("R5CT123"))
+        );
+        assert_eq!(device_lock_key("emulator-5554", None), "emulator-5554");
+
+        // 2. Clock parsing & offset translation.
+        assert_eq!(
+            parse_device_epoch_ms("1700000010500\n"),
+            Some(1_700_000_010_500)
+        );
+        assert_eq!(
+            parse_device_epoch_ms("1700000010\n"),
+            Some(1_700_000_010_000)
+        );
+        assert_eq!(parse_device_epoch_ms("17000000103N\n"), None);
+        assert_eq!(
+            apply_clock_offset_ms(1_700_000_000_000, -120_000),
+            1_699_999_880_000
+        );
+        assert_eq!(
+            apply_clock_offset_ms(1_700_000_000_000, 120_000),
+            1_700_000_120_000
+        );
+
+        // 3. `parse_requested_runtime_permissions` extracts APK-declared runtime permissions only.
+        let dumpsys_sample = "\
+Packages:
+  Package [com.example.app] (abc123):
+    requested permissions:
+      android.permission.INTERNET
+      android.permission.BLUETOOTH_CONNECT
+      android.permission.ACTIVITY_RECOGNITION: granted=false
+      android.permission.CAMERA
+      com.vendor.permission.CUSTOM_RUNTIME
+    install permissions:
+      android.permission.INTERNET: granted=true
+    User 0: ceDataInode=1 installed=true
+      runtime permissions:
+        android.permission.CAMERA: granted=true, flags=[ USER_SET ]
+        com.vendor.permission.CUSTOM_RUNTIME: granted=false
+        android.permission.READ_CONTACTS: granted=false
+";
+        assert_eq!(
+            parse_requested_runtime_permissions(dumpsys_sample),
+            Some(vec![
+                "android.permission.BLUETOOTH_CONNECT".to_string(),
+                "android.permission.ACTIVITY_RECOGNITION".to_string(),
+                "android.permission.CAMERA".to_string(),
+                "com.vendor.permission.CUSTOM_RUNTIME".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_requested_runtime_permissions("  Package [com.example.app] (abc):\n"),
+            Some(Vec::new()),
+            "an app requesting nothing must not trigger the fallback list"
+        );
+        assert_eq!(parse_requested_runtime_permissions(""), None);
+
+        let dir = temp_dir("r2-adb");
+        let log_file = dir.join("adb.log");
+        let anim_fail_once = dir.join("anim-fail-once.flag");
+        let adb_bin = dir.join("adb");
+
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  "-s emulator-5554 shell dumpsys package com.example.app")
+    echo "  Package [com.example.app]:"
+    echo "    requested permissions:"
+    echo "      android.permission.INTERNET"
+    echo "      android.permission.BLUETOOTH_CONNECT"
+    echo "      android.permission.ACTIVITY_RECOGNITION"
+    echo "      android.permission.CAMERA"
+    echo "    install permissions:"
+    echo "      android.permission.INTERNET: granted=true"
+    ;;
+  "-s emulator-5554 shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.example.app")
+    echo "priority=0"
+    echo "com.example.app/.MainActivity"
+    ;;
+  "-s emulator-5554 shell cmd package resolve-activity --brief -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d http://example.invalid")
+    echo "priority=0"
+    echo "com.android.chrome/com.google.android.apps.chrome.Main"
+    ;;
+  "-s emulator-5554 shell date +%s%3N")
+    echo "1700000010N"
+    ;;
+  "-s emulator-5554 shell date +%s")
+    echo "1700000010"
+    ;;
+  "-s emulator-5554 shell settings get global window_animation_scale")
+    echo "1.0"
+    ;;
+  "-s emulator-5554 shell settings get global transition_animation_scale")
+    echo "null"
+    ;;
+  "-s emulator-5554 shell settings get global animator_duration_scale")
+    echo "0.5"
+    ;;
+  "-s emulator-5554 shell settings delete global transition_animation_scale")
+    if [ ! -f "{fail_flag}" ]; then
+      touch "{fail_flag}"
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            fail_flag = anim_fail_once.display()
+        );
+        write_exec(&adb_bin, &script);
+
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
+        let cancel = CancellationToken::new();
+
+        // 4. `set_permissions` with `all: deny` revokes APK-declared BLUETOOTH_CONNECT & ACTIVITY_RECOGNITION.
+        let perms = BTreeMap::from([
+            ("all".to_string(), "deny".to_string()),
+            ("camera".to_string(), "allow".to_string()),
+        ]);
+        adb.set_permissions("emulator-5554", "com.example.app", &perms, &cancel)
+            .await
+            .expect("set_permissions succeeds");
+
+        // 5. `launch_app` preserves ACTION_MAIN + CATEGORY_LAUNCHER + component + extras.
+        let extras = BTreeMap::from([(
+            "env".to_string(),
+            LaunchArgumentValue::String("staging".to_string()),
+        )]);
+        adb.launch_app("emulator-5554", "com.example.app", &extras, &cancel)
+            .await
+            .expect("launch_app succeeds");
+
+        // 6. `open_link` with `browser=true` resolves and targets browser component explicitly,
+        //    and fails closed if browser resolution matches target `app_id`.
+        adb.open_link(
+            "emulator-5554",
+            Some("com.example.app"),
+            "https://deja.run/docs",
+            true,
+            &cancel,
+        )
+        .await
+        .expect("browser open_link succeeds");
+        let hijack_err = adb
+            .open_link(
+                "emulator-5554",
+                Some("com.android.chrome"),
+                "https://deja.run/docs",
+                true,
+                &cancel,
+            )
+            .await
+            .expect_err("browser resolution matching app_id must fail closed");
+        assert!(matches!(hijack_err, AndroidDriverError::InvalidArgument(_)));
+
+        // 7. `device_epoch_ms` falls back cleanly from `%s%3N` literal `N` to `date +%s`.
+        assert_eq!(
+            adb.device_epoch_ms("emulator-5554", &cancel).await.unwrap(),
+            1_700_000_010_000
+        );
+
+        // 8. `AnimationScaleGuard`: 2nd setting fails during async `restore()`, so `Drop` retries
+        //    ONLY the still-pending 2nd setting and does NOT re-run the already-restored 1st & 3rd!
+        {
+            let mut guard = AnimationScaleGuard::disable_animations(&adb, "emulator-5554", &cancel)
+                .await
+                .expect("disable animations");
+            guard.restore().await;
+        }
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("pm revoke com.example.app android.permission.BLUETOOTH_CONNECT"));
+        assert!(log.contains("pm revoke com.example.app android.permission.ACTIVITY_RECOGNITION"));
+        assert!(log.contains("pm grant com.example.app android.permission.CAMERA"));
+        assert!(log.contains(
+            "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n 'com.example.app/.MainActivity' --es 'env' 'staging'"
+        ));
+        assert!(log.contains(
+            "am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -n 'com.android.chrome/com.google.android.apps.chrome.Main' -d 'https://deja.run/docs'"
+        ));
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.ends_with("settings put global window_animation_scale 1.0"))
+                .count(),
+            1,
+            "already-restored 1st scale must not be retried on Drop"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.ends_with("settings delete global transition_animation_scale"))
+                .count(),
+            2,
+            "failed 2nd scale must remain pending and be retried on Drop"
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|l| l.ends_with("settings put global animator_duration_scale 0.5"))
+                .count(),
+            1,
+            "already-restored 3rd scale must not be retried on Drop"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_link_skips_chooser_and_app_under_test() {
+        let dir = temp_dir("r2-browser");
+        let log_file = dir.join("adb.log");
+        let adb_bin = dir.join("adb");
+        write_exec(
+            &adb_bin,
+            &format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"resolve-activity"*)
+    echo "priority=0"
+    echo "android/com.android.internal.app.ResolverActivity"
+    ;;
+  *"query-activities"*)
+    echo "2 activities found:"
+    echo "  priority=0 preferredOrder=0"
+    echo "    com.example.app/.WebActivity"
+    echo "  priority=0 preferredOrder=0"
+    echo "    org.mozilla.firefox/.App"
+    ;;
+esac
+"#,
+                log = log_file.display()
+            ),
+        );
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
+        adb.open_link(
+            "emulator-5554",
+            Some("com.example.app"),
+            "https://deja.run/docs",
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("falls back to an installed browser");
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log.contains("-n 'org.mozilla.firefox/.App' -d 'https://deja.run/docs'"),
+            "{log}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn all_permissions_tolerates_pm_rejections_but_not_timeouts() {
+        let dir = temp_dir("r2-perms");
+        let adb_bin = dir.join("adb");
+        write_exec(
+            &adb_bin,
+            r#"#!/bin/sh
+case "$*" in
+  *"dumpsys package"*)
+    echo "  Package [com.example.app] (abc):"
+    echo "    requested permissions:"
+    echo "      android.permission.POST_NOTIFICATIONS"
+    echo "      android.permission.CAMERA"
+    ;;
+  *POST_NOTIFICATIONS*)
+    echo "Unknown permission: android.permission.POST_NOTIFICATIONS" >&2
+    exit 255
+    ;;
+  *"pm revoke"*) exec sleep 10 ;;
+esac
+"#,
+        );
+        let cancel = CancellationToken::new();
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
+        let allow = BTreeMap::from([("all".to_string(), "allow".to_string())]);
+        adb.set_permissions("emulator-5554", "com.example.app", &allow, &cancel)
+            .await
+            .expect("a permission unknown to this API level is skipped");
+
+        let hung = adb.with_timeouts(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        );
+        let deny = BTreeMap::from([("all".to_string(), "deny".to_string())]);
+        let err = hung
+            .set_permissions("emulator-5554", "com.example.app", &deny, &cancel)
+            .await
+            .expect_err("a hung adb must not be reported as applied permissions");
+        assert!(matches!(err, AndroidDriverError::Timeout(_)), "{err:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

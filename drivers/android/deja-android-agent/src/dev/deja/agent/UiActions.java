@@ -112,7 +112,8 @@ public final class UiActions {
             }
         }
 
-        // Non-ASCII / UTF-8 fallback via AccessibilityNodeInfo.ACTION_SET_TEXT (preserving append semantics).
+        // Non-ASCII / UTF-8 fallback via AccessibilityNodeInfo.ACTION_SET_TEXT, honoring the
+        // current cursor/selection range and restoring the caret right after the inserted text.
         AccessibilityNodeInfo target = findEditableFocusTarget();
         if (target == null) {
             throw new IllegalStateException(
@@ -120,23 +121,76 @@ public final class UiActions {
             );
         }
         try {
+            // Drop any cached text/selection left over from earlier injected key events.
+            target.refresh();
             String existing = "";
             boolean showingHint = Build.VERSION.SDK_INT >= 26 && target.isShowingHintText();
             if (!showingHint && target.getText() != null) {
                 existing = target.getText().toString();
             }
+            int selStart = showingHint ? 0 : target.getTextSelectionStart();
+            int selEnd = showingHint ? 0 : target.getTextSelectionEnd();
+            TextInsertionResult inserted = applyTextInsertion(existing, text, selStart, selEnd);
+
             Bundle args = new Bundle();
             args.putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    existing + text
+                    inserted.updatedText
             );
             boolean ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
             if (!ok) {
                 throw new IllegalStateException("ACTION_SET_TEXT returned false for focused input");
             }
+            Bundle selArgs = new Bundle();
+            selArgs.putInt(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,
+                    inserted.caretIndex
+            );
+            selArgs.putInt(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
+                    inserted.caretIndex
+            );
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs);
         } finally {
             safeRecycle(target);
         }
+    }
+
+    static final class TextInsertionResult {
+        final String updatedText;
+        final int caretIndex;
+
+        TextInsertionResult(String updatedText, int caretIndex) {
+            this.updatedText = updatedText;
+            this.caretIndex = caretIndex;
+        }
+    }
+
+    static TextInsertionResult applyTextInsertion(
+            String existing,
+            String insert,
+            int selectionStart,
+            int selectionEnd
+    ) {
+        String base = existing != null ? existing : "";
+        String add = insert != null ? insert : "";
+        int len = base.length();
+        int start;
+        int end;
+        if (selectionStart < 0 || selectionEnd < 0) {
+            start = len;
+            end = len;
+        } else {
+            start = Math.max(0, Math.min(len, selectionStart));
+            end = Math.max(0, Math.min(len, selectionEnd));
+            if (start > end) {
+                int tmp = start;
+                start = end;
+                end = tmp;
+            }
+        }
+        String updated = base.substring(0, start) + add + base.substring(end);
+        return new TextInsertionResult(updated, start + add.length());
     }
 
     public void erase(int count) {

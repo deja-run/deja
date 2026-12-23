@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -27,7 +26,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::adb::{Adb, AdbForwardGuard, AnimationScaleGuard, validate_package_id};
+use crate::adb::{
+    Adb, AdbForwardGuard, AnimationScaleGuard, apply_clock_offset_ms, device_lock_key,
+    validate_package_id,
+};
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
     ActKind, ActRequest, AgentClient, HierarchyNode, HierarchyRequest, HierarchyResponse,
@@ -163,6 +165,7 @@ enum SessionState {
         client: AgentClient,
         dirty: Arc<AtomicBool>,
         teardown_done: Option<Arc<AtomicBool>>,
+        has_mock_adb: bool,
     },
 }
 
@@ -232,6 +235,8 @@ pub struct AndroidDriver {
     last_wake_check: StdMutex<Option<Instant>>,
     last_keep_awake: StdMutex<Option<Instant>>,
     installed_agent_sha: StdMutex<Option<String>>,
+    resolved_lock_key: StdMutex<Option<String>>,
+    device_clock_offset_ms: StdMutex<Option<i64>>,
     #[cfg(test)]
     device_locks_dir: Option<PathBuf>,
 }
@@ -257,6 +262,8 @@ impl AndroidDriver {
             last_wake_check: StdMutex::new(None),
             last_keep_awake: StdMutex::new(None),
             installed_agent_sha: StdMutex::new(None),
+            resolved_lock_key: StdMutex::new(None),
+            device_clock_offset_ms: StdMutex::new(None),
             #[cfg(test)]
             device_locks_dir: None,
         })
@@ -270,6 +277,7 @@ impl AndroidDriver {
         teardown_done: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let driver = Self::new(config)?;
+        let has_mock_adb = adb.is_some();
         if let Some(a) = adb {
             *driver.adb.lock().unwrap_or_else(|p| p.into_inner()) = Some(a);
         }
@@ -279,6 +287,7 @@ impl AndroidDriver {
             client,
             dirty: Arc::new(AtomicBool::new(false)),
             teardown_done,
+            has_mock_adb,
         };
         drop(guard);
         Ok(driver)
@@ -328,12 +337,98 @@ impl AndroidDriver {
         Ok(discovered)
     }
 
-    fn acquire_device_lock_now(&self) -> Result<DeviceLockGuard> {
+    fn acquire_device_lock_for_key(&self, lock_key: &str) -> Result<DeviceLockGuard> {
         #[cfg(test)]
         if let Some(ref dir) = self.device_locks_dir {
-            return acquire_device_lock_in_dir(dir, &self.serial);
+            return acquire_device_lock_in_dir(dir, lock_key);
         }
-        acquire_device_lock(&self.serial, &self.config.env)
+        acquire_device_lock(lock_key, &self.config.env)
+    }
+
+    fn cached_lock_key(&self) -> Option<String> {
+        self.resolved_lock_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    async fn resolve_lock_key(&self, adb: &Adb, cancel: &CancellationToken) -> Result<String> {
+        if let Some(key) = self.cached_lock_key() {
+            return Ok(key);
+        }
+        if self.serial.starts_with("emulator-") {
+            let key = device_lock_key(&self.serial, None);
+            *self
+                .resolved_lock_key
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(key.clone());
+            return Ok(key);
+        }
+        let dev = adb.resolve_target_device(&self.serial, cancel).await?;
+        let key = device_lock_key(&self.serial, dev.hardware_serial.as_deref());
+        *self
+            .resolved_lock_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(key.clone());
+        Ok(key)
+    }
+
+    async fn sample_device_clock_offset_ms(
+        &self,
+        adb: &Adb,
+        cancel: &CancellationToken,
+    ) -> Option<i64> {
+        let host_before = now_epoch_ms();
+        let device_ms = adb.device_epoch_ms(&self.serial, cancel).await.ok()?;
+        let host_after = now_epoch_ms();
+        let host_mid = host_before / 2 + host_after / 2 + ((host_before & 1) & (host_after & 1));
+        let offset = (i128::from(device_ms) - i128::from(host_mid))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        *self
+            .device_clock_offset_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(offset);
+        Some(offset)
+    }
+
+    async fn cached_or_sample_clock_offset_ms(&self, adb: &Adb, cancel: &CancellationToken) -> i64 {
+        if let Some(cached) = *self
+            .device_clock_offset_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return cached;
+        }
+        self.sample_device_clock_offset_ms(adb, cancel)
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Runs the cached wake/keyguard guard (`DEJA-85`) prior to UI input actions even when
+    /// reusing a warm session so an auto-locked device fails immediately with `DeviceLocked`.
+    async fn ensure_awake_before_input(
+        &self,
+        operation: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), DriverError> {
+        #[cfg(test)]
+        {
+            if matches!(
+                *self.lock_session(),
+                SessionState::Mock {
+                    has_mock_adb: false,
+                    ..
+                }
+            ) {
+                return Ok(());
+            }
+        }
+        let adb = self
+            .resolve_adb()
+            .map_err(|err| map_android_err(operation, err))?;
+        self.check_wake_and_lock_cached(&adb, cancel)
+            .await
+            .map_err(|err| map_android_err(operation, err))
     }
 
     async fn check_wake_and_lock_cached(
@@ -438,11 +533,7 @@ impl AndroidDriver {
                 res = handle.client.health() => res,
             };
             match health_res {
-                Ok(h)
-                    if h.status == "ok"
-                        && (h.token_digest.is_empty()
-                            || h.token_digest == handle.client.expected_token_digest()) =>
-                {
+                Ok(h) if health_matches_session(&h, &handle.client) => {
                     if !handle.is_dirty() {
                         self.agent_pid.store(h.pid, Ordering::SeqCst);
                         return Ok(handle.clone());
@@ -452,7 +543,7 @@ impl AndroidDriver {
                     debug!(
                         serial = %self.serial,
                         status = %h.status,
-                        token_digest = %h.token_digest,
+                        token_digest = ?h.token_digest,
                         "warm Android agent failed health or tokenDigest check; recycling session"
                     );
                 }
@@ -487,9 +578,7 @@ impl AndroidDriver {
                     res = handle.client.health() => res,
                 };
                 if let Ok(h) = health_res
-                    && h.status == "ok"
-                    && (h.token_digest.is_empty()
-                        || h.token_digest == handle.client.expected_token_digest())
+                    && health_matches_session(&h, &handle.client)
                     && !handle.is_dirty()
                 {
                     self.agent_pid.store(h.pid, Ordering::SeqCst);
@@ -504,15 +593,25 @@ impl AndroidDriver {
             .resolve_adb()
             .map_err(|err| map_android_err("ensure_session", err))?;
 
-        // 1. Fail-closed target device & `ro.serialno` verification.
-        adb.resolve_target_device(&self.serial, cancel)
+        // 1. Fail-closed target device & `ro.serialno` verification BEFORE acquiring the device
+        //    lock so USB and wireless/TCP transports for the same physical device share one lock.
+        let resolved_device = adb
+            .resolve_target_device(&self.serial, cancel)
             .await
             .map_err(|err| map_android_err("ensure_session", err))?;
+        let lock_key = device_lock_key(&self.serial, resolved_device.hardware_serial.as_deref());
+        *self
+            .resolved_lock_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(lock_key.clone());
 
-        // 2. Exclusive per-device advisory lock (`O_NOFOLLOW`).
+        // 2. Exclusive per-device advisory lock (`O_NOFOLLOW`) keyed by physical identity.
         let device_lock = self
-            .acquire_device_lock_now()
+            .acquire_device_lock_for_key(&lock_key)
             .map_err(|err| map_android_err("ensure_session", err))?;
+
+        // 2b. Sample device-vs-host wall clock offset (best-effort) for crash logcat windowing.
+        let _ = self.sample_device_clock_offset_ms(&adb, cancel).await;
 
         // 3. Cached wake & keyguard lock-screen guard (`DEJA-85`).
         self.check_wake_and_lock_cached(&adb, cancel)
@@ -748,8 +847,15 @@ impl AndroidDriver {
         let temp_lock = if already_owned {
             None
         } else {
+            let adb = self
+                .resolve_adb()
+                .map_err(|err| map_android_err(operation, err))?;
+            let lock_key = self
+                .resolve_lock_key(&adb, cancel)
+                .await
+                .map_err(|err| map_android_err(operation, err))?;
             Some(
-                self.acquire_device_lock_now()
+                self.acquire_device_lock_for_key(&lock_key)
                     .map_err(|err| map_android_err(operation, err))?,
             )
         };
@@ -1000,6 +1106,7 @@ impl AndroidDriver {
     ) -> std::result::Result<(), DriverError> {
         self.maybe_keep_awake(cancel).await;
         let handle = self.get_handle_or_start(cancel).await?;
+        self.ensure_awake_before_input(operation, cancel).await?;
         let req = ActRequest {
             app_id: app_id.to_string(),
             kind,
@@ -1147,7 +1254,8 @@ impl PlatformDriver for AndroidDriver {
                     .map_err(|err| map_android_err("set_permissions", err))?;
             }
 
-            let launch_started_epoch_ms = now_epoch_ms();
+            let clock_offset_ms = self.cached_or_sample_clock_offset_ms(&adb, cancel).await;
+            let launch_started_epoch_ms = apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms);
             let deadline = tokio::time::Instant::now() + self.config.app_launch_timeout;
 
             let launch_outcome = tokio::select! {
@@ -1172,12 +1280,13 @@ impl PlatformDriver for AndroidDriver {
                     });
                 }
                 Err(_) => {
+                    let device_now = apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms);
                     if let Some(sig) = find_android_crash_with_grace(
                         &adb,
                         &self.serial,
                         &pkg,
                         launch_started_epoch_ms,
-                        now_epoch_ms(),
+                        device_now,
                         self.config.crash_report_grace,
                         cancel,
                     )
@@ -1255,7 +1364,7 @@ impl PlatformDriver for AndroidDriver {
                                 &logcat,
                                 &pkg,
                                 launch_started_epoch_ms,
-                                now_epoch_ms(),
+                                apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms),
                             )
                         {
                             return Err(DriverError::AppCrashed(sig));
@@ -1285,7 +1394,7 @@ impl PlatformDriver for AndroidDriver {
                 &self.serial,
                 &pkg,
                 launch_started_epoch_ms,
-                now_epoch_ms(),
+                apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms),
                 self.config.crash_report_grace,
                 cancel,
             )
@@ -1359,7 +1468,7 @@ impl PlatformDriver for AndroidDriver {
 
     fn open_link<'a>(
         &'a self,
-        _app_id: Option<&'a str>,
+        app_id: Option<&'a str>,
         url: &'a str,
         opts: &'a OpenLinkOptions,
         cancel: &'a CancellationToken,
@@ -1369,18 +1478,24 @@ impl PlatformDriver for AndroidDriver {
                 .resolve_adb()
                 .map_err(|err| map_android_err("open_link", err))?;
             let _lease = self.acquire_device_ownership("open_link", cancel).await?;
-            adb.open_link(&self.serial, url, opts.browser == Some(true), cancel)
-                .await
-                .map_err(|err| match err {
-                    AndroidDriverError::InvalidArgument(_) => {
-                        DriverError::InvalidArgument(err.to_string())
-                    }
-                    AndroidDriverError::Cancelled => DriverError::Cancelled,
-                    other => DriverError::NavigationFailed {
-                        target: url.to_string(),
-                        detail: other.to_string(),
-                    },
-                })
+            adb.open_link(
+                &self.serial,
+                app_id,
+                url,
+                opts.browser == Some(true),
+                cancel,
+            )
+            .await
+            .map_err(|err| match err {
+                AndroidDriverError::InvalidArgument(_) => {
+                    DriverError::InvalidArgument(err.to_string())
+                }
+                AndroidDriverError::Cancelled => DriverError::Cancelled,
+                other => DriverError::NavigationFailed {
+                    target: url.to_string(),
+                    detail: other.to_string(),
+                },
+            })
         })
     }
 
@@ -1654,14 +1769,18 @@ impl PlatformDriver for AndroidDriver {
             let adb = self
                 .resolve_adb()
                 .map_err(|err| map_android_err("check_app_crash", err))?;
-            let now_ms = now_epoch_ms();
+            let clock_offset_ms = self.cached_or_sample_clock_offset_ms(&adb, cancel).await;
+            let device_since_ms = apply_clock_offset_ms(since_epoch_ms, clock_offset_ms);
+            let device_now_ms = apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms);
 
-            // 1. Immediate logcat crash buffer scan.
+            // 1. Immediate logcat crash buffer scan in device wall-clock time.
             let immediate = adb
                 .logcat_crash_epoch(&self.serial, cancel)
                 .await
                 .map_err(|err| map_android_err("check_app_crash", err))?;
-            if let Some(sig) = parse_crash_logcat(&immediate, app_id, since_epoch_ms, now_ms) {
+            if let Some(sig) =
+                parse_crash_logcat(&immediate, app_id, device_since_ms, device_now_ms)
+            {
                 return Ok(Some(sig));
             }
 
@@ -1687,13 +1806,13 @@ impl PlatformDriver for AndroidDriver {
             }
 
             // 3. App is not running or liveness unknown: poll logcat crash buffer for grace period.
-            let grace_start = now_epoch_ms();
+            let device_grace_start = apply_clock_offset_ms(now_epoch_ms(), clock_offset_ms);
             find_android_crash_with_grace(
                 &adb,
                 &self.serial,
                 app_id,
-                since_epoch_ms,
-                grace_start,
+                device_since_ms,
+                device_grace_start,
                 self.config.crash_report_grace,
                 cancel,
             )
@@ -1887,6 +2006,8 @@ impl PlatformDriver for AndroidDriver {
             };
 
             let handle = self.get_handle_or_start(cancel).await?;
+            self.ensure_awake_before_input("act_and_observe", cancel)
+                .await?;
             let wire_req = ActRequest {
                 app_id: req.app_id.clone(),
                 kind: act_kind,
@@ -1958,6 +2079,10 @@ impl PlatformDriver for AndroidDriver {
     }
 }
 
+fn health_matches_session(health: &crate::client::HealthResponse, client: &AgentClient) -> bool {
+    health.status == "ok" && health.token_digest.as_deref() == Some(client.expected_token_digest())
+}
+
 async fn wait_for_agent_ready(
     instrumentation: &mut ManagedInstrumentation,
     client: &AgentClient,
@@ -1997,16 +2122,12 @@ async fn wait_for_agent_ready(
             };
 
             match probe {
-                Ok(health)
-                    if health.status == "ok"
-                        && (health.token_digest.is_empty()
-                            || health.token_digest == client.expected_token_digest()) =>
-                {
+                Ok(health) if health_matches_session(&health, client) => {
                     return Ok(health);
                 }
                 Ok(health) => {
                     last_health_err = Some(format!(
-                        "unexpected /health payload (status={}, tokenDigest={})",
+                        "unexpected /health payload (status={}, tokenDigest={:?})",
                         health.status, health.token_digest
                     ));
                 }
@@ -2224,6 +2345,7 @@ fn map_android_err(operation: &str, err: AndroidDriverError) -> DriverError {
 fn generate_agent_token() -> Result<String> {
     #[cfg(unix)]
     {
+        use std::io::Read;
         let mut bytes = [0u8; 32];
         let mut urandom =
             std::fs::File::open("/dev/urandom").map_err(|source| AndroidDriverError::Io {
@@ -2734,6 +2856,10 @@ case "$*" in
   *"dumpsys window"*)
     echo "  isKeyguardShowing=false"
     ;;
+  *"resolve-activity"*"http://example.invalid"*)
+    echo "priority=0"
+    echo "com.android.chrome/com.google.android.apps.chrome.Main"
+    ;;
   *"resolve-activity"*)
     echo "priority=0"
     echo "com.example.app/.MainActivity"
@@ -3040,6 +3166,386 @@ esac
             act_err,
             DriverError::Transport { ref detail, .. } if detail.contains("injectInputEvent")
         ));
+
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn physical_usb_and_wireless_transports_share_same_device_lock_identity() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "deja-android-hw-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let locks_dir = dir.join("locks");
+        fs::create_dir_all(&locks_dir).unwrap();
+        let adb_bin = dir.join("adb");
+        let script = r#"#!/bin/sh
+case "$*" in
+  "devices -l")
+    echo "List of devices attached"
+    echo "R5CT123                                     device product:p model:Pixel transport_id:1"
+    echo "adb-R5CT123-xyz._adb-tls-connect._tcp       device product:p model:Pixel transport_id:2"
+    ;;
+  "-s R5CT123 shell getprop ro.serialno")
+    echo "R5CT123"
+    ;;
+  "-s adb-R5CT123-xyz._adb-tls-connect._tcp shell getprop ro.serialno")
+    echo "R5CT123"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+        fs::write(&adb_bin, script).unwrap();
+        fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
+
+        let mut usb_drv = AndroidDriver::new(AndroidDriverConfig::new("R5CT123")).unwrap();
+        usb_drv.device_locks_dir = Some(locks_dir.clone());
+        *usb_drv.adb.lock().unwrap() = Some(adb.clone());
+
+        let mut wifi_drv = AndroidDriver::new(AndroidDriverConfig::new(
+            "adb-R5CT123-xyz._adb-tls-connect._tcp",
+        ))
+        .unwrap();
+        wifi_drv.device_locks_dir = Some(locks_dir.clone());
+        *wifi_drv.adb.lock().unwrap() = Some(adb);
+
+        let cancel = CancellationToken::new();
+        // Acquire lock through USB driver (physical hw-R5CT123 lock).
+        let _usb_lease = usb_drv
+            .acquire_device_ownership("stop_app", &cancel)
+            .await
+            .expect("USB driver acquires physical device lock");
+
+        // Wireless mDNS driver addressing the SAME physical phone must fail closed with DeviceBusy!
+        let wifi_err = wifi_drv
+            .stop_app("com.example.app", &cancel)
+            .await
+            .expect_err("wireless transport for same physical phone must contend on same lock");
+        assert!(
+            matches!(
+                wifi_err,
+                DriverError::Transport { ref detail, .. } if detail.contains("already locked")
+            ),
+            "expected DeviceBusy lock error, got {wifi_err:?}"
+        );
+
+        drop(_usb_lease);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_session_rechecks_keyguard_before_input_and_blocks_act_when_locked() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "deja-android-warm-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let locked_flag = dir.join("locked.flag");
+        let adb_bin = dir.join("adb");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *"dumpsys power"*)
+    echo "  mWakefulness=Awake"
+    ;;
+  *"dumpsys window"*)
+    if [ -f "{flag}" ]; then
+      echo "  isKeyguardShowing=true"
+    else
+      echo "  isKeyguardShowing=false"
+    fi
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            flag = locked_flag.display()
+        );
+        fs::write(&adb_bin, script).unwrap();
+        fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let act_hits = Arc::new(AtomicUsize::new(0));
+        let act_hits_clone = Arc::clone(&act_hits);
+        let (port, server) = spawn_mock_agent(move |_m, path, _b| {
+            if path == "/act" {
+                act_hits_clone.fetch_add(1, Ordering::SeqCst);
+                (200, json!({"ok": true, "elapsedMs": 5}).to_string())
+            } else {
+                (200, json!({"status": "ok"}).to_string())
+            }
+        })
+        .await;
+
+        let mut cfg = AndroidDriverConfig::new("emulator-5554");
+        cfg.wake_cache_ttl = Duration::from_millis(15);
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let adb = Adb::from_path(adb_bin, BTreeMap::new());
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, Some(adb), None).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Unlocked warm session allows tap.
+        drv.tap_point("com.example.app", UiPoint::new(100.0, 200.0), &cancel)
+            .await
+            .expect("unlocked warm tap succeeds");
+        assert_eq!(act_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Device auto-locks and TTL expires -> next tap AND act_and_observe fail closed
+        //    with DeviceLocked WITHOUT sending /act to the agent.
+        fs::write(&locked_flag, b"locked").unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let tap_err = drv
+            .tap_point("com.example.app", UiPoint::new(100.0, 200.0), &cancel)
+            .await
+            .expect_err("locked warm session must fail closed before tap");
+        assert!(
+            matches!(
+                tap_err,
+                DriverError::Transport { ref detail, .. } if detail.contains("is locked")
+            ),
+            "expected DeviceLocked error, got {tap_err:?}"
+        );
+        assert_eq!(
+            act_hits.load(Ordering::SeqCst),
+            1,
+            "tap must not hit /act when locked"
+        );
+
+        let act_err = drv
+            .act_and_observe(
+                &ActPayload {
+                    app_id: "com.example.app".to_string(),
+                    action: ActAction::Tap { x: 100.0, y: 200.0 },
+                    post_action_delay_ms: None,
+                    return_hierarchy: false,
+                    include_system_ui: false,
+                    known_hash: None,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("locked warm session must fail closed before act_and_observe");
+        assert!(matches!(
+            act_err,
+            DriverError::Transport { ref detail, .. } if detail.contains("is locked")
+        ));
+        assert_eq!(
+            act_hits.load(Ordering::SeqCst),
+            1,
+            "act_and_observe must not hit /act when locked"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_app_crash_translates_host_window_using_skewed_device_clock() {
+        use deja_core::CrashSignalSource;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let host_now = super::now_epoch_ms();
+        let host_since = host_now.saturating_sub(2_000);
+
+        for skew_ms in [-120_000_i64, 120_000_i64] {
+            let dir = std::env::temp_dir().join(format!(
+                "deja-android-skew-{}-{}-{}",
+                skew_ms,
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let adb_bin = dir.join("adb");
+            let dev_now = super::apply_clock_offset_ms(host_now, skew_ms);
+            // Current-run crash at device_now - 500ms; pre-run stale crash at device_now - 10_000ms.
+            let current_crash_sec = (dev_now - 500) / 1000;
+            let current_crash_ms = (dev_now - 500) % 1000;
+            let stale_crash_sec = (dev_now - 10_000) / 1000;
+            let stale_crash_ms = (dev_now - 10_000) % 1000;
+
+            let script = format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"date +%s%3N"*)
+    echo "{dev_now}"
+    ;;
+  *"logcat -d -b crash -v epoch"*)
+    echo "         {stale_sec}.{stale_ms:03}  1111  1111 E AndroidRuntime: FATAL EXCEPTION: old"
+    echo "         {stale_sec}.{stale_ms:03}  1111  1111 E AndroidRuntime: Process: com.example.stale, PID: 1111"
+    echo "         {cur_sec}.{cur_ms:03}  2222  2222 E AndroidRuntime: FATAL EXCEPTION: main"
+    echo "         {cur_sec}.{cur_ms:03}  2222  2222 E AndroidRuntime: Process: com.example.app, PID: 2222"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+                dev_now = dev_now,
+                stale_sec = stale_crash_sec,
+                stale_ms = stale_crash_ms,
+                cur_sec = current_crash_sec,
+                cur_ms = current_crash_ms,
+            );
+            fs::write(&adb_bin, script).unwrap();
+            fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut cfg = AndroidDriverConfig::new("emulator-5554");
+            cfg.crash_report_grace = Duration::from_millis(20);
+            let drv = AndroidDriver::new(cfg).unwrap();
+            *drv.adb.lock().unwrap() = Some(Adb::from_path(adb_bin, BTreeMap::new()));
+            let cancel = CancellationToken::new();
+
+            // 1. Current-run crash IS detected despite ±120s device clock skew!
+            let found = drv
+                .check_app_crash("com.example.app", host_since, &cancel)
+                .await
+                .expect("check_app_crash should succeed")
+                .expect("skewed-clock current crash must be detected");
+            assert_eq!(found.source, CrashSignalSource::CrashReport);
+            assert_eq!(found.process.as_deref(), Some("com.example.app"));
+
+            // 2. Pre-run crash remains excluded!
+            let stale = drv
+                .check_app_crash("com.example.stale", host_since, &cancel)
+                .await
+                .expect("check_app_crash should succeed");
+            assert!(
+                stale.is_none(),
+                "pre-run crash must stay excluded under skew {skew_ms}ms"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn health_without_exact_token_digest_is_rejected_on_warm_and_initial_startup() {
+        let token = "strict-token-secret".to_string();
+        let (port, server) = spawn_mock_agent(move |_m, path, _b| {
+            if path == "/health" {
+                // Deliberately omit `tokenDigest`!
+                (
+                    200,
+                    json!({
+                        "status": "ok",
+                        "agent": "deja-android-agent",
+                        "protocolVersion": 1,
+                        "pid": 4242,
+                        "sdkInt": 35
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let client = AgentClient::new(port, token, Duration::from_secs(2)).unwrap();
+        let health = client.health().await.expect("GET /health decodes");
+        assert!(health.token_digest.is_none());
+        assert!(
+            !super::health_matches_session(&health, &client),
+            "/health omitting tokenDigest must be rejected"
+        );
+
+        // Warm session whose `/health` omits `tokenDigest` must NOT be reused (it recycles and
+        // tries to start a new session via adb, which fails here because adb is nonexistent).
+        let drv = AndroidDriver::with_mock_client_for_tests(
+            AndroidDriverConfig::new("emulator-5554"),
+            client.clone(),
+            Some(Adb::from_path(
+                std::path::PathBuf::from("/nonexistent/adb"),
+                BTreeMap::new(),
+            )),
+            None,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let err = drv
+            .ensure_session(&cancel)
+            .await
+            .expect_err("warm /health without tokenDigest must not be accepted");
+        assert!(matches!(
+            err,
+            DriverError::Io(_) | DriverError::Transport { .. }
+        ));
+        assert!(
+            drv.is_detached(),
+            "unverified warm session must be torn down"
+        );
+
+        // Initial startup `wait_for_agent_ready` must also reject `/health` omitting `tokenDigest`.
+        #[cfg(unix)]
+        {
+            use crate::process::ManagedInstrumentation;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "deja-android-health-startup-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let fake_adb = dir.join("adb");
+            fs::write(
+                &fake_adb,
+                format!(
+                    "#!/bin/sh\necho 'INSTRUMENTATION_STATUS: stream=DEJA_ANDROID_AGENT_READY {{\"port\":{port},\"pid\":4242,\"sdkInt\":35}}'\nsleep 10\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut inst = ManagedInstrumentation::spawn(
+                fake_adb,
+                "emulator-5554".to_string(),
+                "strict-token-secret",
+                port,
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let startup_err = super::wait_for_agent_ready(&mut inst, &client, deadline, &cancel)
+                .await
+                .expect_err("initial startup must reject /health without tokenDigest");
+            assert!(
+                matches!(startup_err, crate::error::AndroidDriverError::Timeout(ref msg) if msg.contains("unexpected /health payload")),
+                "expected timeout rejecting missing tokenDigest, got {startup_err:?}"
+            );
+            inst.shutdown().await;
+            let _ = fs::remove_dir_all(&dir);
+        }
 
         server.abort();
     }

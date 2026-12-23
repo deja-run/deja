@@ -343,6 +343,7 @@ public final class HierarchySnapshot {
         List<CapturedNode> nodes = new ArrayList<>();
         boolean[] truncated = new boolean[]{false};
         boolean rootCaptured = false;
+        Set<Integer> unreadableWindowIds = new HashSet<>();
         String foregroundPkg = "";
         int bestAppLayer = Integer.MIN_VALUE;
 
@@ -374,6 +375,11 @@ public final class HierarchySnapshot {
                     }
                     AccessibilityNodeInfo root = win.getRoot();
                     if (root == null) {
+                        // Application windows are always in scope, so an unreadable one makes the
+                        // capture incomplete. Other window types only count when requested.
+                        if (type == AccessibilityWindowInfo.TYPE_APPLICATION || includeSystemUi) {
+                            unreadableWindowIds.add(win.getId());
+                        }
                         continue;
                     }
                     try {
@@ -424,6 +430,7 @@ public final class HierarchySnapshot {
             if (activeRoot != null) {
                 try {
                     rootCaptured = true;
+                    unreadableWindowIds.remove(activeRoot.getWindowId());
                     String pkg = charSeqToString(activeRoot.getPackageName());
                     if (foregroundPkg.isEmpty()) {
                         foregroundPkg = pkg;
@@ -444,6 +451,10 @@ public final class HierarchySnapshot {
                     safeRecycle(activeRoot);
                 }
             }
+        }
+
+        if (!unreadableWindowIds.isEmpty()) {
+            truncated[0] = true;
         }
 
         if (display.width <= 0 || display.height <= 0) {
@@ -659,6 +670,9 @@ public final class HierarchySnapshot {
             }
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) {
+                // An expected child node could not be retrieved: mark the tree truncated so
+                // negative assertions (notVisible) never confirm absence from an incomplete tree.
+                truncated[0] = true;
                 continue;
             }
             try {

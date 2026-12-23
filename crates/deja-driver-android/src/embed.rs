@@ -23,7 +23,7 @@ pub const PREBUILT_AGENT_APK: &[u8] =
 
 /// Pinned lowercase SHA-256 hex digest of [`PREBUILT_AGENT_APK`].
 pub const PREBUILT_AGENT_APK_SHA256: &str =
-    "adb93d3ecafb7096c35c8290b3786ad085b9a34cab69a0acd0b940d3cc549ee2";
+    "28e2e79acaa3318dedf545d8bc15cad4875122e0d699c40cadc1ff541660d688";
 
 /// All files required to compile `deja-android-agent.apk`, in deterministic lexicographical order.
 pub const EMBEDDED_FILES: &[EmbeddedFile] = &[
@@ -138,6 +138,35 @@ mod tests {
         let pkg = crate::apk::extract_apk_package_id(PREBUILT_AGENT_APK)
             .expect("embedded prebuilt agent APK must parse cleanly");
         assert_eq!(pkg, crate::process::AGENT_PACKAGE_ID);
+    }
+
+    #[test]
+    fn embedded_java_agent_enforces_null_child_truncation_and_unicode_selection_caret() {
+        let hierarchy_src = EMBEDDED_FILES
+            .iter()
+            .find(|f| f.relative_path.ends_with("HierarchySnapshot.java"))
+            .expect("HierarchySnapshot.java embedded")
+            .contents;
+        assert!(
+            hierarchy_src.contains("if (child == null)")
+                && hierarchy_src.contains("truncated[0] = true;"),
+            "HierarchySnapshot must mark capture truncated when getChild returns null"
+        );
+        assert!(
+            hierarchy_src.contains("unreadableWindowIds.add(win.getId());")
+                && hierarchy_src.contains("if (!unreadableWindowIds.isEmpty())"),
+            "HierarchySnapshot must mark capture truncated when a window root is unreadable"
+        );
+
+        let actions_src = EMBEDDED_FILES
+            .iter()
+            .find(|f| f.relative_path.ends_with("UiActions.java"))
+            .expect("UiActions.java embedded")
+            .contents;
+        assert!(actions_src.contains("getTextSelectionStart"));
+        assert!(actions_src.contains("getTextSelectionEnd"));
+        assert!(actions_src.contains("ACTION_SET_SELECTION"));
+        assert!(actions_src.contains("applyTextInsertion"));
     }
 
     #[test]

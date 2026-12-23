@@ -11,7 +11,6 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1060,6 +1059,7 @@ fn stage_ios_bundle_tree(
     }
     #[cfg(target_os = "macos")]
     {
+        use std::process::Stdio;
         let spawned = std::process::Command::new("/bin/cp")
             .args(["-cR", "--"])
             .arg(src)
@@ -1279,6 +1279,7 @@ fn extract_cf_bundle_id_from_binary_plist(
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
+        use std::process::Stdio;
         let mut child = std::process::Command::new("/usr/bin/plutil")
             .args(["-convert", "xml1", "-o", "-", "-"])
             .stdin(Stdio::piped())
