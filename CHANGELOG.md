@@ -6,6 +6,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- Preview of the native Android driver. `deja test`, `run` and `remember` work with emulators and devices over `adb`, using an agent APK embedded in the binary. Clipboard, location and orientation commands are not supported yet.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
 

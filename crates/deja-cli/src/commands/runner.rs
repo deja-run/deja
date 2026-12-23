@@ -161,7 +161,7 @@ async fn execute(
     if platform == RunnerPlatform::Android {
         return Err(RunnerError::usage(
             "UNSUPPORTED_PLATFORM",
-            "Déjà has no Android runner to build yet; only `--platform ios` is supported",
+            "the Android agent ships inside Déjà, so there is nothing to build; only `--platform ios` is supported",
         ));
     }
     let home_override = deps.env.get("DEJA_HOME").filter(|home| !home.is_empty());

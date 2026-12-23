@@ -117,7 +117,27 @@ where
 /// Resolve relative `DEJA_CHROME` / `CHROME_PATH` overrides against `cwd` so a persistent daemon
 /// launched from another directory always executes the exact binary validated by the client.
 pub fn absolutize_chrome_env_paths_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Path) {
-    for key in ["DEJA_CHROME", "CHROME_PATH"] {
+    absolutize_env_paths_with_cwd(env, &["DEJA_CHROME", "CHROME_PATH"], cwd);
+}
+
+/// Resolve relative Android tool and agent APK paths against the caller's `cwd`, for the same
+/// reason as [`absolutize_chrome_env_paths_with_cwd`].
+pub fn absolutize_android_env_paths_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Path) {
+    absolutize_env_paths_with_cwd(
+        env,
+        &[
+            "DEJA_ADB",
+            "ANDROID_HOME",
+            "ANDROID_SDK_ROOT",
+            "DEJA_ANDROID_AGENT_APK",
+            "JAVA_HOME",
+        ],
+        cwd,
+    );
+}
+
+fn absolutize_env_paths_with_cwd(env: &mut BTreeMap<String, String>, keys: &[&str], cwd: &Path) {
+    for &key in keys {
         if let Some(val) = env.get_mut(key) {
             let trimmed = val.trim();
             if trimmed.is_empty() {
@@ -227,6 +247,7 @@ impl WireDriverContext {
         let mut deja_home = ctx.deja_home.clone();
         if let Some(cwd) = cwd {
             absolutize_chrome_env_paths_with_cwd(&mut env, cwd);
+            absolutize_android_env_paths_with_cwd(&mut env, cwd);
             absolutize_path_env_with_cwd(&mut env, cwd);
             if let Some(home) = deja_home.as_mut()
                 && !home.as_os_str().is_empty()
@@ -1276,5 +1297,66 @@ mod tests {
             wire.resolved_runtime.as_deref(),
             Some("chromium-158.0.0.1@1280x720-headed")
         );
+    }
+
+    #[test]
+    fn wire_driver_context_forwards_adb_server_and_agent_overrides_only_for_android() {
+        let env = BTreeMap::from([
+            ("DEJA_ADB".to_string(), "tools/adb".to_string()),
+            (
+                "DEJA_ANDROID_AGENT_APK".to_string(),
+                "./agent.apk".to_string(),
+            ),
+            ("DEJA_ANDROID_AGENT_APK_SHA256".to_string(), "ab".repeat(32)),
+            (
+                "ADB_SERVER_SOCKET".to_string(),
+                "tcp:adb-host:5037".to_string(),
+            ),
+            (
+                "ANDROID_ADB_SERVER_ADDRESS".to_string(),
+                "adb-host".to_string(),
+            ),
+            ("ANDROID_ADB_SERVER_PORT".to_string(), "5038".to_string()),
+            ("OPENAI_API_KEY".to_string(), "secret-val".to_string()),
+        ]);
+        let mut ctx = DriverContext {
+            platform: "android".to_string(),
+            device: "emulator-5554".to_string(),
+            app_id: "com.example.app".to_string(),
+            build_path: PathBuf::from("/tmp/app.apk"),
+            installed_app: false,
+            expected_build_fingerprint: None,
+            workspace_root: PathBuf::from("/tmp/ws"),
+            disable_animations: true,
+            crash_report_grace_ms: 0,
+            crash_report_dir: None,
+            deja_home: None,
+            headless: None,
+            screen_size: None,
+            timeout_ms: 30_000,
+            env,
+            staged_build: None,
+            resolved_runtime: None,
+        };
+        let restored =
+            WireDriverContext::from_driver_context_with_cwd(&ctx, Path::new("/caller/dir"))
+                .into_driver_context();
+        let get = |key: &str| restored.env.get(key).map(String::as_str);
+        assert_eq!(get("DEJA_ADB"), Some("/caller/dir/tools/adb"));
+        assert_eq!(get("DEJA_ANDROID_AGENT_APK"), Some("/caller/dir/agent.apk"));
+        assert_eq!(
+            get("DEJA_ANDROID_AGENT_APK_SHA256"),
+            Some("ab".repeat(32).as_str())
+        );
+        assert_eq!(get("ADB_SERVER_SOCKET"), Some("tcp:adb-host:5037"));
+        assert_eq!(get("ANDROID_ADB_SERVER_ADDRESS"), Some("adb-host"));
+        assert_eq!(get("ANDROID_ADB_SERVER_PORT"), Some("5038"));
+        assert_eq!(get("OPENAI_API_KEY"), None);
+
+        ctx.platform = "ios".to_string();
+        let ios = WireDriverContext::from_driver_context(&ctx);
+        for key in crate::daemon::ALLOWED_ANDROID_ENV_KEYS {
+            assert!(!ios.env.contains_key(*key), "{key} leaked into iOS");
+        }
     }
 }

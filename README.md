@@ -141,7 +141,7 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | --- | --- | --- |
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
 | Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
-| Android | In progress | `deja-driver-android` |
+| Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. Clipboard, location and orientation commands are not supported yet. |
 | AI cold exploration and bounded repair | Planned | `deja-explore` |
 
 The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
@@ -180,7 +180,7 @@ Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/work
 | `deja-driver-web` | Chromium driver over the Chrome DevTools Protocol | Implemented |
 | `deja-mcp` | MCP server over stdio | Implemented |
 | `deja-cli` | The `deja` binary, warm daemon and `deja-repo-check` | Implemented |
-| `deja-driver-android` | Android driver over `adb` | In progress |
+| `deja-driver-android` | Android driver over `adb` with an embedded UiAutomator agent | Preview |
 | `deja-explore` | AI exploration and bounded repair | Planned |
 
 <h2 id="docs">Documentation</h2>
