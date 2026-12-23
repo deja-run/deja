@@ -43,6 +43,9 @@ deja gate --goals deja.walks.json                # did every goal pass on this e
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+deja run <goal> --trace                          # record every step (also: deja test --trace)
+deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
+deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
 
 # Integrate
 deja mcp --config deja.config.json               # MCP server on stdio
@@ -58,7 +61,7 @@ Commands that work with an app read `deja.config.json` in the current directory,
 ## When a Run Fails
 
 1. Read the failure class, failing step and `file:line` in the output or in `.deja/reports/latest.json`.
-2. Open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save no evidence there.
+2. Open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save no evidence there. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
 3. Decide whether the app or the flow is wrong. Fix the app for a product bug. For an intended UI change, edit the flow and verify it again.
 4. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
 
@@ -99,6 +102,6 @@ Or give each server its own `--config` with a different `device`, and still pass
 ## Privacy Rules
 
 - Never commit `.deja/`. It is local state.
-- Failure screenshots are not redacted. Check them before you share them.
+- Failure and trace screenshots are not redacted, also inside `trace.html`. Check them before you share them.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.

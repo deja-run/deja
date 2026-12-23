@@ -8,6 +8,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 - `deja init` sets up a project. It detects the platform, app ID and Maestro flows, and writes `deja.config.json`, `deja.walks.json` or a starter flow, and with `--ci` a GitHub Actions workflow. `--dry-run` and `--json` are supported.
 - `setup-deja`, a GitHub Action that installs a checksum-verified release and caches the iOS runner.
+- `--trace` on `deja test` and `deja run` records every step: its time, screenshot, tap point and UI hierarchy. The result is one HTML file that works offline, in `.deja/reports/traces/` or the directory given as `--trace=DIR`.
+- `deja trace build` makes the same viewer from a saved trace, the evidence of a failed run, or a run report. `deja trace inspect [--json]` prints the failing step and the slowest steps.
 - Preview of the native Android driver. `deja test`, `run` and `remember` work with emulators and devices over `adb`, using an agent APK embedded in the binary. Clipboard, location and orientation commands are not supported yet.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.

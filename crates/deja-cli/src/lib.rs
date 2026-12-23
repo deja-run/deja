@@ -10,9 +10,11 @@ pub mod fs_safe;
 pub mod glob;
 pub mod markdown_summary;
 pub mod output;
+pub mod private_files;
 pub mod repo_check;
 pub mod script_http;
 pub mod sim_lock;
+pub mod trace;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -137,6 +139,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Inspect(ref args)) => {
             commands::inspect::run(args, explicit_config, cli.json, effective_deps)
+        }
+        Some(Commands::Trace(ref args)) => {
+            commands::trace::run(args, explicit_config, cli.json, effective_deps)
         }
         Some(Commands::Stats(ref args)) => {
             commands::stats::run(args, explicit_config, cli.json, effective_deps)

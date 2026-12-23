@@ -15,6 +15,7 @@ mod random;
 pub mod selector;
 mod template;
 pub mod timing;
+pub mod trace;
 pub mod workspace_config;
 
 /// Canonical crate identifier used by workspace smoke checks.
@@ -75,6 +76,10 @@ pub use selector::{
     build_visible_context_for_target, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
+pub use trace::{
+    CAPTURE_TIMEOUT, MAX_TRACE_NODES_PER_STEP, StepTrace, StepTraceSink, capture,
+    summarize_hierarchy,
+};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceHooks,
