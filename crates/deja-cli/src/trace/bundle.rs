@@ -1,0 +1,414 @@
+//! Collects the steps of one run while it executes, and saves them as a trace bundle: `trace.json`,
+//! one PNG per step, and `trace.html`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+use std::{fmt, io};
+
+use deja_core::{
+    ArtifactKind, RUN_TRACE_KIND, RUN_TRACE_SCHEMA_VERSION, RunTraceDocument, StepTraceError,
+    StepTraceRecord, StepTraceStatus,
+};
+use deja_flow::{FlowExecutionOutcome, RuntimeSecrets, StepTrace, StepTraceSink};
+use tracing::debug;
+
+use super::html::{is_png, load_images, render_html};
+use super::{TRACE_HTML, TRACE_JSON, redact_document};
+use crate::fs_safe::read_to_string_nofollow_bounded;
+use crate::output::{
+    CliRunReport, RedactionContext, outcome_wire_name, workspace_relative_display,
+};
+use crate::private_files::PrivateFiles;
+
+/// Limits of one bundle, so that a flow with a long `repeat` cannot fill the memory or the disk.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    steps: usize,
+    nodes: usize,
+    screenshot_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    steps: 2_000,
+    nodes: 200_000,
+    screenshot_bytes: 256 * 1024 * 1024,
+};
+const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The trace of one run, over all its attempts. Dropping it before [`Self::save`] deletes its files.
+pub struct RunTrace {
+    files: PrivateFiles,
+    started: Instant,
+    limits: Limits,
+    state: Mutex<State>,
+}
+
+impl fmt::Debug for RunTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the steps: they are not redacted yet.
+        f.debug_struct("RunTrace").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    steps: Vec<RecordedStep>,
+    /// Steps left out, per attempt.
+    dropped: BTreeMap<u32, u64>,
+    nodes: usize,
+    screenshot_bytes: usize,
+    secrets: Vec<RuntimeSecrets>,
+    logs: Vec<String>,
+    crash_detail: Option<String>,
+}
+
+struct RecordedStep {
+    step_index: usize,
+    /// It is what made its attempt fail.
+    is_failure: bool,
+    record: StepTraceRecord,
+    screenshot_bytes: usize,
+}
+
+impl RecordedStep {
+    fn nodes(&self) -> usize {
+        self.record.hierarchy.as_ref().map_or(0, |h| h.nodes.len())
+    }
+}
+
+impl RunTrace {
+    /// For the run whose report is saved at `report_rel_path`. `trace_root` comes from
+    /// [`super::resolve_trace_root`].
+    #[must_use]
+    pub fn new(workspace_root: &Path, trace_root: &Path, report_rel_path: &str) -> Self {
+        let name = Path::new(report_rel_path).file_stem().unwrap_or_default();
+        Self {
+            files: PrivateFiles::new(workspace_root, trace_root.to_path_buf(), name),
+            started: Instant::now(),
+            limits: LIMITS,
+            state: Mutex::default(),
+        }
+    }
+
+    /// The sink for one attempt, 1-based.
+    #[must_use]
+    pub fn attempt(self: &Arc<Self>, attempt: u32) -> Arc<AttemptTrace> {
+        Arc::new(AttemptTrace {
+            run: Arc::clone(self),
+            attempt,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the bundle for the run that `report` describes and returns the path of `trace.html`.
+    pub fn save(
+        &self,
+        report: &CliRunReport,
+        workspace_root: &Path,
+        redaction: &RedactionContext,
+    ) -> io::Result<String> {
+        let mut state = std::mem::take(&mut *self.state());
+        // Scripts can have learned secrets in one attempt that another attempt already showed.
+        let redaction = RedactionContext {
+            redactor: redaction.redactor.clone(),
+            provider: state
+                .secrets
+                .iter()
+                .fold(redaction.provider.clone(), |all, more| more.add_to(&all)),
+        };
+        state.steps.sort_by_key(|step| step.record.attempt);
+        for (index, step) in (1..).zip(&mut state.steps) {
+            step.record.index = index;
+        }
+        let failing_step = state
+            .steps
+            .iter()
+            .find(|step| step.is_failure && !report.core.passed)
+            .map(|step| step.record.index);
+        let crash_report = report
+            .core
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == ArtifactKind::CrashReport)
+            .and_then(|artifact| {
+                let path = workspace_root.join(&artifact.path);
+                read_to_string_nofollow_bounded(&path, MAX_CRASH_REPORT_BYTES).ok()
+            })
+            .or(state.crash_detail);
+        let mut doc = RunTraceDocument {
+            steps: state.steps.into_iter().map(|step| step.record).collect(),
+            failing_step,
+            dropped_steps: state.dropped.values().sum(),
+            logs: state.logs,
+            crash_report,
+            ..document_for(report)
+        };
+        redact_document(&mut doc, &redaction);
+
+        let json = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
+        self.files
+            .create(TRACE_JSON, format!("{json}\n").as_bytes())?;
+        let dir = self.files.dir();
+        let images = load_images(&doc, dir, dir);
+        self.files
+            .create(TRACE_HTML, render_html(&doc, &images).as_bytes())?;
+        self.files.keep();
+        Ok(workspace_relative_display(
+            workspace_root,
+            &dir.join(TRACE_HTML),
+        ))
+    }
+}
+
+/// A document with everything `report` knows about the run, and no steps.
+pub(super) fn document_for(report: &CliRunReport) -> RunTraceDocument {
+    let run = &report.core;
+    RunTraceDocument {
+        schema_version: RUN_TRACE_SCHEMA_VERSION,
+        kind: RUN_TRACE_KIND.to_string(),
+        goal: run.identity.goal.clone(),
+        outcome: outcome_wire_name(run.outcome).to_string(),
+        passed: run.passed,
+        platform: Some(run.identity.platform.clone()),
+        runtime: report.runtime.clone(),
+        app_id: Some(run.identity.app_id.clone()),
+        build_fingerprint: Some(run.identity.build_fingerprint.clone()),
+        started_at: Some(run.started_at.clone()),
+        duration_ms: run.duration_ms,
+        failing_step: None,
+        steps: Vec::new(),
+        dropped_steps: 0,
+        errors: run.errors.clone(),
+        logs: Vec::new(),
+        crash_report: None,
+    }
+}
+
+/// Records the steps of one attempt.
+#[derive(Debug)]
+pub struct AttemptTrace {
+    run: Arc<RunTrace>,
+    attempt: u32,
+}
+
+impl AttemptTrace {
+    /// Call when the attempt is over. `secrets` are those that its scripts came to know.
+    pub fn finish(&self, outcome: &FlowExecutionOutcome, secrets: &RuntimeSecrets) {
+        let mut state = self.run.state();
+        state.secrets.push(secrets.clone());
+        state.logs.extend(outcome.script_logs.iter().cloned());
+        let Some(failed) = outcome.failed_step.as_ref().filter(|_| !outcome.passed) else {
+            return;
+        };
+        if state.crash_detail.is_none() {
+            state.crash_detail = failed.crash_signal.as_ref().and_then(|s| s.detail.clone());
+        }
+        let error = StepTraceError {
+            message: failed.message.clone(),
+            category: outcome.failure.as_ref().map(|failure| failure.category),
+        };
+        let recorded = state.steps.iter_mut().rfind(|step| {
+            step.record.attempt == self.attempt
+                && step.step_index == failed.step_index
+                && step.record.status == StepTraceStatus::Failed
+        });
+        if let Some(step) = recorded {
+            step.is_failure = true;
+            step.record.error = Some(error);
+            return;
+        }
+        // Not every failure belongs to a step that ran, such as a missing subflow or a timeout.
+        let source = failed.source.clone().unwrap_or_default();
+        let now = self.run.started.elapsed().as_millis() as u64;
+        state.steps.push(RecordedStep {
+            step_index: failed.step_index,
+            is_failure: true,
+            screenshot_bytes: 0,
+            record: StepTraceRecord {
+                index: 0,
+                attempt: self.attempt,
+                command: failed.label.clone(),
+                action: failed.command.clone(),
+                status: StepTraceStatus::Failed,
+                started_at_ms: now,
+                duration_ms: 0,
+                flow_file: source.flow_file,
+                flow_line: source.flow_line,
+                tap_point: None,
+                screenshot: None,
+                hierarchy: outcome
+                    .last_hierarchy
+                    .as_ref()
+                    .map(deja_flow::summarize_hierarchy),
+                error: Some(error),
+            },
+        });
+    }
+}
+
+impl StepTraceSink for AttemptTrace {
+    fn begin(&self) {
+        let mut state = self.run.state();
+        state.dropped.remove(&self.attempt);
+        let steps = std::mem::take(&mut state.steps);
+        let (stale, kept): (Vec<_>, Vec<_>) = steps
+            .into_iter()
+            .partition(|step| step.record.attempt == self.attempt);
+        state.steps = kept;
+        for step in stale {
+            state.nodes -= step.nodes();
+            state.screenshot_bytes -= step.screenshot_bytes;
+            if let Some(name) = step.record.screenshot {
+                self.run.files.remove(&name);
+            }
+        }
+    }
+
+    fn wants_screenshots(&self) -> bool {
+        let state = self.run.state();
+        state.screenshot_bytes < self.run.limits.screenshot_bytes
+            && state.steps.len() < self.run.limits.steps
+    }
+
+    fn record(&self, step: StepTrace) {
+        let mut state = self.run.state();
+        if state.steps.len() >= self.run.limits.steps {
+            *state.dropped.entry(self.attempt).or_default() += 1;
+            return;
+        }
+        let mut recorded = RecordedStep {
+            step_index: step.step_index,
+            is_failure: false,
+            record: step.record,
+            screenshot_bytes: 0,
+        };
+        let record = &mut recorded.record;
+        record.attempt = self.attempt;
+        record.started_at_ms = step
+            .started
+            .saturating_duration_since(self.run.started)
+            .as_millis() as u64;
+        if let Some(png) = step.screenshot.filter(|png| {
+            is_png(png) && state.screenshot_bytes + png.len() <= self.run.limits.screenshot_bytes
+        }) {
+            let number = state
+                .steps
+                .iter()
+                .filter(|step| step.record.attempt == self.attempt)
+                .count()
+                + 1;
+            let name = format!("attempt-{}-step-{number:04}.png", self.attempt);
+            match self.run.files.create(&name, &png) {
+                Ok(()) => {
+                    recorded.screenshot_bytes = png.len();
+                    recorded.record.screenshot = Some(name);
+                }
+                Err(err) => debug!(error = %err, "could not save the screenshot of a step"),
+            }
+        }
+        if state.nodes + recorded.nodes() > self.run.limits.nodes {
+            recorded.record.hierarchy = None;
+        }
+        state.nodes += recorded.nodes();
+        state.screenshot_bytes += recorded.screenshot_bytes;
+        state.steps.push(recorded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::super::test_support::{TempDir, document};
+    use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn step(step_index: usize) -> StepTrace {
+        StepTrace {
+            step_index,
+            started: Instant::now(),
+            record: document(2).steps.remove(0),
+            screenshot: Some(PNG.to_vec()),
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn limits_apply_and_a_restarted_attempt_leaves_nothing() {
+        let ws = TempDir::new();
+        let root = ws.0.join("traces");
+        let mut run = RunTrace::new(&ws.0, &root, "run-1.json");
+        run.limits = Limits {
+            steps: 4,
+            nodes: 0,
+            screenshot_bytes: PNG.len() * 3,
+        };
+        let run = Arc::new(run);
+        let (first, second) = (run.attempt(1), run.attempt(2));
+
+        first.begin();
+        first.record(step(0));
+        second.begin();
+        for index in 0..5 {
+            second.record(step(index));
+        }
+        assert!(!second.wants_screenshots());
+        assert_eq!(run.state().dropped[&2], 2);
+        let dir = root.join("run-1");
+        assert_eq!(
+            files(&dir),
+            [
+                "attempt-1-step-0001.png",
+                "attempt-2-step-0001.png",
+                "attempt-2-step-0002.png"
+            ]
+        );
+
+        second.begin();
+        assert!(second.wants_screenshots());
+        assert!(run.state().dropped.is_empty());
+        assert_eq!(files(&dir), ["attempt-1-step-0001.png"]);
+
+        drop((first, second));
+        drop(run);
+        assert!(!dir.exists(), "an unsaved trace deletes its files");
+    }
+
+    #[test]
+    fn anything_but_a_png_is_not_saved() {
+        let ws = TempDir::new();
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        let sink = run.attempt(1);
+        sink.record(StepTrace {
+            screenshot: Some(b"<html>".to_vec()),
+            ..step(0)
+        });
+        assert!(!ws.0.join("t").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_bundle_directory_is_refused() {
+        let (ws, outside) = (TempDir::new(), TempDir::new());
+        fs::create_dir(ws.0.join("t")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, ws.0.join("t/run")).unwrap();
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        run.attempt(1).record(step(0));
+        assert!(run.state().steps[0].screenshot_bytes == 0);
+        assert!(files(&outside.0).is_empty());
+    }
+}

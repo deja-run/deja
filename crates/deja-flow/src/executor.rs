@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
-    WalkFailure, create_redactor, provider_key_redactor, redact_combined,
+    StepTraceError, StepTraceRecord, StepTraceStatus, TraceHierarchy, TraceTapPoint, WalkFailure,
+    create_redactor, provider_key_redactor, redact_combined,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -56,6 +57,9 @@ use crate::selector::{
 };
 use crate::template::{Segment, has_expression, segments};
 use crate::timing::{RunTimingBreakdown, StepTiming};
+use crate::trace::{
+    ActiveStepTrace, StepScreen, StepTrace, StepTraceSink, capture, summarize_hierarchy,
+};
 use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum byte length produced by a single `${VAR}` interpolation pass (64 KiB).
@@ -360,6 +364,8 @@ pub struct FlowExecutionConfig {
     pub random_seed: Option<u64>,
     /// Filled while flows run. Redact with these too when reporting anything about a run.
     pub runtime_secrets: RuntimeSecrets,
+    /// Receives what every step saw and did. `None` (the default) makes no extra device calls.
+    pub trace: Option<Arc<dyn StepTraceSink>>,
 }
 
 impl FlowExecutionConfig {
@@ -394,6 +400,7 @@ impl FlowExecutionConfig {
             allow_system_clipboard: true,
             random_seed: None,
             runtime_secrets: RuntimeSecrets::default(),
+            trace: None,
         }
     }
 
@@ -497,6 +504,16 @@ fn slash_path(rel: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Workspace-relative path of the flow that is running. A path outside the workspace is dropped rather
+/// than reported as an absolute path.
+fn current_flow_file(state: &RuntimeState) -> Option<String> {
+    state
+        .call_stack
+        .last()
+        .and_then(|path| path.strip_prefix(&state.canonical_workspace).ok())
+        .and_then(slash_path)
+}
+
 /// Records where a failing step is written, unless a more deeply nested step already did.
 ///
 /// Must run while the failing flow is still on top of `call_stack`.
@@ -504,14 +521,8 @@ fn attach_source(failed: &mut FailedStepContext, state: &RuntimeState, line: Opt
     if failed.source.is_some() {
         return;
     }
-    // A path outside the workspace is dropped rather than reported as an absolute path.
-    let flow_file = state
-        .call_stack
-        .last()
-        .and_then(|path| path.strip_prefix(&state.canonical_workspace).ok())
-        .and_then(slash_path);
     failed.source = Some(StepSource {
-        flow_file,
+        flow_file: current_flow_file(state),
         flow_line: line.and_then(|l| l.line),
     });
 }
@@ -537,6 +548,17 @@ struct RuntimeState {
     scripts: ScriptRuntime,
     script_logs: Vec<String>,
     random: Random,
+    /// The running step, when [`FlowExecutionConfig::trace`] is set.
+    trace: Option<Box<ActiveStepTrace>>,
+}
+
+impl RuntimeState {
+    /// Notes that an optional step found nothing to do.
+    fn mark_skipped(&mut self) {
+        if let Some(ref mut trace) = self.trace {
+            trace.skipped = true;
+        }
+    }
 }
 
 impl FlowExecutor {
@@ -920,6 +942,10 @@ impl FlowExecutor {
             ),
             script_logs: Vec::new(),
             random: Random::new(self.config.random_seed),
+            trace: self.config.trace.as_ref().map(|sink| {
+                sink.begin();
+                Box::default()
+            }),
         };
 
         let exec_started = Instant::now();
@@ -2357,6 +2383,9 @@ impl FlowExecutor {
                 source: None,
             }))
         } else {
+            if let Some(ref mut trace) = state.trace {
+                trace.line = lines.and_then(|l| l.line);
+            }
             let child_lines = lines.map_or(&[][..], |l| l.children.as_slice());
             self.execute_step(driver, step, child_lines, flow_dir, state, cancel)
                 .await
@@ -2417,6 +2446,15 @@ impl FlowExecutor {
             let started = Instant::now();
             let mut settled_early = false;
             let mut retries: u32 = 0;
+            if let Some(ref mut trace) = state.trace {
+                trace.start_step(matches!(
+                    step,
+                    FlowStep::TapOn(_)
+                        | FlowStep::LongPressOn(_)
+                        | FlowStep::DoubleTapOn(_)
+                        | FlowStep::Swipe(_)
+                ));
+            }
 
             let res = match step {
                 FlowStep::LaunchApp(s) => {
@@ -2574,6 +2612,15 @@ impl FlowExecutor {
                     }),
                 FlowStep::RunFlow(_) | FlowStep::Repeat(_) | FlowStep::Retry(_) => unreachable!(),
             };
+            let trace_overhead = state.trace.as_ref().map_or(Duration::ZERO, |t| t.overhead);
+            let elapsed = started.elapsed().saturating_sub(trace_overhead);
+            if self.config.trace.is_some() {
+                let error = res.as_ref().err().map(AsRef::as_ref);
+                Box::pin(self.trace_step(
+                    driver, step, step_index, started, elapsed, error, state, cancel,
+                ))
+                .await;
+            }
             let res = match res {
                 Err(err) if step.is_optional() && is_ignorable(err.kind) => {
                     warn!(command, error = %self.scrub(&err.message), "ignoring the failure of an optional step");
@@ -2585,13 +2632,225 @@ impl FlowExecutor {
             state.timing.steps.push(StepTiming {
                 step_index,
                 command: command.to_string(),
-                duration_ms: started.elapsed().as_millis() as u64,
+                duration_ms: elapsed.as_millis() as u64,
                 retries,
                 settled_early,
             });
 
             res
         })
+    }
+
+    /// Hands a finished step to the trace sink. Gestures were captured before they were sent, and every
+    /// other step is captured now. The flow itself never uses what is read here.
+    #[allow(clippy::too_many_arguments)]
+    async fn trace_step<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        step: &FlowStep,
+        step_index: usize,
+        started: Instant,
+        elapsed: Duration,
+        error: Option<&FailedStepContext>,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) {
+        let Some(sink) = self.config.trace.as_deref() else {
+            return;
+        };
+        let before_gesture = state.trace.as_mut().and_then(|t| t.before_gesture.take());
+        let screen = match before_gesture {
+            Some(screen) => screen,
+            None => {
+                let app_id = state.app_id.clone().unwrap_or_default();
+                let screenshot = self.trace_screenshot(driver, &app_id, state, cancel).await;
+                let app_is_gone = matches!(
+                    step,
+                    FlowStep::StopApp(_) | FlowStep::KillApp(_) | FlowStep::ClearState(_)
+                );
+                let hierarchy = if app_is_gone {
+                    None
+                } else if error.is_some() {
+                    // The app may have crashed, so show what the failing step itself saw.
+                    state.last_hierarchy.as_ref().map(summarize_hierarchy)
+                } else {
+                    self.trace_hierarchy(driver, &app_id, state, cancel).await
+                };
+                StepScreen {
+                    tap_point: None,
+                    screenshot,
+                    hierarchy,
+                }
+            }
+        };
+        let trace = state.trace.as_deref();
+        let status = match error {
+            Some(err) if !(step.is_optional() && is_ignorable(err.kind)) => StepTraceStatus::Failed,
+            Some(_) => StepTraceStatus::Skipped,
+            None if trace.is_some_and(|t| t.skipped) => StepTraceStatus::Skipped,
+            None => StepTraceStatus::Passed,
+        };
+        sink.record(StepTrace {
+            step_index,
+            started,
+            record: StepTraceRecord {
+                index: 0,
+                attempt: 0,
+                command: error.map_or_else(|| step.display_label(), |err| err.label.clone()),
+                action: step.command_name().to_string(),
+                status,
+                started_at_ms: 0,
+                duration_ms: elapsed.as_millis() as u64,
+                flow_file: current_flow_file(state),
+                flow_line: trace.and_then(|t| t.line),
+                tap_point: screen.tap_point,
+                screenshot: None,
+                hierarchy: screen.hierarchy,
+                error: error.map(|err| StepTraceError {
+                    message: err.message.clone(),
+                    category: FailureClassifier::classify(&ClassificationInput {
+                        passed: false,
+                        timed_out: false,
+                        failed_step: Some(err),
+                        crash_signal: None,
+                        raw_artifact_path: None,
+                    })
+                    .map(|failure| failure.category),
+                }),
+            },
+            screenshot: screen.screenshot,
+        });
+    }
+
+    fn trace_skipped_run_flow(&self, step: &RunFlowStep, step_index: usize, state: &RuntimeState) {
+        let Some(sink) = self.config.trace.as_deref() else {
+            return;
+        };
+        sink.record(StepTrace {
+            step_index,
+            started: Instant::now(),
+            record: StepTraceRecord {
+                index: 0,
+                attempt: 0,
+                command: FlowStep::RunFlow(step.clone()).display_label(),
+                action: "runFlow".to_string(),
+                status: StepTraceStatus::Skipped,
+                started_at_ms: 0,
+                duration_ms: 0,
+                flow_file: current_flow_file(state),
+                flow_line: state.trace.as_deref().and_then(|t| t.line),
+                tap_point: None,
+                screenshot: None,
+                hierarchy: None,
+                error: None,
+            },
+            screenshot: None,
+        });
+    }
+
+    /// Captures the screen that the first tap or swipe of a step is about to act on, so that its point
+    /// is shown on the element it was meant for and not on the screen that follows.
+    async fn trace_before_gesture<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        action: &ActAction,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) {
+        let point = match *action {
+            ActAction::Tap { x, y }
+            | ActAction::LongPress { x, y, .. }
+            | ActAction::DoubleTap { x, y } => UiPoint::new(x, y),
+            ActAction::Swipe { start, .. } => start,
+            _ => return,
+        };
+        if !state
+            .trace
+            .as_deref()
+            .is_some_and(|t| t.is_gesture && t.before_gesture.is_none())
+        {
+            return;
+        }
+        let started = Instant::now();
+        let hierarchy = self.trace_hierarchy(driver, app_id, state, cancel).await;
+        let screenshot = self.trace_screenshot(driver, app_id, state, cancel).await;
+        // Without a known viewport, the point would have no meaning on the screenshot.
+        let tap_point = hierarchy
+            .as_ref()
+            .filter(|_| point.x.is_finite() && point.y.is_finite())
+            .map(|tree| TraceTapPoint {
+                x: point.x,
+                y: point.y,
+                viewport_width: tree.viewport_width,
+                viewport_height: tree.viewport_height,
+            });
+        if let Some(ref mut trace) = state.trace {
+            trace.before_gesture = Some(StepScreen {
+                tap_point,
+                screenshot,
+                hierarchy,
+            });
+            trace.overhead += started.elapsed();
+        }
+    }
+
+    async fn trace_screenshot<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<u8>> {
+        let wanted = self
+            .config
+            .trace
+            .as_deref()
+            .is_some_and(StepTraceSink::wants_screenshots);
+        let trace = state.trace.as_deref_mut()?;
+        if !wanted || !trace.may_capture() {
+            return None;
+        }
+        let started = Instant::now();
+        let png = capture(cancel, |cancel| async move {
+            driver.take_screenshot(app_id, &cancel).await
+        })
+        .await
+        .filter(|png| !png.is_empty());
+        trace.note_capture(png.is_some(), started.elapsed());
+        png
+    }
+
+    /// The current screen. Reads it only if the flow did not just do so, and leaves the flow's own
+    /// `last_hierarchy` alone, so that a traced run takes the same decisions as any other.
+    async fn trace_hierarchy<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        state: &RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Option<TraceHierarchy> {
+        if state.last_hierarchy_is_fresh
+            && let Some(ref last) = state.last_hierarchy
+        {
+            return Some(summarize_hierarchy(last));
+        }
+        if app_id.is_empty()
+            || !driver
+                .capabilities()
+                .supports(DriverCapability::AccessibilityTree)
+        {
+            return None;
+        }
+        let include_system_ui = self.config.include_system_ui;
+        capture(cancel, |cancel| async move {
+            driver
+                .hierarchy(app_id, include_system_ui, None, &cancel)
+                .await
+        })
+        .await
+        .filter(|tree| !tree.unchanged)
+        .map(|tree| summarize_hierarchy(&tree))
     }
 
     async fn resolve_app_id(
@@ -3508,6 +3767,9 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<bool, DriverError> {
+        if state.trace.is_some() {
+            Box::pin(self.trace_before_gesture(driver, app_id, &action, state, cancel)).await;
+        }
         if driver
             .capabilities()
             .supports(DriverCapability::CompoundAct)
@@ -3862,6 +4124,7 @@ impl FlowExecutor {
                 let Some(found) = wait.matched_node else {
                     if selector.optional {
                         debug!(command, selector = %self.scrub(&selector.describe()), "skipping optional tap miss");
+                        state.mark_skipped();
                         return Ok((false, 0));
                     }
                     let occluded = require_hittable
@@ -5262,6 +5525,7 @@ impl FlowExecutor {
         }
         if selector.optional {
             debug!(selector = %self.scrub(&selector.describe()), "skipping optional assertVisible miss");
+            state.mark_skipped();
             return Ok(false);
         }
 
@@ -5346,6 +5610,7 @@ impl FlowExecutor {
         }
         if selector.optional {
             debug!(selector = %self.scrub(&selector.describe()), "skipping optional assertNotVisible miss");
+            state.mark_skipped();
             return Ok(false);
         }
 
@@ -5606,6 +5871,7 @@ impl FlowExecutor {
                 .await?;
             if !should_run {
                 debug!("skipping runFlow because `when` condition was false");
+                self.trace_skipped_run_flow(step, step_index, state);
                 return Ok(());
             }
         }

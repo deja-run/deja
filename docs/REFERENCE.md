@@ -34,6 +34,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `gate --goals <file>` | Read-only release gate: did every listed goal pass on this exact build? See [Release gate](#release-gate). |
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
+| `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `mcp [--device <id>] [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
@@ -125,6 +126,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
+| `--trace[=<dir>]` | Record every step for an HTML viewer. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
@@ -760,6 +762,51 @@ JSON is not copied. **The screenshot is
 not redacted**, so check it before you share it. On macOS and Linux only your user can read these
 files. Déjà does not delete old evidence.
 
+### Step traces: `--trace` and `deja trace`
+
+`deja test --trace` and `deja run --trace` record every step of every attempt. Each flow gets its own
+directory, `.deja/reports/traces/<report name>/`:
+
+| File | Content |
+| --- | --- |
+| `trace.html` | The viewer. One file that needs no network and no other file, so it also works as a CI artifact |
+| `trace.json` | The same data for tools (`schemaVersion` 1) |
+| `attempt-<n>-step-<m>.png` | One screenshot per step |
+
+The run prints the path of `trace.html`, and the report lists it in `artifacts` with `kind` `trace`.
+
+```sh
+deja test .maestro --trace                   # in .deja/reports/traces/
+deja run checkout --trace=artifacts/traces   # in artifacts/traces/<report name>/; the `=` is required
+deja trace build .deja/reports/failures/<report name>/ --out failure.html
+deja trace inspect .deja/reports/traces/<report name>/ --json
+```
+
+The viewer has a list of steps with a filter, the screenshot with a mark where the step tapped, the
+searchable UI hierarchy, the error, and the crash report if there is one. The arrow keys, `j` and `k`
+move through the steps.
+
+- **Tap steps show the screen right before the tap**, so the mark is on the element it was meant for.
+  A swipe is marked where it starts. All other steps show the screen after them.
+- `status` is `passed`, `failed` or `skipped`. A step is skipped if it is optional and its failure was
+  ignored, or if the `when` condition of its `runFlow` was false. `startedAtMs` counts from the start of the trace.
+- Tracing makes extra device calls after each step, so a run takes longer. That time is not part of a
+  step's `durationMs`, but it does count towards the flow timeout. Without `--trace` there are no extra calls.
+- A screenshot that cannot be taken is left out, and a trace that cannot be saved only gives a warning.
+  Neither changes the result. A cancelled run leaves no trace.
+- One trace keeps up to 2,000 steps, 500 elements per step and 256 MiB of screenshots. `trace.html` holds up to
+  32 MiB of them, failed steps first, and links to the rest, which then have to stay next to it.
+- All text is redacted, and only you can read the files. **The screenshots are not redacted**, also not inside
+  `trace.html`. Check them before you share a trace.
+- `<dir>` must be in the workspace, with no symbolic link on the way.
+
+`deja trace build` and `deja trace inspect` accept a trace directory or its `trace.json`, a
+[failure evidence](#evidence-of-failed-attempts) directory, or a JSON run report. For a run
+without `--trace`, they show what is known: the steps with their times, and the screen of each failed
+attempt. `--out` must be an `.html` file in the workspace or in the directory of the input, which is also
+the default place. A report of several flows is refused; use the `reportPath` of one of them.
+Exit codes: `0`, or `2` if the input cannot be used or the output is refused.
+
 ### Run statistics
 
 Each finished `deja run`, `deja run --all`, `deja test` and `deja remember` adds its outcome, duration and failed
@@ -1157,6 +1204,7 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
   reports/latest.json                         # atomically replaced latest result
   reports/<run-id>/                           # runner stdout/stderr/combined output
   reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
+  reports/traces/<report name>/               # trace.html, trace.json and a PNG per step, with --trace
 ```
 
 `.deja/` is local state, not release evidence. Preserve it for diagnosis or move the whole
