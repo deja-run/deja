@@ -14,15 +14,29 @@ use deja_flow::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Default)]
-struct Sink(Mutex<Vec<StepTrace>>);
+struct Sink {
+    steps: Mutex<Vec<StepTrace>>,
+    /// Counts the steps after this many instead of keeping them.
+    limit: Option<usize>,
+    dropped: AtomicU32,
+}
 
 impl StepTraceSink for Sink {
     fn begin(&self) {
-        self.0.lock().unwrap().clear();
+        self.steps.lock().unwrap().clear();
     }
 
     fn record(&self, step: StepTrace) {
-        self.0.lock().unwrap().push(step);
+        if self.is_full() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.steps.lock().unwrap().push(step);
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.limit
+            .is_some_and(|limit| self.steps.lock().unwrap().len() >= limit)
     }
 }
 
@@ -31,6 +45,19 @@ struct Shop {
     caps: DriverCapabilities,
     log: Mutex<Vec<&'static str>>,
     screenshots_fail: bool,
+    after_screenshot: AfterScreenshot,
+    /// Where the last tap or swipe started.
+    touched: Mutex<Option<UiPoint>>,
+}
+
+/// What the button does while a slow screenshot is taken.
+#[derive(Clone, Copy, PartialEq)]
+enum AfterScreenshot {
+    Stays,
+    /// It is 100 points further down after every screenshot.
+    Moves,
+    /// It moves too, and the first hierarchy after every screenshot does not have it.
+    Blinks,
 }
 
 impl Shop {
@@ -39,12 +66,26 @@ impl Shop {
             caps: DriverCapabilities::with([DriverCapability::AccessibilityTree]),
             log: Mutex::default(),
             screenshots_fail: false,
+            after_screenshot: AfterScreenshot::Stays,
+            touched: Mutex::default(),
         }
     }
 
     fn label(&self) -> &'static str {
         let tapped = self.log.lock().unwrap().contains(&"tap");
         if tapped { "Done" } else { "Buy" }
+    }
+
+    fn button(&self) -> Option<UiRect> {
+        let blinks = self.log.lock().unwrap().last() == Some(&"screenshot");
+        if blinks && self.after_screenshot == AfterScreenshot::Blinks {
+            return None;
+        }
+        let moved = match self.after_screenshot {
+            AfterScreenshot::Stays => 0.0,
+            _ => 100.0 * self.count("screenshot") as f64,
+        };
+        Some(UiRect::new(100.0, 200.0 + moved, 40.0, 20.0))
     }
 
     fn done<'a>(&'a self, call: &'static str) -> DriverFuture<'a, ()> {
@@ -109,24 +150,25 @@ impl PlatformDriver for Shop {
         _: Option<&'a str>,
         _: Cancel<'a>,
     ) -> DriverFuture<'a, UiHierarchy> {
-        let label = self.label();
+        let (label, button) = (self.label(), self.button());
         self.log.lock().unwrap().push("hierarchy");
         Box::pin(async move {
             Ok(UiHierarchy {
                 app_id: app_id.to_string(),
                 viewport: Some(UiSize::new(390.0, 844.0)),
-                nodes: vec![UiNode {
+                nodes: Vec::from_iter(button.map(|frame| UiNode {
                     element_type: "Button".to_string(),
                     label: label.to_string(),
                     hittable: true,
-                    frame: UiRect::new(100.0, 200.0, 40.0, 20.0),
+                    frame,
                     ..UiNode::default()
-                }],
+                })),
                 ..UiHierarchy::default()
             })
         })
     }
-    fn tap_point<'a>(&'a self, _: &'a str, _: UiPoint, _: Cancel<'a>) -> DriverFuture<'a, ()> {
+    fn tap_point<'a>(&'a self, _: &'a str, at: UiPoint, _: Cancel<'a>) -> DriverFuture<'a, ()> {
+        *self.touched.lock().unwrap() = Some(at);
         self.done("tap")
     }
     fn long_press_point<'a>(
@@ -146,7 +188,8 @@ impl PlatformDriver for Shop {
     ) -> DriverFuture<'a, ()> {
         self.done("double")
     }
-    fn swipe<'a>(&'a self, _: &'a SwipeParams, _: Cancel<'a>) -> DriverFuture<'a, ()> {
+    fn swipe<'a>(&'a self, params: &'a SwipeParams, _: Cancel<'a>) -> DriverFuture<'a, ()> {
+        *self.touched.lock().unwrap() = Some(params.start);
         self.done("swipe")
     }
     fn input_text<'a>(&'a self, _: &'a str, _: &'a str, _: Cancel<'a>) -> DriverFuture<'a, ()> {
@@ -190,6 +233,10 @@ impl PlatformDriver for Shop {
 const FLOW: &str = "appId: dev.deja.shop\n---\n- launchApp\n- tapOn: Buy\n- tapOn:\n    text: Rate us\n    optional: true\n- runFlow:\n    when:\n      visible: Nothing\n    commands:\n      - back\n- inputText: hunter2\n- swipe:\n    start: 50%, 80%\n    end: 50%, 20%\n- assertVisible: Missing\n";
 
 async fn run(shop: &Shop, sink: Option<Arc<Sink>>) -> FlowExecutionOutcome {
+    run_flow(shop, sink, FLOW).await
+}
+
+async fn run_flow(shop: &Shop, sink: Option<Arc<Sink>>, flow: &str) -> FlowExecutionOutcome {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let ws = std::env::temp_dir().join(format!(
         "deja-step-traces-{}-{}",
@@ -197,7 +244,7 @@ async fn run(shop: &Shop, sink: Option<Arc<Sink>>) -> FlowExecutionOutcome {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&ws).unwrap();
-    std::fs::write(ws.join("shop.yaml"), FLOW).unwrap();
+    std::fs::write(ws.join("shop.yaml"), flow).unwrap();
     let mut config = FlowExecutionConfig::new(ws.clone());
     config.default_step_timeout = std::time::Duration::from_millis(50);
     config.trace = sink.map(|sink| sink as Arc<dyn StepTraceSink>);
@@ -213,7 +260,7 @@ async fn steps_are_recorded_with_the_screen_they_acted_on() {
     let (shop, sink) = (Shop::new(), Arc::new(Sink::default()));
     let outcome = run(&shop, Some(Arc::clone(&sink))).await;
     let failed = outcome.failed_step.unwrap();
-    let steps = std::mem::take(&mut *sink.0.lock().unwrap());
+    let steps = std::mem::take(&mut *sink.steps.lock().unwrap());
 
     use StepTraceStatus::{Failed, Passed, Skipped};
     let seen: Vec<_> = steps
@@ -284,7 +331,96 @@ async fn tracing_is_free_when_off_and_never_changes_the_result() {
     assert_eq!(outcome.failure, expected.failure);
     assert_eq!(outcome.timing.steps.len(), expected.timing.steps.len());
     assert!(traced.count("screenshot") > 0);
-    let steps = sink.0.lock().unwrap();
+    let steps = sink.steps.lock().unwrap();
     assert_eq!(steps.len(), 7);
     assert!(steps.iter().all(|step| step.screenshot.is_none()));
+}
+
+#[tokio::test]
+async fn a_gesture_never_uses_a_point_from_before_a_slow_screenshot() {
+    for after_screenshot in [AfterScreenshot::Moves, AfterScreenshot::Blinks] {
+        for (gesture, command) in [
+            ("tap", "- tapOn: Buy"),
+            (
+                "swipe",
+                "- swipe:\n    from: Buy\n    start: 50%, 50%\n    end: 50%, 10%",
+            ),
+        ] {
+            let (shop, sink) = (
+                Shop {
+                    after_screenshot,
+                    ..Shop::new()
+                },
+                Arc::new(Sink::default()),
+            );
+            let flow = format!("appId: dev.deja.shop\n---\n- launchApp\n{command}\n");
+            let outcome = run_flow(&shop, Some(Arc::clone(&sink)), &flow).await;
+            assert!(outcome.passed, "{gesture}: {:?}", outcome.failed_step);
+
+            let log = shop.log.lock().unwrap().clone();
+            let at = log.iter().position(|call| *call == gesture).unwrap();
+            assert_eq!(log[at - 1], "hierarchy", "{gesture}: {log:?}");
+            let earlier = log[..at].iter().filter(|c| **c == "screenshot").count();
+            assert!(earlier > 1, "{gesture}: {log:?}");
+            let y = 210.0 + 100.0 * earlier as f64;
+            let touched = shop.touched.lock().unwrap().unwrap();
+            assert_eq!((touched.x, touched.y), (120.0, y), "{gesture}");
+
+            let steps = sink.steps.lock().unwrap();
+            let record = &steps[1].record;
+            let point = record.tap_point.unwrap();
+            assert_eq!((point.x, point.y), (120.0, y), "{gesture}");
+            let frame = record.hierarchy.as_ref().unwrap().nodes[0].frame.unwrap();
+            assert_eq!(frame.y + 10.0, y, "{gesture}");
+            assert!(steps[1].screenshot.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_sink_costs_no_device_calls() {
+    const FLOW: &str = "appId: dev.deja.shop\n---\n- launchApp\n- tapOn: Buy\n- hideKeyboard\n- swipe:\n    start: 50%, 80%\n    end: 50%, 20%\n";
+    let plain = Shop::new();
+    assert!(run_flow(&plain, None, FLOW).await.passed);
+
+    let shop = Shop::new();
+    let sink = Arc::new(Sink {
+        limit: Some(0),
+        ..Sink::default()
+    });
+    assert!(run_flow(&shop, Some(Arc::clone(&sink)), FLOW).await.passed);
+    assert_eq!(sink.dropped.load(Ordering::Relaxed), 4);
+    assert_eq!(shop.count("screenshot"), 0);
+    assert_eq!(shop.count("hierarchy"), plain.count("hierarchy"));
+}
+
+#[tokio::test]
+async fn an_optional_run_flow_that_failed_is_recorded_as_skipped() {
+    const FLOW: &str = "appId: dev.deja.shop\n---\n- launchApp\n- runFlow:\n    optional: true\n    commands:\n      - hideKeyboard\n      - assertVisible: Missing\n- hideKeyboard\n";
+    let (shop, sink) = (Shop::new(), Arc::new(Sink::default()));
+    let outcome = run_flow(&shop, Some(Arc::clone(&sink)), FLOW).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let steps = sink.steps.lock().unwrap();
+
+    use StepTraceStatus::{Failed, Passed, Skipped};
+    let seen: Vec<_> = steps
+        .iter()
+        .map(|step| (step.record.action.as_str(), step.record.status))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("launchApp", Passed),
+            ("hideKeyboard", Passed),
+            ("assertVisible", Failed),
+            ("runFlow", Skipped),
+            ("hideKeyboard", Passed),
+        ]
+    );
+    let wrapper = &steps[3].record;
+    assert_eq!(wrapper.flow_file.as_deref(), Some("shop.yaml"));
+    assert_eq!(wrapper.flow_line, Some(4));
+    let (reason, child) = (&wrapper.error, &steps[2].record.error);
+    assert!(reason.is_some());
+    assert_eq!(reason, child);
 }

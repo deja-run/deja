@@ -26,14 +26,17 @@ const MAX_CRASH_REPORT_CHARS: usize = 256 * 1024;
 /// Redacts every text of `doc`, then shortens it. Never the other way round: a secret that was cut in
 /// half would no longer be recognized.
 pub fn redact_document(doc: &mut RunTraceDocument, redaction: &RedactionContext) {
-    let shorten = |text: &str, max: usize| match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
-    };
     let crash_report = doc.crash_report.take();
     doc.map_text(|text| shorten(&redaction.redact_str(text), MAX_TEXT_CHARS));
     doc.crash_report =
         crash_report.map(|text| shorten(&redaction.redact_str(&text), MAX_CRASH_REPORT_CHARS));
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// Resolves an output path given on the command line. It must stay in one of `roots`, which are

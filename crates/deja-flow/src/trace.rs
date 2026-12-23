@@ -39,6 +39,12 @@ pub trait StepTraceSink: fmt::Debug + Send + Sync {
     /// this no longer count.
     fn begin(&self);
 
+    /// Whether [`Self::record`] only counts further steps. The executor then makes no more device calls
+    /// for them, but still records them.
+    fn is_full(&self) -> bool {
+        false
+    }
+
     /// Whether there is still room for screenshots.
     fn wants_screenshots(&self) -> bool {
         true
@@ -54,8 +60,11 @@ pub(crate) struct ActiveStepTrace {
     pub line: Option<u32>,
     /// Whether the step is a tap or swipe, whose point is worth showing.
     pub is_gesture: bool,
-    /// Set once the screen before the gesture was captured.
+    /// Set once the screen before the gesture was captured, or must no longer be: a device call between
+    /// finding a target and touching it gives the target time to move.
     pub before_gesture: Option<StepScreen>,
+    /// The first gesture of the step was sent, so its point is known.
+    pub gesture_sent: bool,
     /// The step is optional and found nothing to do.
     pub skipped: bool,
     /// Time spent on the trace, which does not count as the step's own.

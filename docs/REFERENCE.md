@@ -794,6 +794,8 @@ move through the steps.
   step's `durationMs`, but it does count towards the flow timeout. Without `--trace` there are no extra calls.
 - A screenshot that cannot be taken is left out, and a trace that cannot be saved only gives a warning.
   Neither changes the result. A cancelled run leaves no trace.
+- `trace.json` is never larger than the 64 MiB that `deja trace` reads. A larger trace loses the UI hierarchies
+  of its oldest steps first and those of failed steps last, and then most of its longer texts.
 - One trace keeps up to 2,000 steps, 500 elements per step and 256 MiB of screenshots. `trace.html` holds up to
   32 MiB of them, failed steps first, and links to the rest, which then have to stay next to it.
 - All text is redacted, and only you can read the files. **The screenshots are not redacted**, also not inside

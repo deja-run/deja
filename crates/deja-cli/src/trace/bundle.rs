@@ -15,7 +15,8 @@ use deja_flow::{FlowExecutionOutcome, RuntimeSecrets, StepTrace, StepTraceSink};
 use tracing::debug;
 
 use super::html::{is_png, load_images, render_html};
-use super::{TRACE_HTML, TRACE_JSON, redact_document};
+use super::load::MAX_INPUT_BYTES;
+use super::{TRACE_HTML, TRACE_JSON, redact_document, shorten};
 use crate::fs_safe::read_to_string_nofollow_bounded;
 use crate::output::{
     CliRunReport, RedactionContext, outcome_wire_name, workspace_relative_display,
@@ -28,14 +29,20 @@ struct Limits {
     steps: usize,
     nodes: usize,
     screenshot_bytes: usize,
+    /// Of `trace.json`.
+    json_bytes: usize,
 }
 
 const LIMITS: Limits = Limits {
     steps: 2_000,
     nodes: 200_000,
     screenshot_bytes: 256 * 1024 * 1024,
+    json_bytes: MAX_INPUT_BYTES as usize,
 };
 const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
+/// What is left of the texts, logs and errors if a trace is too large even without hierarchies.
+const MAX_CUT_TEXT_CHARS: usize = 256;
+const MAX_CUT_LINES: usize = 1_000;
 
 /// The trace of one run, over all its attempts. Dropping it before [`Self::save`] deletes its files.
 pub struct RunTrace {
@@ -150,9 +157,8 @@ impl RunTrace {
         };
         redact_document(&mut doc, &redaction);
 
-        let json = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
-        self.files
-            .create(TRACE_JSON, format!("{json}\n").as_bytes())?;
+        let json = serialize_within(&mut doc, self.limits.json_bytes)?;
+        self.files.create(TRACE_JSON, &json)?;
         let dir = self.files.dir();
         let images = load_images(&doc, dir, dir);
         self.files
@@ -163,6 +169,51 @@ impl RunTrace {
             &dir.join(TRACE_HTML),
         ))
     }
+}
+
+/// Serializes `doc`, which is redacted, into at most `max` bytes. If it is larger, it loses the
+/// hierarchies of its oldest steps, those of failed steps last, and then most of its longer texts.
+fn serialize_within(doc: &mut RunTraceDocument, max: usize) -> io::Result<Vec<u8>> {
+    // Not indented, which would take the room of the hierarchies.
+    let json = serde_json::to_vec(doc)?;
+    let mut size = json.len();
+    if size <= max {
+        return Ok(json);
+    }
+    drop(json);
+    let failing_step = doc.failing_step;
+    let rank = |step: &StepTraceRecord| {
+        if Some(step.index) == failing_step {
+            2
+        } else {
+            u8::from(step.status == StepTraceStatus::Failed)
+        }
+    };
+    let mut steps: Vec<_> = doc.steps.iter_mut().collect();
+    steps.sort_by_key(|step| rank(step));
+    for step in steps {
+        if size <= max {
+            break;
+        }
+        if let Some(hierarchy) = step.hierarchy.take() {
+            size -= serde_json::to_vec(&hierarchy)?.len();
+        }
+    }
+    if size > max {
+        let crash_report = doc.crash_report.take();
+        doc.map_text(|text| shorten(text, MAX_CUT_TEXT_CHARS));
+        doc.crash_report = crash_report;
+        // The last log lines are the closest to the end of the run.
+        doc.logs
+            .drain(..doc.logs.len().saturating_sub(MAX_CUT_LINES));
+        doc.errors.truncate(MAX_CUT_LINES);
+    }
+    debug!(max, "shortened a trace that was too large");
+    let json = serde_json::to_vec(doc)?;
+    if json.len() > max {
+        return Err(io::Error::other("the trace is too large"));
+    }
+    Ok(json)
 }
 
 /// A document with everything `report` knows about the run, and no steps.
@@ -269,10 +320,12 @@ impl StepTraceSink for AttemptTrace {
         }
     }
 
+    fn is_full(&self) -> bool {
+        self.run.state().steps.len() >= self.run.limits.steps
+    }
+
     fn wants_screenshots(&self) -> bool {
-        let state = self.run.state();
-        state.screenshot_bytes < self.run.limits.screenshot_bytes
-            && state.steps.len() < self.run.limits.steps
+        self.run.state().screenshot_bytes < self.run.limits.screenshot_bytes
     }
 
     fn record(&self, step: StepTrace) {
@@ -324,6 +377,9 @@ impl StepTraceSink for AttemptTrace {
 mod tests {
     use std::fs;
 
+    use deja_core::{TraceHierarchy, TraceNode};
+
+    use super::super::load::load;
     use super::super::test_support::{TempDir, document};
     use super::*;
 
@@ -356,6 +412,7 @@ mod tests {
             steps: 4,
             nodes: 0,
             screenshot_bytes: PNG.len() * 3,
+            ..LIMITS
         };
         let run = Arc::new(run);
         let (first, second) = (run.attempt(1), run.attempt(2));
@@ -366,7 +423,7 @@ mod tests {
         for index in 0..5 {
             second.record(step(index));
         }
-        assert!(!second.wants_screenshots());
+        assert!(second.is_full() && !second.wants_screenshots());
         assert_eq!(run.state().dropped[&2], 2);
         let dir = root.join("run-1");
         assert_eq!(
@@ -379,7 +436,7 @@ mod tests {
         );
 
         second.begin();
-        assert!(second.wants_screenshots());
+        assert!(!second.is_full() && second.wants_screenshots());
         assert!(run.state().dropped.is_empty());
         assert_eq!(files(&dir), ["attempt-1-step-0001.png"]);
 
@@ -398,6 +455,82 @@ mod tests {
             ..step(0)
         });
         assert!(!ws.0.join("t").exists());
+    }
+
+    fn full_hierarchy(label: &str) -> TraceHierarchy {
+        let node = TraceNode {
+            depth: 3,
+            element_type: "StaticText".to_string(),
+            id: None,
+            label: Some(label.to_string()),
+            value: None,
+            frame: None,
+            disabled: false,
+            focused: false,
+            selected: false,
+        };
+        TraceHierarchy {
+            viewport_width: 390.0,
+            viewport_height: 844.0,
+            total_nodes: 500,
+            truncated: false,
+            nodes: vec![node; 500],
+        }
+    }
+
+    #[test]
+    fn a_huge_trace_can_be_opened_again() {
+        let ws = TempDir::new();
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        let sink = run.attempt(1);
+        let label = "x".repeat(600);
+        for index in 0..250 {
+            let mut step = step(index);
+            step.screenshot = None;
+            step.record.hierarchy = Some(full_hierarchy(&label));
+            if index == 0 {
+                step.record.status = StepTraceStatus::Failed;
+            }
+            sink.record(step);
+        }
+        let report = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "identity": {
+                "goal": "checkout", "appId": "dev.deja.shop", "platform": "ios",
+                "buildFingerprint": "a".repeat(64), "flowSchemaVersion": "maestro/v1",
+            },
+            "command": "run", "goalKey": "checkout", "cacheStatus": "hit", "outcome": "failed",
+            "passed": false, "startedAt": "2026-01-01T00:00:00Z", "endedAt": "", "durationMs": 1,
+            "modelCallBasis": "", "repairCount": 0, "artifacts": [], "diffs": [], "errors": [],
+        }))
+        .unwrap();
+        let redaction = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
+        run.save(&report, &ws.0, &redaction).unwrap();
+
+        let dir = ws.0.join("t/run");
+        let size = fs::metadata(dir.join(TRACE_JSON)).unwrap().len();
+        assert!(size <= MAX_INPUT_BYTES, "{size}");
+        let steps = load(&dir, &ws.0).unwrap().doc.steps;
+        assert_eq!(steps.len(), 250);
+        let kept: Vec<_> = steps.iter().map(|step| step.hierarchy.is_some()).collect();
+        assert!(kept[0], "the failed step is cut last");
+        let first_kept = kept[1..].iter().position(|kept| *kept).unwrap();
+        assert!(first_kept > 0);
+        assert!(kept[1 + first_kept..].iter().all(|kept| *kept));
+    }
+
+    #[test]
+    fn a_trace_without_hierarchies_is_cut_too() {
+        let mut doc = document(50);
+        for step in &mut doc.steps {
+            step.command = "\u{1}".repeat(4_000);
+        }
+        doc.logs = (0..5_000).map(|line| format!("line {line}")).collect();
+        let json = serialize_within(&mut doc, 150_000).unwrap();
+        assert!(json.len() <= 150_000);
+        let read: RunTraceDocument = serde_json::from_slice(&json).unwrap();
+        assert_eq!((read.steps.len(), read.failing_step), (50, Some(50)));
+        assert_eq!(read.logs.last().unwrap(), "line 4999");
+        assert!(serialize_within(&mut doc, 100).is_err());
     }
 
     #[cfg(unix)]

@@ -16,7 +16,8 @@ use super::{TRACE_HTML, TRACE_JSON};
 use crate::fs_safe::{is_symlink_or_escapes, read_to_string_nofollow_bounded};
 use crate::output::CliRunReport;
 
-const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// Every `trace.json` that is written must stay within this too.
+pub(super) const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const EVIDENCE_PREFIX: &str = "failure-attempt-";
 
