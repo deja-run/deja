@@ -1,0 +1,141 @@
+name: Set up Deja
+description: Install the deja CLI from a GitHub release, check its SHA-256, and cache the iOS runner on macOS
+
+inputs:
+  version:
+    description: Release to install, for example v0.4.0, or latest
+    required: false
+    default: latest
+  github-token:
+    description: Token for looking up the latest release. It only avoids GitHub's rate limit
+    required: false
+    default: ${{ github.token }}
+  cache-runner:
+    description: On macOS with Xcode, cache the built iOS runner between jobs ("true" or "false")
+    required: false
+    default: "true"
+
+outputs:
+  deja-path:
+    description: Path of the installed binary
+    value: ${{ steps.install.outputs.deja-path }}
+  version:
+    description: Installed version, without the leading v
+    value: ${{ steps.install.outputs.version }}
+  runner-cache-key:
+    description: Key of the iOS runner build. Empty if it is not cached
+    value: ${{ steps.runner.outputs.key }}
+
+# Scripts get every value through `env`, never through an expression in `run`, so that no input can
+# add shell code. crates/deja-cli/tests/setup_deja_action.rs checks this and runs the scripts.
+runs:
+  using: composite
+  steps:
+    - name: Install deja
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        fail() {
+          printf '::error title=setup-deja::%s\n' "$1"
+          exit 1
+        }
+
+        download() {
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --retry 3 --connect-timeout 20 --output "$2" "$1"
+        }
+
+        sha256_of() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum <"$1" | awk '{ print $1 }'
+          else
+            shasum -a 256 <"$1" | awk '{ print $1 }'
+          fi
+        }
+
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64) platform=darwin-arm64 ;;
+          macOS-X64) platform=darwin-x64 ;;
+          Linux-X64) platform=linux-x64 ;;
+          Linux-ARM64) platform=linux-arm64 ;;
+          *) fail "There is no deja binary for this runner's system" ;;
+        esac
+
+        releases="https://github.com/deja-run/deja/releases"
+        scratch="$(mktemp -d "$RUNNER_TEMP/setup-deja.XXXXXX")"
+        trap 'rm -rf "$scratch"' EXIT
+
+        version="$INPUT_VERSION"
+        if [ "$version" = latest ]; then
+          latest="https://api.github.com/repos/deja-run/deja/releases/latest"
+          # A token of a GitHub Enterprise server is not valid on github.com.
+          if [ -n "$INPUT_TOKEN" ] && [ "${GITHUB_SERVER_URL:-https://github.com}" = "https://github.com" ]; then
+            # The header goes through stdin, so that the token is not in the process list.
+            printf 'header = "Authorization: Bearer %s"\n' "$INPUT_TOKEN" |
+              curl --config - --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+                --retry 3 --connect-timeout 20 --output "$scratch/latest.json" "$latest" ||
+              fail "Could not look up the latest release"
+          else
+            download "$latest" "$scratch/latest.json" || fail "Could not look up the latest release"
+          fi
+          version="$(grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$scratch/latest.json" |
+            awk -F'"' 'NR == 1 { print $4 }')" || fail "The latest release has no tag"
+        fi
+        version="${version#v}"
+        semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+        [[ "$version" =~ $semver ]] || fail "The version must be latest, or look like v0.4.0"
+
+        name="deja-$version-$platform"
+        download "$releases/download/v$version/SHA256SUMS" "$scratch/SHA256SUMS" ||
+          fail "Could not download SHA256SUMS of v$version"
+        expected="$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$scratch/SHA256SUMS")"
+        [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "Release v$version has no binary for $platform"
+        download "$releases/download/v$version/$name" "$scratch/deja" || fail "Could not download $name"
+        actual="$(sha256_of "$scratch/deja")"
+        [ "$actual" = "$expected" ] || fail "Checksum mismatch for $name: expected $expected, got $actual"
+
+        chmod 755 "$scratch/deja"
+        reported="$("$scratch/deja" --version)" || fail "$name does not run on this system"
+        [ "$reported" = "deja $version" ] || fail "$name reports another version"
+
+        bin="$RUNNER_TEMP/deja/bin"
+        mkdir -p "$bin"
+        mv -f "$scratch/deja" "$bin/deja"
+        printf '%s\n' "$bin" >>"$GITHUB_PATH"
+        {
+          printf 'deja-path=%s\n' "$bin/deja"
+          printf 'version=%s\n' "$version"
+        } >>"$GITHUB_OUTPUT"
+        printf 'Installed deja %s for %s\n' "$version" "$platform"
+
+    - name: Get the iOS runner cache key
+      id: runner
+      if: ${{ inputs.cache-runner == 'true' && runner.os == 'macOS' }}
+      shell: bash
+      env:
+        DEJA_PATH: ${{ steps.install.outputs.deja-path }}
+      run: |
+        set -euo pipefail
+        # Web and Android jobs on macOS may have no usable Xcode. They need no iOS runner.
+        if ! info="$("$DEJA_PATH" runner cache-key --json)"; then
+          echo "::notice title=setup-deja::Xcode is not ready, so the iOS runner is not cached"
+          exit 0
+        fi
+        key="$(printf '%s' "$info" | plutil -extract cache_key raw -o - -)"
+        dir="$(printf '%s' "$info" | plutil -extract cache_dir raw -o - -)"
+        {
+          printf 'key=%s\n' "$key"
+          printf 'dir=%s\n' "$dir"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Cache the iOS runner
+      if: ${{ steps.runner.outputs.key != '' }}
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.runner.outputs.dir }}
+        key: deja-ios-runner-${{ steps.runner.outputs.key }}

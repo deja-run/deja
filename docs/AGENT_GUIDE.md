@@ -13,6 +13,11 @@ Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YA
 ## Commands
 
 ```sh
+# Set up a project
+deja init --dry-run --json                       # what would be written; no flags needed
+deja init [--from-maestro <dir>] [--platform ios|android|web] [--app-id <id>]
+deja init --ci --update-gitignore                # also a GitHub Actions workflow and .gitignore entry
+
 # Check the environment
 deja doctor [--json]                             # Xcode, simulators, runner cache, Chromium; changes nothing
 deja runner warmup                               # build the iOS runner ahead of time
@@ -45,6 +50,8 @@ deja guide                                       # print this guide
 ```
 
 Commands that work with an app read `deja.config.json` in the current directory, or the file given with `--config`. Add `--json` for machine-readable output. `deja <command> --help` lists every option.
+
+`deja init` never overwrites a file without `--force`. Do not pass `--force` when `deja.walks.json` exists: it replaces reviewed entries. In the JSON report, read `flows[].issue` for flows Déjà cannot run, and `nextSteps` for what is left. The flows it lists in `deja.walks.json` have not passed yet: run `deja run --all --verify`.
 
 `--shards <n>` needs at least `n` different `--devices`. Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down.
 

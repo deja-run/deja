@@ -120,6 +120,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
             );
             EXIT_USAGE_OR_CONFIG
         }
+        Some(Commands::Init(ref args)) => {
+            commands::init::run(args, explicit_config, cli.json, effective_deps)
+        }
         Some(Commands::Run(ref args)) => {
             commands::run::run(args, explicit_config, cli.json, effective_deps).await
         }
