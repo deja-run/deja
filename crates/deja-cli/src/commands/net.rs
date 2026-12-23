@@ -291,10 +291,17 @@ fn report(
             stats.tunnelled
         ));
     }
-    if stats.unrecorded > 0 {
+    if stats.encoded > 0 {
+        say(&format!(
+            "deja warning: {} answer(s) had a Content-Encoding such as gzip and are not in the cassette, because secrets in them cannot be found",
+            stats.encoded
+        ));
+    }
+    let too_large = stats.unrecorded - stats.encoded;
+    if too_large > 0 {
         say(&format!(
             "deja warning: {} answer(s) were too large or endless and are not in the cassette",
-            stats.unrecorded
+            too_large
         ));
     }
     if stats.upstream_errors > 0 {

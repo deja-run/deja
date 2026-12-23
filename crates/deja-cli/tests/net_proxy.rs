@@ -84,6 +84,9 @@ impl Drop for Backend {
     }
 }
 
+/// `{"password":"body-secret","again":"body-secret body-secret"}`, compressed.
+const GZIPPED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\x2a\x48\x2c\x2e\x2e\xcf\x2f\x4a\x51\xb2\x52\x4a\xca\x4f\xa9\xd4\x2d\x4e\x4d\x2e\x4a\x2d\x51\xd2\x51\x4a\x4c\x4f\xcc\xcc\x43\x15\x55\x40\x56\x51\x0b\x00\x46\xea\x93\x33\x3c\x00\x00\x00";
+
 fn answer(mut stream: TcpStream, hit: usize) {
     let request = read_message(&mut stream);
     let path = request.head.split(' ').nth(1).unwrap_or_default();
@@ -95,6 +98,17 @@ fn answer(mut stream: TcpStream, hit: usize) {
         headers += "Set-Cookie: sid=cookie-secret\r\nX-Two: a\r\nX-Two: b\r\n";
         status = "201 Created";
         [b"got ", &request.body[..]].concat()
+    } else if let Some(encoding) = path.strip_prefix("/encoded/") {
+        // Ignores `Accept-Encoding`. `+` starts another header.
+        assert_eq!(request.headers("accept-encoding"), ["identity"]);
+        for value in encoding.split('+') {
+            headers += &format!("Content-Encoding: {value}\r\n");
+        }
+        if encoding.eq_ignore_ascii_case("identity") {
+            b"plain body-secret".to_vec()
+        } else {
+            GZIPPED.to_vec()
+        }
     } else if path.starts_with("/large") {
         vec![b'x'; 3 * 1024 * 1024]
     } else {
@@ -365,6 +379,40 @@ fn a_recording_replays_identically_after_the_server_is_gone() {
     let out = run(&dir.0, &["net", "inspect", "net/shop.json"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("201 POST"), "{text}");
+}
+
+#[test]
+fn encoded_answers_reach_the_client_but_not_the_cassette() {
+    let dir = TempDir::new("encoded");
+    let backend = Backend::start();
+    let proxy = Proxy::start(&dir.0, &["--record", "a.json"]);
+    let encodings = ["gzip", "BR", "identity,zstd", "identity+deflate"];
+    for encoding in encodings {
+        let url = format!("{}/encoded/{encoding}", backend.origin);
+        let live = proxy.send("GET", &url, "Accept-Encoding: gzip\r\n", "");
+        assert_eq!((live.status(), &live.body[..]), (200, GZIPPED));
+        assert_eq!(live.headers("content-encoding").join("+"), encoding);
+    }
+    let plain = proxy.get(&format!("{}/encoded/Identity", backend.origin));
+    assert_eq!(plain.body, b"plain body-secret");
+    let (stats, stderr) = proxy.stop();
+    assert_eq!(
+        (&stats["recorded"], &stats["unrecorded"], &stats["encoded"]),
+        (&1.into(), &4.into(), &4.into())
+    );
+    assert!(stderr.contains("4 answer(s) had a Content-Encoding"));
+    assert!(!stderr.contains("too large"), "{stderr}");
+    assert!(!stderr.contains("body-secret"), "{stderr}");
+
+    let text = fs::read_to_string(dir.0.join("a.json")).unwrap();
+    let cassette: Value = serde_json::from_str(&text).unwrap();
+    let entries = cassette["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{text}");
+    assert!(entries[0].to_string().contains("/encoded/Identity"));
+    // `H4sI` is how every gzip body starts in Base64.
+    for leaked in ["body-secret", "H4sI"] {
+        assert!(!text.contains(leaked), "{leaked}: {text}");
+    }
 }
 
 #[test]

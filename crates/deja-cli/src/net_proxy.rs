@@ -100,8 +100,10 @@ pub struct NetStats {
     pub missed: u64,
     /// Encrypted connections that were passed on unread.
     pub tunnelled: u64,
-    /// Answers that were passed on but are too large, or endless, to record.
+    /// Answers that were passed on but not recorded: too large, endless, or encoded.
     pub unrecorded: u64,
+    /// The part of `unrecorded` that had a `Content-Encoding`, so secrets could not be found in it.
+    pub encoded: u64,
     /// Requests that the server did not answer.
     pub upstream_errors: u64,
 }
@@ -603,6 +605,16 @@ fn end_to_end_headers(headers: &[(String, String)]) -> impl Iterator<Item = &(St
     })
 }
 
+/// Whether a `Content-Encoding` says that the body is compressed or otherwise encoded.
+fn is_encoded(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
@@ -816,7 +828,7 @@ impl Shared {
             }
         }
         if is_recording {
-            // Secrets cannot be found in a compressed body.
+            // Secrets cannot be found in a compressed body. A server can ignore this, see `is_encoded`.
             upstream = upstream.header("accept-encoding", "identity");
         }
         if !request.body.is_empty() || header(&request.headers, "content-length").is_some() {
@@ -845,6 +857,8 @@ impl Shared {
                 (name.to_string(), value)
             })
             .collect();
+        // Before `end_to_end_headers`, because `Connection` can name any header.
+        let is_encoded = is_encoded(&headers);
         let headers: Vec<_> = end_to_end_headers(&headers).cloned().collect();
         let is_head = request.method == "HEAD";
         let is_endless = header(&headers, "content-type")
@@ -856,7 +870,7 @@ impl Shared {
 
         let mut body = Vec::new();
         let mut is_complete = false;
-        if is_recording && !is_endless && !too_large {
+        if is_recording && !is_encoded && !is_endless && !too_large {
             while body.len() <= MAX_CASSETTE_BODY_BYTES {
                 match tokio::time::timeout(UPSTREAM_TIMEOUT, response.chunk()).await {
                     Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
@@ -889,7 +903,9 @@ impl Shared {
         }
 
         if is_recording {
-            self.state().stats.unrecorded += 1;
+            let stats = &mut self.state().stats;
+            stats.unrecorded += 1;
+            stats.encoded += u64::from(is_encoded);
         }
         // Without a length, only the end of the connection tells the client that the body is complete.
         let has_length =

@@ -980,7 +980,9 @@ token, so read a cassette before you commit it. The file is readable only by you
 headers, so the app gets no cookies.
 
 Limits: 2 MiB per answer, 64 MiB and 10000 requests per cassette, 32 MiB per request body, and 30 s for a
-server to answer. Larger answers and event streams still reach the app, but are not recorded. The proxy
+server to answer. Larger answers and event streams still reach the app, but are not recorded. While it
+records, the proxy asks servers for uncompressed answers. If one still sends a `Content-Encoding` such as
+`gzip`, the app gets that answer, but it is not recorded, because Déjà cannot find secrets in it. The proxy
 refuses link-local addresses, where cloud machines keep credentials.
 
 A run with a network flag is ad hoc, like one with `-e`: it is not recorded as a validation and cannot open
