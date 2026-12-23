@@ -15,6 +15,7 @@ use deja_core::{
     collect_flow_closure, empty_walk_manifest, json_holds_forbidden_value, manifest_walk_key,
     normalize_goal, parse_walk_manifest, serialize_walk_manifest, validate_forbidden_values,
 };
+use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
 use crate::lock::{
@@ -211,6 +212,15 @@ pub struct SaveManifestWalkOptions {
 /// Optional test hook invoked right before re-reading and committing `deja.walks.json` under lock.
 pub type BeforeManifestCommitHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
+/// `deja.walks.json` as it was at one moment: what it says, and the digest of exactly those bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestSnapshot {
+    /// Empty if there is no file.
+    pub manifest: WalkManifest,
+    /// `None` if there is no file.
+    pub sha256: Option<String>,
+}
+
 /// Manages `deja.walks.json`, `.deja/manifest.lock`, disk closure/assertion verification,
 /// owner rules, forbidden fixture scanning, and the `DEJA-51` manifest replay state machine.
 #[derive(Debug, Clone)]
@@ -279,6 +289,15 @@ impl ConsumerFlows {
     /// invalid JSON, duplicate keys, or schema violations.
     pub fn load(&self) -> Result<WalkManifest, StoreError> {
         self.load_with_raw().map(|(manifest, _)| manifest)
+    }
+
+    /// Like [`Self::load`], with the digest of the bytes that were parsed. Reads the file once.
+    pub fn snapshot(&self) -> Result<ManifestSnapshot, StoreError> {
+        let (manifest, bytes) = self.load_with_raw()?;
+        Ok(ManifestSnapshot {
+            manifest,
+            sha256: bytes.map(|bytes| hex::encode(Sha256::digest(&bytes))),
+        })
     }
 
     fn load_with_raw(&self) -> Result<(WalkManifest, Option<Vec<u8>>), StoreError> {

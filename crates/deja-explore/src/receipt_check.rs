@@ -9,7 +9,9 @@ use deja_core::{
     VerificationReceipt, WalkIdentity, WalkManifest, assertions_sha256, normalize_goal,
     verify_receipt_digest,
 };
-use deja_store::{ConsumerFlows, InspectedConsumerEntry, SqliteWalkStore, StoreError};
+use deja_store::{
+    ConsumerFlows, InspectedConsumerEntry, ManifestSnapshot, SqliteWalkStore, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,6 +29,15 @@ pub struct ReceiptCheck {
     pub problems: Vec<String>,
 }
 
+/// The manifest that a receipt is compared with. It is read once, by the caller: its digest, its entries
+/// and the required goals must come from the same bytes, also if the file changes during the check.
+#[derive(Clone, Copy)]
+pub struct ReceiptManifest<'a> {
+    /// Finds the flows of the entries.
+    pub consumer: &'a ConsumerFlows,
+    pub snapshot: Result<&'a ManifestSnapshot, &'a StoreError>,
+}
+
 /// What a receipt is compared with.
 #[derive(Clone, Copy)]
 pub struct ReceiptCheckContext<'a> {
@@ -34,7 +45,7 @@ pub struct ReceiptCheckContext<'a> {
     /// The configured app and target. Its goal and build are not used.
     pub identity: &'a WalkIdentity,
     pub store: Option<&'a SqliteWalkStore>,
-    pub consumer: Option<&'a ConsumerFlows>,
+    pub manifest: Option<ReceiptManifest<'a>>,
     /// Goals that the receipt has to contain, or `None` if any will do.
     pub required_goals: Option<&'a [String]>,
     /// How this workspace hides secrets in goals. Finds remembered goals that the receipt does not show in
@@ -92,14 +103,19 @@ pub fn check_receipt(
             ));
         }
     }
-    match context.consumer.map(manifest_sha256).transpose() {
+    match context
+        .manifest
+        .map(|manifest| manifest.snapshot)
+        .transpose()
+    {
         Ok(current) => {
-            if current.flatten() != receipt.manifest_sha256 {
+            let current = current.and_then(|current| current.sha256.as_ref());
+            if current != receipt.manifest_sha256.as_ref() {
                 problems
                     .push("the walk manifest changed since the receipt was written".to_string());
             }
         }
-        Err(err) => problems.push(format!("cannot read the walk manifest: {}", err.kind())),
+        Err(err) => problems.push(format!("cannot read the walk manifest: {err}")),
     }
 
     // The goals of this workspace that the entries are about.
@@ -182,22 +198,27 @@ pub fn manifest_index(
 }
 
 /// Where the goals behind redacted entries are looked up.
-enum KnownGoals {
-    Manifest(WalkManifest),
+enum KnownGoals<'a> {
+    Manifest(&'a WalkManifest),
     /// Each walk with the hashes of its flow as it is now, or `None` if it cannot be read.
     Store(Vec<(StoredWalk, Option<(String, String)>)>),
     Unreadable(String),
 }
 
-impl KnownGoals {
-    fn load(context: &ReceiptCheckContext<'_>) -> Self {
+impl<'a> KnownGoals<'a> {
+    fn load(context: &ReceiptCheckContext<'a>) -> Self {
         let hashes = |walk: &StoredWalk| {
             let closure = stored_closure(context.workspace_root, walk).ok()?;
             let assertions = assertions_sha256(&closure).ok()?;
             Some((closure.sha256, assertions))
         };
-        let known = match (context.consumer, context.store) {
-            (Some(consumer), _) => consumer.load().map(Self::Manifest),
+        let known = match (context.manifest, context.store) {
+            (Some(manifest), _) => {
+                return match manifest.snapshot {
+                    Ok(snapshot) => Self::Manifest(&snapshot.manifest),
+                    Err(err) => Self::Unreadable(err.to_string()),
+                };
+            }
             (None, Some(store)) => store.list_walks().map(|walks| {
                 let walks = walks.into_iter();
                 Self::Store(
@@ -317,13 +338,16 @@ fn current_hashes(
         goal: goal.to_string(),
         ..context.identity.clone()
     };
-    if let Some(consumer) = context.consumer {
-        let mut manifest = consumer.load()?;
-        let Some(index) = manifest_index(&manifest, goal, &identity) else {
+    if let Some(ReceiptManifest { consumer, snapshot }) = context.manifest {
+        let manifest = match snapshot {
+            Ok(snapshot) => &snapshot.manifest,
+            Err(err) => return drifted(err.to_string()),
+        };
+        let Some(index) = manifest_index(manifest, goal, &identity) else {
             return drifted("it is not in the walk manifest".to_string());
         };
-        let entry = manifest.walks.swap_remove(index);
-        return match consumer.inspect_entry(&entry)? {
+        let entry = &manifest.walks[index];
+        return match consumer.inspect_entry(entry)? {
             InspectedConsumerEntry::Missing { file } => drifted(format!("{file} is missing")),
             InspectedConsumerEntry::Ok { closure, .. } => {
                 let (closure, assertions) = hashes(&closure)?;

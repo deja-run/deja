@@ -8,20 +8,21 @@ use std::time::Duration;
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, FailureCategory, FlowClosure, ManifestWalk, ReceiptGoalEntry,
     ReceiptSubject, SelectorQuery, VerificationReceipt, WalkIdentity, WalkManifest, WalkOrigin,
-    assertions_sha256, collect_flow_closure, empty_walk_manifest,
+    assertions_sha256, collect_flow_closure, compute_receipt_sha256, empty_walk_manifest,
 };
 use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, CleanState, ElementChoice, ElementChooser,
     ElementChooserFuture, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
-    HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_added_forbidden_values,
-    check_receipt, heal_flow, is_healed_closure, manifest_index, manifest_sha256, resolve_flow,
-    stored_closure,
+    HealStatus, ReceiptCheckContext, ReceiptManifest, ResolvedFlow, apply_heal,
+    check_added_forbidden_values, check_receipt, heal_flow, is_healed_closure, manifest_index,
+    manifest_sha256, resolve_flow, stored_closure,
 };
 use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
 use deja_store::{
-    ConsumerFlows, ConsumerFlowsOptions, PersistVerifiedCandidateOptions, RecordValidationInput,
-    SqliteStoreOptions, SqliteWalkStore,
+    ConsumerFlows, ConsumerFlowsOptions, ManifestSnapshot, PersistVerifiedCandidateOptions,
+    RecordValidationInput, SqliteStoreOptions, SqliteWalkStore,
 };
+use sha2::{Digest, Sha256};
 
 mod support;
 
@@ -684,11 +685,15 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
         VerificationReceipt::seal(subject, vec![goal]).unwrap()
     };
     let check = |receipt: &VerificationReceipt, required: Option<&[String]>| {
+        let snapshot = consumer.snapshot();
         let context = ReceiptCheckContext {
             workspace_root: &ws.0,
             identity: &id,
             store: Some(&store),
-            consumer: Some(&consumer),
+            manifest: Some(ReceiptManifest {
+                consumer: &consumer,
+                snapshot: snapshot.as_ref(),
+            }),
             required_goals: required,
             redact: &str::to_string,
         };
@@ -773,11 +778,15 @@ fn a_redacted_goal_never_passes_for_another_entry_of_the_manifest() {
     let check = |indices: &[Option<usize>], required: &[&str], secret: &str| {
         let goals: Vec<_> = indices.iter().map(|index| (&flow, *index)).collect();
         let required: Vec<String> = required.iter().map(ToString::to_string).collect();
+        let snapshot = consumer.snapshot();
         let context = ReceiptCheckContext {
             workspace_root: &ws.0,
             identity: &id,
             store: None,
-            consumer: Some(&consumer),
+            manifest: Some(ReceiptManifest {
+                consumer: &consumer,
+                snapshot: snapshot.as_ref(),
+            }),
             required_goals: Some(&required),
             redact: &|goal| goal.replace(secret, "<redacted-secret>"),
         };
@@ -806,6 +815,76 @@ fn a_redacted_goal_never_passes_for_another_entry_of_the_manifest() {
 }
 
 #[test]
+fn a_receipt_is_checked_against_one_reading_of_the_manifest() {
+    let ws = Workspace::with_flow("manifest-snapshot", FLOW);
+    ws.write("flows/other.yaml", &FLOW.replace("Saved", "Stored"));
+    let options = ConsumerFlowsOptions::new(&ws.0, "deja.walks.json");
+    let consumer = ConsumerFlows::new(options).unwrap();
+    let id = identity("unused");
+    let write = |goals: &[(&str, &str)]| {
+        let mut manifest = manifest_for(&ws);
+        let mut template = manifest.walks.remove(0);
+        template.adapter = id.adapter.clone().unwrap();
+        for (goal, flow) in goals {
+            let closure = ws.closure(flow);
+            let mut walk = template.clone();
+            walk.goal = (*goal).to_string();
+            walk.flow = (*flow).to_string();
+            walk.assertions_sha256 = assertions_sha256(&closure).unwrap();
+            walk.closure_sha256 = closure.sha256;
+            manifest.walks.push(walk);
+        }
+        consumer.write_manifest(&manifest).unwrap();
+    };
+    let check = |receipt: &VerificationReceipt, snapshot: &ManifestSnapshot, required: &str| {
+        let required = [required.to_string()];
+        let context = ReceiptCheckContext {
+            workspace_root: &ws.0,
+            identity: &id,
+            store: None,
+            manifest: Some(ReceiptManifest {
+                consumer: &consumer,
+                snapshot: Ok(snapshot),
+            }),
+            required_goals: Some(&required),
+            redact: &str::to_string,
+        };
+        check_receipt(receipt, &context).problems
+    };
+    let ok = Vec::<String>::new();
+    let (save, other) = ("flows/save.yaml", "flows/other.yaml");
+
+    write(&[(JANE, save)]);
+    let first = consumer.snapshot().unwrap();
+    let bytes = fs::read(ws.0.join("deja.walks.json")).unwrap();
+    assert_eq!(first.sha256, Some(hex::encode(Sha256::digest(bytes))));
+    let flow = ws.closure(save);
+    let mut receipt = redacted_receipt(first.sha256.clone(), &[(&flow, Some(0))]);
+    assert_eq!(check(&receipt, &first, JANE), ok);
+
+    // The file changes between reading it and the check. The same position now has another goal, and the
+    // goal another flow, but nothing of that is mixed with the digest of the first reading.
+    write(&[(JOHN, save), (JANE, other)]);
+    let second = consumer.snapshot().unwrap();
+    assert_ne!(first.sha256, second.sha256);
+    assert_eq!(check(&receipt, &first, JANE), ok);
+    let mixed = check(&receipt, &first, JOHN);
+    assert_eq!(mixed.len(), 1, "{mixed:?}");
+    assert!(mixed[0].contains("not in the receipt"), "{mixed:?}");
+    let changed = check(&receipt, &second, JANE);
+    assert!(changed[0].contains("manifest changed"), "{changed:?}");
+
+    // Goals that are shown in full use the same reading.
+    receipt.goals[0].goal = JANE.to_string();
+    receipt.goals[0].goal_redacted = false;
+    receipt.goals[0].manifest_index = None;
+    receipt.receipt_sha256 = compute_receipt_sha256(&receipt).unwrap();
+    assert_eq!(check(&receipt, &first, JANE), ok);
+    fs::remove_file(ws.0.join("deja.walks.json")).unwrap();
+    assert_eq!(check(&receipt, &first, JANE), ok);
+}
+
+#[test]
 fn a_redacted_goal_of_the_store_is_refused_unless_it_can_only_be_one() {
     let ws = Workspace::with_flow("redacted-store", FLOW);
     ws.write("flows/other.yaml", &FLOW.replace("Saved", "Stored"));
@@ -830,7 +909,7 @@ fn a_redacted_goal_of_the_store_is_refused_unless_it_can_only_be_one() {
             workspace_root: &ws.0,
             identity: &id,
             store: Some(&store),
-            consumer: None,
+            manifest: None,
             required_goals: Some(&required),
             redact: &|goal| {
                 let hide = |text: String, secret: &&str| text.replace(secret, "<redacted-secret>");
@@ -912,11 +991,15 @@ fn a_receipt_of_one_browser_never_passes_for_another() {
             browser: configured.map(str::to_string),
             ..identity("unused")
         };
+        let snapshot = consumer.snapshot();
         let context = ReceiptCheckContext {
             workspace_root: &ws.0,
             identity: &id,
             store: None,
-            consumer: Some(&consumer),
+            manifest: Some(ReceiptManifest {
+                consumer: &consumer,
+                snapshot: snapshot.as_ref(),
+            }),
             required_goals: None,
             redact: &str::to_string,
         };

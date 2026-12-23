@@ -705,10 +705,11 @@ async fn verify(
         }),
         None => Ok(None),
     };
-    let manifest = manifest_hash()?;
-    let walks = consumer.as_ref().filter(|_| manifest.is_some());
-    let walks = walks.map(ConsumerFlows::load).transpose();
-    let walks = walks.map_err(|err| (err.code(), err.to_string()))?;
+    // The digest and the positions of the goals come from the same bytes.
+    let snapshot = consumer.as_ref().map(ConsumerFlows::snapshot).transpose();
+    let snapshot = snapshot.map_err(|err| (err.code(), err.to_string()))?;
+    let (walks, manifest) = snapshot.map(|s| (s.manifest, s.sha256)).unzip();
+    let manifest = manifest.flatten();
 
     // An old receipt must not outlive a verification that does not finish.
     let receipt_path = root.join(RECEIPT_PATH);

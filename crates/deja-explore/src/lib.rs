@@ -43,7 +43,8 @@ pub use heal::{
 pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
 pub use passive::{observe_run, record_run_graph};
 pub use receipt_check::{
-    ReceiptCheck, ReceiptCheckContext, check_receipt, manifest_index, manifest_sha256,
+    ReceiptCheck, ReceiptCheckContext, ReceiptManifest, check_receipt, manifest_index,
+    manifest_sha256,
 };
 pub use screen::{candidate_elements, landmarks};
 pub use target::{FlowName, FlowOwner, ResolvedFlow, resolve_flow, stored_closure, stored_walk};
