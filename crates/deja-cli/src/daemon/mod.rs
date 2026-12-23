@@ -34,6 +34,19 @@ pub const ALLOWED_DRIVER_ENV_KEYS: &[&str] = &[
     "DEJA_ADB",
 ];
 
+/// Variables additionally forwarded ONLY for Android sessions, so a warm daemon talks to the
+/// caller's ADB server and installs the agent the caller asked for. Every key is also part of the
+/// warm-session key.
+pub const ALLOWED_ANDROID_ENV_KEYS: &[&str] = &[
+    "ADB_SERVER_SOCKET",
+    "ANDROID_ADB_SERVER_ADDRESS",
+    "ANDROID_ADB_SERVER_PORT",
+    "DEJA_ANDROID_AGENT_APK",
+    "DEJA_ANDROID_AGENT_APK_SHA256",
+    "DEJA_ANDROID_BUILD_AGENT_FROM_SOURCE",
+    "JAVA_HOME",
+];
+
 /// Narrow display-session environment variables additionally forwarded ONLY for headful Web
 /// (`platform == "web"` and `headless == Some(false)`) sessions so headful Chromium launched by a
 /// persistent daemon can still reach the caller's X11/Wayland display without exposing secrets.
@@ -112,7 +125,7 @@ pub fn filter_driver_env(env: &BTreeMap<String, String>) -> BTreeMap<String, Str
 
 /// Filter an environment map for safe daemon IPC transport, additionally preserving narrow display
 /// variables ([`ALLOWED_WEB_HEADFUL_ENV_KEYS`]) ONLY for headful Web sessions (`platform == "web"`
-/// and `headless == Some(false)`).
+/// and `headless == Some(false)`), and [`ALLOWED_ANDROID_ENV_KEYS`] ONLY for Android.
 #[must_use]
 pub fn filter_driver_env_for_context(
     platform: &str,
@@ -123,6 +136,13 @@ pub fn filter_driver_env_for_context(
     for key in ALLOWED_DRIVER_ENV_KEYS {
         if let Some(val) = env.get(*key) {
             filtered.insert((*key).to_string(), val.clone());
+        }
+    }
+    if platform == "android" {
+        for key in ALLOWED_ANDROID_ENV_KEYS {
+            if let Some(val) = env.get(*key) {
+                filtered.insert((*key).to_string(), val.clone());
+            }
         }
     }
     if platform == "web" && headless == Some(false) {

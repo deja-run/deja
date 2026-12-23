@@ -89,7 +89,7 @@ Or give each server its own `--config` with a different `device`, and still pass
 
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
-- **Android:** in progress. Runs fail with a configuration error today.
+- **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
 - **AI exploration and automatic repair:** planned. Write or edit the flow YAML yourself.
 
 ## Privacy Rules

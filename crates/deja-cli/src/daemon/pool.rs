@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::ALLOWED_WEB_HEADFUL_ENV_KEYS;
 use crate::daemon::paths::DaemonMetadata;
 use crate::daemon::protocol::{
     DaemonStatusReport, PooledSessionStatus, absolutize_chrome_env_paths,
 };
+use crate::daemon::{ALLOWED_ANDROID_ENV_KEYS, ALLOWED_WEB_HEADFUL_ENV_KEYS};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 
 /// Bounded shutdown budget per pooled driver during graceful daemon shutdown or replacement.
@@ -241,10 +241,42 @@ pub fn compute_session_key(ctx: &DriverContext) -> String {
                 "env.DEJA_ADB",
                 ctx.env.get("DEJA_ADB").map(String::as_str),
             );
+            if ctx.platform == "android" {
+                hash_android_driver_settings(&mut hasher, ctx);
+            }
         }
     }
 
     hex::encode(hasher.finalize())
+}
+
+/// Largest timeout the Android driver derives from `timeout_ms` (its startup timeout). Larger
+/// values configure an identical driver, so they share one warm session.
+const ANDROID_MAX_DRIVER_TIMEOUT_MS: u64 = 60_000;
+
+/// Hashes the settings an Android driver fixes at creation, so a caller with different ones gets
+/// a new driver instead of a warm one configured for someone else.
+fn hash_android_driver_settings(hasher: &mut Sha256, ctx: &DriverContext) {
+    let timeout = ctx.timeout_ms.clamp(1_000, ANDROID_MAX_DRIVER_TIMEOUT_MS);
+    hash_str_field(hasher, "capped_timeout_ms", &timeout.to_string());
+    hash_str_field(
+        hasher,
+        "crash_report_grace_ms",
+        &ctx.crash_report_grace_ms.to_string(),
+    );
+    let deja_home = ctx
+        .deja_home
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| ctx.env.get("DEJA_HOME").filter(|v| !v.is_empty()).cloned());
+    hash_opt_str_field(hasher, "deja_home", deja_home.as_deref());
+    for key in ALLOWED_ANDROID_ENV_KEYS {
+        hash_opt_str_field(
+            hasher,
+            &format!("env.{key}"),
+            ctx.env.get(*key).map(String::as_str),
+        );
+    }
 }
 
 struct PooledEntry {
@@ -973,6 +1005,75 @@ mod tests {
 
         b.disable_animations = false;
         assert_ne!(compute_session_key(&a), compute_session_key(&b));
+    }
+
+    #[test]
+    fn android_session_key_tracks_settings_fixed_at_driver_creation() {
+        let mut base = sample_ios_ctx("emulator-5554", "com.example.app");
+        base.platform = "android".to_string();
+        let key = compute_session_key(&base);
+
+        let mut same = base.clone();
+        same.app_id = "com.example.other".to_string();
+        same.timeout_ms = 300_000; // capped to the driver's own maximum
+        assert_eq!(compute_session_key(&same), key);
+
+        let mut shorter_timeout = base.clone();
+        shorter_timeout.timeout_ms = 5_000;
+        let mut other_grace = base.clone();
+        other_grace.crash_report_grace_ms = 0;
+        let mut other_home = base.clone();
+        other_home.deja_home = Some(PathBuf::from("/tmp/other-home"));
+        let mut other_agent = base.clone();
+        other_agent.env.insert(
+            "DEJA_ANDROID_AGENT_APK".to_string(),
+            "/tmp/agent.apk".to_string(),
+        );
+        for changed in [shorter_timeout, other_grace, other_home, other_agent] {
+            let changed_key = compute_session_key(&changed);
+            assert_ne!(changed_key, key);
+            assert_eq!(
+                GateKey::for_context(&changed, &changed_key),
+                GateKey::for_context(&base, &key),
+                "one device must keep a single gate"
+            );
+        }
+    }
+
+    #[test]
+    fn android_session_key_separates_adb_servers() {
+        let with_env = |vars: &[(&str, &str)]| {
+            let mut ctx = sample_ios_ctx("emulator-5554", "com.example.app");
+            ctx.platform = "android".to_string();
+            for (key, val) in vars {
+                ctx.env.insert((*key).to_string(), (*val).to_string());
+            }
+            ctx
+        };
+        let contexts = [
+            with_env(&[]),
+            with_env(&[("ANDROID_ADB_SERVER_PORT", "5038")]),
+            with_env(&[("ANDROID_ADB_SERVER_PORT", "5039")]),
+            with_env(&[("ANDROID_ADB_SERVER_ADDRESS", "adb-host")]),
+            with_env(&[("ADB_SERVER_SOCKET", "tcp:5038")]),
+            with_env(&[("ADB_SERVER_SOCKET", "tcp:adb-host:5038")]),
+            with_env(&[
+                ("ADB_SERVER_SOCKET", "tcp:5038"),
+                ("ANDROID_ADB_SERVER_PORT", "5038"),
+            ]),
+        ];
+        let keys: std::collections::BTreeSet<String> =
+            contexts.iter().map(compute_session_key).collect();
+        assert_eq!(
+            keys.len(),
+            contexts.len(),
+            "every ADB server needs its own session"
+        );
+        assert_eq!(
+            compute_session_key(&contexts[1]),
+            compute_session_key(&contexts[1].clone()),
+            "the same ADB server reuses the warm session"
+        );
     }
 
     #[test]
