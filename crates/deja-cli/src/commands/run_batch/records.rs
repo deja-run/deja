@@ -1,0 +1,339 @@
+//! What is kept of each goal, and the outcome of the whole batch.
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use deja_flow::{BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus};
+
+use super::BatchGoal;
+use super::worker::WorkerSharedContext;
+use crate::commands::exec_common::write_internal_reports;
+use crate::exit_codes::{
+    EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_FLAKY, EXIT_INVALID_MEMORY, EXIT_MANIFEST_DRIFT,
+    EXIT_OK, EXIT_STORE_LOCKED, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
+    exit_code_for_outcome,
+};
+use crate::output::{
+    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire, outcome_wire_name,
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct BatchGoalOutcomeRecord {
+    pub(super) result: BatchGoalResult,
+    pub(super) junit_case: BatchJunitCase,
+}
+
+/// Compute the exact prioritized exit code for a batch run:
+/// `143` (SIGTERM) / `130` (SIGINT) / `1` (token-cancel) >
+/// `2` (explicit artifact write failure) >
+/// `4` (corrupt) >
+/// `5` (lock) >
+/// `2` (usage-closure) >
+/// `1` (fail) >
+/// `3` (explore-rejected) >
+/// `6` (drift) >
+/// `7` (flaky-only) >
+/// `0` (all passed).
+#[must_use]
+pub fn compute_batch_exit_code(
+    cancelled: bool,
+    cancel_signal: u8,
+    explicit_artifact_failed: bool,
+    goal_exit_codes: &[u8],
+) -> u8 {
+    if cancelled {
+        return exit_code_for_cancel_signal(cancel_signal);
+    }
+    if explicit_artifact_failed {
+        return EXIT_USAGE_OR_CONFIG;
+    }
+    if goal_exit_codes.contains(&EXIT_INVALID_MEMORY) {
+        return EXIT_INVALID_MEMORY;
+    }
+    if goal_exit_codes.contains(&EXIT_STORE_LOCKED) {
+        return EXIT_STORE_LOCKED;
+    }
+    if goal_exit_codes.contains(&EXIT_USAGE_OR_CONFIG) {
+        return EXIT_USAGE_OR_CONFIG;
+    }
+    if goal_exit_codes.contains(&EXIT_FAILURE) {
+        return EXIT_FAILURE;
+    }
+    if goal_exit_codes.contains(&EXIT_EXPLORATION_REJECTED) {
+        return EXIT_EXPLORATION_REJECTED;
+    }
+    if goal_exit_codes.contains(&EXIT_MANIFEST_DRIFT) {
+        return EXIT_MANIFEST_DRIFT;
+    }
+    if goal_exit_codes.contains(&EXIT_FLAKY) {
+        return EXIT_FLAKY;
+    }
+    if goal_exit_codes.iter().any(|&c| c != EXIT_OK) {
+        return EXIT_FAILURE;
+    }
+    EXIT_OK
+}
+
+pub(super) fn derive_batch_outcome(
+    cancelled: bool,
+    exit_code: u8,
+    goals: &[BatchGoalResult],
+) -> String {
+    if cancelled {
+        return "cancelled".to_string();
+    }
+    match exit_code {
+        EXIT_OK => "passed".to_string(),
+        EXIT_FLAKY => "flaky".to_string(),
+        EXIT_EXPLORATION_REJECTED => "exploration-rejected".to_string(),
+        EXIT_MANIFEST_DRIFT => {
+            let mut drift_outcomes = goals
+                .iter()
+                .filter(|g| g.exit_code == EXIT_MANIFEST_DRIFT)
+                .map(|g| g.outcome.as_str());
+            if let Some(first) = drift_outcomes.next()
+                && drift_outcomes.all(|o| o == first)
+            {
+                return first.to_string();
+            }
+            "flow-changed".to_string()
+        }
+        EXIT_USAGE_OR_CONFIG | EXIT_INVALID_MEMORY | EXIT_STORE_LOCKED => "error".to_string(),
+        _ => "failed".to_string(),
+    }
+}
+
+pub(super) async fn store_goal_record(
+    ctx: &WorkerSharedContext,
+    index: usize,
+    rec: BatchGoalOutcomeRecord,
+) {
+    if !rec.result.passed
+        && rec.result.exit_code != EXIT_FLAKY
+        && ctx.suite.as_ref().is_some_and(|s| !s.continue_on_failure)
+    {
+        ctx.stopped.store(true, Ordering::SeqCst);
+    }
+    let mut guard = ctx.results.lock().await;
+    guard[index] = Some(rec);
+}
+
+pub(super) fn persist_per_goal_internal_report(
+    workspace_root: &Path,
+    store_id: Option<&str>,
+    immutable_rel_path: &str,
+    report: &CliRunReport,
+    redaction: &RedactionContext,
+) {
+    if let Ok(redacted_json) = redaction.redact_report(report) {
+        let _ =
+            write_internal_reports(workspace_root, store_id, immutable_rel_path, &redacted_json);
+    }
+}
+
+pub(super) fn make_report_goal_record(
+    bg: &BatchGoal,
+    report: CliRunReport,
+    report_path: Option<String>,
+    device: &str,
+    store_id: Option<&str>,
+    runtime: Option<&str>,
+    redaction: &RedactionContext,
+) -> BatchGoalOutcomeRecord {
+    let outcome_str = outcome_wire_name(report.core.outcome).to_string();
+    let passed = report.core.passed;
+    let exit_code = exit_code_for_outcome(report.core.outcome);
+    let duration_ms = report.core.duration_ms;
+
+    let mut detail_parts = Vec::new();
+    if let Some(ref failure) = report.core.failure {
+        detail_parts.push(format!(
+            "label: {}",
+            failure_category_wire(failure.category)
+        ));
+        if let Some(ref step) = failure.failing_step {
+            detail_parts.push(format!("step: {step}"));
+        }
+    }
+    if let Some(ref vc) = report.visible_context {
+        detail_parts.push(vc.format_summary());
+    }
+    for err in &report.core.errors {
+        detail_parts.push(err.clone());
+    }
+    let detail = if detail_parts.is_empty() {
+        None
+    } else {
+        Some(detail_parts.join("; "))
+    };
+
+    let attempts = report
+        .core
+        .attempts
+        .as_ref()
+        .map(|list| list.iter().map(BatchJunitAttemptSummary::from).collect())
+        .unwrap_or_default();
+
+    let junit_case = BatchJunitCase {
+        goal: bg.goal.text.clone(),
+        status: if passed {
+            BatchJunitCaseStatus::Passed
+        } else {
+            BatchJunitCaseStatus::Failed
+        },
+        outcome: outcome_str.clone(),
+        duration_ms,
+        detail,
+        device: Some(device.to_string()),
+        error_type: None,
+        attempts,
+    };
+
+    let errors = report.core.errors.clone();
+    let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
+
+    BatchGoalOutcomeRecord {
+        result: BatchGoalResult {
+            index: bg.index,
+            goal: bg.goal.text.clone(),
+            goal_key: safe_goal_key,
+            outcome: outcome_str,
+            passed,
+            exit_code,
+            duration_ms,
+            device: Some(device.to_string()),
+            store: store_id.map(ToString::to_string),
+            runtime: runtime.map(ToString::to_string),
+            report_path,
+            historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
+            report: Some(report),
+            errors,
+        },
+        junit_case,
+    }
+}
+
+pub(super) fn make_cancelled_goal_record(
+    bg: &BatchGoal,
+    duration_ms: u64,
+    device: &str,
+    store_id: Option<&str>,
+    runtime: Option<&str>,
+    detail: &str,
+    redaction: &RedactionContext,
+) -> BatchGoalOutcomeRecord {
+    let safe_detail = redaction.redact_str(detail);
+    let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
+    BatchGoalOutcomeRecord {
+        result: BatchGoalResult {
+            index: bg.index,
+            goal: bg.goal.text.clone(),
+            goal_key: safe_goal_key,
+            outcome: "cancelled".to_string(),
+            passed: false,
+            exit_code: EXIT_FAILURE,
+            duration_ms,
+            device: Some(device.to_string()),
+            store: store_id.map(ToString::to_string),
+            runtime: runtime.map(ToString::to_string),
+            report_path: None,
+            historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
+            report: None,
+            errors: vec![safe_detail.clone()],
+        },
+        junit_case: BatchJunitCase {
+            goal: bg.goal.text.clone(),
+            status: BatchJunitCaseStatus::Errored,
+            outcome: "cancelled".to_string(),
+            duration_ms,
+            detail: Some(safe_detail),
+            device: Some(device.to_string()),
+            error_type: Some("Cancelled".to_string()),
+            attempts: Vec::new(),
+        },
+    }
+}
+
+pub(super) fn make_skipped_goal_record(
+    bg: &BatchGoal,
+    reason: &str,
+    redaction: &RedactionContext,
+) -> BatchGoalOutcomeRecord {
+    let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
+    let reason = reason.to_string();
+    BatchGoalOutcomeRecord {
+        result: BatchGoalResult {
+            index: bg.index,
+            goal: bg.goal.text.clone(),
+            goal_key: safe_goal_key,
+            outcome: "skipped".to_string(),
+            passed: false,
+            exit_code: EXIT_FAILURE,
+            duration_ms: 0,
+            device: None,
+            store: None,
+            runtime: None,
+            report_path: None,
+            historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
+            report: None,
+            errors: vec![reason.clone()],
+        },
+        junit_case: BatchJunitCase {
+            goal: bg.goal.text.clone(),
+            status: BatchJunitCaseStatus::Skipped,
+            outcome: "skipped".to_string(),
+            duration_ms: 0,
+            detail: Some(reason),
+            device: None,
+            error_type: None,
+            attempts: Vec::new(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_error_goal_record(
+    bg: &BatchGoal,
+    exit_code: u8,
+    detail: &str,
+    device: Option<String>,
+    store_id: Option<String>,
+    runtime: Option<String>,
+    error_type: &str,
+    redaction: &RedactionContext,
+) -> BatchGoalOutcomeRecord {
+    let safe_detail = redaction.redact_str(detail);
+    let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
+    BatchGoalOutcomeRecord {
+        result: BatchGoalResult {
+            index: bg.index,
+            goal: bg.goal.text.clone(),
+            goal_key: safe_goal_key,
+            outcome: "error".to_string(),
+            passed: false,
+            exit_code,
+            duration_ms: 0,
+            device: device.clone(),
+            store: store_id,
+            runtime,
+            report_path: None,
+            historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
+            report: None,
+            errors: vec![safe_detail.clone()],
+        },
+        junit_case: BatchJunitCase {
+            goal: bg.goal.text.clone(),
+            status: BatchJunitCaseStatus::Errored,
+            outcome: "error".to_string(),
+            duration_ms: 0,
+            detail: Some(safe_detail),
+            device,
+            error_type: Some(error_type.to_string()),
+            attempts: Vec::new(),
+        },
+    }
+}

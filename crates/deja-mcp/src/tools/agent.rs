@@ -1,11 +1,16 @@
 //! `deja_heal`, `deja_fix` and `deja_verify`, and the failure evidence that `deja_fix` reads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
+use std::time::Instant;
 
 use deja_core::{
-    RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, SourceDiff, VerificationReceipt,
-    WalkManifest, format_fix_markdown, format_receipt_markdown, is_receipt_text, secret_floor,
+    ArtifactKind, CacheMissReason, CacheStatus, FlowClosure, ManifestWalk, RECEIPT_OUTCOME_PASSED,
+    ReceiptGoalEntry, ReceiptSubject, RunArtifact, RunOutcome, SourceDiff, VerificationReceipt,
+    WalkIdentity, WalkManifest, WalkOrigin, check_owner_rules, closure_assertions,
+    format_fix_markdown, format_receipt_markdown, is_receipt_text, normalize_goal, secret_floor,
 };
 use deja_explore::{
     ApplyContext, ApplyError, ElementChooser, FAILURES_DIR, FlowName, FlowOwner, HealLimits,
@@ -13,12 +18,33 @@ use deja_explore::{
     diagnose_failure, heal_flow, is_healed_closure, keep_fixed_words, load_failure, manifest_index,
     manifest_sha256, resolve_flow, stored_closure, stored_walk,
 };
-use deja_flow::closure_env;
+use deja_flow::{FlowExecutionOutcome, closure_env, validate_closure_app_id_confinement};
+use deja_store::{ConsumerFlows, SqliteWalkStore, StoreError, now_iso8601};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-use super::*;
-use crate::fs_safe::{
-    read_bytes_nofollow_bounded, verify_no_symlink_components, write_private_confined,
+use super::args::{
+    optional_bool, optional_non_empty_string, optional_u64_in_range, parse_arguments_object,
 };
+use super::policy::{check_closure_forbidden_values, validate_closure_mcp_policy};
+use super::reports::redact_failed_step;
+use super::run::{ExecMode, ExecutionPlan, RunPlan, handle_deja_run, plan_run_execution};
+use super::session::{
+    WarmAcquireError, WarmSessionState, allocate_mcp_attempt_screenshots_dir,
+    closure_execution_config, closure_has_take_screenshot, ensure_warm_driver_and_install,
+    mcp_screenshots_dir,
+};
+use super::{
+    ToolContext, ToolDispatchResult, build_consumer_flows, make_walk_identity, store_options,
+    tool_error, tool_response, tool_response_as_is,
+};
+use crate::backend::McpServerConfig;
+use crate::fs_safe::{
+    create_confined_private_dir, parse_safe_relative_segments, read_bytes_nofollow_bounded,
+    validate_remember_flow_path, verify_closure_files_nofollow, verify_no_symlink_components,
+    write_private_confined,
+};
+use crate::redaction::RedactionContext;
 
 const MAX_CANDIDATE_YAML_BYTES: usize = 256 * 1024;
 const MAX_HEAL_CHANGED_STEPS: u64 = 50;

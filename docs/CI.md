@@ -11,8 +11,9 @@ pull requests, and manual dispatch with read-only repository permissions:
   `.github/workflows/rust-checks.yml`). This keeps remote CI fast and avoids spending macOS runner
   minutes on docs-only, Android/Web, or failing Linux runs.
 
-Each job checks out the exact commit, installs the stable Rust toolchain (`rustfmt`, `clippy`),
-and runs:
+The Ubuntu job checks out the exact commit, installs the stable Rust toolchain (`rustfmt`, `clippy`),
+and runs the commands below. The macOS job leaves out `cargo fmt` and `deja-repo-check`, whose results do not
+depend on the platform, and may take up to 25 minutes:
 
 ```sh
 cargo fmt --all -- --check

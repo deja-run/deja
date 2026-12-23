@@ -1,6 +1,17 @@
 # Déjà Agent Guide
 
-Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YAML. It runs flows on iOS Simulators and Chromium, saves the ones that pass in a committed manifest (`deja.walks.json`), and replays them with **zero model calls**. It needs no Maestro, JVM or Node.
+Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YAML. It runs flows on iOS Simulators, Chromium and Android (preview), saves the ones that pass in a committed manifest (`deja.walks.json`), and replays them with **zero model calls**. It needs no Maestro, JVM or Node.
+
+## Agent-First Workflow
+
+1. **`deja init`**: set up the project once. It finds the app and its Maestro flows.
+2. **`deja test <flow or directory>`**: run flows after each change and rebuild.
+3. **`deja fix`**: if a flow failed, find out whether the flow or the app is wrong. Fix the app if an assertion failed.
+4. **`deja heal <flow or goal>`**: if an element was renamed or moved on purpose, review the repair, then add `--apply`.
+5. **`deja verify`**: run the goals in `deja.walks.json` on the final build and write a receipt. Add goals with `deja remember`.
+6. **`deja graph show`** and **`deja trace inspect <trace-dir>`**: learn the app's screens, or see what a run with `--trace` did, without a device.
+
+Add `--json` to read the result in a program. `deja --help` lists every command by group.
 
 ## Working Method
 

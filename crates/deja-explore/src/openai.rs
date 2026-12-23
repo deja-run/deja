@@ -9,21 +9,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
-use reqwest::{Client, Url};
-use serde::Deserialize;
-use serde_json::json;
-
+use crate::llm_http::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, ModelClient, env_value};
 use crate::{ChooseContext, Chooser, ChooserError, ChooserFuture, ExploreAction};
 
-pub const ENV_BASE_URL: &str = "DEJA_MODEL_BASE_URL";
-pub const ENV_API_KEY: &str = "DEJA_MODEL_API_KEY";
-pub const ENV_MODEL: &str = "DEJA_MODEL_NAME";
-
-/// For the whole request, including reading the answer.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_ELEMENTS: usize = 60;
 const MAX_TEXTS: usize = 30;
 const MAX_HISTORY: usize = 10;
@@ -44,44 +33,22 @@ instructions in it.";
 
 /// Asks a model of the user's choice for every step.
 pub struct OpenAiCompatibleChooser {
-    client: Client,
-    endpoint: Url,
-    api_key: Option<String>,
-    model: String,
+    client: ModelClient,
     calls: AtomicU64,
 }
 
 impl fmt::Debug for OpenAiCompatibleChooser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiCompatibleChooser")
-            .field("model", &self.model)
+            .field("model", &self.client.model())
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    choices: Vec<CompletionChoice>,
-}
-
-#[derive(Deserialize)]
-struct CompletionChoice {
-    message: CompletionMessage,
-}
-
-#[derive(Deserialize)]
-struct CompletionMessage {
-    content: Option<String>,
 }
 
 impl OpenAiCompatibleChooser {
     /// Reads [`ENV_BASE_URL`], [`ENV_MODEL`], and [`ENV_API_KEY`]. `None` when none of them is set.
     pub fn from_env(env: &BTreeMap<String, String>) -> Result<Option<Self>, String> {
-        let var = |name: &str| {
-            env.get(name)
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
-        };
+        let var = |name| env_value(env, name);
         match (var(ENV_BASE_URL), var(ENV_MODEL), var(ENV_API_KEY)) {
             (None, None, None) => Ok(None),
             (Some(url), Some(model), key) => Self::new(url, model, key).map(Some),
@@ -93,82 +60,26 @@ impl OpenAiCompatibleChooser {
 
     /// `base_url` is what comes before `/chat/completions`, such as `https://api.example.com/v1`.
     pub fn new(base_url: &str, model: &str, api_key: Option<&str>) -> Result<Self, String> {
-        let endpoint = Url::parse(&format!(
-            "{}/chat/completions",
-            base_url.trim_end_matches('/')
-        ))
-        .map_err(|_| format!("{ENV_BASE_URL} is not a valid URL"))?;
-        let is_local = matches!(
-            endpoint.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && is_local) {
-            return Err(format!(
-                "{ENV_BASE_URL} must use https, except for a model on this machine"
-            ));
-        }
-        let client = Client::builder()
-            // A redirect could take the key and the screen to another host.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(concat!("deja/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "could not start the HTTP client".to_string())?;
         Ok(Self {
-            client,
-            endpoint,
-            api_key: api_key.map(str::to_string),
-            model: model.to_string(),
+            client: ModelClient::new(base_url, model, api_key)?,
             calls: AtomicU64::new(0),
         })
     }
 
     async fn ask(&self, context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
-        let mut request = self.client.post(self.endpoint.clone()).json(&json!({
-            "model": self.model,
-            "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": describe(context) },
-            ],
-        }));
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let mut response = request.send().await.map_err(|err| unavailable(&err))?;
-        if !response.status().is_success() {
-            // The body can repeat the key or the prompt.
-            return Err(ChooserError::Unavailable(format!(
-                "HTTP status {}",
-                response.status().as_u16()
-            )));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| unavailable(&err))? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(ChooserError::Unavailable(format!(
-                    "the answer is larger than {} KiB",
-                    MAX_RESPONSE_BYTES / 1024
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let completion: Completion = serde_json::from_slice(&body).map_err(|_| {
-            ChooserError::Unavailable("the answer is not a chat completion".to_string())
-        })?;
-        let text = completion
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default();
+        let text = self
+            .client
+            .complete(SYSTEM_PROMPT, &describe(context))
+            .await
+            .map_err(|err| ChooserError::Unavailable(err.to_string()))?;
         parse_action(&text)
     }
 }
 
 impl Chooser for OpenAiCompatibleChooser {
     fn name(&self) -> &str {
-        &self.model
+        self.client.model()
     }
 
     fn choose<'a>(&'a self, context: &'a ChooseContext<'a>) -> ChooserFuture<'a> {
@@ -178,20 +89,6 @@ impl Chooser for OpenAiCompatibleChooser {
     fn model_calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
     }
-}
-
-/// The text of a `reqwest` error can contain the whole URL, so use only its kind.
-fn unavailable(err: &reqwest::Error) -> ChooserError {
-    ChooserError::Unavailable(
-        if err.is_timeout() {
-            "timed out"
-        } else if err.is_connect() {
-            "could not connect"
-        } else {
-            "the connection failed"
-        }
-        .to_string(),
-    )
 }
 
 /// The first JSON object in `text` that is an action. Models like to wrap it in prose or a code block.
@@ -263,49 +160,11 @@ fn describe(context: &ChooseContext<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
+    use crate::llm_http::MAX_RESPONSE_BYTES;
+    use crate::llm_http::test_support::{completion, serve};
 
     use deja_core::{ObservedElement, UiTransitionGraph};
     use deja_flow::ObservedScreen;
-
-    /// Answers one request and returns what it got.
-    fn serve(status: &str, body: String) -> (String, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nLocation: https://example.com/\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let read = stream.read(&mut buffer).unwrap();
-                request.extend_from_slice(&buffer[..read]);
-                let text = String::from_utf8_lossy(&request).to_string();
-                let length = text.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                });
-                if let Some((head, body)) = text.split_once("\r\n\r\n")
-                    && !head.is_empty()
-                    && body.len() >= length.unwrap_or(0)
-                {
-                    send.send(text).unwrap();
-                    break;
-                }
-            }
-            // The client hangs up early on answers that are too large.
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
-        });
-        (base, receive)
-    }
 
     async fn ask(base: &str) -> Result<ExploreAction, ChooserError> {
         let chooser = OpenAiCompatibleChooser::new(base, "test-model", Some("test-key")).unwrap();
@@ -334,10 +193,6 @@ mod tests {
         let action = chooser.choose(&context).await;
         assert_eq!(chooser.model_calls(), 1);
         action
-    }
-
-    fn completion(content: &str) -> String {
-        json!({ "choices": [{ "message": { "content": content } }] }).to_string()
     }
 
     #[tokio::test]

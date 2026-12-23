@@ -80,8 +80,7 @@ fn write_executable(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(path);
     }
 }
 

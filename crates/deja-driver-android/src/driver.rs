@@ -2842,7 +2842,6 @@ mod tests {
         use deja_core::{CrashSignalSource, LaunchArgumentValue};
         use deja_flow::{KeyPress, OpenLinkOptions};
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
             "deja-android-driver-full-{}-{}",
@@ -2894,7 +2893,7 @@ esac
             log = log_file.display()
         );
         fs::write(&adb_bin, script).unwrap();
-        fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&adb_bin);
 
         let token = "full-flow-token".to_string();
         let digest = token_digest(&token);
@@ -3189,7 +3188,6 @@ esac
     #[tokio::test]
     async fn physical_usb_and_wireless_transports_share_same_device_lock_identity() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
             "deja-android-hw-lock-{}-{}",
@@ -3221,7 +3219,7 @@ case "$*" in
 esac
 "#;
         fs::write(&adb_bin, script).unwrap();
-        fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&adb_bin);
 
         let adb = Adb::from_path(adb_bin, BTreeMap::new());
 
@@ -3264,7 +3262,6 @@ esac
     #[tokio::test]
     async fn warm_session_rechecks_keyguard_before_input_and_blocks_act_when_locked() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
             "deja-android-warm-lock-{}-{}",
@@ -3298,7 +3295,7 @@ esac
             flag = locked_flag.display()
         );
         fs::write(&adb_bin, script).unwrap();
-        fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&adb_bin);
 
         let act_hits = Arc::new(AtomicUsize::new(0));
         let act_hits_clone = Arc::clone(&act_hits);
@@ -3380,7 +3377,6 @@ esac
     async fn check_app_crash_translates_host_window_using_skewed_device_clock() {
         use deja_core::CrashSignalSource;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let host_now = super::now_epoch_ms();
         let host_since = host_now.saturating_sub(2_000);
@@ -3428,7 +3424,7 @@ esac
                 cur_ms = current_crash_ms,
             );
             fs::write(&adb_bin, script).unwrap();
-            fs::set_permissions(&adb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_executable::make_executable(&adb_bin);
 
             let mut cfg = AndroidDriverConfig::new("emulator-5554");
             cfg.crash_report_grace = Duration::from_millis(20);
@@ -3521,7 +3517,6 @@ esac
         {
             use crate::process::ManagedInstrumentation;
             use std::fs;
-            use std::os::unix::fs::PermissionsExt;
 
             let dir = std::env::temp_dir().join(format!(
                 "deja-android-health-startup-{}-{}",
@@ -3540,7 +3535,7 @@ esac
                 ),
             )
             .unwrap();
-            fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_executable::make_executable(&fake_adb);
 
             let mut inst = ManagedInstrumentation::spawn(
                 fake_adb,

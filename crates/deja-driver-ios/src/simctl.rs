@@ -2329,7 +2329,6 @@ mod tests {
     async fn clear_state_cancellable_wipes_both_data_and_app_group_containers() {
         use super::{Simctl, SimctlEnv};
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
         use tokio_util::sync::CancellationToken;
 
         let root = unique_temp_dir("clear-state-groups");
@@ -2385,7 +2384,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let simctl = Simctl::with_env(SimctlEnv {
             env_path: Some(OsString::from(bin_dir.as_os_str())),
@@ -2435,7 +2434,6 @@ exit 0
     #[tokio::test]
     async fn system_apps_are_found_but_their_state_is_never_touched() {
         use super::{Simctl, SimctlEnv, is_system_bundle_id};
-        use std::os::unix::fs::PermissionsExt;
         use tokio_util::sync::CancellationToken;
 
         let root = std::env::temp_dir().join(format!("deja-simctl-system-{}", std::process::id()));
@@ -2460,7 +2458,7 @@ esac
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun);
         let simctl = Simctl::with_env(SimctlEnv {
             env_path: Some(root.clone().into_os_string()),
             developer_dir: None,
@@ -2575,8 +2573,6 @@ esac
     /// `Simctl` whose `xcrun` logs its arguments to the returned file, then runs `body`.
     #[cfg(unix)]
     fn simctl_with_stub(root: &std::path::Path, body: &str) -> (super::Simctl, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-
         let bin_dir = root.join("bin");
         let log_file = root.join("simctl.log");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -2590,7 +2586,7 @@ esac
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun);
         let simctl = super::Simctl::with_env(super::SimctlEnv {
             env_path: Some(bin_dir.into_os_string()),
             developer_dir: None,
@@ -2764,7 +2760,6 @@ esac
     async fn set_reduce_motion_invokes_simctl_spawn_defaults_write() {
         use super::{Simctl, SimctlEnv};
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root =
             std::env::temp_dir().join(format!("deja-simctl-reduce-motion-{}", std::process::id()));
@@ -2782,7 +2777,7 @@ esac
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let simctl = Simctl::with_env(SimctlEnv {
             env_path: Some(OsString::from(bin_dir.as_os_str())),
@@ -2856,8 +2851,6 @@ esac
 
     #[cfg(unix)]
     fn write_fake_container_xcrun(bin_dir: &std::path::Path, data: &std::path::Path, groups: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         let xcrun_path = bin_dir.join("xcrun");
         std::fs::write(
             &xcrun_path,
@@ -2877,7 +2870,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
     }
 
     #[cfg(target_os = "macos")]

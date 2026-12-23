@@ -10,6 +10,9 @@ pub mod process;
 pub mod runner;
 pub mod screen_setup;
 pub mod simctl;
+#[cfg(all(test, unix))]
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod test_executable;
 
 pub use cache::{
     IosRunnerCacheKey, RunnerBuildArtifact, ToolchainInfo, ensure_runner_built,

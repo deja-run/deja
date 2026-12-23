@@ -30,7 +30,7 @@ Verification gates every saved test, and replay uses no model. `deja explore` le
 
 ## Operating Context
 
-- Current version: `0.4.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
+- Released version: `0.4.0`, with pre-built binaries for `darwin-arm64` and `linux-x64` on GitHub Releases. It has `test`, `remember`, `run`, `gate`, `stats` and the MCP server, for iOS and Web. `init`, `heal`, `fix`, `verify`, `graph`, `explore`, `trace`, `net`, `shots`, `serve`, audits and the Android preview are on `main` and not released yet. Say so when you write about them.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
 - Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (preview: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
 - Exploration (`deja explore`) follows the UI graph on its own, or asks any OpenAI-compatible model the user configures with `DEJA_MODEL_*`. `deja test`, remember, replay, repair, and gating work with zero model calls and no API key.
@@ -40,6 +40,7 @@ Verification gates every saved test, and replay uses no model. `deja explore` le
 - The repository is Apache-2.0. The maintainer may later offer paid features under other terms (`DEJA-28`).
 - Replay never needs a model or a provider key.
 - Self-heal (`deja heal`, `deja test --heal`) works without a model. It refuses failed assertions and crashes, never changes an assertion, and writes only when asked. An OpenAI-compatible model is optional and sees only redacted screen elements.
+- The everyday loop for people and agents is `init`, `test`, `fix`, `heal`, `verify`, then `graph` and `trace`. `deja --help` and the agent guide lead with it.
 - A `deja verify` receipt has an integrity digest, not a signature. Don't call it signed or tamper-proof.
 
 ## Brand Commitments

@@ -1,7 +1,7 @@
 //! The only way `deja serve` finds files: below `.deja/`, and never through a symbolic link.
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -127,14 +127,8 @@ impl DejaDir {
     fn read(&self, relative: &str, max_bytes: u64) -> Result<Vec<u8>, Refusal> {
         let path = self.resolve(relative)?;
         let file = self.open_resolved(relative, &path)?;
-        let mut bytes = Vec::new();
-        file.take(max_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Refusal::NotFound)?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(Refusal::Forbidden);
-        }
-        Ok(bytes)
+        let len = file.metadata().map_err(|_| Refusal::Forbidden)?.len();
+        read_bounded(file, len, max_bytes)
     }
 
     /// The contents of a JSON file.
@@ -207,6 +201,22 @@ impl DejaDir {
     }
 }
 
+/// Everything in a file that says it has `len` bytes. One that is too large is refused before any of it
+/// is read, and one that grew in the meantime as soon as it goes over `max_bytes`.
+fn read_bounded(file: impl Read, len: u64, max_bytes: u64) -> Result<Vec<u8>, Refusal> {
+    if len > max_bytes {
+        return Err(Refusal::Forbidden);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Refusal::NotFound)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Refusal::Forbidden);
+    }
+    Ok(bytes)
+}
+
 fn list_directories(entries: fs::ReadDir) -> Vec<(String, SystemTime)> {
     entries
         .flatten()
@@ -273,6 +283,30 @@ mod tests {
         ] {
             assert_eq!(files.read_png(path), Err(refusal), "{path:?}");
         }
+    }
+
+    #[test]
+    fn files_that_are_too_large_are_refused_before_they_are_read() {
+        /// Fails the test as soon as anything is read.
+        struct Untouchable;
+        impl Read for Untouchable {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the file was read")
+            }
+        }
+        assert_eq!(read_bounded(Untouchable, 5, 4), Err(Refusal::Forbidden));
+        // It grew after its size was looked up.
+        let endless = std::io::repeat(0);
+        assert_eq!(read_bounded(endless, 1, 4), Err(Refusal::Forbidden));
+        assert_eq!(read_bounded(&b"1234"[..], 4, 4).unwrap(), b"1234");
+
+        let ws = TempDir::new();
+        fs::create_dir_all(ws.0.join(".deja/shots")).unwrap();
+        // Sparse, so it takes no space.
+        let huge = File::create(ws.0.join(".deja/shots/huge.png")).unwrap();
+        huge.set_len(MAX_PNG_BYTES + 1).unwrap();
+        let files = DejaDir::new(&ws.0);
+        assert_eq!(files.read_png("shots/huge.png"), Err(Refusal::Forbidden));
     }
 
     #[cfg(unix)]

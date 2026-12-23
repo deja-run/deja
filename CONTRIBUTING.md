@@ -19,7 +19,7 @@ The checks below need no device, emulator, or model credentials. See [docs/REFER
 
 ## Checks
 
-These are the steps `.github/workflows/rust-checks.yml` runs on Ubuntu and macOS. Run them from the repository root before you open a pull request:
+These are the steps `.github/workflows/rust-checks.yml` runs on Ubuntu. On macOS it leaves out the first and the last. Run them from the repository root before you open a pull request:
 
 ```sh
 cargo fmt --all -- --check

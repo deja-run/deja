@@ -11,6 +11,7 @@ pub mod evidence;
 mod explorer;
 mod frontier;
 pub mod heal;
+mod llm_http;
 mod openai;
 mod passive;
 pub mod receipt_check;
@@ -40,7 +41,8 @@ pub use heal::{
     HealStatus, HealVerification, PatchedFile, VerifiedPatch, check_added_forbidden_values,
     heal_flow, keep_fixed_words,
 };
-pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
+pub use llm_http::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL};
+pub use openai::OpenAiCompatibleChooser;
 pub use passive::{observe_run, record_run_graph};
 pub use receipt_check::{
     ReceiptCheck, ReceiptCheckContext, ReceiptManifest, check_receipt, manifest_index,
