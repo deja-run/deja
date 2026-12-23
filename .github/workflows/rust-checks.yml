@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
+          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios crates/deja-core/tests/support/executable.rs drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"

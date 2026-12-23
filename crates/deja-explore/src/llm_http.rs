@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const ENV_BASE_URL: &str = "DEJA_MODEL_BASE_URL";
@@ -58,7 +58,8 @@ impl From<reqwest::Error> for ModelHttpError {
 
 #[derive(Deserialize)]
 struct Completion {
-    choices: Vec<CompletionChoice>,
+    /// Only the first one is used, so the others may look like anything.
+    choices: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -132,10 +133,12 @@ impl ModelClient {
         }
         let completion: Completion =
             serde_json::from_slice(&body).map_err(|_| ModelHttpError::NotACompletion)?;
-        let first = completion.choices.into_iter().next();
-        Ok(first
-            .and_then(|choice| choice.message.content)
-            .unwrap_or_default())
+        let Some(first) = completion.choices.into_iter().next() else {
+            return Ok(String::new());
+        };
+        let choice: CompletionChoice =
+            serde_json::from_value(first).map_err(|_| ModelHttpError::NotACompletion)?;
+        Ok(choice.message.content.unwrap_or_default())
     }
 }
 
@@ -301,10 +304,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_first_choice_has_to_be_valid() {
+        let ask = async |body: &str| {
+            let (base, _requests) = serve("200 OK", body.to_string());
+            let client = ModelClient::new(&base, "m", None).unwrap();
+            client.complete("s", "u").await
+        };
+        let valid = r#"{"choices":[{"message":{"content":"hello"}},{"index":1}]}"#;
+        assert_eq!(ask(valid).await.unwrap(), "hello");
+        for malformed in [
+            r#"{"choices":[{"index":0},{"message":{"content":"hello"}}]}"#,
+            r#"{"choices":[null]}"#,
+            r#"{"choices":{}}"#,
+            r#"{}"#,
+        ] {
+            let answer = ask(malformed).await;
+            assert_eq!(answer, Err(ModelHttpError::NotACompletion), "{malformed}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_answer_without_text_is_empty() {
         for body in [
             r#"{"choices":[]}"#,
             r#"{"choices":[{"message":{"content":null}}]}"#,
+            r#"{"choices":[{"message":{}}]}"#,
         ] {
             let (base, _requests) = serve("200 OK", body.to_string());
             let client = ModelClient::new(&base, "m", None).unwrap();
