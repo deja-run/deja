@@ -2776,6 +2776,7 @@ pub fn hierarchy_response_to_ui(resp: &HierarchyResponse) -> UiHierarchy {
         app_id: resp.app_id.clone(),
         state: resp.state.clone(),
         viewport,
+        density: None,
         truncated: resp.truncated,
         hierarchy_hash: resp.hierarchy_hash.clone(),
         unchanged: resp.unchanged,

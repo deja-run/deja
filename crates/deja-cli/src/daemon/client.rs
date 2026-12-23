@@ -34,6 +34,7 @@ use crate::daemon::protocol::{
 use crate::daemon::{ALLOWED_DAEMON_SPAWN_ENV_KEYS, DEFAULT_IDLE_TIMEOUT_SECS, is_no_daemon_env};
 use crate::driver_factory::{
     DriverContext, DriverFactory, DriverFactoryError, FactoryFuture, SharedStagedBuild,
+    SimulatorScreen,
 };
 
 const AUTO_START_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1867,6 +1868,13 @@ impl DriverFactory for DaemonDriverFactory {
 
     fn validate_warm_context(&self, ctx: &DriverContext) -> Result<(), DriverFactoryError> {
         self.inner.validate_warm_context(ctx)
+    }
+
+    fn simulator_screen(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
+        self.inner.simulator_screen(ctx)
     }
 
     fn unwrapped_without_daemon(&self) -> Option<Arc<dyn DriverFactory>> {

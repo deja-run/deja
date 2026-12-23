@@ -13,6 +13,11 @@ Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YA
 ## Commands
 
 ```sh
+# Set up a project
+deja init --dry-run --json                       # what would be written; no flags needed
+deja init [--from-maestro <dir>] [--platform ios|android|web] [--app-id <id>]
+deja init --ci --update-gitignore                # also a GitHub Actions workflow and .gitignore entry
+
 # Check the environment
 deja doctor [--json]                             # Xcode, simulators, runner cache, Chromium; changes nothing
 deja runner warmup                               # build the iOS runner ahead of time
@@ -24,6 +29,7 @@ deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
+deja test .maestro --audit all                   # also check accessibility, layout and slow steps
 
 # Control the app's HTTP traffic
 deja test .maestro --record-net net/shop.json    # save it to a cassette
@@ -46,6 +52,8 @@ deja gate --goals deja.walks.json                # did every goal pass on this e
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+deja stats --budget-ms 60000 --budget-regression-pct 25          # exit 10 if a goal got too slow
+deja shots .maestro --themes light,dark --status-bar-clean       # screenshots and a contact sheet (themes: iOS)
 deja run <goal> --trace                          # record every step (also: deja test --trace)
 deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
 deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
@@ -61,6 +69,8 @@ deja guide                                       # print this guide
 
 Commands that work with an app read `deja.config.json` in the current directory, or the file given with `--config`. Add `--json` for machine-readable output. `deja <command> --help` lists every option.
 
+`deja init` never overwrites a file without `--force`. Do not pass `--force` when `deja.walks.json` exists: it replaces reviewed entries. In the JSON report, read `flows[].issue` for flows Déjà cannot run, and `nextSteps` for what is left. The flows it lists in `deja.walks.json` have not passed yet: run `deja run --all --verify`.
+
 `--shards <n>` needs at least `n` different `--devices`. Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down.
 
 On Web, all traffic of the browser goes through the network proxy, so `--offline` also blocks the page itself: break only its API with `--net-fault` instead. On iOS and Android, the app has to use the address in `DEJA_NET_PROXY` itself. Encrypted connections cannot be recorded or broken by path. A `502` with the header `X-Deja-Net: cassette-miss` means that the request is not in the cassette: record again. Runs with a network flag never count for `deja gate`.
@@ -75,7 +85,7 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Passed |
-| `1` | A flow failed, the goal is not in the manifest, or `deja doctor` is not ready |
+| `1` | A flow failed, `--audit-strict` found errors, the goal is not in the manifest, or `deja doctor` is not ready |
 | `2` | Usage or configuration error |
 | `3` | No remembered flow for this goal, in a project without a manifest: use `deja remember` |
 | `4` | Local memory is invalid or corrupt |
@@ -83,7 +93,7 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 | `6` | The flow, its assertions or its validation do not match the manifest |
 | `7` | Flaky: it failed, then passed or failed differently on a rerun |
 | `8` | `deja manifest check` found a mismatch |
-| `10` | `deja gate`: a required goal has not passed on this build |
+| `10` | `deja gate`: a required goal has not passed on this build. `deja stats`: a goal is over its time budget |
 | `11` | `deja gate`: it could not decide, so treat it as closed |
 
 ## MCP Tools
@@ -110,6 +120,6 @@ Or give each server its own `--config` with a different `device`, and still pass
 
 - Never commit `.deja/`. It is local state.
 - Read a network cassette before you commit it. Known secrets and credential headers are removed, but other private data in a response body is not.
-- Failure and trace screenshots are not redacted, also inside `trace.html`. Check them before you share them.
+- Failure and trace screenshots (also inside `trace.html`) and `deja shots` output are not redacted. Check them before you share them.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.

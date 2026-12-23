@@ -481,6 +481,25 @@ pub fn parse_display_bounds(dumpsys_output: &str) -> Option<UiSize> {
     None
 }
 
+/// Parses pixels per dp from the display lines of `dumpsys window` or `dumpsys window displays`,
+/// such as `init=1080x2400 420dpi base=720x1600 320dpi cur=...`. `base` is only there when the size or
+/// density is overridden, and then it wins. Uses the first display, which is the default one.
+#[must_use]
+pub fn parse_display_density(dumpsys_output: &str) -> Option<f64> {
+    let line = dumpsys_output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("init=") && line.contains("dpi"))?;
+    let dpi_after = |marker: &str| {
+        let (_, rest) = line.split_once(marker)?;
+        let dpi = rest.split_whitespace().nth(1)?.strip_suffix("dpi")?;
+        dpi.parse::<u32>().ok().filter(|dpi| *dpi > 0)
+    };
+    dpi_after("base=")
+        .or_else(|| dpi_after("init="))
+        .map(|dpi| f64::from(dpi) / 160.0)
+}
+
 /// Parses `wm size` output, preferring `Override size:` over `Physical size:`.
 #[must_use]
 pub fn parse_wm_size(wm_output: &str) -> Option<UiSize> {
@@ -1087,11 +1106,13 @@ impl Adb {
     ///
     /// - If keyguard/lock screen is showing -> **fails closed** with [`AndroidDriverError::DeviceLocked`].
     /// - If sleeping/dozing and unlocked -> sends `KEYCODE_WAKEUP` and re-verifies unlocked state.
+    ///
+    /// Returns the display density ([`parse_display_density`]), which the same output holds.
     pub async fn ensure_awake_and_unlocked(
         &self,
         serial: &str,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<f64>> {
         let power_out = self.shell(serial, &["dumpsys", "power"], cancel).await?;
         let window_out = self.shell(serial, &["dumpsys", "window"], cancel).await?;
 
@@ -1117,7 +1138,7 @@ impl Adb {
             Wakefulness::Awake | Wakefulness::Unknown => {}
         }
 
-        Ok(())
+        Ok(parse_display_density(&window_out))
     }
 
     /// Sends a non-mutating `KEYCODE_UNKNOWN` (0) event to refresh the screen stay-awake timer.
@@ -1945,8 +1966,8 @@ mod tests {
     use super::{
         Adb, AdbForwardGuard, AnimationScaleGuard, Wakefulness, discover_adb_with_cwd,
         parse_adb_devices_l, parse_android_runtime_sdk, parse_display_bounds,
-        parse_keyguard_showing, parse_resolved_activity, parse_wakefulness, parse_wm_size,
-        shell_quote, validate_package_id,
+        parse_display_density, parse_keyguard_showing, parse_resolved_activity, parse_wakefulness,
+        parse_wm_size, shell_quote, validate_package_id,
     };
     use crate::error::AndroidDriverError;
     use deja_flow::UiSize;
@@ -2087,6 +2108,13 @@ WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
             parse_display_bounds(rotated),
             Some(UiSize::new(2400.0, 1080.0))
         );
+        assert_eq!(parse_display_density(rotated), Some(2.625));
+        assert_eq!(
+            parse_display_density("    init=1080x2400 420dpi base=720x1600 320dpi cur=720x1600\n"),
+            Some(2.0)
+        );
+        assert_eq!(parse_display_density("init=1080x2400 cur=1080x2400"), None);
+        assert_eq!(parse_display_density("init=1080x2400 0dpi"), None);
         assert_eq!(
             parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1600\n"),
             Some(UiSize::new(720.0, 1600.0))

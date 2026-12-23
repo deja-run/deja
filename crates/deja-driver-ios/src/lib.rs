@@ -8,6 +8,7 @@ pub mod embed;
 pub mod error;
 pub mod process;
 pub mod runner;
+pub mod screen_setup;
 pub mod simctl;
 
 pub use cache::{
@@ -39,6 +40,7 @@ pub use process::{
     validate_udid,
 };
 pub use runner::{IosRunnerConfig, IosRunnerSession};
+pub use screen_setup::{Appearance, ScreenSetup};
 pub use simctl::{
     SimDevice, SimRuntime, Simctl, SimctlEnv, clear_app_data_container,
     clear_app_data_container_cancellable, clear_app_group_container_cancellable,

@@ -198,6 +198,7 @@ fn build_hierarchy(app_id: &str, nodes: Vec<UiNode>) -> UiHierarchy {
         app_id: app_id.to_string(),
         state: "runningForeground".to_string(),
         viewport: Some(UiSize::new(390.0, 844.0)),
+        density: None,
         truncated: false,
         hierarchy_hash: String::new(),
         unchanged: false,

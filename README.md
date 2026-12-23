@@ -57,6 +57,17 @@ deja="$(DEJA_VERSION=0.4.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
 
 The examples below assume `deja` is on your `PATH`.
 
+### GitHub Actions
+
+```yaml
+- uses: deja-run/deja/.github/actions/setup-deja@main
+  with:
+    version: v0.4.0
+- run: deja --version
+```
+
+[`setup-deja`](.github/actions/setup-deja/action.yml) installs a release on macOS arm64 and Linux x64 runners, checks it against `SHA256SUMS`, and caches the iOS runner. See the [reference](docs/REFERENCE.md#github-action-setup-deja).
+
 ### From source
 
 You need Rust 1.89 or newer.
@@ -71,7 +82,13 @@ iOS flows need macOS with Xcode and a simulator runtime. Web flows need Chrome o
 
 ## Quick Start
 
-**1. Describe your app** in `deja.config.json`:
+**1. Set up your project.** `deja init` finds your platform, app ID and Maestro flows, and writes `deja.config.json`. Without flows, it adds a starter flow, `flows/smoke.yaml`. It never overwrites a file unless you pass `--force`; `--dry-run` shows the plan.
+
+```sh
+deja init                 # add --ci for a GitHub Actions workflow
+```
+
+Then add your build and, on iOS, a simulator:
 
 ```json
 {
@@ -150,6 +167,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 
 | Command | What it does |
 | --- | --- |
+| `deja init` | Detect the app and flows, and write `deja.config.json` |
 | `deja test <path>` | Run a Maestro flow or suite directory as is |
 | `deja run <goal>` | Replay a remembered flow with zero model calls (`--all` for every goal) |
 | `deja remember <goal> --flow <file>` | Run a reviewed flow and save it only if it passes |
@@ -157,6 +175,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja manifest check` | Check that flows still match `deja.walks.json`, without a device |
 | `deja list` | List remembered flows |
 | `deja stats` | Show pass and flake rates, durations and the steps that fail most |
+| `deja shots <flows...>` | Collect screenshots from flows, with an HTML contact sheet |
 | `deja inspect <target>` | Show a saved report or a goal's history |
 | `deja doctor` | Check the local toolchain and devices, read-only |
 | `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |
