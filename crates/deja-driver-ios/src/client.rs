@@ -174,6 +174,13 @@ pub struct TapRequest {
     pub duration_ms: Option<u64>,
 }
 
+/// `orientation` is a name from flows, for example `LANDSCAPE_LEFT`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrientationRequest {
+    pub orientation: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwipeRequest {
@@ -484,6 +491,10 @@ impl AgentClient {
 
     pub async fn type_text(&self, req: &TypeRequest) -> Result<ActionResponse> {
         self.post_json("/type", req, None).await
+    }
+
+    pub async fn set_orientation(&self, req: &OrientationRequest) -> Result<ActionResponse> {
+        self.post_json("/orientation", req, None).await
     }
 
     pub async fn press_key(&self, req: &KeyRequest) -> Result<ActionResponse> {

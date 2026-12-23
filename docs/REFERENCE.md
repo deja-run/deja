@@ -150,6 +150,127 @@ onFlowStart:
 - The suite, its config and its flows must be inside `workspaceRoot`. `..` patterns are refused, and symlinks that
   lead out of the suite are skipped.
 
+### Scripts, expressions and device commands
+
+Déjà runs the JavaScript in Maestro flows itself, in a sandbox without file or process access. Everything
+here works in `deja run`, `deja remember`, `deja test` and `deja mcp`.
+
+#### Expressions: `${...}`
+
+Every text in a flow can contain JavaScript: selectors, `inputText`, `openLink`, `launchApp` arguments, `env`
+values, `takeScreenshot` paths and so on.
+
+```yaml
+- tapOn: "${maestro.platform == 'ios' ? 'Continue' : 'Next'}"
+- assertVisible: "Order ${output.order.id}"
+```
+
+- `${NAME}` on its own is the variable `NAME`. If there is no such variable, the text stays as it is.
+- In longer expressions, a variable that does not exist is `undefined`. A result of `undefined` or `null`
+  becomes that word.
+- Write `\${...}` for the literal text. The result of one text may have up to 64 KiB.
+- `runFlow`, `retry`, `runScript` and `addMedia` paths, and the numbers in a `point`, `start` or `end`, must be
+  written out. App IDs may use variables but not JavaScript, because Déjà checks them before the run.
+
+| Name in scripts | Meaning |
+| --- | --- |
+| `output` | An object that lasts for the whole flow, including its subflows and hooks. Put results here. |
+| `NAME` | The flow's `env` variables, as strings. |
+| `maestro.platform`, `maestro.appId`, `maestro.copiedText` | The platform (`ios`, `web`), the app under test, and the text copied last. |
+| `json(text)` | Parses JSON. |
+| `console.log(...)` | Writes to Déjà's log. See it with `DEJA_LOG=info`. |
+| `http.get`, `http.post`, `http.put`, `http.delete`, `http.request` | `http.post(url, { headers, body })`. `body` is a string. The result has `ok`, `status`, `body` and `headers`. `http.request` also takes `method`. |
+
+Other variables do not last from one script to the next. Maestro's `faker` and `multipartForm` are not supported.
+
+#### Script commands
+
+```yaml
+- evalScript: ${output.total = 2 * 5}
+- runScript: scripts/create-user.js      # relative to this file
+- runScript:
+    file: scripts/create-user.js
+    env:
+      NAME: Ann
+    when:
+      platform: iOS
+- assertTrue: ${output.total == 10}
+- runFlow:
+    when:
+      true: ${output.isNew}
+    file: onboarding.yaml
+- repeat:
+    while:
+      true: ${output.page < 3}
+    commands:
+      - evalScript: ${output.page = (output.page || 0) + 1}
+```
+
+- `evalScript` also accepts `{script, label, optional}`, and `assertTrue` accepts `{condition, label, optional}`.
+- A condition is false if its result is empty, `false`, `undefined`, `null` or `0`. A false `assertTrue` counts as
+  a product assertion failure, like `assertVisible`.
+- `runScript` files belong to the flow: they must be inside the workspace, they are part of `closureSha256`,
+  and `deja test` never overwrites them with a report.
+- A script that throws an error or hits a limit fails its step with `failedStep.kind` `script_error` or
+  `limit_exceeded`.
+
+Limits for one script: 10 seconds without the time spent waiting for HTTP, 5 million loop rounds, 100 HTTP
+requests and 200 log lines. After a script hits the time limit, no more scripts run in that flow. There is no
+separate memory limit, so run only scripts you trust.
+
+HTTP calls may go to any `http` or `https` address, including `localhost`. Each may take 30 seconds and
+return 2 MiB. Up to 10 redirects are followed, never from `https` to `http`, and a redirect to another origin
+does not get your headers.
+
+**Secrets.** Reports, logs and errors hide the values of secret-like names, also when a script sets
+them (`output.token`) or gets them from a server (`{"token": ...}`). Déjà cannot recognize a secret that a script
+has changed, for example by splitting it, so do not do that in `console.log` or in a selector.
+
+#### Clipboard and random input
+
+| Command | Meaning |
+| --- | --- |
+| `copyTextFrom: <selector>` | Copies the element's text to `maestro.copiedText` and the simulator's clipboard. |
+| `setClipboard: <text>` | Does the same with a text you give. |
+| `pasteText` | Types the text copied last. If the flow copied none, types what is on the simulator's clipboard. |
+| `inputRandomText`, `inputRandomNumber` | Types random letters or digits. Optional `length` (default 8). |
+| `inputRandomEmail`, `inputRandomPersonName`, `inputRandomCityName` | Types a random value of that kind. Emails end in `example.com`. |
+
+On Web only the flow sees the copied text, not the browser. The Simulator app can sync its clipboard with
+your Mac (Edit > Automatically Sync Pasteboard). While that is on, these commands also read and replace the Mac's
+clipboard.
+
+#### Device commands
+
+```yaml
+- setLocation:
+    latitude: 37.7749
+    longitude: -122.4194
+- travel:
+    points: ["37.7749,-122.4194", "37.7793,-122.4193"]
+    speed: 50                             # km/h, default 14.4
+- setOrientation: LANDSCAPE_LEFT          # PORTRAIT, LANDSCAPE_LEFT, LANDSCAPE_RIGHT, UPSIDE_DOWN
+- openBrowser: https://example.com
+```
+
+| Command | iOS Simulator | Web |
+| --- | --- | --- |
+| `setLocation`, `travel` | The simulator keeps the last location after the run. | For this flow only. Pages may read the location without asking. |
+| `setOrientation` | The simulator stays turned after the run. The app must support the orientation. | Swaps the width and height of the page, for this flow only. |
+| `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`. |
+| `setAirplaneMode`, `toggleAirplaneMode` | Not supported: the step fails. | Not supported: the step fails. |
+
+A `travel` step may take at most one hour. Set the location and orientation at the start of each iOS flow that
+depends on them.
+
+`launchApp` accepts the `notifications` permission on iOS, but `simctl` has no way to set it. Déjà prints a warning,
+and the app still shows the system prompt, so tap it in the flow.
+
+`assertScreenshot`, `assertWithAI`, `assertNoDefectsWithAi`, `startRecording` and `stopRecording` are not
+supported. A flow that uses them is refused before it runs.
+
+All commands in this section except the unsupported ones take `label` and `optional: true`.
+
 ### Build the iOS runner ahead of time
 
 The first iOS run after an Xcode or Déjà update builds `DejaXCTestRunner`. CI can do that in its own step
@@ -526,7 +647,7 @@ describes the attempt that supplies `failure`, and is absent when the run passed
   every retry do. Use `flowFile` and `flowLine` to find the step.
 - `command` is the failing command, and `kind` says how it failed: `timeout`, `cancelled`,
   `unsupported_capability`, `transport`, `parse_or_confinement`, `limit_exceeded`, `app_crash`,
-  `no_keyboard_focus`, `assertion_failed`, `selector_not_found`, `navigation_failed` or `other`.
+  `no_keyboard_focus`, `assertion_failed`, `selector_not_found`, `navigation_failed`, `script_error` or `other`.
 - `flowFile` is the workspace-relative, redacted path of the file that holds the innermost failing
   step, so a failure inside a subflow names the subflow. Without a manifest, `deja run` replays the
   stored copy under `.deja/flows/`, and that is the path shown. `flowLine` is the 1-based line. Each
@@ -651,7 +772,8 @@ Checkpoints change speed, never outcomes:
   up to 10 s for splash or loading screens to pass. Truncated or unreadable screens replay cold.
 
 A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
-app more than once, takes screenshots, or adds media, since a hit could not reproduce those.
+app more than once, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
+device command, since a hit could not reproduce those.
 
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their own or the workspace's), and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
@@ -888,6 +1010,9 @@ What the server will not do, whatever a tool call says:
   `ASIA` AWS key IDs, `xoxa-`, `xoxb-`, `xoxe-`, `xoxp-`, `xoxr-` and `xoxs-` Slack tokens, `Bearer` tokens of 20 or more characters, and the password
   in any `scheme://user:password@host` URL (only the password part, which runs to the last `@` before the path; the user may be empty).
   Every pattern is bounded and linear: a 1 MB hostile string goes through the redactor in well under 100 ms (tested). Artifact paths are relative to the workspace.
+- `deja_exec_batch` runs `evalScript` and `${...}` but without HTTP, and refuses `runScript`. Its result has the
+  `console.log` lines in `scriptLogs`. Scripts of workspace flows may use HTTP. In every MCP flow, `openBrowser`
+  follows the rules of `openLink` (Web only, on the configured origin), and airplane mode commands are refused.
 - One writer per store: a second `deja_run`, `deja_remember` or `deja_explore` while one is running is
   refused at once with `error.code` `STORE_LOCKED`. `deja_list` and `deja_inspect` never take the lock.
   Run one `deja mcp --store <id>` per device.

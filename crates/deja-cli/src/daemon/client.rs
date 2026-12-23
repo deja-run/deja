@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use deja_core::{provider_key_redactor, redact_combined};
 use deja_flow::{
-    ActOutcome, ActPayload, DriverCapabilities, DriverCrashSignal, DriverError, DriverFuture,
-    KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint,
+    ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
+    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint, UnsupportedCapability,
     VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target,
 };
 use tokio::net::UnixStream;
@@ -423,7 +424,17 @@ impl DaemonClient {
         &self,
         ctx: &DriverContext,
         cancel: &CancellationToken,
-    ) -> Result<(u64, String, DriverCapabilities, String, bool, bool), DriverFactoryError> {
+    ) -> Result<
+        (
+            u64,
+            String,
+            DriverCapabilities,
+            String,
+            bool,
+            DaemonFeatures,
+        ),
+        DriverFactoryError,
+    > {
         let wire_ctx = WireDriverContext::from_driver_context(ctx);
         let session_key = compute_session_key(&wire_ctx.clone().into_driver_context());
         let reply = self
@@ -450,13 +461,17 @@ impl DaemonClient {
                 session_key,
                 warm_hit,
                 checkpoints,
+                device_commands,
             } => Ok((
                 lease_id,
                 platform,
                 DriverCapabilities::with(capabilities),
                 session_key,
                 warm_hit,
-                checkpoints,
+                DaemonFeatures {
+                    checkpoints,
+                    device_commands,
+                },
             )),
             ServerMessage::FactoryError(wire_err) => Err(wire_err.into()),
             ServerMessage::ProtocolError { message } => Err(DriverFactoryError::Runtime(message)),
@@ -594,6 +609,14 @@ fn static_platform_str(raw: &str) -> &'static str {
     }
 }
 
+/// Op groups that the daemon advertised in `LeaseAcquired`. An op it cannot decode would make it
+/// close the connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonFeatures {
+    pub checkpoints: bool,
+    pub device_commands: bool,
+}
+
 /// [`PlatformDriver`] proxy backed by a leased warm driver inside `deja daemon`.
 ///
 /// Calling [`PlatformDriver::shutdown`] sends `LeaseRelease` and closes the client socket while
@@ -605,8 +628,7 @@ pub struct DaemonDriver {
     lease_id: u64,
     session_key: String,
     warm_hit: bool,
-    /// Whether the daemon advertised the checkpoint ops in `LeaseAcquired`.
-    checkpoints: bool,
+    features: DaemonFeatures,
     released: AtomicBool,
 }
 
@@ -627,16 +649,35 @@ impl DaemonDriver {
             lease_id,
             session_key,
             warm_hit,
-            checkpoints: false,
+            features: DaemonFeatures::default(),
             released: AtomicBool::new(false),
         }
     }
 
-    /// Marks that the daemon advertised the checkpoint driver ops.
+    /// Without this, only the ops that every daemon knows are sent.
     #[must_use]
-    pub fn with_checkpoints(mut self, supported: bool) -> Self {
-        self.checkpoints = supported;
+    pub fn with_features(mut self, features: DaemonFeatures) -> Self {
+        self.features = features;
         self
+    }
+
+    /// Sends an op that daemons from before `device_commands` cannot decode.
+    async fn call_device_command(
+        &self,
+        capability: DriverCapability,
+        op: DriverOp,
+        cancel: &CancellationToken,
+    ) -> Result<WireDriverValue, DriverError> {
+        if !self.features.device_commands {
+            return Err(DriverError::Unsupported(UnsupportedCapability {
+                platform: self.platform.to_string(),
+                capability,
+                reason: "the running Déjà daemon is from an older version; stop it with `deja \
+                         daemon stop` and run again"
+                    .to_string(),
+            }));
+        }
+        self.client.call_rpc(op, cancel).await
     }
 
     #[must_use]
@@ -789,6 +830,93 @@ impl PlatformDriver for DaemonDriver {
                 .call_rpc(DriverOp::OpenLink { app_id, url, opts }, cancel)
                 .await?;
             Self::expect_unit("open_link", val)
+        })
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            match self
+                .call_device_command(DriverCapability::Clipboard, DriverOp::GetClipboard, cancel)
+                .await?
+            {
+                WireDriverValue::Clipboard(text) => Ok(text),
+                _ => Err(DriverError::Transport {
+                    operation: "get_clipboard".to_string(),
+                    detail: "unexpected daemon RPC payload for get_clipboard".to_string(),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        text: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = DriverOp::SetClipboard {
+            text: text.to_string(),
+        };
+        Box::pin(async move {
+            let val = self
+                .call_device_command(DriverCapability::Clipboard, op, cancel)
+                .await?;
+            Self::expect_unit("set_clipboard", val)
+        })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        point: GeoPoint,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let val = self
+                .call_device_command(
+                    DriverCapability::Location,
+                    DriverOp::SetLocation { point },
+                    cancel,
+                )
+                .await?;
+            Self::expect_unit("set_location", val)
+        })
+    }
+
+    fn set_orientation<'a>(
+        &'a self,
+        app_id: &'a str,
+        orientation: DeviceOrientation,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = DriverOp::SetOrientation {
+            app_id: app_id.to_string(),
+            orientation,
+        };
+        Box::pin(async move {
+            let val = self
+                .call_device_command(DriverCapability::Orientation, op, cancel)
+                .await?;
+            Self::expect_unit("set_orientation", val)
+        })
+    }
+
+    fn set_airplane_mode<'a>(
+        &'a self,
+        enabled: Option<bool>,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let val = self
+                .call_device_command(
+                    DriverCapability::AirplaneMode,
+                    DriverOp::SetAirplaneMode { enabled },
+                    cancel,
+                )
+                .await?;
+            Self::expect_unit("set_airplane_mode", val)
         })
     }
 
@@ -1020,7 +1148,7 @@ impl PlatformDriver for DaemonDriver {
     ) -> DriverFuture<'a, Option<String>> {
         Box::pin(async move {
             // An older daemon would close the connection on an op it cannot decode.
-            if !self.checkpoints {
+            if !self.features.checkpoints {
                 return Ok(None);
             }
             match self
@@ -1697,7 +1825,7 @@ impl DriverFactory for DaemonDriverFactory {
                     return self.inner.create(&effective_ctx, cancel).await;
                 };
                 match client.acquire_lease(&effective_ctx, cancel).await {
-                    Ok((lease_id, platform, capabilities, session_key, warm_hit, checkpoints)) => {
+                    Ok((lease_id, platform, capabilities, session_key, warm_hit, features)) => {
                         return Ok(Box::new(
                             DaemonDriver::new(
                                 client,
@@ -1707,7 +1835,7 @@ impl DriverFactory for DaemonDriverFactory {
                                 session_key,
                                 warm_hit,
                             )
-                            .with_checkpoints(checkpoints),
+                            .with_features(features),
                         ) as Box<dyn PlatformDriver>);
                     }
                     Err(DriverFactoryError::Runtime(msg))

@@ -932,7 +932,7 @@ mod tests {
             ),
             ("executionOrder:\n  order: [a]\n", "executionOrder.order"),
             (
-                "onFlowStart:\n  - evalScript: ${1}\n",
+                "onFlowStart:\n  - assertWithAI: looks right\n",
                 "unsupported Maestro command",
             ),
         ] {

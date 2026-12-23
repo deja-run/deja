@@ -1,8 +1,7 @@
 //! `maestro/v1` YAML flow parser built on `deja_core::parse_yaml_documents_located`.
 //!
-//! Enforces strict fail-closed rejection of unsupported script/AI/screenshot commands,
-//! JavaScript expression conditions (`assertTrue`, `when.true`, `while.true`), and unknown
-//! commands so unsupported flows never silently succeed.
+//! Enforces strict fail-closed rejection of unsupported AI/recording/reference-image commands and
+//! unknown commands so unsupported flows never silently succeed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -15,8 +14,10 @@ use deja_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::driver::{DeviceOrientation, GeoPoint};
 use crate::executor::EnvStack;
 use crate::selector::{PointSpec, Selector, SelectorError};
+use crate::template::strip_wrapper;
 use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum AST nesting depth for inline control-flow blocks (`runFlow`/`repeat`/`retry`).
@@ -40,19 +41,24 @@ pub const DEFAULT_SWIPE_DURATION_MS: u64 = 400;
 /// Default timeout for `extendedWaitUntil` in milliseconds.
 pub const DEFAULT_EXTENDED_WAIT_TIMEOUT_MS: u64 = 5_000;
 
+/// Default `length` of `inputRandomText` and `inputRandomNumber`.
+pub const DEFAULT_RANDOM_LENGTH: u32 = 8;
+
+/// Longest `length` of `inputRandomText` and `inputRandomNumber`.
+pub const MAX_RANDOM_LENGTH: u32 = 4_096;
+
+/// Default speed of `travel`: 4 m/s, like Maestro.
+pub const DEFAULT_TRAVEL_SPEED_KMH: f64 = 14.4;
+
 /// Commands explicitly rejected by the native Rust interpreter (fail closed).
 const EXPLICIT_UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
     (
-        "runScript",
-        "JavaScript execution via `runScript` is not supported by the native interpreter",
-    ),
-    (
-        "evalScript",
-        "inline JavaScript execution via `evalScript` is not supported by the native interpreter",
-    ),
-    (
         "assertScreenshot",
         "reference-image comparison via `assertScreenshot` is not supported",
+    ),
+    (
+        "assertWithAI",
+        "AI assertions via `assertWithAI` are not supported",
     ),
     (
         "assertNoDefectsWithAi",
@@ -65,10 +71,6 @@ const EXPLICIT_UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
     (
         "stopRecording",
         "video recording via `stopRecording` is not supported",
-    ),
-    (
-        "assertTrue",
-        "JavaScript expression assertions via `assertTrue` are not supported",
     ),
 ];
 
@@ -259,6 +261,9 @@ pub struct ScrollUntilVisibleStep {
     pub speed: u8,
     pub visibility_percentage: u8,
     pub center_element: bool,
+    /// Go on with the next step if the element does not show up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -320,11 +325,137 @@ pub struct ExtendedWaitUntilStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_visible: Option<Selector>,
     pub timeout_ms: u64,
+    /// Go on with the next step if the wait times out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// Declarative guard condition for `runFlow.when` and `repeat.while`.
+/// `label` and `optional`, which the script, clipboard, and device commands share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A failure of the step is ignored, unless it means that the flow cannot run properly.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalScriptStep {
+    /// JavaScript, without a `${...}` around it.
+    pub script: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScriptStep {
+    /// Path relative to the flow file.
+    pub file: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Condition>,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssertTrueStep {
+    /// JavaScript, without a `${...}` around it.
+    pub condition: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyTextFromStep {
+    pub selector: Selector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetClipboardStep {
+    pub text: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+/// What an `inputRandom*` command types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RandomInput {
+    Text { length: u32 },
+    Number { length: u32 },
+    Email,
+    PersonName,
+    CityName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputRandomStep {
+    pub input: RandomInput,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLocationStep {
+    pub latitude: String,
+    pub longitude: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetOrientationStep {
+    /// Name of a [`DeviceOrientation`], or text with `${...}`.
+    pub orientation: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenBrowserStep {
+    pub url: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TravelStep {
+    /// `latitude,longitude`
+    pub points: Vec<String>,
+    pub speed_kmh: f64,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AirplaneModeStep {
+    /// `None` switches to the other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+/// Declarative guard condition for `runFlow.when`, `runScript.when`, and `repeat.while`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
@@ -334,6 +465,9 @@ pub struct Condition {
     pub not_visible: Option<Selector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The JavaScript of a `true:` condition, without a `${...}` around it.
+    #[serde(default, rename = "true", skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 /// Subflow body referenced by `runFlow` or `retry`.
@@ -411,6 +545,21 @@ pub enum FlowStep {
     AssertVisible(AssertVisibleStep),
     AssertNotVisible(AssertNotVisibleStep),
     ExtendedWaitUntil(ExtendedWaitUntilStep),
+    AssertTrue(AssertTrueStep),
+    // Scripts
+    EvalScript(EvalScriptStep),
+    RunScript(RunScriptStep),
+    // Clipboard and generated input
+    CopyTextFrom(CopyTextFromStep),
+    SetClipboard(SetClipboardStep),
+    PasteText(StepOptions),
+    InputRandom(InputRandomStep),
+    // Device
+    SetLocation(SetLocationStep),
+    SetOrientation(SetOrientationStep),
+    OpenBrowser(OpenBrowserStep),
+    Travel(TravelStep),
+    AirplaneMode(AirplaneModeStep),
     // Control flow
     RunFlow(RunFlowStep),
     Repeat(RepeatStep),
@@ -444,9 +593,52 @@ impl FlowStep {
             Self::AssertVisible(_) => "assertVisible",
             Self::AssertNotVisible(_) => "assertNotVisible",
             Self::ExtendedWaitUntil(_) => "extendedWaitUntil",
+            Self::AssertTrue(_) => "assertTrue",
+            Self::EvalScript(_) => "evalScript",
+            Self::RunScript(_) => "runScript",
+            Self::CopyTextFrom(_) => "copyTextFrom",
+            Self::SetClipboard(_) => "setClipboard",
+            Self::PasteText(_) => "pasteText",
+            Self::InputRandom(s) => match s.input {
+                RandomInput::Text { .. } => "inputRandomText",
+                RandomInput::Number { .. } => "inputRandomNumber",
+                RandomInput::Email => "inputRandomEmail",
+                RandomInput::PersonName => "inputRandomPersonName",
+                RandomInput::CityName => "inputRandomCityName",
+            },
+            Self::SetLocation(_) => "setLocation",
+            Self::SetOrientation(_) => "setOrientation",
+            Self::OpenBrowser(_) => "openBrowser",
+            Self::Travel(_) => "travel",
+            Self::AirplaneMode(s) => match s.enabled {
+                Some(_) => "setAirplaneMode",
+                None => "toggleAirplaneMode",
+            },
             Self::RunFlow(_) => "runFlow",
             Self::Repeat(_) => "repeat",
             Self::Retry(_) => "retry",
+        }
+    }
+
+    /// Whether ordinary failures of this step are ignored. Other commands with `optional`, such as
+    /// `tapOn`, handle it themselves.
+    pub(crate) fn is_optional(&self) -> bool {
+        match self {
+            Self::ScrollUntilVisible(s) => s.optional || s.element.optional,
+            Self::ExtendedWaitUntil(s) => s.optional,
+            Self::AssertTrue(s) => s.options.optional,
+            Self::EvalScript(s) => s.options.optional,
+            Self::RunScript(s) => s.options.optional,
+            Self::CopyTextFrom(s) => s.selector.optional,
+            Self::SetClipboard(s) => s.options.optional,
+            Self::PasteText(options) => options.optional,
+            Self::InputRandom(s) => s.options.optional,
+            Self::SetLocation(s) => s.options.optional,
+            Self::SetOrientation(s) => s.options.optional,
+            Self::OpenBrowser(s) => s.options.optional,
+            Self::Travel(s) => s.options.optional,
+            Self::AirplaneMode(s) => s.options.optional,
+            _ => false,
         }
     }
 
@@ -514,6 +706,47 @@ impl FlowStep {
                     "Extended wait until".to_string()
                 }
             }),
+            Self::AssertTrue(s) => s
+                .options
+                .label_or(|| format!("Assert that {} is true", shorten(&s.condition))),
+            Self::EvalScript(s) => s.options.label_or(|| "Run inline script".to_string()),
+            Self::RunScript(s) => s.options.label_or(|| format!("Run script \"{}\"", s.file)),
+            Self::CopyTextFrom(s) => s
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Copy text from {}", s.selector.describe())),
+            Self::SetClipboard(s) => s.options.label_or(|| "Set clipboard".to_string()),
+            Self::PasteText(options) => options.label_or(|| "Paste text".to_string()),
+            Self::InputRandom(s) => s.options.label_or(|| {
+                match s.input {
+                    RandomInput::Text { .. } => "Input random text",
+                    RandomInput::Number { .. } => "Input random number",
+                    RandomInput::Email => "Input random email address",
+                    RandomInput::PersonName => "Input random person name",
+                    RandomInput::CityName => "Input random city name",
+                }
+                .to_string()
+            }),
+            Self::SetLocation(s) => s
+                .options
+                .label_or(|| format!("Set location to {}, {}", s.latitude, s.longitude)),
+            Self::SetOrientation(s) => s
+                .options
+                .label_or(|| format!("Set orientation to {}", s.orientation)),
+            Self::OpenBrowser(s) => s
+                .options
+                .label_or(|| format!("Open \"{}\" in the browser", s.url)),
+            Self::Travel(s) => s
+                .options
+                .label_or(|| format!("Travel along {} point(s)", s.points.len())),
+            Self::AirplaneMode(s) => s.options.label_or(|| {
+                match s.enabled {
+                    Some(true) => "Turn airplane mode on",
+                    Some(false) => "Turn airplane mode off",
+                    None => "Toggle airplane mode",
+                }
+                .to_string()
+            }),
             Self::RunFlow(s) => s.label.clone().unwrap_or_else(|| match &s.target {
                 RunFlowTarget::File(path) => format!("Run flow \"{path}\""),
                 RunFlowTarget::Commands(_) => "Run inline flow".to_string(),
@@ -525,6 +758,23 @@ impl FlowStep {
             }),
         }
     }
+}
+
+impl StepOptions {
+    fn label_or(&self, default: impl FnOnce() -> String) -> String {
+        self.label.clone().unwrap_or_else(default)
+    }
+}
+
+/// The first line of a script, for labels.
+fn shorten(script: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let line = script.trim().lines().next().unwrap_or_default();
+    let mut short: String = line.chars().take(MAX_CHARS).collect();
+    if short.len() < script.trim().len() {
+        short.push('…');
+    }
+    short
 }
 
 /// Parses a `maestro/v1` YAML flow document stream (1-doc commands or 2-doc header + commands).
@@ -703,6 +953,13 @@ fn parse_step(value: &YamlValue, depth: usize) -> Result<FlowStep, FlowParseErro
                     WaitForAnimationToEndStep::default(),
                 )),
                 "back" => Ok(FlowStep::Back),
+                "pasteText"
+                | "inputRandomText"
+                | "inputRandomNumber"
+                | "inputRandomEmail"
+                | "inputRandomPersonName"
+                | "inputRandomCityName"
+                | "toggleAirplaneMode" => parse_extended_command(cmd, &YamlValue::Null),
                 other => Err(FlowParseError::UnsupportedCommand {
                     command: other.to_string(),
                     reason: format!("unknown or bare command `{other}` is not supported"),
@@ -773,6 +1030,23 @@ fn parse_step(value: &YamlValue, depth: usize) -> Result<FlowStep, FlowParseErro
                 "extendedWaitUntil" => {
                     Ok(FlowStep::ExtendedWaitUntil(parse_extended_wait(payload)?))
                 }
+                "assertTrue"
+                | "evalScript"
+                | "runScript"
+                | "copyTextFrom"
+                | "setClipboard"
+                | "pasteText"
+                | "inputRandomText"
+                | "inputRandomNumber"
+                | "inputRandomEmail"
+                | "inputRandomPersonName"
+                | "inputRandomCityName"
+                | "setLocation"
+                | "setOrientation"
+                | "openBrowser"
+                | "travel"
+                | "setAirplaneMode"
+                | "toggleAirplaneMode" => parse_extended_command(command, payload),
                 "runFlow" => Ok(FlowStep::RunFlow(parse_run_flow(payload, depth + 1)?)),
                 "repeat" => Ok(FlowStep::Repeat(parse_repeat(payload, depth + 1)?)),
                 "retry" => Ok(FlowStep::Retry(parse_retry(payload, depth + 1)?)),
@@ -1420,6 +1694,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
     let mut visibility_percentage = DEFAULT_VISIBILITY_PERCENTAGE;
     let mut center_element = false;
     let mut label = None;
+    let mut optional = false;
 
     for (k, v) in entries {
         match k.as_str() {
@@ -1443,6 +1718,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
                 center_element = yaml_to_bool(v, "scrollUntilVisible", "centerElement")?;
             }
             "label" => label = optional_non_empty_string(v, "scrollUntilVisible")?,
+            "optional" => optional = yaml_to_bool(v, "scrollUntilVisible", "optional")?,
             other => {
                 return Err(FlowParseError::InvalidStep {
                     command: "scrollUntilVisible".to_string(),
@@ -1466,6 +1742,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
         speed,
         visibility_percentage,
         center_element,
+        optional,
         label,
     })
 }
@@ -1642,6 +1919,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
     let mut not_visible = None;
     let mut timeout_ms = DEFAULT_EXTENDED_WAIT_TIMEOUT_MS;
     let mut label = None;
+    let mut optional = false;
 
     for (k, v) in entries {
         match k.as_str() {
@@ -1653,6 +1931,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
             }
             "timeout" => timeout_ms = yaml_to_u64(v, "extendedWaitUntil", "timeout")?,
             "label" => label = optional_non_empty_string(v, "extendedWaitUntil")?,
+            "optional" => optional = yaml_to_bool(v, "extendedWaitUntil", "optional")?,
             other => {
                 return Err(FlowParseError::InvalidStep {
                     command: "extendedWaitUntil".to_string(),
@@ -1667,6 +1946,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
             visible,
             not_visible,
             timeout_ms,
+            optional,
             label,
         }),
         (None, None) => Err(FlowParseError::InvalidStep {
@@ -1691,11 +1971,8 @@ fn parse_condition(value: &YamlValue, context: &str) -> Result<Condition, FlowPa
     for (k, v) in entries {
         match k.as_str() {
             "true" => {
-                return Err(FlowParseError::UnsupportedCommand {
-                    command: format!("{context}.true"),
-                    reason: "JavaScript expression conditions (`when.true` / `while.true`) are not supported"
-                        .to_string(),
-                });
+                let script = yaml_scalar_to_string(v, context)?;
+                cond.script = Some(strip_wrapper(&script).to_string());
             }
             "visible" => {
                 cond.visible = Some(parse_selector(v, context, false, 0)?.selector);
@@ -1721,28 +1998,268 @@ fn parse_condition(value: &YamlValue, context: &str) -> Result<Condition, FlowPa
             }
         }
     }
-    if cond.visible.is_none() && cond.not_visible.is_none() && cond.platform.is_none() {
+    if cond == Condition::default() {
         return Err(FlowParseError::InvalidStep {
             command: context.to_string(),
-            detail: "condition must specify at least one of `visible`, `notVisible`, or `platform`"
+            detail: "condition must specify at least one of `visible`, `notVisible`, `platform`, or `true`"
                 .to_string(),
         });
     }
     Ok(cond)
 }
 
+/// The fields of a command, which can also be written as only its main value.
+struct CommandFields<'a> {
+    command: &'a str,
+    fields: Vec<(&'a str, &'a YamlValue)>,
+    options: StepOptions,
+}
+
+impl<'a> CommandFields<'a> {
+    /// `main` is the field that a plain value stands for.
+    fn new(
+        command: &'a str,
+        payload: &'a YamlValue,
+        main: Option<&'a str>,
+    ) -> Result<Self, FlowParseError> {
+        let mut parsed = Self {
+            command,
+            fields: Vec::new(),
+            options: StepOptions::default(),
+        };
+        match (payload, main) {
+            (YamlValue::Null, _) => {}
+            (YamlValue::Map(entries), _) => {
+                for (key, value) in entries {
+                    match key.as_str() {
+                        "label" => {
+                            parsed.options.label = optional_non_empty_string(value, command)?
+                        }
+                        "optional" => {
+                            parsed.options.optional = yaml_to_bool(value, command, "optional")?;
+                        }
+                        other => parsed.fields.push((other, value)),
+                    }
+                }
+            }
+            (YamlValue::Seq(_), _) | (_, None) => {
+                return Err(parsed.error("expected a mapping".to_string()));
+            }
+            (_, Some(main)) => parsed.fields.push((main, payload)),
+        }
+        Ok(parsed)
+    }
+
+    fn error(&self, detail: String) -> FlowParseError {
+        FlowParseError::InvalidStep {
+            command: self.command.to_string(),
+            detail,
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<&'a YamlValue> {
+        let index = self.fields.iter().position(|(key, _)| *key == name)?;
+        Some(self.fields.swap_remove(index).1)
+    }
+
+    /// A field that must be there and not be blank.
+    fn take_text(&mut self, name: &str) -> Result<String, FlowParseError> {
+        let text = match self.take(name) {
+            Some(value) => optional_non_empty_string(value, self.command)?,
+            None => None,
+        };
+        text.ok_or_else(|| self.error(format!("missing required `{name}`")))
+    }
+
+    /// The common options, once all other fields are taken.
+    fn finish(self) -> Result<StepOptions, FlowParseError> {
+        match self.fields.first() {
+            Some((unknown, _)) => Err(self.error(format!("unknown field `{unknown}`"))),
+            None => Ok(self.options),
+        }
+    }
+}
+
+/// Parses the script, clipboard, random input, and device commands.
+fn parse_extended_command(command: &str, payload: &YamlValue) -> Result<FlowStep, FlowParseError> {
+    if command == "copyTextFrom" {
+        let parsed = parse_selector(payload, command, false, 0)?;
+        return Ok(FlowStep::CopyTextFrom(CopyTextFromStep {
+            selector: parsed.selector,
+            label: parsed.label,
+        }));
+    }
+    let main = match command {
+        "assertTrue" => Some("condition"),
+        "evalScript" => Some("script"),
+        "runScript" => Some("file"),
+        "setClipboard" => Some("text"),
+        "setOrientation" => Some("orientation"),
+        "openBrowser" => Some("url"),
+        "setAirplaneMode" => Some("value"),
+        _ => None,
+    };
+    let mut fields = CommandFields::new(command, payload, main)?;
+    Ok(match command {
+        "assertTrue" => FlowStep::AssertTrue(AssertTrueStep {
+            condition: strip_wrapper(&fields.take_text("condition")?).to_string(),
+            options: fields.finish()?,
+        }),
+        "evalScript" => FlowStep::EvalScript(EvalScriptStep {
+            script: strip_wrapper(&fields.take_text("script")?).to_string(),
+            options: fields.finish()?,
+        }),
+        "runScript" => {
+            let Some(file) = fields.take("file") else {
+                return Err(fields.error("missing required `file`".to_string()));
+            };
+            FlowStep::RunScript(RunScriptStep {
+                file: parse_reference_file_path(file, command)?,
+                env: match fields.take("env") {
+                    Some(env) => parse_env_map(env, "runScript.env")?,
+                    None => BTreeMap::new(),
+                },
+                when: match fields.take("when") {
+                    Some(when) => Some(parse_condition(when, "when")?),
+                    None => None,
+                },
+                options: fields.finish()?,
+            })
+        }
+        "setClipboard" => {
+            // An empty text is fine: it clears the clipboard.
+            let Some(text) = fields.take("text") else {
+                return Err(fields.error("missing required `text`".to_string()));
+            };
+            FlowStep::SetClipboard(SetClipboardStep {
+                text: yaml_scalar_to_string(text, command)?,
+                options: fields.finish()?,
+            })
+        }
+        "pasteText" => FlowStep::PasteText(fields.finish()?),
+        "inputRandomText" | "inputRandomNumber" => {
+            let length = match fields.take("length") {
+                Some(length) => yaml_to_u32(length, command, "length")?,
+                None => DEFAULT_RANDOM_LENGTH,
+            };
+            if length > MAX_RANDOM_LENGTH {
+                return Err(fields.error(format!("`length` must be at most {MAX_RANDOM_LENGTH}")));
+            }
+            // Like Maestro, 0 means the default.
+            let length = if length == 0 {
+                DEFAULT_RANDOM_LENGTH
+            } else {
+                length
+            };
+            FlowStep::InputRandom(InputRandomStep {
+                input: if command == "inputRandomText" {
+                    RandomInput::Text { length }
+                } else {
+                    RandomInput::Number { length }
+                },
+                options: fields.finish()?,
+            })
+        }
+        "inputRandomEmail" | "inputRandomPersonName" | "inputRandomCityName" => {
+            FlowStep::InputRandom(InputRandomStep {
+                input: match command {
+                    "inputRandomEmail" => RandomInput::Email,
+                    "inputRandomPersonName" => RandomInput::PersonName,
+                    _ => RandomInput::CityName,
+                },
+                options: fields.finish()?,
+            })
+        }
+        "setLocation" => {
+            let latitude = fields.take_text("latitude")?;
+            let longitude = fields.take_text("longitude")?;
+            if !latitude.contains("${") && !longitude.contains("${") {
+                GeoPoint::parse(&latitude, &longitude).map_err(|err| fields.error(err))?;
+            }
+            FlowStep::SetLocation(SetLocationStep {
+                latitude,
+                longitude,
+                options: fields.finish()?,
+            })
+        }
+        "setOrientation" => {
+            let orientation = fields.take_text("orientation")?;
+            if !orientation.contains("${") {
+                DeviceOrientation::parse(&orientation).map_err(|err| fields.error(err))?;
+            }
+            FlowStep::SetOrientation(SetOrientationStep {
+                orientation,
+                options: fields.finish()?,
+            })
+        }
+        "openBrowser" => FlowStep::OpenBrowser(OpenBrowserStep {
+            url: fields.take_text("url")?,
+            options: fields.finish()?,
+        }),
+        "travel" => {
+            let points = match fields.take("points") {
+                Some(points) => parse_string_list(points, "travel.points")?,
+                None => Vec::new(),
+            };
+            if points.is_empty() {
+                return Err(fields.error("`points` must have at least one point".to_string()));
+            }
+            for point in points.iter().filter(|point| !point.contains("${")) {
+                GeoPoint::parse_pair(point).map_err(|err| fields.error(err))?;
+            }
+            let speed_kmh = match fields.take("speed") {
+                None => DEFAULT_TRAVEL_SPEED_KMH,
+                Some(YamlValue::Number(speed)) => *speed,
+                Some(value) => yaml_scalar_to_string(value, command)?
+                    .trim()
+                    .parse()
+                    .unwrap_or(f64::NAN),
+            };
+            if !(speed_kmh.is_finite() && speed_kmh > 0.0) {
+                return Err(fields.error("`speed` must be a number above 0".to_string()));
+            }
+            FlowStep::Travel(TravelStep {
+                points,
+                speed_kmh,
+                options: fields.finish()?,
+            })
+        }
+        "setAirplaneMode" => {
+            let value = fields.take_text("value")?;
+            FlowStep::AirplaneMode(AirplaneModeStep {
+                enabled: match value.trim().to_ascii_lowercase().as_str() {
+                    "enabled" => Some(true),
+                    "disabled" => Some(false),
+                    _ => return Err(fields.error("expected `enabled` or `disabled`".to_string())),
+                },
+                options: fields.finish()?,
+            })
+        }
+        "toggleAirplaneMode" => FlowStep::AirplaneMode(AirplaneModeStep {
+            enabled: None,
+            options: fields.finish()?,
+        }),
+        other => {
+            return Err(FlowParseError::UnsupportedCommand {
+                command: other.to_string(),
+                reason: format!("unknown Maestro command `{other}`"),
+            });
+        }
+    })
+}
+
 fn parse_reference_file_path(value: &YamlValue, command: &str) -> Result<String, FlowParseError> {
     let YamlValue::String(raw) = value else {
         return Err(FlowParseError::InvalidStep {
             command: command.to_string(),
-            detail: "subflow file path must be a string".to_string(),
+            detail: "file path must be a string".to_string(),
         });
     };
     let trimmed = trim_es_whitespace(raw);
     if trimmed.is_empty() {
         return Err(FlowParseError::InvalidStep {
             command: command.to_string(),
-            detail: "subflow file path must not be empty".to_string(),
+            detail: "file path must not be empty".to_string(),
         });
     }
     Ok(trimmed.to_string())
@@ -2435,6 +2952,10 @@ impl EnvWalk {
                 FlowStep::Retry(step) => (&step.env, &step.target),
                 FlowStep::Repeat(step) => {
                     self.steps(dir, &step.commands, scope);
+                    continue;
+                }
+                FlowStep::RunScript(step) => {
+                    self.in_child_scope(&step.env, scope, |_, _| {});
                     continue;
                 }
                 _ => continue,

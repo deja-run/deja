@@ -7,10 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -224,6 +224,20 @@ pub fn map_privacy_service(raw: &str) -> Result<&'static str> {
     }
 }
 
+/// Maps one launch permission onto a `xcrun simctl privacy` service and action (fail-closed).
+///
+/// `None` for `notifications`: flows written for Maestro set it, but `simctl` has no such service.
+pub fn map_privacy_permission(
+    service: &str,
+    action: &str,
+) -> Result<Option<(&'static str, &'static str)>> {
+    let action = map_privacy_action(action)?;
+    if service.trim().eq_ignore_ascii_case("notifications") {
+        return Ok(None);
+    }
+    Ok(Some((map_privacy_service(service)?, action)))
+}
+
 /// Validates media paths for `xcrun simctl addmedia` (non-empty list of existing, regular,
 /// non-symlink UTF-8 file paths that do not start with `-`).
 pub fn validate_media_paths(paths: &[PathBuf]) -> Result<Vec<String>> {
@@ -387,6 +401,15 @@ impl Simctl {
     }
 
     async fn run_simctl(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.run_simctl_with_input(args, None).await
+    }
+
+    /// `input` never shows up in logs or errors: it can be a secret.
+    async fn run_simctl_with_input(
+        &self,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> Result<std::process::Output> {
         let mut cmd = self.command();
         cmd.args(args);
         debug!(
@@ -394,13 +417,25 @@ impl Simctl {
             arg_count = args.len(),
             "running xcrun simctl"
         );
-        let output = cmd
-            .output()
-            .await
-            .map_err(|source| IosDriverError::CommandSpawn {
-                program: "xcrun".to_string(),
-                source,
-            })?;
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let spawn_error = |source| IosDriverError::CommandSpawn {
+            program: "xcrun".to_string(),
+            source,
+        };
+        let mut child = cmd.spawn().map_err(spawn_error)?;
+        let stdin = child.stdin.take();
+        let write_input = async move {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                // A command that fails early closes its input; its exit status tells the reason.
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let ((), output) = tokio::join!(write_input, child.wait_with_output());
+        let output = output.map_err(spawn_error)?;
         if !output.status.success() {
             return Err(IosDriverError::CommandFailed {
                 program: "xcrun simctl".to_string(),
@@ -450,9 +485,13 @@ impl Simctl {
         // applying `"all"` first so specific service entries can override it deterministically.
         let mut validated: Vec<(&'static str, &'static str)> = Vec::with_capacity(perms.len());
         for (raw_service, raw_action) in perms {
-            let service = map_privacy_service(raw_service)?;
-            let action = map_privacy_action(raw_action)?;
-            validated.push((service, action));
+            match map_privacy_permission(raw_service, raw_action)? {
+                Some(permission) => validated.push(permission),
+                None => warn!(
+                    "the iOS Simulator cannot preset the `notifications` permission; the app still \
+                     shows the system prompt"
+                ),
+            }
         }
         validated.sort_by_key(|(service, _)| if *service == "all" { 0u8 } else { 1u8 });
 
@@ -480,6 +519,36 @@ impl Simctl {
         let canonical = validate_udid(udid)?;
         let validated_url = validate_open_link_url(url)?;
         self.run_simctl(&["openurl", &canonical, &validated_url])
+            .await?;
+        Ok(())
+    }
+
+    /// Text on the simulator's clipboard, or `None` when it holds none.
+    pub async fn get_clipboard(&self, udid: &str) -> Result<Option<String>> {
+        let canonical = validate_udid(udid)?;
+        let output = self.run_simctl(&["pbpaste", &canonical]).await?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok((!text.is_empty()).then_some(text))
+    }
+
+    pub async fn set_clipboard(&self, udid: &str, text: &str) -> Result<()> {
+        let canonical = validate_udid(udid)?;
+        self.run_simctl_with_input(&["pbcopy", &canonical], Some(text))
+            .await?;
+        Ok(())
+    }
+
+    /// The simulator keeps the location until it is set again or cleared.
+    pub async fn set_location(&self, udid: &str, latitude: f64, longitude: f64) -> Result<()> {
+        let canonical = validate_udid(udid)?;
+        // A range never contains NaN.
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return Err(IosDriverError::InvalidArgument(
+                "latitude must be from -90 to 90 and longitude from -180 to 180".to_string(),
+            ));
+        }
+        let point = format!("{latitude},{longitude}");
+        self.run_simctl(&["location", &canonical, "set", &point])
             .await?;
         Ok(())
     }
@@ -1752,9 +1821,9 @@ fn verify_container_confinement(canonical_container: &Path, canonical_udid: &str
 mod tests {
     use super::{
         SimDevice, clear_app_data_container, find_device_runtime_version, map_privacy_action,
-        map_privacy_service, normalize_ios_runtime_identifier, normalize_runtime_identifier,
-        parse_devices_json, parse_runtimes_json, validate_bundle_id, validate_media_paths,
-        validate_open_link_url, verify_png_header,
+        map_privacy_permission, map_privacy_service, normalize_ios_runtime_identifier,
+        normalize_runtime_identifier, parse_devices_json, parse_runtimes_json, validate_bundle_id,
+        validate_media_paths, validate_open_link_url, verify_png_header,
     };
     use std::path::PathBuf;
 
@@ -1849,6 +1918,16 @@ mod tests {
         ] {
             assert_eq!(map_privacy_service(raw).unwrap(), expected, "raw={raw}");
         }
+        assert_eq!(
+            map_privacy_permission("photos", "allow").unwrap(),
+            Some(("photos", "grant"))
+        );
+        assert_eq!(
+            map_privacy_permission("Notifications", "deny").unwrap(),
+            None
+        );
+        assert!(map_privacy_permission("notifications", "maybe").is_err());
+        assert!(map_privacy_permission("bluetooth", "allow").is_err());
         assert!(map_privacy_service("camera-unknown").is_err());
         assert!(map_privacy_service("").is_err());
     }
@@ -2369,6 +2448,82 @@ exit 0
             developer_dir: None,
         });
         (simctl, log_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_goes_through_standard_input_and_output() {
+        let root = unique_temp_dir("clipboard");
+        let (simctl, log_file) = simctl_with_stub(
+            &root,
+            &format!(
+                "case \"$2\" in\n  pbcopy) /bin/cat > \"{0}\" ;;\n  pbpaste) /bin/cat \"{0}\" ;;\nesac",
+                root.join("pasteboard").display()
+            ),
+        );
+        // Longer than a pipe's buffer.
+        let text = format!("-n caf\u{e9} \u{1f600}\n{}", "x".repeat(200_000));
+        simctl.set_clipboard(TEST_UDID, &text).await.unwrap();
+        assert_eq!(simctl.get_clipboard(TEST_UDID).await.unwrap(), Some(text));
+        simctl.set_clipboard(TEST_UDID, "").await.unwrap();
+        assert_eq!(simctl.get_clipboard(TEST_UDID).await.unwrap(), None);
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            log,
+            format!(
+                "simctl pbcopy {TEST_UDID}\nsimctl pbpaste {TEST_UDID}\n\
+                 simctl pbcopy {TEST_UDID}\nsimctl pbpaste {TEST_UDID}\n"
+            )
+        );
+
+        // A command that ends without reading its input still reports its own error, not the text.
+        let (simctl, _) = simctl_with_stub(&root, "echo 'Invalid device' >&2; exit 1");
+        let err = simctl
+            .set_clipboard(TEST_UDID, &"secret-value ".repeat(50_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid device"), "{err}");
+        assert!(!err.contains("secret-value"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn location_and_permissions_reach_simctl() {
+        let root = unique_temp_dir("location");
+        let (simctl, log_file) = simctl_with_stub(&root, "");
+        simctl
+            .set_location(TEST_UDID, -33.856_8, 0.000_000_1)
+            .await
+            .unwrap();
+        for (latitude, longitude) in [
+            (90.1, 0.0),
+            (0.0, -180.1),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            assert!(
+                simctl
+                    .set_location(TEST_UDID, latitude, longitude)
+                    .await
+                    .is_err()
+            );
+        }
+        let permissions = [("notifications", "allow"), ("photos", "deny")]
+            .map(|(service, action)| (service.to_string(), action.to_string()));
+        simctl
+            .set_permissions(TEST_UDID, "dev.deja.app", &permissions.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            format!(
+                "simctl location {TEST_UDID} set -33.8568,0.0000001\n\
+                 simctl privacy {TEST_UDID} revoke photos dev.deja.app\n"
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

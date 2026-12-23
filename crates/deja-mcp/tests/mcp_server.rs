@@ -487,6 +487,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         explore_backend_available: false,
         headless: None,
         screen_size: None,
+        script_http: Arc::new(deja_flow::NoScriptHttp),
     }
 }
 
@@ -1249,6 +1250,11 @@ async fn group3_tools_confinement_and_batch_execution() {
         "appId: com.evil.app\n---\n- launchApp\n",
         "url: https://evil.example\n---\n- launchApp\n",
         "- runScript: hack.js\n",
+        "- openBrowser: https://example.com\n",
+        "- setAirplaneMode: enabled\n",
+        "- toggleAirplaneMode\n",
+        "- launchApp:\n    appId: \"${'com.evil' + '.app'}\"\n",
+        "- takeScreenshot: \"${'../' + 'escape'}\"\n",
     ]
     .into_iter()
     .enumerate()
@@ -1952,6 +1958,84 @@ async fn regression_r1_f2_mcp_screenshots_confined_to_dedicated_dir_and_no_clobb
         "original-bytes",
         "existing screenshot file must remain untouched"
     );
+
+    client.close_and_join().await;
+}
+
+/// Answers every request with the same body.
+#[derive(Debug)]
+struct FixedHttp(&'static str);
+
+impl deja_flow::ScriptHttpClient for FixedHttp {
+    fn send(
+        &self,
+        _request: &deja_flow::ScriptHttpRequest,
+        _cancel: &CancellationToken,
+    ) -> Result<deja_flow::ScriptHttpResponse, String> {
+        Ok(deja_flow::ScriptHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: self.0.to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn scripts_run_in_batches_without_network_and_in_workspace_flows_with_it() {
+    let ws = TempWs::new("scripts");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    ws.write(
+        "flows/login.js",
+        "output.token = json(http.get('http://127.0.0.1/login').body).token\n",
+    );
+    ws.write(
+        "flows/scripted.yaml",
+        "appId: dev.deja.mcp.test\n---\n- runScript: login.js\n- assertTrue: ${output.token == 'none'}\n- assertVisible: ${output.token}\n",
+    );
+    let mut config = default_config(&ws, Some(build_file));
+    config.script_http = Arc::new(FixedHttp(r#"{"token": "fetched-token-123"}"#));
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), MockDriver::new(vec![])));
+    let mut client = McpTestClient::spawn(
+        config,
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let resp = client
+        .call_tool(
+            json!(1),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${output.n = 20 + 1; console.log('n is ' + output.n)}\"\n- assertTrue: ${output.n == 21}\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], true, "{resp}");
+    assert_eq!(content["scriptLogs"], json!(["n is 21"]));
+
+    let resp = client
+        .call_tool(
+            json!(2),
+            "deja_exec_batch",
+            json!({"steps": "- evalScript: \"${http.get('http://127.0.0.1/')}\"\n"}),
+        )
+        .await;
+    let content = &resp["result"]["structuredContent"];
+    assert_eq!(content["passed"], false, "{resp}");
+    assert_eq!(content["failedStep"]["command"], "evalScript", "{resp}");
+
+    // The token is a secret that only the script knows, and the step that fails right after it.
+    let resp = client
+        .call_tool(
+            json!(3),
+            "deja_remember",
+            json!({"goal": "log in", "flow": "flows/scripted.yaml"}),
+        )
+        .await;
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let text = resp.to_string();
+    assert!(text.contains("assertTrue"), "{resp}");
+    assert!(!text.contains("fetched-token-123"), "{resp}");
 
     client.close_and_join().await;
 }

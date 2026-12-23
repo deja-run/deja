@@ -32,6 +32,7 @@ deja-flow.workspace = true
 deja-mcp.workspace = true
 deja-store.workspace = true
 hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

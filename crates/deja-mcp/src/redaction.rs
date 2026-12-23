@@ -8,7 +8,7 @@ use deja_core::{
     ProviderKeyRedactor, Redactor, StoredWalk, create_redactor, normalize_goal,
     provider_key_redactor, redact_combined, redact_json_combined,
 };
-use deja_flow::VisibleContext;
+use deja_flow::{RuntimeSecrets, VisibleContext};
 use serde_json::Value;
 
 /// Combined path, fixture/secret literal, JSON key-name, and provider-key redactor.
@@ -19,6 +19,15 @@ pub struct RedactionContext {
 }
 
 impl RedactionContext {
+    /// `self`, which also hides the secrets that scripts found while a flow ran.
+    #[must_use]
+    pub fn with_runtime_secrets(&self, secrets: &RuntimeSecrets) -> Self {
+        Self {
+            redactor: self.redactor.clone(),
+            provider: secrets.add_to(&self.provider),
+        }
+    }
+
     /// Construct a [`RedactionContext`] from workspace root, optional home directory, configured
     /// forbidden secret values, and process environment variables.
     #[must_use]

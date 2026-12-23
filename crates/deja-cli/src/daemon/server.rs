@@ -481,6 +481,7 @@ async fn handle_connection(
                                             session_key: acquired.session_key().to_string(),
                                             warm_hit: acquired.warm_hit(),
                                             checkpoints: true,
+                                            device_commands: true,
                                         };
                                         lease = Some(acquired);
                                         if write_ndjson_frame(&mut writer, &msg).await.is_err() {
@@ -726,6 +727,29 @@ async fn dispatch_driver_op(
             .map(|()| WireDriverValue::Unit),
         DriverOp::AddMedia { paths } => driver
             .add_media(&paths, &cancel)
+            .await
+            .map(|()| WireDriverValue::Unit),
+        DriverOp::GetClipboard => driver
+            .get_clipboard(&cancel)
+            .await
+            .map(WireDriverValue::Clipboard),
+        DriverOp::SetClipboard { text } => driver
+            .set_clipboard(&text, &cancel)
+            .await
+            .map(|()| WireDriverValue::Unit),
+        DriverOp::SetLocation { point } => driver
+            .set_location(point, &cancel)
+            .await
+            .map(|()| WireDriverValue::Unit),
+        DriverOp::SetOrientation {
+            app_id,
+            orientation,
+        } => driver
+            .set_orientation(&app_id, orientation, &cancel)
+            .await
+            .map(|()| WireDriverValue::Unit),
+        DriverOp::SetAirplaneMode { enabled } => driver
+            .set_airplane_mode(enabled, &cancel)
             .await
             .map(|()| WireDriverValue::Unit),
         DriverOp::Hierarchy {

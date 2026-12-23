@@ -10,6 +10,7 @@ pub mod fs_safe;
 pub mod markdown_summary;
 pub mod output;
 pub mod repo_check;
+pub mod script_http;
 pub mod sim_lock;
 
 use std::collections::BTreeMap;

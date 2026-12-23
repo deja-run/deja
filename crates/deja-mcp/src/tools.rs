@@ -21,9 +21,9 @@ use deja_core::{
 use deja_flow::{
     ClassificationInput, DriverCapability, DriverError, EnvStack, FailedStepReport,
     FailureClassifier, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep,
-    MAX_PREFLIGHT_VISITS, ParsedFlow, PlatformDriver, RunFlowTarget, RunTimingBreakdown,
-    VisibleContext, count_assertions_in_closure, parse_flow, validate_closure_app_id_confinement,
-    validate_flow_app_id_confinement,
+    MAX_PREFLIGHT_VISITS, OpenBrowserStep, OpenLinkStep, ParsedFlow, PlatformDriver, RunFlowTarget,
+    RunTimingBreakdown, VisibleContext, count_assertions_in_closure, parse_flow,
+    validate_closure_app_id_confinement, validate_flow_app_id_confinement,
 };
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan, ConsumerRunRequest,
@@ -933,6 +933,8 @@ async fn execute_single_closure_attempt(
     exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
     exec_cfg.screenshot_confine_to_dir = true;
     exec_cfg.screenshot_no_clobber = true;
+    exec_cfg.script_http = Arc::clone(&config.script_http);
+    let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
         .files
@@ -944,6 +946,7 @@ async fn execute_single_closure_attempt(
 
     let executor = FlowExecutor::new(exec_cfg);
     let mut outcome: FlowExecutionOutcome = executor.execute_file(driver, &main_path, cancel).await;
+    let redaction = &redaction.with_runtime_secrets(&runtime_secrets);
 
     if !outcome.passed
         && !outcome.crash_probe_completed
@@ -3733,6 +3736,7 @@ async fn handle_deja_exec_batch(
         exec_cfg.screenshot_confine_to_dir = true;
         exec_cfg.screenshot_no_clobber = true;
         exec_cfg.capture_final_visible_context = observe_final;
+        let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
         let exec_t0 = Instant::now();
         let outcome = {
@@ -3746,6 +3750,7 @@ async fn handle_deja_exec_batch(
             return ToolDispatchResult::Cancelled;
         }
 
+        let redaction = ctx.redaction.with_runtime_secrets(&runtime_secrets);
         let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
         let total_ms = t0.elapsed().as_millis() as u64;
         let timing = RunTimingBreakdown {
@@ -3762,13 +3767,13 @@ async fn handle_deja_exec_batch(
             outcome
                 .final_visible_context
                 .as_ref()
-                .map(|vc| ctx.redaction.redact_visible_context(vc))
+                .map(|vc| redaction.redact_visible_context(vc))
         } else {
             outcome
                 .failed_step
                 .as_ref()
                 .and_then(|s| s.visible_context.as_ref())
-                .map(|vc| ctx.redaction.redact_visible_context(vc))
+                .map(|vc| redaction.redact_visible_context(vc))
         };
 
         let mut errors: Vec<String> = Vec::new();
@@ -3776,7 +3781,7 @@ async fn handle_deja_exec_batch(
             && !step.message.is_empty()
         {
             errors.push(truncate_chars(
-                &ctx.redaction.redact_str(&step.message),
+                &redaction.redact_str(&step.message),
                 MAX_OUTPUT_TAIL_CHARS,
             ));
         }
@@ -3785,7 +3790,7 @@ async fn handle_deja_exec_batch(
                 break;
             }
             errors.push(truncate_chars(
-                &ctx.redaction.redact_str(hook_err),
+                &redaction.redact_str(hook_err),
                 MAX_OUTPUT_TAIL_CHARS,
             ));
         }
@@ -3823,7 +3828,7 @@ async fn handle_deja_exec_batch(
             out.insert("failure".to_string(), json!(failure));
         }
         if let Some(ref step) = outcome.failed_step {
-            let mut step = redact_failed_step(&ctx.redaction, &step.to_report());
+            let mut step = redact_failed_step(&redaction, &step.to_report());
             if steps_val.is_array() {
                 // Array steps are re-serialized onto one line, so a line number means nothing.
                 step.flow_line = None;
@@ -3833,12 +3838,21 @@ async fn handle_deja_exec_batch(
         if !errors.is_empty() {
             out.insert("errors".to_string(), json!(errors));
         }
+        if !outcome.script_logs.is_empty() {
+            let logs: Vec<String> = outcome
+                .script_logs
+                .iter()
+                .take(MAX_OUTPUT_TAIL_ITEMS)
+                .map(|line| truncate_chars(&redaction.redact_str(line), MAX_OUTPUT_TAIL_CHARS))
+                .collect();
+            out.insert("scriptLogs".to_string(), json!(logs));
+        }
         if !screenshots.is_empty() {
             out.insert("screenshots".to_string(), json!(screenshots));
         }
 
         ToolDispatchResult::Response(tool_response(
-            &ctx.redaction,
+            &redaction,
             Value::Object(out),
             !outcome.passed,
         ))
@@ -4332,16 +4346,34 @@ fn check_mcp_steps_recursive(
                         .to_string(),
                 ));
             }
-            FlowStep::OpenLink(ol) => {
+            FlowStep::AirplaneMode(_) => {
+                return Err((
+                    "DEVICE_WIDE_COMMAND_FORBIDDEN",
+                    format!(
+                        "device-wide `{}` is forbidden in app-confined MCP flows",
+                        step.command_name()
+                    ),
+                ));
+            }
+            FlowStep::RunScript(_) if !allow_file_and_media => {
+                return Err((
+                    "CONFINEMENT_ERROR",
+                    "`runScript` is not allowed in `deja_exec_batch`; use `evalScript`, or `deja_remember` with a workspace flow"
+                        .to_string(),
+                ));
+            }
+            FlowStep::OpenLink(OpenLinkStep { link: url, .. })
+            | FlowStep::OpenBrowser(OpenBrowserStep { url, .. }) => {
+                let command = step.command_name();
                 if platform != "web" {
                     return Err((
                         "DEVICE_WIDE_COMMAND_FORBIDDEN",
                         format!(
-                            "`openLink` is forbidden in app-confined MCP flows on `{platform}` because it can open external apps outside `{expected_app_id}`"
+                            "`{command}` is forbidden in app-confined MCP flows on `{platform}` because it can open external apps outside `{expected_app_id}`"
                         ),
                     ));
                 }
-                validate_web_open_link_origin(&ol.link, expected_app_id, env_stack)?;
+                validate_web_open_link_origin(command, url, expected_app_id, env_stack)?;
             }
             FlowStep::RunFlow(rf) => {
                 let mut child_frame = BTreeMap::new();
@@ -4507,11 +4539,12 @@ fn check_mcp_steps_recursive(
 }
 
 fn validate_web_open_link_origin(
+    command: &str,
     raw_link: &str,
     expected_app_id: &str,
     env_stack: &EnvStack,
 ) -> Result<(), (&'static str, String)> {
-    let resolved = resolve_static_template(raw_link, env_stack, "openLink")
+    let resolved = resolve_static_template(raw_link, env_stack, command)
         .map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
 
     let Some(expected_origin) = parse_loopback_origin(expected_app_id) else {
@@ -4526,7 +4559,7 @@ fn validate_web_open_link_origin(
         return Err((
             "APP_ID_CONFINEMENT",
             format!(
-                "openLink target `{resolved}` must be a loopback http:// or https:// URL matching `{expected_app_id}`"
+                "{command} target `{resolved}` must be a loopback http:// or https:// URL matching `{expected_app_id}`"
             ),
         ));
     };
@@ -4534,7 +4567,7 @@ fn validate_web_open_link_origin(
         return Err((
             "APP_ID_CONFINEMENT",
             format!(
-                "openLink target `{resolved}` escapes configured web origin `{expected_app_id}`"
+                "{command} target `{resolved}` escapes configured web origin `{expected_app_id}`"
             ),
         ));
     }

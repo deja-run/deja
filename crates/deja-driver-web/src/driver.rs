@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use deja_core::CrashSignalSource;
 use deja_flow::{
-    ActAction, ActOutcome, ActPayload, DriverCapabilities, DriverCapability, DriverCrashSignal,
-    DriverError, DriverFuture, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
-    SwipeParams, UiHierarchy, UiPoint, UnsupportedCapability,
+    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
+    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint, UnsupportedCapability,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -148,6 +148,14 @@ struct ActiveHandle {
     ids: PageSessionIds,
 }
 
+/// What the flow set on its simulated device. Chromium keeps these per page, so every new page of
+/// the flow gets them again, just as a phone keeps them when an app restarts.
+#[derive(Debug, Clone, Copy, Default)]
+struct Emulation {
+    location: Option<GeoPoint>,
+    orientation: Option<DeviceOrientation>,
+}
+
 /// Native Chromium CDP [`PlatformDriver`].
 #[derive(Debug)]
 pub struct WebDriver {
@@ -163,6 +171,7 @@ pub struct WebDriver {
     /// triggers fresh `BrowserContext` rotation on the next [`PlatformDriver::ensure_session`]
     /// while keeping Chromium warm.
     context_dirty: AtomicBool,
+    emulation: StdMutex<Emulation>,
     /// `true` once an active session crashes, detaches, disconnects, or fails mid-rotation.
     /// While `true`, mid-flow operations fail closed instead of silently respawning `about:blank`;
     /// only an explicit [`PlatformDriver::ensure_session`] (or [`PlatformDriver::shutdown`]) clears it.
@@ -189,6 +198,7 @@ impl WebDriver {
             browser_exit_crash: StdMutex::new(None),
             attach_count: AtomicU64::new(0),
             context_dirty: AtomicBool::new(false),
+            emulation: StdMutex::new(Emulation::default()),
             session_broken: AtomicBool::new(false),
             last_clipped_hash: StdMutex::new(None),
         }
@@ -214,6 +224,100 @@ impl WebDriver {
         {
             DEFAULT_NETWORK_SETTLE_CAP
         }
+    }
+
+    fn update_emulation(&self, update: impl FnOnce(&mut Emulation)) {
+        update(&mut self.emulation.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// Puts the flow's location and orientation on a new page.
+    async fn restore_emulation(
+        &self,
+        handle: &ActiveHandle,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let emulation = *self.emulation.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(point) = emulation.location {
+            self.emulate_location(handle, point, cancel).await?;
+        }
+        if let Some(orientation) = emulation.orientation {
+            self.emulate_orientation(handle, orientation, cancel)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn emulate_location(
+        &self,
+        handle: &ActiveHandle,
+        point: GeoPoint,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.mark_context_dirty();
+        // Without the permission, pages see an error instead of the location.
+        handle
+            .cdp
+            .call_browser(
+                "Browser.setPermission",
+                json!({
+                    "permission": { "name": "geolocation" },
+                    "setting": "granted",
+                    "browserContextId": handle.ids.browser_context_id,
+                }),
+                self.config.request_timeout,
+                cancel,
+            )
+            .await?;
+        handle
+            .cdp
+            .call_session(
+                &handle.ids.session_id,
+                "Emulation.setGeolocationOverride",
+                json!({
+                    "latitude": point.latitude,
+                    "longitude": point.longitude,
+                    "accuracy": 1,
+                }),
+                self.config.request_timeout,
+                cancel,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Swaps the sides of the viewport where needed and reports the orientation to the page.
+    async fn emulate_orientation(
+        &self,
+        handle: &ActiveHandle,
+        orientation: DeviceOrientation,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.mark_context_dirty();
+        let size = self.config.screen_size;
+        let (short, long) = (size.width.min(size.height), size.width.max(size.height));
+        let (width, height, kind, angle) = match orientation {
+            DeviceOrientation::Portrait => (short, long, "portraitPrimary", 0),
+            DeviceOrientation::LandscapeLeft => (long, short, "landscapePrimary", 90),
+            DeviceOrientation::LandscapeRight => (long, short, "landscapeSecondary", 270),
+            DeviceOrientation::UpsideDown => (short, long, "portraitSecondary", 180),
+        };
+        handle
+            .cdp
+            .call_session(
+                &handle.ids.session_id,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": 1,
+                    "mobile": false,
+                    "screenOrientation": { "type": kind, "angle": angle },
+                }),
+                self.config.request_timeout,
+                cancel,
+            )
+            .await?;
+        Ok(())
     }
 
     fn mark_context_dirty(&self) {
@@ -522,6 +626,7 @@ impl WebDriver {
     }
 
     async fn teardown_locked(&self) {
+        self.update_emulation(|emulation| *emulation = Emulation::default());
         self.context_dirty.store(false, Ordering::SeqCst);
         self.session_broken.store(false, Ordering::SeqCst);
         {
@@ -604,9 +709,10 @@ impl WebDriver {
             cdp: handle.cdp.clone(),
             ids: new_ids,
         };
+        self.context_dirty.store(false, Ordering::SeqCst);
+        self.restore_emulation(&new_handle, cancel).await?;
         self.set_handle(Some(new_handle.clone()));
         self.session_broken.store(false, Ordering::SeqCst);
-        self.context_dirty.store(false, Ordering::SeqCst);
         Ok(new_handle)
     }
 
@@ -654,6 +760,7 @@ impl WebDriver {
                 session_id,
             },
         };
+        self.restore_emulation(&new_handle, cancel).await?;
         self.set_handle(Some(new_handle.clone()));
         self.session_broken.store(false, Ordering::SeqCst);
         Ok(new_handle)
@@ -1477,6 +1584,8 @@ impl PlatformDriver for WebDriver {
                     && !current.cdp.is_closed()
                     && !current.cdp.is_detached()
                 {
+                    // The next flow starts without the location and orientation of this one.
+                    self.update_emulation(|emulation| *emulation = Emulation::default());
                     let _ = self
                         .reset_browser_context_locked(&current, cancel)
                         .await
@@ -1623,6 +1732,37 @@ impl PlatformDriver for WebDriver {
             self.navigate_and_settle(&handle, &validated, cancel)
                 .await
                 .map_err(|err| self.map_active_err(&handle, "open_link", err))
+        })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        point: GeoPoint,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let handle = self.require_active_handle(cancel).await?;
+            self.emulate_location(&handle, point, cancel)
+                .await
+                .map_err(|err| self.map_active_err(&handle, "set_location", err))?;
+            self.update_emulation(|emulation| emulation.location = Some(point));
+            Ok(())
+        })
+    }
+
+    fn set_orientation<'a>(
+        &'a self,
+        _app_id: &'a str,
+        orientation: DeviceOrientation,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let handle = self.require_active_handle(cancel).await?;
+            self.emulate_orientation(&handle, orientation, cancel)
+                .await
+                .map_err(|err| self.map_active_err(&handle, "set_orientation", err))?;
+            self.update_emulation(|emulation| emulation.orientation = Some(orientation));
+            Ok(())
         })
     }
 

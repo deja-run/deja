@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backoff::{HashableNode, hash_hierarchy_nodes};
 use crate::capabilities::{
-    DriverCapabilities, ObservationSource, UnsupportedCapability, VisibleContext,
+    DriverCapabilities, DriverCapability, ObservationSource, UnsupportedCapability, VisibleContext,
 };
 use crate::selector::{self, Selector};
 
@@ -749,6 +749,91 @@ pub enum DriverError {
     Io(#[from] std::io::Error),
 }
 
+/// A valid position on Earth, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeoPoint {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+impl GeoPoint {
+    pub fn new(latitude: f64, longitude: f64) -> Result<Self, String> {
+        // A range never contains NaN.
+        if !(-90.0..=90.0).contains(&latitude) {
+            return Err("latitude must be a number from -90 to 90".to_string());
+        }
+        if !(-180.0..=180.0).contains(&longitude) {
+            return Err("longitude must be a number from -180 to 180".to_string());
+        }
+        Ok(Self {
+            latitude,
+            longitude,
+        })
+    }
+
+    pub(crate) fn parse(latitude: &str, longitude: &str) -> Result<Self, String> {
+        let number = |text: &str| text.trim().parse().unwrap_or(f64::NAN);
+        Self::new(number(latitude), number(longitude))
+    }
+
+    /// Parses `latitude,longitude`.
+    pub(crate) fn parse_pair(text: &str) -> Result<Self, String> {
+        let (latitude, longitude) = text
+            .split_once(',')
+            .ok_or("a point must look like `latitude,longitude`")?;
+        Self::parse(latitude, longitude)
+    }
+
+    /// Distance along the surface.
+    pub(crate) fn meters_to(self, other: Self) -> f64 {
+        const EARTH_RADIUS_METERS: f64 = 6_371_000.0;
+        let half_sine = |from: f64, to: f64| ((to - from).to_radians() / 2.0).sin().powi(2);
+        let a = half_sine(self.latitude, other.latitude)
+            + half_sine(self.longitude, other.longitude)
+                * self.latitude.to_radians().cos()
+                * other.latitude.to_radians().cos();
+        2.0 * EARTH_RADIUS_METERS * a.sqrt().min(1.0).asin()
+    }
+}
+
+/// How the device is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DeviceOrientation {
+    Portrait,
+    LandscapeLeft,
+    LandscapeRight,
+    UpsideDown,
+}
+
+impl DeviceOrientation {
+    /// The name in flows, for example `LANDSCAPE_LEFT`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Portrait => "PORTRAIT",
+            Self::LandscapeLeft => "LANDSCAPE_LEFT",
+            Self::LandscapeRight => "LANDSCAPE_RIGHT",
+            Self::UpsideDown => "UPSIDE_DOWN",
+        }
+    }
+
+    /// Ignores case and underscores, like Maestro.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let name = text.trim().replace('_', "").to_ascii_uppercase();
+        [
+            Self::Portrait,
+            Self::LandscapeLeft,
+            Self::LandscapeRight,
+            Self::UpsideDown,
+        ]
+        .into_iter()
+        .find(|orientation| orientation.as_str().replace('_', "") == name)
+        .ok_or_else(|| {
+            "expected PORTRAIT, LANDSCAPE_LEFT, LANDSCAPE_RIGHT, or UPSIDE_DOWN".to_string()
+        })
+    }
+}
+
 /// Dyn-compatible platform abstraction implemented by iOS, Android, Web, and mock drivers.
 pub trait PlatformDriver: Send + Sync {
     /// Canonical lowercase platform identifier (`"ios"`, `"android"`, `"web"`, `"mock"`, ...).
@@ -945,6 +1030,58 @@ pub trait PlatformDriver: Send + Sync {
     ) -> DriverFuture<'a, Option<DriverCrashSignal>>;
 
     fn shutdown<'a>(&'a self) -> DriverFuture<'a, ()>;
+
+    /// Text on the device clipboard, or `None` when it holds none.
+    fn get_clipboard<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::Clipboard)) })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        _text: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::Clipboard)) })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        _point: GeoPoint,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::Location)) })
+    }
+
+    /// Turns the device. `app_id` is the app on screen.
+    fn set_orientation<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _orientation: DeviceOrientation,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::Orientation)) })
+    }
+
+    /// Switches airplane mode on or off, or to the other state for `None`.
+    fn set_airplane_mode<'a>(
+        &'a self,
+        _enabled: Option<bool>,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::AirplaneMode)) })
+    }
+
+    /// The error for a `capability` that this driver does not have.
+    fn unsupported(&self, capability: DriverCapability) -> DriverError {
+        DriverError::Unsupported(UnsupportedCapability {
+            platform: self.platform().to_string(),
+            capability,
+            reason: "the driver has no way to do this".to_string(),
+        })
+    }
 
     /// Executes an action and optionally captures a post-action hierarchy snapshot.
     ///

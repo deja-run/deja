@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::{CrashSignalSource, LaunchArgumentValue};
 use deja_flow::{
-    ActAction, ActPayload, DriverCapability, DriverError, KeyPress, LaunchOptions,
-    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiPoint,
+    ActAction, ActPayload, DeviceOrientation, DriverCapability, DriverError, GeoPoint, KeyPress,
+    LaunchOptions, ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiPoint,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -504,6 +504,8 @@ fn standard_mock_handler(
                 | "Network.enable"
                 | "Emulation.setDeviceMetricsOverride"
                 | "Emulation.setEmulatedMedia"
+                | "Emulation.setGeolocationOverride"
+                | "Browser.setPermission"
                 | "Input.dispatchMouseEvent"
                 | "Input.dispatchKeyEvent"
                 | "Input.insertText"
@@ -868,6 +870,106 @@ async fn warm_reuse_context_isolation_and_reduced_motion_toggle() {
         "disable_animations=false must not call Emulation.setEmulatedMedia"
     );
     driver2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn location_and_orientation_last_for_the_flow() {
+    let server = MockCdpServer::start(standard_mock_handler(
+        Arc::new(StdMutex::new(sample_dom_snapshot(false))),
+        Arc::new(StdMutex::new(None)),
+    ))
+    .await;
+    let driver = WebDriver::with_cdp_url_for_tests(
+        WebDriverConfig::new().with_screen_size(ScreenSize::new(1280, 800).unwrap()),
+        server.ws_url.clone(),
+    );
+    let cancel = CancellationToken::new();
+    let app = "http://127.0.0.1:4174";
+    let calls_of = |method: &str| -> Vec<(Option<String>, Value)> {
+        server
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == method)
+            .map(|call| (call.session_id, call.params))
+            .collect()
+    };
+
+    driver.ensure_session(&cancel).await.unwrap();
+    driver
+        .set_location(GeoPoint::new(37.5, -122.25).unwrap(), &cancel)
+        .await
+        .unwrap();
+    let (session, params) = calls_of("Emulation.setGeolocationOverride").remove(0);
+    assert_eq!(session.as_deref(), Some("sess-1"));
+    assert_eq!(
+        params,
+        json!({ "latitude": 37.5, "longitude": -122.25, "accuracy": 1 })
+    );
+    let (_, params) = calls_of("Browser.setPermission").remove(0);
+    assert_eq!(params["browserContextId"], "ctx-1");
+    assert_eq!(params["permission"]["name"], "geolocation");
+
+    for (orientation, width, height, kind) in [
+        (
+            DeviceOrientation::LandscapeRight,
+            1280,
+            800,
+            "landscapeSecondary",
+        ),
+        (
+            DeviceOrientation::UpsideDown,
+            800,
+            1280,
+            "portraitSecondary",
+        ),
+        (
+            DeviceOrientation::LandscapeLeft,
+            1280,
+            800,
+            "landscapePrimary",
+        ),
+        (DeviceOrientation::Portrait, 800, 1280, "portraitPrimary"),
+    ] {
+        driver
+            .set_orientation(app, orientation, &cancel)
+            .await
+            .unwrap();
+        let (_, params) = calls_of("Emulation.setDeviceMetricsOverride")
+            .pop()
+            .unwrap();
+        assert_eq!(params["width"], width);
+        assert_eq!(params["height"], height);
+        assert_eq!(params["screenOrientation"]["type"], kind);
+    }
+
+    // A restarted app is on a new page, and `clear_state` even makes a new browser context.
+    driver.stop_app(app, &cancel).await.unwrap();
+    driver.clear_state(app, &cancel).await.unwrap();
+    let sessions: Vec<_> = calls_of("Emulation.setGeolocationOverride")
+        .into_iter()
+        .filter_map(|(session, _)| session)
+        .collect();
+    assert_eq!(sessions, ["sess-1", "sess-2", "sess-3"]);
+    let (session, params) = calls_of("Emulation.setDeviceMetricsOverride")
+        .pop()
+        .unwrap();
+    assert_eq!(session.as_deref(), Some("sess-3"));
+    assert_eq!(params["width"], 800);
+
+    // The next flow starts with neither.
+    driver.ensure_session(&cancel).await.unwrap();
+    assert_eq!(calls_of("Emulation.setGeolocationOverride").len(), 3);
+    let (session, params) = calls_of("Emulation.setDeviceMetricsOverride")
+        .pop()
+        .unwrap();
+    assert_eq!(session.as_deref(), Some("sess-4"));
+    assert_eq!(params["width"], 1280);
+
+    assert!(matches!(
+        driver.set_airplane_mode(Some(true), &cancel).await,
+        Err(DriverError::Unsupported(_))
+    ));
+    driver.shutdown().await.unwrap();
 }
 
 // ===========================================================================

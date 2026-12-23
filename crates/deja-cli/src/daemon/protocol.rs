@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deja_flow::{
-    ActOutcome, ActPayload, DriverCapability, DriverCrashSignal, DriverError, KeyPress,
-    LaunchOptions, OpenLinkOptions, Selector, SwipeParams, UiHierarchy, UiNode, UiPoint,
-    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
+    ActOutcome, ActPayload, DeviceOrientation, DriverCapability, DriverCrashSignal, DriverError,
+    GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, Selector, SwipeParams, UiHierarchy, UiNode,
+    UiPoint, UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -651,6 +651,22 @@ pub enum DriverOp {
     AddMedia {
         paths: Vec<PathBuf>,
     },
+    /// Returns [`WireDriverValue::Clipboard`].
+    GetClipboard,
+    SetClipboard {
+        text: String,
+    },
+    SetLocation {
+        point: GeoPoint,
+    },
+    SetOrientation {
+        app_id: String,
+        orientation: DeviceOrientation,
+    },
+    SetAirplaneMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
     Hierarchy {
         app_id: String,
         include_system_ui: bool,
@@ -716,6 +732,7 @@ pub enum WireDriverValue {
     ScreenshotHex(String),
     CrashSignal(Option<DriverCrashSignal>),
     CheckpointScope(Option<String>),
+    Clipboard(Option<String>),
     ActOutcome(ActOutcome),
     WaitSelectorOutcome(Box<WireWaitSelectorOutcome>),
 }
@@ -866,6 +883,9 @@ pub enum ServerMessage {
         /// it, so clients never send them an op they cannot decode.
         #[serde(default)]
         checkpoints: bool,
+        /// The same for the clipboard, location, orientation, and airplane mode ops.
+        #[serde(default)]
+        device_commands: bool,
     },
     FactoryError(WireFactoryError),
     RpcResult {
@@ -969,10 +989,67 @@ mod tests {
     }
 
     #[test]
-    fn lease_acquired_from_an_older_daemon_reports_no_checkpoint_support() {
+    fn device_command_ops_round_trip() {
+        for (op, json) in [
+            (
+                DriverOp::GetClipboard,
+                serde_json::json!({"op": "getClipboard"}),
+            ),
+            (
+                DriverOp::SetClipboard {
+                    text: "a\nb".to_string(),
+                },
+                serde_json::json!({"op": "setClipboard", "text": "a\nb"}),
+            ),
+            (
+                DriverOp::SetLocation {
+                    point: GeoPoint::new(37.5, -122.25).unwrap(),
+                },
+                serde_json::json!({
+                    "op": "setLocation",
+                    "point": {"latitude": 37.5, "longitude": -122.25}
+                }),
+            ),
+            (
+                DriverOp::SetOrientation {
+                    app_id: "dev.deja.app".to_string(),
+                    orientation: DeviceOrientation::LandscapeLeft,
+                },
+                serde_json::json!({
+                    "op": "setOrientation",
+                    "app_id": "dev.deja.app",
+                    "orientation": "LANDSCAPE_LEFT"
+                }),
+            ),
+            (
+                DriverOp::SetAirplaneMode { enabled: None },
+                serde_json::json!({"op": "setAirplaneMode"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&op).unwrap(), json);
+            assert_eq!(serde_json::from_value::<DriverOp>(json).unwrap(), op);
+        }
+        for value in [
+            WireDriverValue::Clipboard(None),
+            WireDriverValue::Clipboard(Some("text".to_string())),
+        ] {
+            let json = serde_json::to_value(&value).unwrap();
+            assert_eq!(
+                serde_json::from_value::<WireDriverValue>(json).unwrap(),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn lease_acquired_from_an_older_daemon_reports_no_newer_ops() {
         let old = r#"{"type":"leaseAcquired","lease_id":7,"platform":"ios","capabilities":[],"session_key":"k","warm_hit":true}"#;
         match serde_json::from_str::<ServerMessage>(old).expect("decode older daemon reply") {
-            ServerMessage::LeaseAcquired { checkpoints, .. } => assert!(!checkpoints),
+            ServerMessage::LeaseAcquired {
+                checkpoints,
+                device_commands,
+                ..
+            } => assert!(!checkpoints && !device_commands),
             other => panic!("unexpected message: {other:?}"),
         }
     }

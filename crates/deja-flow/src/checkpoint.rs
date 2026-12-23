@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::driver::UiHierarchy;
-use crate::parser::{FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
+use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
+use crate::template::has_expression;
 
 /// Opt-in checkpoint configuration supplied by the composition root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,11 +278,38 @@ pub(crate) struct PrefixAudit {
     pub screenshots: bool,
     /// `addMedia` changes the simulator-wide media library, which snapshots do not include.
     pub adds_media: bool,
+    /// Scripts keep state in `output`, and expressions can give another value on every run.
+    pub scripts: bool,
+    /// Clipboard, location, and similar steps change something outside the saved app state, and random
+    /// input differs on every run.
+    pub other_state: bool,
 }
 
 impl PrefixAudit {
+    /// Looks for JavaScript in every string of `value`, which is a part of a flow.
+    pub fn add_expressions(&mut self, value: &impl Serialize) {
+        fn any_expression(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::String(text) => has_expression(text),
+                serde_json::Value::Array(items) => items.iter().any(any_expression),
+                serde_json::Value::Object(fields) => fields.values().any(any_expression),
+                _ => false,
+            }
+        }
+        self.scripts |= serde_json::to_value(value).map_or(true, |value| any_expression(&value));
+    }
+
+    fn add_condition(&mut self, condition: Option<&Condition>) {
+        self.scripts |= condition.is_some_and(|condition| condition.script.is_some());
+    }
+
     pub fn add_steps(&mut self, steps: &[FlowStep]) {
         for step in steps {
+            match step {
+                FlowStep::RunFlow(step) => self.add_condition(step.when.as_ref()),
+                FlowStep::Repeat(step) => self.add_condition(step.while_cond.as_ref()),
+                _ => {}
+            }
             match step {
                 FlowStep::ClearKeychain => self.keychain_clears += 1,
                 FlowStep::LaunchApp(launch) => {
@@ -300,12 +328,25 @@ impl PrefixAudit {
                     }
                 }
                 FlowStep::Repeat(repeat) => self.add_steps(&repeat.commands),
+                FlowStep::EvalScript(_) | FlowStep::RunScript(_) | FlowStep::AssertTrue(_) => {
+                    self.scripts = true;
+                }
+                FlowStep::CopyTextFrom(_)
+                | FlowStep::SetClipboard(_)
+                | FlowStep::PasteText(_)
+                | FlowStep::InputRandom(_)
+                | FlowStep::SetLocation(_)
+                | FlowStep::SetOrientation(_)
+                | FlowStep::OpenBrowser(_)
+                | FlowStep::Travel(_)
+                | FlowStep::AirplaneMode(_) => self.other_state = true,
                 _ => {}
             }
         }
     }
 
     pub fn add_flow(&mut self, flow: &ParsedFlow) {
+        self.add_expressions(flow);
         self.add_steps(&flow.steps);
         self.add_steps(&flow.header.on_flow_start);
         self.add_steps(&flow.header.on_flow_complete);
@@ -321,6 +362,12 @@ impl PrefixAudit {
             Some("the prefix takes screenshots, which every run must produce")
         } else if self.adds_media {
             Some("the prefix adds media to the simulator, which checkpoints do not save")
+        } else if self.scripts {
+            Some("the prefix runs JavaScript, which can do something else on every run")
+        } else if self.other_state {
+            Some(
+                "the prefix changes the device or types random text, which checkpoints do not save",
+            )
         } else {
             None
         }

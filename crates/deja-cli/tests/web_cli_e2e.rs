@@ -977,3 +977,113 @@ fn live_web_cli_warm_daemon_reuses_chromium_and_cleans_up_on_stop() {
         orphans.join("\n")
     );
 }
+
+/// Scripts, HTTP, random input, the clipboard, and the simulated device against a real browser.
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_scripts_and_device_commands() {
+    let ws = TempDirGuard::new("scripts-ws");
+    let isolated_tmp = TempDirGuard::new("scripts-tmp");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    fs::write(
+        public.join("index.html"),
+        r#"<!doctype html><title>Device</title>
+<p id="place">Place unknown</p><p id="shape"></p>
+<input id="field" aria-label="Field"><p id="typed"></p>
+<script src="app.js"></script>"#,
+    )
+    .unwrap();
+    fs::write(
+        public.join("app.js"),
+        r#"const show = (id, text) => { document.getElementById(id).textContent = text; };
+const shape = () => show('shape', `Shape ${innerWidth}x${innerHeight} ${screen.orientation.type}`);
+addEventListener('resize', shape);
+screen.orientation.addEventListener('change', shape);
+shape();
+navigator.geolocation.watchPosition(
+  ({ coords }) => show('place', `Place ${coords.latitude} ${coords.longitude}`),
+  (error) => show('place', `No place: ${error.message}`),
+);
+const field = document.getElementById('field');
+field.addEventListener('input', () => show('typed', `Typed ${field.value.length}: ${field.value}`));
+"#,
+    )
+    .unwrap();
+    let server = FixtureWebServer::start(public, "WC-1001");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    fs::write(
+        ws.path().join("deja.config.json"),
+        serde_json::json!({
+            "workspaceRoot": ".",
+            "platform": "web",
+            "appId": origin,
+            "adapter": "maestro-web/v1",
+            "device": "chromium",
+            "browser": "chromium",
+            "buildPath": "public",
+            "timeoutMs": 60_000,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let flows = ws.path().join("flows");
+    fs::create_dir_all(&flows).unwrap();
+    fs::write(
+        flows.join("order.js"),
+        "const response = http.get(`${maestro.appId || ORIGIN}/api/order`)\noutput.order = json(response.body).orderNumber\n",
+    )
+    .unwrap();
+    fs::write(
+        flows.join("device.yaml"),
+        format!(
+            r#"url: {origin}
+env:
+  ORIGIN: {origin}
+---
+- setLocation:
+    latitude: 37.5
+    longitude: "${{-122 - 0.25}}"
+- setOrientation: PORTRAIT
+- launchApp
+- assertVisible: Place 37.5 -122.25
+- assertVisible: Shape 720x1280 portrait-primary
+- setOrientation: LANDSCAPE_RIGHT
+- assertVisible: Shape 1280x720 landscape-secondary
+- travel:
+    points: ["37.5,-122.25", "37.5,-122.2499"]
+    speed: 100
+- assertVisible: Place 37.5 -122.2499
+- runScript: order.js
+- assertTrue: ${{output.order == 'WC-1001'}}
+- tapOn: Field
+- setClipboard: ${{output.order.toLowerCase()}}
+- pasteText
+- assertVisible: "Typed 7: wc-1001"
+- eraseText
+- inputRandomNumber:
+    length: 5
+- assertVisible: "Typed 5: [0-9]{{5}}"
+- copyTextFrom:
+    id: shape
+- assertTrue: ${{maestro.copiedText.startsWith('Shape 1280')}}
+- openBrowser: ${{ORIGIN}}/?again
+- assertVisible: Place 37.5 -122.2499
+- toggleAirplaneMode
+"#
+        ),
+    )
+    .unwrap();
+    let out = run_deja(
+        ws.path(),
+        isolated_tmp.path(),
+        &["test", "flows/device.yaml", "--json"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("{err}: {stdout}{}", String::from_utf8_lossy(&out.stderr)));
+    // Everything up to the last step works. A browser has no airplane mode.
+    let failed = &report["goals"][0]["report"]["failedStep"];
+    assert_eq!(failed["command"], "toggleAirplaneMode", "{report:#}");
+    assert_eq!(out.status.code(), Some(1));
+}

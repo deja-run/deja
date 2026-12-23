@@ -1951,20 +1951,11 @@ env:
 async fn unsupported_capabilities_and_commands_fail_closed() {
     // 1. Parser fail-closed checks.
     let unsupported_flows = [
-        ("runScript", "- runScript: login.js\n"),
-        ("evalScript", "- evalScript: ${output.x = 1}\n"),
         ("assertScreenshot", "- assertScreenshot: golden.png\n"),
         ("assertNoDefectsWithAi", "- assertNoDefectsWithAi: {}\n"),
+        ("assertWithAI", "- assertWithAI: looks right\n"),
         ("startRecording", "- startRecording: out.mp4\n"),
-        ("assertTrue", "- assertTrue: ${1 == 1}\n"),
-        (
-            "when.true",
-            "- runFlow:\n    when:\n      true: ${foo == 'bar'}\n    commands:\n      - back\n",
-        ),
-        (
-            "while.true",
-            "- repeat:\n    while:\n      true: ${count < 3}\n    commands:\n      - back\n",
-        ),
+        ("stopRecording", "- stopRecording: out.mp4\n"),
         ("magicTap", "- magicTap: \"Submit\"\n"),
     ];
     for (expected_cmd, yaml) in unsupported_flows {
