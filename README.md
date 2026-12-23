@@ -88,7 +88,7 @@ tags: [core]
 - assertVisible: "Welcome back"
 ```
 
-**3. Run it** on simulators that are already booted:
+**3. Run it.** Déjà uses only the simulators you name, and boots one if it is shut down:
 
 ```sh
 deja doctor                                  # check Xcode, simulators and Chromium

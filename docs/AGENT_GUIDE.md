@@ -44,7 +44,7 @@ deja guide                                       # print this guide
 
 Commands that work with an app read `deja.config.json` in the current directory, or the file given with `--config`. Add `--json` for machine-readable output. `deja <command> --help` lists every option.
 
-`--shards <n>` needs at least `n` different `--devices`. Déjà never boots or picks a simulator itself.
+`--shards <n>` needs at least `n` different `--devices`. Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down.
 
 ## When a Run Fails
 
@@ -69,7 +69,16 @@ Commands that work with an app read `deja.config.json` in the current directory,
 
 ## MCP Tools
 
-`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember` and `deja_exec_batch`. The app, device and store come from the config and flags; no tool can change them. One run at a time can write to a store, so start one `deja mcp --store <id>` per device.
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember` and `deja_exec_batch`. The app, device and store come from the config and flags; no tool can change them.
+
+To run several servers in parallel, give each one its own device **and** its own store. `--store` alone does not change the device:
+
+```sh
+deja mcp --device <udid1> --store <udid1>
+deja mcp --device <udid2> --store <udid2>
+```
+
+Or give each server its own `--config` with a different `device`, and still pass a different `--store`.
 
 ## Platforms and Limits
 

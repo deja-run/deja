@@ -179,7 +179,9 @@ const SYNTHETIC_HOME_USERS: &[&str] = &["example", "user"];
 fn contains_private_home_path(text: &str) -> bool {
     ["/Users/", "/home/"].iter().any(|root| {
         text.match_indices(root).any(|(pos, _)| {
-            if *root == "/home/" && continues_relative_path(&text[..pos]) {
+            if *root == "/home/"
+                && (continues_relative_path(&text[..pos]) || continues_http_url(&text[..pos]))
+            {
                 return false;
             }
             let rest = &text[pos + root.len()..];
@@ -203,6 +205,48 @@ fn continues_relative_path(before: &str) -> bool {
         (Some(last), _) => last.is_alphanumeric(),
         (None, _) => false,
     }
+}
+
+/// Whether the text before `/home/` is an HTTP(S) URL up to there, as in `http://[::1]:3000`.
+///
+/// Queries, fragments and `:`-separated lists do not count: `/home/` after those can be a real path.
+fn continues_http_url(before: &str) -> bool {
+    let is_url_char = |c: char| c.is_ascii_alphanumeric() || "-._~%/:[]@".contains(c);
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_url_char(c))
+        .last()
+        .map_or(before.len(), |(index, _)| index);
+    let Some((scheme, rest)) = before[start..].rsplit_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if !(scheme.ends_with("http") || scheme.ends_with("https")) {
+        return false;
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if path.contains([':', '[', ']', '@']) {
+        return false;
+    }
+    let host_and_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (host_is_valid, port) = match host_and_port.strip_prefix('[') {
+        Some(ipv6) => match ipv6.split_once(']') {
+            Some((address, port)) => (address.contains(':'), port),
+            None => return false,
+        },
+        None => {
+            let end = host_and_port.find(':').unwrap_or(host_and_port.len());
+            (end > 0, &host_and_port[end..])
+        }
+    };
+    let port_is_valid = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    host_is_valid && port_is_valid
 }
 
 fn scan_secret_leaks(contents: &str) -> Vec<&'static str> {
@@ -926,6 +970,44 @@ mod tests {
             ] {
                 assert_eq!(scan_secret_leaks(&text), ["private home path"], "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn allows_home_segments_of_http_urls() {
+        for (origin, page) in [
+            ("http://[::1]", "dashboard"),
+            ("http://[::1]:3000", "dashboard"),
+            ("https://[::1]:8443", "app"),
+            ("http://127.0.0.1:3000", "dashboard"),
+            ("HTTPS://example.com/app-", "page"),
+        ] {
+            let url = format!("{origin}{}", home("home", page));
+            for text in [
+                url.clone(),
+                format!("[link]({url})"),
+                format!("url=\"{url}\""),
+            ] {
+                assert!(scan_secret_leaks(&text).is_empty(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn flags_home_paths_near_urls() {
+        let linux = home("home", "alice/project");
+        for text in [
+            format!("http://[::1]{} {linux}", home("home", "dashboard")),
+            format!("http://[::1]:3000/?file={linux}"),
+            format!("http://[::1]:3000/#{linux}"),
+            format!("http://[::1]:{linux}"),
+            format!("https://example.com/a:{linux}"),
+            format!("file://{linux}"),
+            format!("http://{linux}"),
+            format!("[::1]{linux}"),
+            format!("http://[::1]:3000 {}", home("Users", "alice/project")),
+        ] {
+            assert_eq!(scan_secret_leaks(&text), ["private home path"], "{text}");
         }
     }
 

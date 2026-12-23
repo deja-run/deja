@@ -464,7 +464,7 @@ fn resolve_devices(
         let shards = shards as usize;
         if shards > devices.len().max(1) {
             return Err(format!(
-                "`--shards {shards}` needs `--devices` with at least {shards} different targets (got {}); Déjà never boots or picks devices itself",
+                "`--shards {shards}` needs `--devices` with at least {shards} different targets (got {}); Déjà never picks devices itself",
                 devices.len()
             ));
         }

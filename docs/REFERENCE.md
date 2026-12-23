@@ -36,7 +36,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
-| `mcp [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
+| `mcp [--device <id>] [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
 `-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--store <id>` keeps this run's history in its own store (see
@@ -74,7 +74,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `-e`, `--env KEY=VAL` | Repeatable. Order of precedence, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, `env` in the flow, `-e`. |
 | `--platform`, `--app-id` | `--platform` must match the config's platform. `--app-id` replaces its `appId`. |
 | `--device`, `--devices` | Repeatable or comma-separated. Flows are spread over all of them, each with its own store. Without it, the configured device runs everything. |
-| `--shards <n>` | Use the first `n` of `--devices`. Fewer than `n` different devices is an error (exit `2`): Déjà never boots or picks a simulator itself. |
+| `--shards <n>` | Use the first `n` of `--devices`. Fewer than `n` different devices is an error (exit `2`): Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down. |
 | `--shard <k/n>` | Run part `k` of `n`, for splitting one suite over CI jobs. The parts never overlap and together cover the suite. A part with no flows passes. |
 | `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
@@ -950,7 +950,7 @@ validation, when it is still in `.deja/reports`). It goes through the same redac
 
 ### MCP server
 
-`deja mcp [--config <file>] [--store <id>]` (DEJA-9) is a stdio MCP server, so a coding agent in a
+`deja mcp [--config <file>] [--device <id>] [--store <id>]` (DEJA-9) is a stdio MCP server, so a coding agent in a
 worktree can run the loop: edit the app, build, call `deja_run`, read a structured result.
 Stdout carries the protocol and nothing else; warnings go to stderr. It exits when the host closes stdin.
 
@@ -1002,7 +1002,7 @@ What the server will not do, whatever a tool call says:
   clipboard commands use only the text that the flow copied itself, never the device's clipboard.
 - One writer per store: a second `deja_run`, `deja_remember` or `deja_explore` while one is running is
   refused at once with `error.code` `STORE_LOCKED`. `deja_list` and `deja_inspect` never take the lock.
-  Run one `deja mcp --store <id>` per device.
+  Run one `deja mcp --device <id> --store <id>` per device; `--store` alone does not change the device.
 - The server never edits app source, commits or opens a PR. The MCP request's abort signal is passed to
   the call; as in the facade, a Maestro flow that already started is not interrupted, so a cancelled
   call can keep the device and the store lock until that flow ends (at most `maestro.timeoutMs`).
@@ -1057,8 +1057,8 @@ A store has one writer. To run several devices at once, start one `deja` per dev
 store id, for example a simulator UDID:
 
 ```sh
-deja run checkout --store "$UDID1" &   # .deja/memory/stores/<UDID1>/
-deja run checkout --store "$UDID2" &
+deja run checkout --device "$UDID1" --store "$UDID1" &   # .deja/memory/stores/<UDID1>/
+deja run checkout --device "$UDID2" --store "$UDID2" &
 ```
 
 Ids are 1 to 128 of `[A-Za-z0-9._-]`, starting with a letter or digit. Flow files stay shared in
