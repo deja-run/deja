@@ -11,8 +11,8 @@ use deja_core::{
     assertions_sha256, collect_flow_closure, empty_walk_manifest,
 };
 use deja_explore::{
-    AppliedHeal, ApplyContext, ApplyError, ChooserFuture, CleanState, ElementChoice,
-    ElementChooser, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
+    AppliedHeal, ApplyContext, ApplyError, CleanState, ElementChoice, ElementChooser,
+    ElementChooserFuture, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
     HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_added_forbidden_values,
     check_receipt, heal_flow, is_healed_closure, manifest_sha256, resolve_flow,
 };
@@ -448,7 +448,7 @@ impl ElementChooser for Model {
         command: &'a str,
         missing: &'a SelectorQuery,
         elements: &'a [ElementChoice],
-    ) -> ChooserFuture<'a> {
+    ) -> ElementChooserFuture<'a> {
         let request = format!("{command} {missing:?} {elements:?}");
         self.seen.lock().unwrap().push(request);
         Box::pin(async { self.answer.clone() })

@@ -1509,35 +1509,83 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
         "child process {child_pid} in Chromium process group must not survive teardown"
     );
 
-    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile.
-    let crash_chrome = ws_dir.path().join("crash-chrome.sh");
-    write_executable(
-        &crash_chrome,
-        "#!/bin/sh\necho 'fatal gpu error' >&2\nexit 42\n",
-    );
-    let err = ManagedBrowser::launch(
-        &BrowserLaunchOptions {
-            executable: crash_chrome,
-            headless: true,
-            screen_size: ScreenSize::default(),
-            startup_timeout: Duration::from_secs(5),
-            env: BTreeMap::new(),
-            isolate_network: false,
-        },
-        &cancel,
-    )
-    .await
-    .expect_err("early exit must fail launch");
-    match err {
-        WebDriverError::BrowserExitedEarly {
-            status,
-            stderr_tail,
-        } => {
-            assert_eq!(status, Some(42));
-            assert!(stderr_tail.contains("fatal gpu error"));
+    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile, also
+    // when stderr closes well before the exit status is there.
+    for (name, last_lines) in [
+        ("crash-chrome.sh", "exit 42"),
+        ("slow-crash-chrome.sh", "exec 2>&-\n/bin/sleep 0.2\nexit 42"),
+    ] {
+        let crash_chrome = ws_dir.path().join(name);
+        write_executable(
+            &crash_chrome,
+            &format!("#!/bin/sh\necho 'fatal gpu error' >&2\n{last_lines}\n"),
+        );
+        let err = ManagedBrowser::launch(
+            &BrowserLaunchOptions {
+                executable: crash_chrome,
+                headless: true,
+                screen_size: ScreenSize::default(),
+                startup_timeout: Duration::from_secs(5),
+                env: BTreeMap::new(),
+                isolate_network: false,
+            },
+            &cancel,
+        )
+        .await
+        .expect_err("early exit must fail launch");
+        match err {
+            WebDriverError::BrowserExitedEarly {
+                status,
+                stderr_tail,
+            } => {
+                assert_eq!(status, Some(42), "{name}");
+                assert!(stderr_tail.contains("fatal gpu error"), "{name}");
+            }
+            other => panic!("expected BrowserExitedEarly, got {other:?}"),
         }
-        other => panic!("expected BrowserExitedEarly, got {other:?}"),
     }
+}
+
+/// A helper process keeps stderr open past the startup deadline, but the exit was seen before it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exit_seen_before_the_startup_deadline_is_never_reported_as_a_timeout() {
+    let dir = TempDir::new("exit-near-deadline");
+    let chrome = dir.path().join("chrome.sh");
+    write_executable(
+        &chrome,
+        "#!/bin/sh\necho 'fatal gpu error' >&2\n/bin/sleep 5 &\nexit 42\n",
+    );
+    let options = BrowserLaunchOptions {
+        executable: chrome,
+        headless: true,
+        screen_size: ScreenSize::default(),
+        // Shorter than the wait for the end of stderr.
+        startup_timeout: Duration::from_millis(400),
+        env: BTreeMap::new(),
+        isolate_network: false,
+    };
+    // On a busy computer the script itself can take too long to start, which is a real timeout.
+    for _ in 0..10 {
+        let started = std::time::Instant::now();
+        let err = ManagedBrowser::launch(&options, &CancellationToken::new())
+            .await
+            .expect_err("early exit must fail launch");
+        assert!(started.elapsed() < Duration::from_secs(4), "{err:?}");
+        match err {
+            WebDriverError::BrowserExitedEarly {
+                status,
+                stderr_tail,
+            } => {
+                assert_eq!(status, Some(42));
+                assert!(stderr_tail.contains("fatal gpu error"), "{stderr_tail}");
+                return;
+            }
+            WebDriverError::Timeout { .. } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+    panic!("the exit was always reported as a timeout");
 }
 
 #[test]
@@ -2387,6 +2435,55 @@ fn codex_r2_f6_dom_preserves_visible_text_alongside_accessible_name() {
         .match_one(&h.nodes)
         .expect("selector by visible button text must match");
     assert_eq!(by_visible.identifier, "pay_btn");
+}
+
+/// What the script reports for editable elements. `live_web_typed_text_is_only_ever_a_value` in
+/// `deja-cli` checks the script itself in a browser.
+#[test]
+fn a_contenteditable_element_is_a_text_area_that_the_graph_reads_nothing_from() {
+    let script = crate::dom::AX_DOM_SCRIPT;
+    let body = &script[script.find("function normalizeElementType").unwrap()..];
+    let (editable, role) = (body.find("el.isContentEditable"), body.find("if (role)"));
+    assert!(editable.unwrap() < role.unwrap(), "roles must not hide it");
+    assert!(
+        !script.contains("cleanText(ref.textContent)"),
+        "it holds typed text"
+    );
+
+    const TYPED: &str = "my-private-typed-text";
+    // `<p>Dear <span contenteditable></span></p>` and `<p contenteditable></p>`
+    let snapshot = |typed: Option<&str>| {
+        let node = |index: usize, parent: Option<usize>, kind: &str, label: &str| {
+            json!({
+                "index": index, "parentIndex": parent, "depth": 0, "elementType": kind,
+                "identifier": "", "label": label, "title": "", "value": null,
+                "placeholderValue": null, "enabled": true, "checked": false, "selected": false,
+                "hasFocus": false, "hittable": true, "isOnScreen": true,
+                "frame": { "x": 0, "y": 100 * index, "width": 300, "height": 40 },
+            })
+        };
+        let mut nodes = vec![
+            node(0, None, "StaticText", "Dear"),
+            node(1, Some(0), "TextArea", ""),
+            node(2, None, "TextArea", ""),
+        ];
+        nodes[1]["value"] = json!(typed);
+        nodes[2]["value"] = json!(typed);
+        let snapshot = json!({
+            "url": "http://127.0.0.1:4174/", "viewport": { "width": 1280, "height": 720 },
+            "truncated": false, "nodes": nodes,
+        });
+        dom_snapshot_to_hierarchy(snapshot, "http://127.0.0.1:4174", None).unwrap()
+    };
+    let redact = |text: &str| text.to_string();
+    let filled = snapshot(Some(TYPED));
+    let screen = deja_flow::observe_screen(&filled, &redact);
+    assert_eq!(screen, deja_flow::observe_screen(&snapshot(None), &redact));
+    assert!(!format!("{screen:?}").contains(TYPED));
+    // Flows can still find it.
+    let selector = deja_flow::Selector::by_text(TYPED);
+    let found = deja_flow::CompiledSelector::compile(&selector).unwrap();
+    assert!(found.match_one(&filled.nodes).is_some());
 }
 
 #[tokio::test]

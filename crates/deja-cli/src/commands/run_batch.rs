@@ -68,9 +68,9 @@ use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
     BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
     CliRunReport, RedactionContext, SelectionReason, SuiteReport, emit_summary,
-    failure_category_wire, format_batch_status_summary_line_with_selection,
-    format_cli_summary_line, outcome_wire_name, prepare_safe_junit, print_human_batch_report,
-    workspace_relative_display, write_batch_junit,
+    failure_category_wire, format_batch_status_summary_line, format_cli_summary_line,
+    outcome_wire_name, prepare_safe_junit, print_human_batch_report, workspace_relative_display,
+    write_batch_junit,
 };
 use crate::trace::resolve_trace_root;
 
@@ -1661,12 +1661,11 @@ async fn run_batch_inner(
                 // Keep `deja-summary v=1` strictly compatible with the v1 summary grammar
                 // (`outcome=error`, `failure=error`) while preserving `"cancelled"`/`"skipped"`
                 // in `CliBatchRunReport` JSON and merged JUnit XML.
-                format_batch_status_summary_line_with_selection(
+                format_batch_status_summary_line(
                     &entry.goal,
                     "error",
                     "error",
                     &batch_report.build_fingerprint,
-                    entry.selection_reason,
                     &redaction,
                 )
             };

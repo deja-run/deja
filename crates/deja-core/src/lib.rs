@@ -11,6 +11,7 @@ pub mod flow_assertions;
 pub mod flow_closure;
 pub mod flow_references;
 pub mod flow_scalars;
+pub mod graph;
 pub mod heal;
 pub mod manifest;
 pub mod network;
@@ -69,6 +70,11 @@ pub use flow_references::{
     FlowReference, FlowReferenceCommand, FlowReferenceKind, find_flow_references,
 };
 pub use flow_scalars::find_flow_strings;
+pub use graph::{
+    BrokenEdge, BrokenEdgeReason, EdgeObservation, GraphActionKind, GraphDiff, GraphEdge,
+    GraphPath, GraphPathStep, LAUNCH_SCREEN, ObservedElement, ScreenNode, UiTransitionGraph,
+    compute_screen_fingerprint_v2, diff_graphs, element_key, normalize_volatile_text,
+};
 pub use heal::{
     CandidateElement, ChangedStep, DEFAULT_MAX_CHANGED_STEPS, DEFAULT_MIN_CONFIDENCE,
     HealGuardConfig, HealGuardError, HealPatchAudit, NormalizedBounds, ScoredCandidate,

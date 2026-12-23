@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use crate::adb::{
     Adb, AdbForwardGuard, AnimationScaleGuard, apply_clock_offset_ms, device_lock_key,
-    validate_package_id,
+    server_scoped_serial, validate_package_id,
 };
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
@@ -345,7 +345,13 @@ impl AndroidDriver {
         if let Some(ref dir) = self.device_locks_dir {
             return acquire_device_lock_in_dir(dir, lock_key);
         }
-        acquire_device_lock(lock_key, &self.config.env)
+        let guard = acquire_device_lock(lock_key, &self.config.env)?;
+        guard.record_holder(&self.scoped_serial());
+        Ok(guard)
+    }
+
+    fn scoped_serial(&self) -> String {
+        server_scoped_serial(&self.serial, &self.config.env)
     }
 
     fn cached_lock_key(&self) -> Option<String> {
@@ -360,7 +366,7 @@ impl AndroidDriver {
             return Ok(key);
         }
         if self.serial.starts_with("emulator-") {
-            let key = device_lock_key(&self.serial, None);
+            let key = device_lock_key(&self.scoped_serial(), None);
             *self
                 .resolved_lock_key
                 .lock()
@@ -603,7 +609,10 @@ impl AndroidDriver {
             .resolve_target_device(&self.serial, cancel)
             .await
             .map_err(|err| map_android_err("ensure_session", err))?;
-        let lock_key = device_lock_key(&self.serial, resolved_device.hardware_serial.as_deref());
+        let lock_key = device_lock_key(
+            &self.scoped_serial(),
+            resolved_device.hardware_serial.as_deref(),
+        );
         *self
             .resolved_lock_key
             .lock()

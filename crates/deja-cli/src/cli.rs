@@ -68,6 +68,12 @@ pub enum Commands {
     /// Show pass and flake rates, durations, and the steps that fail most, from recorded runs.
     Stats(StatsArgs),
 
+    /// Show, search, compare, or clear the map of screens and actions that runs recorded.
+    Graph(GraphArgs),
+
+    /// Find a way to a goal in the running app, write it as a flow, and verify that flow.
+    Explore(ExploreArgs),
+
     /// Static checks on consumer-owned flow manifests (`deja.walks.json`).
     Manifest(ManifestArgs),
 
@@ -766,6 +772,117 @@ pub struct StatsArgs {
     /// passed runs before it.
     #[arg(long, value_name = "PCT", value_parser = parse_percent)]
     pub budget_regression_pct: Option<f64>,
+}
+
+/// Arguments for `deja graph <command>`.
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    #[command(subcommand)]
+    pub command: GraphCommand,
+}
+
+/// `deja graph` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum GraphCommand {
+    /// Print the known screens and the actions between them.
+    Show {
+        /// `summary` is short plain text for people and agents.
+        #[arg(long, value_enum, default_value_t = GraphFormat::Summary)]
+        format: GraphFormat,
+
+        #[command(flatten)]
+        target: GraphTargetArgs,
+    },
+
+    /// Print the fewest actions from one screen to another.
+    Path {
+        /// Fingerprint, title, or part of a title or element; `launch` starts at the app launch.
+        #[arg(value_name = "FROM")]
+        from: String,
+
+        /// Fingerprint, title, or part of a title or element.
+        #[arg(value_name = "TO")]
+        to: String,
+
+        #[command(flatten)]
+        target: GraphTargetArgs,
+    },
+
+    /// Compare what two builds showed: new and missing screens, new and broken actions.
+    Diff {
+        /// Build fingerprint to compare from, or the start of one.
+        #[arg(long, value_name = "FINGERPRINT")]
+        from_build: String,
+
+        /// Build fingerprint to compare to, or the start of one.
+        #[arg(long, value_name = "FINGERPRINT")]
+        to_build: String,
+
+        #[command(flatten)]
+        target: GraphTargetArgs,
+    },
+
+    /// Delete the recorded graph of an app on one platform.
+    Clear {
+        #[command(flatten)]
+        target: GraphTargetArgs,
+    },
+}
+
+/// Which graph a `deja graph` command uses.
+#[derive(Debug, Args)]
+pub struct GraphTargetArgs {
+    /// App to use instead of the configured one.
+    #[arg(long, value_name = "ID")]
+    pub app_id: Option<String>,
+
+    /// Platform to use instead of the configured one (`ios`, `android`, or `web`).
+    #[arg(long, value_name = "PLATFORM")]
+    pub platform: Option<String>,
+
+    /// Isolated store identifier under `.deja/memory/stores/<id>/`.
+    #[arg(long, value_name = "ID")]
+    pub store: Option<String>,
+}
+
+/// Output of `deja graph show`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum GraphFormat {
+    Summary,
+    Json,
+    Mermaid,
+}
+
+/// Arguments for `deja explore <goal>`.
+#[derive(Debug, Args)]
+pub struct ExploreArgs {
+    /// Goal to reach (use `--` before goals starting with `-`).
+    #[arg(required = true, num_args = 1.., value_name = "GOAL")]
+    pub goal: Vec<String>,
+
+    /// Most actions to take before giving up.
+    #[arg(long, value_name = "N", default_value_t = 15, value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub max_steps: u32,
+
+    /// Write the verified flow to this new `.yaml` file inside the workspace.
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+
+    /// Remember the verified flow, like `deja remember` (needs `--out` with a manifest).
+    #[arg(long)]
+    pub remember: bool,
+
+    /// Never ask a model, even if `DEJA_MODEL_BASE_URL` is set.
+    #[arg(long)]
+    pub deterministic: bool,
+
+    /// Override target device / simulator UDID (`--device` > `DEJA_DEVICE` > `config.device`).
+    #[arg(long, value_name = "ID")]
+    pub device: Option<String>,
+
+    /// Isolated store identifier under `.deja/memory/stores/<id>/`.
+    #[arg(long, value_name = "ID")]
+    pub store: Option<String>,
 }
 
 /// Arguments for `deja inspect <target>`.

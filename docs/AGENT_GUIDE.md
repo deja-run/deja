@@ -57,6 +57,12 @@ deja test .maestro --heal                        # repaired flows pass as `repai
 deja verify                                      # run every goal in the manifest, write a receipt
 deja verify --check .deja/receipts/latest.json   # is this receipt intact and still true? (no device)
 
+# Learn the app and write new flows
+deja graph show                                  # known screens and the actions between them (no device)
+deja graph path launch "<screen or element>"     # fewest known actions to get there
+deja graph diff --from-build <fp> --to-build <fp> # screens and actions that changed between builds
+deja explore "<goal>" --out <new.yaml>           # find a way to a goal and write it as a verified flow
+
 # Look at results
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
@@ -97,7 +103,7 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 | `0` | Passed |
 | `1` | A flow failed, `--audit-strict` found errors, the goal is not in the manifest, or `deja doctor` is not ready |
 | `2` | Usage or configuration error |
-| `3` | No remembered flow for this goal, in a project without a manifest: use `deja remember` |
+| `3` | No remembered flow for this goal, in a project without a manifest: use `deja remember`. `deja explore`: it found no flow that passes |
 | `4` | Local memory is invalid or corrupt |
 | `5` | Another run holds the store lock |
 | `6` | The flow, its assertions or its validation do not match the manifest |
@@ -108,7 +114,10 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 
 ## MCP Tools
 
-`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_heal`, `deja_fix` and `deja_verify`. The app, device and store come from the config and flags; no tool can change them.
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_graph`, `deja_heal`, `deja_fix` and `deja_verify`, and `deja_explore` when the config sets `"mcp": { "explore": true }`. The app, device and store come from the config and flags; no tool can change them.
+
+- **Call `deja_graph` before you look around the app.** Its default `summary` costs about 400 tokens. `action: "path"` with `to` gives the taps to a screen, and `action: "frontier"` lists elements no run has used yet. It fills up on its own with every run.
+- `deja_explore` returns a verified flow as `yaml` and saves nothing. Read it, write it to a file in the workspace, then call `deja_remember`.
 
 To run several servers in parallel, give each one its own device **and** its own store. `--store` alone does not change the device:
 
@@ -125,7 +134,7 @@ Or give each server its own `--config` with a different `device`, and still pass
 - **Web (Chromium):** available, for loopback URLs only.
 - **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
 - **Repair:** `deja heal` looks for a renamed or moved element. It never changes an assertion, and it clears the app's data before each run.
-- **AI exploration:** planned. Write the first flow YAML yourself.
+- **Exploration:** `deja explore` works without a model. Set `DEJA_MODEL_BASE_URL`, `DEJA_MODEL_NAME` and `DEJA_MODEL_API_KEY` to let a model pick the steps. It taps real buttons, so use a test account.
 
 ## Privacy Rules
 

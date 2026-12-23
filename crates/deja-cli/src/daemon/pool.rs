@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use deja_driver_android::server_scoped_serial;
 use deja_driver_web::ScreenSize;
 use deja_flow::PlatformDriver;
 use sha2::{Digest, Sha256};
@@ -45,7 +46,8 @@ impl GateKey {
             },
             "android" => Self {
                 platform: "android".to_string(),
-                device: ctx.device.trim().to_string(),
+                // As in the device lock, whose holder record names the device to release.
+                device: server_scoped_serial(ctx.device.trim(), &ctx.env),
                 web_session_key: None,
             },
             "web" => Self {
@@ -773,9 +775,9 @@ impl DriverPool {
         })
     }
 
-    /// Shut down the pooled driver for an iOS `device` if no client is leasing it, so a process
-    /// outside this daemon (for example a `--no-daemon` run) can take the simulator (DEJA-89).
-    /// Other platforms always get [`ReleaseIdleOutcome::Busy`] and are never touched.
+    /// Shut down the pooled driver for an iOS or Android `device` if no client is leasing it, so a
+    /// process outside this daemon (for example a `--no-daemon` run) can take the device (DEJA-89).
+    /// Web always gets [`ReleaseIdleOutcome::Busy`] and is never touched.
     ///
     /// Takes every matching slot gate before evicting anything, so [`ReleaseIdleOutcome::Busy`]
     /// always means nothing changed. Teardown runs in its own task that keeps the gates and an
@@ -786,9 +788,9 @@ impl DriverPool {
         platform: &str,
         device: &str,
     ) -> ReleaseIdleOutcome {
-        // Only iOS: one slot per simulator, so the device-wide check cannot race a lease that
+        // Only platforms with one slot per device, so the device-wide check cannot race a lease that
         // creates a new slot for another configuration (Web can have several per device).
-        if platform != "ios" {
+        if !matches!(platform, "ios" | "android") {
             return ReleaseIdleOutcome::Busy;
         }
         let in_flight = {
@@ -839,7 +841,7 @@ impl DriverPool {
         }
 
         let teardown = tokio::spawn(async move {
-            // Hold the slot gates until each driver (and its simulator lock) is fully down, so no
+            // Hold the slot gates until each driver (and its device lock) is fully down, so no
             // lease can recreate one on this device in between.
             let _gates = guards;
             let _in_flight = in_flight;

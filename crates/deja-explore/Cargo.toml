@@ -1,6 +1,6 @@
 [package]
 name = "deja-explore"
-description = "Graph explorer, choosers, path memory, and bounded step repair over PlatformDriver"
+description = "Bounded graph-guided explorer that writes and verifies maestro/v1 flows over PlatformDriver"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
