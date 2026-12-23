@@ -72,6 +72,7 @@ deja shots .maestro --themes light,dark --status-bar-clean       # screenshots a
 deja run <goal> --trace                          # record every step (also: deja test --trace)
 deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
 deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
+deja serve [--open]                              # web dashboard of all of this, on 127.0.0.1:7788; runs until Ctrl-C
 
 # Clean up
 deja checkpoints list                            # saved app states of --checkpoints
@@ -141,5 +142,6 @@ Or give each server its own `--config` with a different `device`, and still pass
 - Never commit `.deja/`. It is local state.
 - Read a network cassette before you commit it. Known secrets and credential headers are removed, but other private data in a response body is not.
 - Failure and trace screenshots (also inside `trace.html`) and `deja shots` output are not redacted. Check them before you share them.
+- `deja serve` shows those screenshots too. Keep it on loopback. On any other address it needs `DEJA_SERVE_TOKEN`, and HTTP does not encrypt.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.

@@ -516,6 +516,7 @@ name = "deja-cli"
 version = "0.4.0"
 dependencies = [
  "base64",
+ "boa_engine",
  "clap",
  "clap_complete",
  "deja-core",

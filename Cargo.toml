@@ -69,5 +69,6 @@ libc = "0.2"
 # Contact sheets of `deja shots` (used by `deja-cli` only).
 base64 = "0.23"
 png = "0.18"
-# Sandboxed JavaScript for `evalScript`, `runScript` and `${...}` (used by `deja-flow` only).
+# Sandboxed JavaScript for `evalScript`, `runScript` and `${...}` (used by `deja-flow`, and by tests
+# of `deja-cli`).
 boa_engine = { version = "0.21.1", default-features = false }
