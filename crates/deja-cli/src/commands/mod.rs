@@ -1,5 +1,6 @@
 //! Déjà CLI subcommand implementations.
 
+pub mod changed_from;
 pub mod completions;
 pub mod daemon;
 pub mod doctor;
