@@ -4,11 +4,11 @@ Long reference material moved from the README.
 
 ## Verified support and limitations
 
-| Platform | Status in 0.4.0 | Limits |
+| Platform | Status | Limits |
 | --- | --- | --- |
 | iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
-| Android | In progress. Runs fail with a configuration error | No driver yet |
+| Android | Preview, not in 0.4.0. Runs over `adb` with an embedded UiAutomator agent. Tested against a simulated `adb`; no live-device evidence is published yet | No clipboard, location, orientation or airplane mode commands, and no `clearKeychain` |
 
 `deja explore` works on the platforms that have a driver. Repair does not ship on any platform yet
 (DEJA-72). A flow that works on one platform is not proof that it works on another. For timings against plain Maestro, see
@@ -343,13 +343,13 @@ deja runner warmup --json           # builds only when that directory is not com
 
 `warmup --json` prints `cache_hit`, `cache_key`, `build_dir` and `duration_ms`; `cache-key --json` adds
 the `cache_dir` and the Xcode version. `--device <udid>` also checks that the simulator exists. Neither
-command boots or changes a simulator. They exit `2` without Xcode and for `--platform android`, which has
-no runner to build yet; a failed build exits `1`.
+command boots or changes a simulator. They exit `2` without Xcode and for `--platform android`, whose
+agent ships prebuilt inside Déjà; a failed build exits `1`.
 
 ### Engine
 
 Déjà runs `maestro/v1` flows itself: the `deja` binary is a native Rust interpreter with its own
-drivers (`DejaXCTestRunner` on iOS, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
+drivers (`DejaXCTestRunner` on iOS, a UiAutomator agent on Android, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
 install, pin or override, and Déjà never reads or writes `~/.maestro`. Install a release binary
 with [`scripts/install.sh`](../scripts/install.sh), or pin its checksum with
 [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
@@ -379,7 +379,7 @@ workspaces.
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
 | `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
 | `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
-| Optional `crashReportGraceMs` | iOS only. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
+| Optional `crashReportGraceMs` | iOS and Android. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
 | Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | WALK-016 opt-in local retrieval proof. `local-lexical-v1` is the only implementation; defaults are 0.90 similarity and 0.15 winner margin. Missing/unsupported providers report unavailable and use the ordinary miss lifecycle. |
 | Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only loopback `appId` URLs and `browser: chromium` are accepted. |
@@ -1273,8 +1273,8 @@ failure classification, and atomic-write ordering.
 - Rust 1.89+ (edition 2024), one standalone binary with no JVM, Node, Bun or Maestro install
 - A native `maestro/v1` interpreter (`deja-flow`)
 - iOS Simulator driver with an embedded Swift XCTest runner and a Chromium driver over the Chrome
-  DevTools Protocol. An Android driver over `adb` is scaffolded but not wired into the CLI yet
-  (DEJA-66)
+  DevTools Protocol. The Android driver works over `adb` with an embedded UiAutomator agent
+  (preview)
 - SQLite through `rusqlite` (bundled), `rustls` only
 - A local stdio MCP server (`deja mcp`)
 - No fixed model or provider (see [Models](#models))

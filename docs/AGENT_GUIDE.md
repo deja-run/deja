@@ -95,7 +95,7 @@ Or give each server its own `--config` with a different `device`, and still pass
 
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
-- **Android:** in progress. Runs fail with a configuration error today.
+- **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
 - **Exploration:** `deja explore` works without a model. Set `DEJA_MODEL_BASE_URL`, `DEJA_MODEL_NAME` and `DEJA_MODEL_API_KEY` to let a model pick the steps. It taps real buttons, so use a test account.
 - **Automatic repair:** planned. Edit the flow YAML yourself.
 
