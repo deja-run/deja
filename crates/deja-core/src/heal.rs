@@ -544,15 +544,15 @@ fn first_header_change(
 /// segment, and add or remove steps.
 ///
 /// Two steps of one kind that trade places leave these counts alone, so the same rule applies to steps
-/// that are exactly equal.
+/// that do the same thing ([`step_action`]). Only this second check looks at what a step says: a spelling
+/// that it does not know can hide such a trade, but never a step that moved alone.
 fn check_steps_stay_between_assertions(
     original: &[FlatStep],
     candidate: &[FlatStep],
     asserting_files: Option<&BTreeSet<String>>,
 ) -> Result<(), HealGuardError> {
     let kind = |step: &FlatStep| step.command.clone();
-    let exact = |step: &FlatStep| step.canonical.clone();
-    let moved = moved_between_segments(original, candidate, asserting_files, exact)
+    let moved = moved_between_segments(original, candidate, asserting_files, step_action)
         .or_else(|| moved_between_segments(original, candidate, asserting_files, kind));
     match moved {
         Some(step) => Err(HealGuardError::MovedAcrossAssertion {
@@ -560,6 +560,50 @@ fn check_steps_stay_between_assertions(
         }),
         None => Ok(()),
     }
+}
+
+/// `step` as JSON in its long form: `tapOn: Save` is `{"tapOn":{"text":"Save"}}`. Without its name, and
+/// without how long it waits and whether it may fail, because the action stays the same with other ones.
+fn step_action(step: &FlatStep) -> String {
+    const NOT_THE_ACTION: &[&str] = &["label", "optional", "timeout", "delay"];
+    let fields = match step.parameters() {
+        None | Some(YamlValue::Null) => Vec::new(),
+        Some(YamlValue::Map(entries)) => entries
+            .iter()
+            .filter(|(key, _)| !NOT_THE_ACTION.contains(&key.as_str()))
+            .cloned()
+            .collect(),
+        Some(value) => {
+            let main = match step.command.as_str() {
+                "launchApp" | "stopApp" | "killApp" | "clearState" => "appId",
+                "openLink" => "link",
+                "eraseText" => "charactersToErase",
+                "pressKey" => "key",
+                "takeScreenshot" => "path",
+                "addMedia" => "files",
+                "runFlow" | "runScript" => "file",
+                "evalScript" => "script",
+                "setOrientation" => "orientation",
+                "openBrowser" => "url",
+                "setAirplaneMode" => "value",
+                // Taps, `inputText`, `copyTextFrom` and `setClipboard`.
+                _ => "text",
+            };
+            vec![(main.to_string(), value.clone())]
+        }
+    };
+    // The parser reads `5` and `"5"` as the same text.
+    let fields = fields
+        .into_iter()
+        .map(|(key, value)| {
+            let text = scalar_text(&value).map(YamlValue::String);
+            (key, text.unwrap_or(value))
+        })
+        .collect();
+    canonical_json(&YamlValue::Map(vec![(
+        step.command.clone(),
+        YamlValue::Map(fields),
+    )]))
 }
 
 /// The first `key` that fewer steps of one segment have in `candidate`, and more steps of another.
@@ -2023,15 +2067,92 @@ appId: com.example.notes
 
     #[test]
     fn rejects_steps_that_trade_places_across_an_assertion() {
-        let result = validate_assertion_locked_patch(
-            "- tapOn: Save\n- assertVisible: Saved\n- tapOn: Back\n",
-            "- tapOn: Back\n- assertVisible: Saved\n- tapOn: Save\n",
-            &HealGuardConfig::default(),
+        let check = |first: &str, second: &str, new_first: &str, new_second: &str| {
+            let flow = |one: &str, two: &str| format!("- {one}\n- assertVisible: Ready\n- {two}\n");
+            validate_assertion_locked_patch(
+                &flow(first, second),
+                &flow(new_first, new_second),
+                &HealGuardConfig::default(),
+            )
+        };
+        let trades = [
+            ["tapOn: Save", "tapOn: Back", "tapOn: Back", "tapOn: Save"],
+            // The same, but written differently too.
+            [
+                "tapOn: Save",
+                "tapOn: Back",
+                "tapOn: {text: Back}",
+                "tapOn: {text: Save}",
+            ],
+            [
+                "tapOn: {text: Save, index: 1}",
+                "tapOn: Back",
+                "tapOn: {text: Back, label: x, timeout: 9, delay: 1}",
+                "tapOn: {optional: false, index: 1, text: Save}",
+            ],
+            [
+                "doubleTapOn: A",
+                "doubleTapOn: 5",
+                "doubleTapOn: {text: '5'}",
+                "doubleTapOn: {text: A}",
+            ],
+            [
+                "longPressOn: A",
+                "longPressOn: B",
+                "longPressOn: {text: B}",
+                "longPressOn: {text: A}",
+            ],
+            [
+                "inputText: A",
+                "inputText: B",
+                "inputText: {text: B}",
+                "inputText: {text: A}",
+            ],
+            [
+                "openLink: 'a:b'",
+                "openLink: 'a:c'",
+                "openLink: {link: 'a:c'}",
+                "openLink: {link: 'a:b'}",
+            ],
+            [
+                "launchApp",
+                "launchApp: a.b",
+                "launchApp: {appId: a.b}",
+                "launchApp: {}",
+            ],
+            [
+                "stopApp: a.b",
+                "stopApp: c.d",
+                "stopApp: {appId: c.d}",
+                "stopApp: {appId: a.b}",
+            ],
+            [
+                "clearState: a.b",
+                "clearState: c.d",
+                "clearState: {appId: c.d}",
+                "clearState: {appId: a.b}",
+            ],
+            [
+                "eraseText: 3",
+                "eraseText: 4",
+                "eraseText: {charactersToErase: 4}",
+                "eraseText: {charactersToErase: 3}",
+            ],
+        ];
+        for [first, second, new_first, new_second] in trades {
+            let result = check(first, second, new_first, new_second);
+            assert!(
+                matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+                "{first} / {second}: {result:?}"
+            );
+        }
+        let edited = check(
+            "tapOn: Save",
+            "tapOn: Back",
+            "tapOn: {text: Save note}",
+            "tapOn: {text: Go back}",
         );
-        assert!(
-            matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
-            "{result:?}"
-        );
+        assert!(edited.is_ok(), "{edited:?}");
     }
 
     #[test]

@@ -1230,7 +1230,7 @@ holds a `secrets` value, a repair may keep it but not add another one.
 
 Assertions, and subflows that have one, cut a flow into segments. If a repair leaves fewer steps of one command, such as `tapOn`,
 in one segment and more in another, Déjà treats it as a moved step and refuses it, however the step is written. The same goes
-for exactly equal steps, so two steps cannot trade places. Editing steps where they are, in any segment, is fine.
+for steps that do the same thing, such as `tapOn: Save` and `tapOn: {text: Save}`, so two steps cannot trade places. Editing steps where they are, in any segment, is fine.
 
 **Writing.** Without `--apply`, no flow file changes. With it, Déjà replaces the flow files atomically, saves the diff
 in `.deja/patches/`, and records the repair in the store and, for a manifest goal, in `deja.walks.json`. It refuses if a file has changed
