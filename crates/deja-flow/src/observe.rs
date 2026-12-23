@@ -313,19 +313,6 @@ fn is_text_input(element_type: &str) -> bool {
     KINDS.iter().any(|kind| leaf.ends_with(kind))
 }
 
-/// The nodes that make up a screen: [`app_nodes`] without the content of text fields, which is what
-/// the user typed, or comes and goes with it like a clear button.
-fn screen_nodes(hierarchy: &UiHierarchy) -> Vec<&UiNode> {
-    let fields = subtree_node_ids(&hierarchy.nodes, |node| is_text_input(&node.element_type));
-    let mut nodes = app_nodes(&hierarchy.nodes);
-    nodes.retain(|node| {
-        !node
-            .parent_index
-            .is_some_and(|parent| fields.contains(&parent))
-    });
-    nodes
-}
-
 fn is_static_text(node: &UiNode) -> bool {
     let leaf = element_type_leaf(&node.element_type);
     ["StaticText", "Text", "TextView", "Label"]
@@ -333,23 +320,86 @@ fn is_static_text(node: &UiNode) -> bool {
         .any(|kind| leaf.eq_ignore_ascii_case(kind))
 }
 
-/// The name of an element. Never something the user typed.
-///
-/// The value can be that. For text fields, so can the label (Android puts the content there) and the
-/// title (Web, for editable elements). The Android title also only shows up once the field has content.
-/// That leaves the placeholder.
-fn node_label(node: &UiNode) -> &str {
-    if is_text_input(&node.element_type) {
-        return node.placeholder_value.as_deref().unwrap_or_default();
+/// The parts of a hierarchy that make up a screen, and what they are called.
+struct Screen<'a> {
+    /// [`app_nodes`] without the content of text fields, which is what the user typed, or comes and
+    /// goes with it like a clear button.
+    nodes: Vec<&'a UiNode>,
+    /// Text fields and everything around them.
+    may_show_typed: HashSet<usize>,
+    /// How many nodes use each id.
+    ids: HashMap<&'a str, usize>,
+    viewport: UiSize,
+}
+
+impl<'a> Screen<'a> {
+    fn of(hierarchy: &'a UiHierarchy) -> Self {
+        let in_field = subtree_node_ids(&hierarchy.nodes, |node| is_text_input(&node.element_type));
+        let mut nodes = app_nodes(&hierarchy.nodes);
+        nodes.retain(|node| {
+            !node
+                .parent_index
+                .is_some_and(|parent| in_field.contains(&parent))
+        });
+        let mut ids = HashMap::new();
+        for node in &nodes {
+            *ids.entry(node.identifier.trim()).or_default() += 1;
+        }
+        Self {
+            nodes,
+            may_show_typed: fields_and_ancestors(&hierarchy.nodes),
+            ids,
+            viewport: hierarchy.effective_viewport(),
+        }
     }
-    [
-        node.label.as_str(),
-        node.title.as_str(),
-        node.placeholder_value.as_deref().unwrap_or_default(),
-    ]
-    .into_iter()
-    .find(|text| !text.trim().is_empty())
-    .unwrap_or_default()
+
+    /// The name of an element. Never something the user typed.
+    ///
+    /// The value can be that. For text fields, so can the label (Android puts the content there) and
+    /// the title (which Android only sets once the field has content). What is around a field can
+    /// repeat its text in both, as a paragraph does. That leaves the placeholder.
+    fn label<'n>(&self, node: &'n UiNode) -> &'n str {
+        let placeholder = node.placeholder_value.as_deref().unwrap_or_default();
+        if self.may_show_typed.contains(&node.index) {
+            return placeholder;
+        }
+        [node.label.as_str(), node.title.as_str(), placeholder]
+            .into_iter()
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+    }
+
+    fn element(&self, node: &UiNode, redact: RedactText<'_>) -> ObservedElement {
+        let role = element_type_leaf(&node.element_type).to_ascii_lowercase();
+        let id = clean(&node.identifier, redact);
+        let label = clean(self.label(node), redact);
+        let id_is_shared = self.ids.get(node.identifier.trim()).copied() > Some(1);
+        ObservedElement {
+            element_key: element_key(&role, &id, &label, id_is_shared),
+            role,
+            id,
+            label,
+            interactive: is_control(&node.element_type),
+            bounds_bucket: bucket(node, self.viewport),
+        }
+    }
+}
+
+/// Indices of all text fields and of every node that has one inside, on screen or not.
+fn fields_and_ancestors(nodes: &[UiNode]) -> HashSet<usize> {
+    let parents: HashMap<usize, Option<usize>> = nodes
+        .iter()
+        .map(|node| (node.index, node.parent_index))
+        .collect();
+    let mut found = HashSet::new();
+    for field in nodes.iter().filter(|n| is_text_input(&n.element_type)) {
+        let mut next = Some(field.index);
+        // Stops where an earlier field went up already, and in malformed trees that loop.
+        while let Some(index) = next.filter(|index| found.insert(*index)) {
+            next = parents.get(&index).copied().flatten();
+        }
+    }
+    found
 }
 
 /// `text` as one redacted line of at most `max` characters.
@@ -386,18 +436,16 @@ fn bucket(node: &UiNode, viewport: UiSize) -> [u16; 4] {
 /// System chrome, the keyboard, and everything off-screen are left out.
 #[must_use]
 pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> ObservedScreen {
-    let visible = screen_nodes(hierarchy);
-    let shared = shared_ids(&visible);
-    let viewport = hierarchy.effective_viewport();
-    let element = |node: &UiNode| observed_element(node, &shared, viewport, redact);
+    let screen = Screen::of(hierarchy);
+    let element = |node: &UiNode| screen.element(node, redact);
 
     let mut elements: Vec<ObservedElement> = Vec::new();
     let mut headings: Vec<(Landmark, String)> = Vec::new();
-    for node in visible.iter().copied() {
+    for node in screen.nodes.iter().copied() {
         let mark = landmark(node);
         let identified_text = is_static_text(node) && !node.identifier.trim().is_empty();
         if let Some(mark) = mark.filter(|mark| *mark != Landmark::Other) {
-            let name = match node_label(node) {
+            let name = match screen.label(node) {
                 // UIKit puts the title of a navigation bar into its identifier.
                 "" => node.identifier.as_str(),
                 label => label,
@@ -419,14 +467,15 @@ pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Observ
         .min_by_key(|(mark, _)| *mark)
         .map(|(_, name)| name);
     if title.is_none()
-        && let Some(first) = visible
+        && let Some(first) = screen
+            .nodes
             .iter()
             .copied()
-            .filter(|node| is_static_text(node) && !node_label(node).trim().is_empty())
+            .filter(|node| is_static_text(node) && !screen.label(node).trim().is_empty())
             .min_by(|a, b| a.frame.y.total_cmp(&b.frame.y))
     {
         // Without a heading, the topmost text is all that tells two screens apart.
-        title = Some(clean(node_label(first), redact));
+        title = Some(clean(screen.label(first), redact));
         if first.identifier.trim().is_empty() && elements.len() < MAX_OBSERVED_ELEMENTS {
             elements.push(element(first));
         }
@@ -438,35 +487,6 @@ pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Observ
     }
 }
 
-/// How many visible nodes use each id.
-fn shared_ids<'a>(visible: &[&'a UiNode]) -> HashMap<&'a str, usize> {
-    let mut ids = HashMap::new();
-    for node in visible {
-        *ids.entry(node.identifier.trim()).or_default() += 1;
-    }
-    ids
-}
-
-fn observed_element(
-    node: &UiNode,
-    shared: &HashMap<&str, usize>,
-    viewport: UiSize,
-    redact: RedactText<'_>,
-) -> ObservedElement {
-    let role = element_type_leaf(&node.element_type).to_ascii_lowercase();
-    let id = clean(&node.identifier, redact);
-    let label = clean(node_label(node), redact);
-    let id_is_shared = shared.get(node.identifier.trim()).copied() > Some(1);
-    ObservedElement {
-        element_key: element_key(&role, &id, &label, id_is_shared),
-        role,
-        id,
-        label,
-        interactive: is_control(&node.element_type),
-        bounds_bucket: bucket(node, viewport),
-    }
-}
-
 /// The element of the screen that `target` belongs to: itself, or the control around a text or icon.
 /// Everything in a text field belongs to the field.
 fn target_element(
@@ -474,7 +494,6 @@ fn target_element(
     target: &UiNode,
     redact: RedactText<'_>,
 ) -> ObservedElement {
-    let visible = screen_nodes(hierarchy);
     let ancestors = std::iter::successors(Some(target), |node| {
         let parent = node.parent_index?;
         hierarchy.nodes.iter().find(|node| node.index == parent)
@@ -488,12 +507,7 @@ fn target_element(
             control = Some(node);
         }
     }
-    observed_element(
-        control.unwrap_or(target),
-        &shared_ids(&visible),
-        hierarchy.effective_viewport(),
-        redact,
-    )
+    Screen::of(hierarchy).element(control.unwrap_or(target), redact)
 }
 
 /// Every visible control that a flow can tell apart from the others by id and name, in document order,
@@ -506,15 +520,15 @@ pub fn live_controls<'a>(
     hierarchy: &'a UiHierarchy,
     redact: RedactText<'_>,
 ) -> Vec<(ObservedElement, &'a UiNode)> {
-    let name = |node: &'a UiNode| (node.identifier.trim(), node_label(node));
-    let visible = screen_nodes(hierarchy);
-    let shared = shared_ids(&visible);
-    let viewport = hierarchy.effective_viewport();
+    let screen = Screen::of(hierarchy);
+    let name = |node: &'a UiNode| (node.identifier.trim(), screen.label(node));
     let mut named = HashSet::new();
-    let mut controls: Vec<(ObservedElement, &UiNode)> = visible
-        .into_iter()
+    let mut controls: Vec<(ObservedElement, &UiNode)> = screen
+        .nodes
+        .iter()
+        .copied()
         .filter(|node| is_control(&node.element_type))
-        .map(|node| (observed_element(node, &shared, viewport, redact), node))
+        .map(|node| (screen.element(node, redact), node))
         .filter(|(element, node)| named.insert((element.element_key.clone(), name(node))))
         .collect();
 
@@ -554,24 +568,25 @@ pub fn find_element<'a>(
     if let Some((_, node)) = control {
         return Some(node);
     }
-    let visible = screen_nodes(hierarchy);
-    let shared = shared_ids(&visible);
-    let viewport = hierarchy.effective_viewport();
-    let mut found = visible
-        .into_iter()
-        .filter(|node| observed_element(node, &shared, viewport, redact).element_key == key);
+    let screen = Screen::of(hierarchy);
+    let mut found = screen
+        .nodes
+        .iter()
+        .copied()
+        .filter(|node| screen.element(node, redact).element_key == key);
     let first = found.next()?;
     let is_same = |node: &UiNode| {
-        node.identifier == first.identifier && node_label(node) == node_label(first)
+        node.identifier == first.identifier && screen.label(node) == screen.label(first)
     };
     (!is_control(&first.element_type) && found.all(is_same)).then_some(first)
 }
 
-/// The name that a `text` selector can match, unredacted: label, title, or placeholder. Only the
-/// placeholder for text fields, whose other texts can be what the user typed.
+/// The name of `node` in `hierarchy` that a `text` selector can match, unredacted: label, title, or
+/// placeholder. Only the placeholder for text fields and what is around them, whose other texts can be
+/// what the user typed.
 #[must_use]
-pub fn element_text(node: &UiNode) -> &str {
-    node_label(node)
+pub fn element_text<'n>(hierarchy: &UiHierarchy, node: &'n UiNode) -> &'n str {
+    Screen::of(hierarchy).label(node)
 }
 
 /// The unredacted text of the visible element that shows as `text` in an [`ObservedScreen`] or in
@@ -582,9 +597,11 @@ pub fn find_text<'a>(
     text: &str,
     redact: RedactText<'_>,
 ) -> Option<&'a str> {
-    screen_nodes(hierarchy)
-        .into_iter()
-        .map(node_label)
+    let screen = Screen::of(hierarchy);
+    screen
+        .nodes
+        .iter()
+        .map(|node| screen.label(node))
         .find(|raw| !raw.trim().is_empty() && clean(raw, redact) == text)
 }
 
@@ -594,11 +611,12 @@ pub fn find_text<'a>(
 pub fn static_texts(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Vec<String> {
     let in_control = subtree_node_ids(&hierarchy.nodes, |node| is_control(&node.element_type));
     let mut texts: Vec<String> = Vec::new();
-    for node in app_nodes(&hierarchy.nodes) {
+    let screen = Screen::of(hierarchy);
+    for node in screen.nodes.iter().copied() {
         if in_control.contains(&node.index) || !(is_static_text(node) || landmark(node).is_some()) {
             continue;
         }
-        let text = clean(node_label(node), redact);
+        let text = clean(screen.label(node), redact);
         if !text.is_empty() && !texts.contains(&text) {
             texts.push(text);
         }

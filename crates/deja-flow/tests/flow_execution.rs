@@ -6203,6 +6203,56 @@ fn text_typed_into_a_field_is_neither_observed_nor_a_new_screen() {
 }
 
 #[test]
+fn text_that_an_ancestor_copies_from_a_field_is_not_observed() {
+    const TYPED: &str = "my-private-typed-text";
+    let redact = |text: &str| text.to_string();
+    let frame = UiRect::new(20.0, 10.0, 200.0, 40.0);
+    for around in ["StaticText", "Heading", "Dialog", "Group", "Cell", "Button"] {
+        for field in ["TextField", "TextArea", "EditText"] {
+            for id in ["", "note"] {
+                // The field is not a direct child, and out of view, so only its ancestors show.
+                let screen = |typed: &str| {
+                    let mut nodes = Vec::new();
+                    let mut add = |parent, kind: &str, id: &str, label: &str| {
+                        let mut n = node(nodes.len(), parent, id, label, frame);
+                        n.element_type = kind.to_string();
+                        nodes.push(n);
+                    };
+                    let copied = format!("Note: {typed}");
+                    add(None, "Application", "", &copied);
+                    add(Some(0), around, id, &copied);
+                    add(Some(1), "StaticText", "", &copied);
+                    add(Some(2), field, "", typed);
+                    add(Some(0), "StaticText", "", "Your notes");
+                    nodes[1].title = copied;
+                    nodes[3].placeholder_value = Some("Write here".to_string());
+                    nodes[3].is_on_screen = false;
+                    hierarchy_of(nodes)
+                };
+                let (empty, filled) = (screen(""), screen(TYPED));
+                let before = deja_flow::observe_screen(&empty, &redact);
+                let after = deja_flow::observe_screen(&filled, &redact);
+                assert_eq!(before, after, "{around} around {field}");
+                assert!(!after.title.contains("Note:"), "{after:?}");
+                let around_node = &filled.nodes[1];
+                assert_eq!(deja_flow::element_text(&filled, around_node), "");
+                assert_eq!(deja_flow::find_text(&filled, "Note: ", &redact), None);
+                assert_eq!(deja_flow::static_texts(&filled, &redact), ["Your notes"]);
+                let controls = deja_flow::live_controls(&filled, &redact);
+                assert!(controls.iter().all(|(element, _)| element.label.is_empty()));
+            }
+        }
+    }
+
+    // A parent loop in a malformed tree ends.
+    let mut looped = graph_screen("Loop", &[("a", "A"), ("b", "B")]);
+    looped.nodes[1].parent_index = Some(2);
+    looped.nodes[2].parent_index = Some(1);
+    looped.nodes[2].element_type = "TextField".to_string();
+    let _ = deja_flow::observe_screen(&looped, &redact);
+}
+
+#[test]
 fn elements_that_share_an_id_have_different_keys() {
     let rows = graph_screen("List", &[("row", "Privacy"), ("row", "About")]);
     let screen = deja_flow::observe_screen(&rows, &|text| text.to_string());

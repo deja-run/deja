@@ -850,7 +850,8 @@ deja graph clear                                      # forget the graph; walks 
 
 - A screen is known by its structure: the roles, ids and labels of the app's elements. Counters, dates, long
   numbers, field values, the keyboard and system bars do not make a new screen.
-- What a user types into a text field is never stored. The graph knows a field only by its id and placeholder.
+- What a user types into a text field is never stored. The graph knows a field only by its id and
+  placeholder, and does the same for elements that contain a field, since their labels can repeat its text.
 - `path` takes a screen fingerprint, a title, or a part of a title or element. `launch` is the app launch. It
   avoids actions that often fail, and says so when there is no other way. Exit `1` when there is no known way.
 - Long presses and double taps are recorded apart from taps (`longPress`, `doubleTap`). `deja explore` does not

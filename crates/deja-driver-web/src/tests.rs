@@ -2389,6 +2389,55 @@ fn codex_r2_f6_dom_preserves_visible_text_alongside_accessible_name() {
     assert_eq!(by_visible.identifier, "pay_btn");
 }
 
+/// What the script reports for editable elements. `live_web_typed_text_is_only_ever_a_value` in
+/// `deja-cli` checks the script itself in a browser.
+#[test]
+fn a_contenteditable_element_is_a_text_area_that_the_graph_reads_nothing_from() {
+    let script = crate::dom::AX_DOM_SCRIPT;
+    let body = &script[script.find("function normalizeElementType").unwrap()..];
+    let (editable, role) = (body.find("el.isContentEditable"), body.find("if (role)"));
+    assert!(editable.unwrap() < role.unwrap(), "roles must not hide it");
+    assert!(
+        !script.contains("cleanText(ref.textContent)"),
+        "it holds typed text"
+    );
+
+    const TYPED: &str = "my-private-typed-text";
+    // `<p>Dear <span contenteditable></span></p>` and `<p contenteditable></p>`
+    let snapshot = |typed: Option<&str>| {
+        let node = |index: usize, parent: Option<usize>, kind: &str, label: &str| {
+            json!({
+                "index": index, "parentIndex": parent, "depth": 0, "elementType": kind,
+                "identifier": "", "label": label, "title": "", "value": null,
+                "placeholderValue": null, "enabled": true, "checked": false, "selected": false,
+                "hasFocus": false, "hittable": true, "isOnScreen": true,
+                "frame": { "x": 0, "y": 100 * index, "width": 300, "height": 40 },
+            })
+        };
+        let mut nodes = vec![
+            node(0, None, "StaticText", "Dear"),
+            node(1, Some(0), "TextArea", ""),
+            node(2, None, "TextArea", ""),
+        ];
+        nodes[1]["value"] = json!(typed);
+        nodes[2]["value"] = json!(typed);
+        let snapshot = json!({
+            "url": "http://127.0.0.1:4174/", "viewport": { "width": 1280, "height": 720 },
+            "truncated": false, "nodes": nodes,
+        });
+        dom_snapshot_to_hierarchy(snapshot, "http://127.0.0.1:4174", None).unwrap()
+    };
+    let redact = |text: &str| text.to_string();
+    let filled = snapshot(Some(TYPED));
+    let screen = deja_flow::observe_screen(&filled, &redact);
+    assert_eq!(screen, deja_flow::observe_screen(&snapshot(None), &redact));
+    assert!(!format!("{screen:?}").contains(TYPED));
+    // Flows can still find it.
+    let selector = deja_flow::Selector::by_text(TYPED);
+    let found = deja_flow::CompiledSelector::compile(&selector).unwrap();
+    assert!(found.match_one(&filled.nodes).is_some());
+}
+
 #[tokio::test]
 async fn codex_r2_f7_bare_relative_override_resolves_to_absolute_path_never_path_lookup() {
     let dir = TempDir::new("bare-override");

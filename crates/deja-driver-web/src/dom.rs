@@ -47,6 +47,9 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     'DT', 'DD', 'SPAN', 'STRONG', 'EM', 'CODE', 'PRE', 'BLOCKQUOTE'
   ]);
 
+  // Keep their own type inside a `contenteditable` element.
+  const NOT_TYPED_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'IMG']);
+
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const vpClip = { left: 0, top: 0, right: vw, bottom: vh };
@@ -102,7 +105,15 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     return false;
   }
 
+  // Whether what `el` shows is typed by the user. Everything inside a `contenteditable` element is.
+  function isTextEntry(el) {
+    if (el.isContentEditable || (el.tagName || '').toUpperCase() === 'TEXTAREA') return true;
+    const role = (el.getAttribute('role') || '').trim().toLowerCase();
+    return role === 'textbox' || role === 'searchbox';
+  }
+
   function directText(el) {
+    if (isTextEntry(el)) return '';
     let out = '';
     for (let child = el.firstChild; child; child = child.nextSibling) {
       if (child.nodeType === Node.TEXT_NODE && child.nodeValue) {
@@ -123,7 +134,23 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     return false;
   }
 
-  function visibleSubtreeText(el) {
+  function isHidden(el) {
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' || el.inert) return true;
+    const st = window.getComputedStyle(el);
+    const op = parseFloat(st.opacity);
+    return (
+      st.display === 'none' ||
+      st.visibility === 'hidden' ||
+      st.visibility === 'collapse' ||
+      (Number.isFinite(op) && op <= 0)
+    );
+  }
+
+  // Text for names never holds what a user typed, wherever it is in the subtree. `opts.typed` keeps
+  // it, for values. `opts.hidden` keeps invisible text, for elements that only exist to name others.
+  function visibleSubtreeText(el, opts) {
+    const withTyped = Boolean(opts && opts.typed);
+    const withHidden = Boolean(opts && opts.hidden);
     let out = '';
     function collect(node) {
       if (node.nodeType === Node.TEXT_NODE) {
@@ -133,17 +160,8 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const tag = node.tagName ? node.tagName.toUpperCase() : '';
       if (SKIP_TAGS.has(tag)) return;
-      if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' || node.inert) return;
-      const st = window.getComputedStyle(node);
-      const op = parseFloat(st.opacity);
-      if (
-        st.display === 'none' ||
-        st.visibility === 'hidden' ||
-        st.visibility === 'collapse' ||
-        (Number.isFinite(op) && op <= 0)
-      ) {
-        return;
-      }
+      if (!withTyped && isTextEntry(node)) return;
+      if (!withHidden && isHidden(node)) return;
       if (node.shadowRoot) {
         for (let i = 0; i < node.shadowRoot.childNodes.length; i++) {
           collect(node.shadowRoot.childNodes[i]);
@@ -175,7 +193,7 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       let ref = (root && typeof root.getElementById === 'function') ? root.getElementById(id) : null;
       if (!ref) ref = document.getElementById(id);
       if (ref) {
-        const t = visibleSubtreeText(ref) || cleanText(ref.textContent);
+        const t = visibleSubtreeText(ref) || visibleSubtreeText(ref, { hidden: true });
         if (t) parts.push(t);
       }
     }
@@ -212,6 +230,12 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
   }
 
   function normalizeElementType(el, tag, role) {
+    if (
+      el.isContentEditable && role !== 'textbox' && role !== 'searchbox' &&
+      !NOT_TYPED_TAGS.has(tag)
+    ) {
+      return 'TextArea';
+    }
     if (role) {
       switch (role) {
         case 'button': return 'Button';
@@ -313,8 +337,8 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       const v = typeof el.value === 'string' ? el.value : '';
       return v.length > 0 ? v : null;
     }
-    if (el.isContentEditable || role === 'textbox') {
-      const t = visibleSubtreeText(el);
+    if (isTextEntry(el)) {
+      const t = visibleSubtreeText(el, { typed: true });
       return t.length > 0 ? t : null;
     }
     const vt = el.getAttribute('aria-valuetext');

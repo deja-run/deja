@@ -453,7 +453,13 @@ impl Explorer<'_> {
                 target: target
                     .as_ref()
                     .and_then(|plan| plan.target.as_ref())
-                    .map(|node| self.redact(&format!("{} {}", element_text(node), node.identifier)))
+                    .map(|node| {
+                        self.redact(&format!(
+                            "{} {}",
+                            element_text(&shot.hierarchy, node),
+                            node.identifier
+                        ))
+                    })
                     .unwrap_or_default(),
                 ok: result.is_ok(),
                 changed,
@@ -538,7 +544,7 @@ impl Explorer<'_> {
         screen.elements.extend(
             live_controls(&shot.hierarchy, &redact)
                 .into_iter()
-                .filter(|(_, node)| node.enabled && self.selector(node, false).is_some())
+                .filter(|(_, node)| node.enabled && self.selector(shot, node, false).is_some())
                 .map(|(element, _)| element)
                 .take(MAX_OBSERVED_ELEMENTS),
         );
@@ -645,10 +651,10 @@ impl Explorer<'_> {
     }
 
     /// A selector for `node` as indented YAML lines, or `None` if only a secret names it.
-    fn selector(&self, node: &UiNode, with_text: bool) -> Option<String> {
+    fn selector(&self, shot: &Shot, node: &UiNode, with_text: bool) -> Option<String> {
         let usable = |text: &str| !text.trim().is_empty() && self.is_public(text);
         let id = Some(node.identifier.as_str()).filter(|id| usable(id));
-        let text = Some(element_text(node)).filter(|text| usable(text));
+        let text = Some(element_text(&shot.hierarchy, node)).filter(|text| usable(text));
         let mut out = String::new();
         if let Some(id) = id {
             let _ = writeln!(out, "    id: {}", quoted(&literal_pattern(id)));
@@ -669,7 +675,7 @@ impl Explorer<'_> {
                 return Err("the element is disabled");
             }
             let selector = self
-                .selector(node, key.contains("&text="))
+                .selector(shot, node, key.contains("&text="))
                 .ok_or("the element has no name that a flow can use")?;
             Ok((format!("- tapOn:\n{selector}"), node.clone()))
         };
