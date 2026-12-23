@@ -1,14 +1,19 @@
 //! The only way `deja serve` finds files: below `.deja/`, and never through a symbolic link.
 
-use std::fs;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::fs_safe::{open_read_nofollow, path_inside};
+use serde::de::DeserializeOwned;
+
+use crate::fs_safe::{FileIdentity, path_inside};
 use crate::trace::html::is_png;
 
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// [`deja_store::SQLITE_MEMORY_PATH`], relative to `.deja/`.
+const STORE: &str = "memory/walks.sqlite";
 
 /// Why a path is not served. Says nothing about where the workspace is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +50,14 @@ impl DejaDir {
             return Err(Refusal::Invalid);
         }
         let mut path = self.root.clone();
-        check_no_link(&path)?;
         for name in relative.split('/') {
+            // Everything on the way has to be a real directory.
+            if !metadata_of_no_link(&path)?.is_dir() {
+                return Err(Refusal::NotFound);
+            }
             path.push(name);
-            check_no_link(&path)?;
         }
+        metadata_of_no_link(&path)?;
         let canonical = |path: &Path| fs::canonicalize(path).map_err(|_| Refusal::NotFound);
         let (root, path) = (canonical(&self.root)?, canonical(&path)?);
         if path_inside(&root, &path) {
@@ -70,6 +78,107 @@ impl DejaDir {
         })
     }
 
+    /// Opens the file that [`Self::resolve`] found at `path`, and makes sure it is still that file: a
+    /// directory on the way could have been replaced by a link since.
+    fn open_resolved(&self, relative: &str, path: &Path) -> Result<File, Refusal> {
+        // Opening anything else, such as a pipe, could block.
+        if !metadata_of_no_link(path)?.is_file() {
+            return Err(Refusal::NotFound);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // macOS can refuse links in the whole path, other systems only at its end.
+            #[cfg(target_os = "macos")]
+            options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+            #[cfg(not(target_os = "macos"))]
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).map_err(|_| Refusal::Forbidden)?;
+        self.check_opened(relative, path, &file)?;
+        Ok(file)
+    }
+
+    /// Whether `file` is what `relative` leads to without any link.
+    fn check_opened(&self, relative: &str, path: &Path, file: &File) -> Result<(), Refusal> {
+        let opened = file.metadata().map_err(|_| Refusal::Forbidden)?;
+        // Linux knows where an open file really is, whatever happened to the path since.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd as _;
+            let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+            if fs::read_link(link).is_ok_and(|real| real != path) {
+                return Err(Refusal::Forbidden);
+            }
+        }
+        let is_same = self.resolve(relative)? == path
+            && FileIdentity::from_metadata(&metadata_of_no_link(path)?)
+                == FileIdentity::from_metadata(&opened);
+        if opened.is_file() && is_same {
+            Ok(())
+        } else {
+            Err(Refusal::Forbidden)
+        }
+    }
+
+    /// The contents of a file. Larger ones than `max_bytes` are refused.
+    fn read(&self, relative: &str, max_bytes: u64) -> Result<Vec<u8>, Refusal> {
+        let path = self.resolve(relative)?;
+        let file = self.open_resolved(relative, &path)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Refusal::NotFound)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Refusal::Forbidden);
+        }
+        Ok(bytes)
+    }
+
+    /// The contents of a JSON file.
+    pub(super) fn read_json<T: DeserializeOwned>(&self, relative: &str) -> Option<T> {
+        serde_json::from_slice(&self.read(relative, MAX_JSON_BYTES).ok()?).ok()
+    }
+
+    /// Runs `read` on a directory. Its result only counts if the path still leads to the same directory
+    /// afterwards, without any link.
+    pub(super) fn with_dir<T>(
+        &self,
+        relative: &str,
+        read: impl FnOnce(&Path) -> T,
+    ) -> Result<T, Refusal> {
+        let identity =
+            |path: &Path| metadata_of_no_link(path).map(|meta| FileIdentity::from_metadata(&meta));
+        let dir = self.resolve_dir(relative)?;
+        let before = identity(&dir)?;
+        let result = read(&dir);
+        if self.resolve_dir(relative)? == dir && identity(&dir)? == before {
+            Ok(result)
+        } else {
+            Err(Refusal::Forbidden)
+        }
+    }
+
+    /// Refuses a store that is, or is reached through, a symbolic link. One that does not exist yet is
+    /// fine.
+    pub(super) fn check_store(&self) -> Result<(), Refusal> {
+        for suffix in ["", "-wal", "-shm"] {
+            match self.resolve(&format!("{STORE}{suffix}")) {
+                Ok(_) | Err(Refusal::NotFound) => {}
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Ok(())
+    }
+
+    /// When a file was last written.
+    pub(super) fn modified(&self, relative: &str) -> Option<SystemTime> {
+        let meta = metadata_of_no_link(&self.resolve(relative).ok()?).ok()?;
+        Some(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+    }
+
     /// The bytes of a PNG file. Nothing else is served, whatever its name.
     pub(super) fn read_png(&self, relative: &str) -> Result<Vec<u8>, Refusal> {
         // The path first, so that the answer to a traversal does not depend on the extension.
@@ -82,46 +191,41 @@ impl DejaDir {
         {
             return Err(Refusal::Forbidden);
         }
-        let path = self.resolve(relative)?;
-        let file = open_read_nofollow(&path).map_err(|_| Refusal::NotFound)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PNG_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Refusal::NotFound)?;
-        if bytes.len() as u64 > MAX_PNG_BYTES || !is_png(&bytes) {
-            return Err(Refusal::Forbidden);
+        let bytes = self.read(relative, MAX_PNG_BYTES)?;
+        if is_png(&bytes) {
+            Ok(bytes)
+        } else {
+            Err(Refusal::Forbidden)
         }
-        Ok(bytes)
     }
 
     /// Names and modification times of the directories in `relative`. Empty if it cannot be read.
     pub(super) fn directories(&self, relative: &str) -> Vec<(String, SystemTime)> {
-        let Some(entries) = self
-            .resolve_dir(relative)
-            .ok()
-            .and_then(|dir| fs::read_dir(dir).ok())
-        else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                // Not followed if it is a symbolic link.
-                let meta = entry.metadata().ok().filter(fs::Metadata::is_dir)?;
-                let name = entry.file_name().into_string().ok()?;
-                is_plain_name(&name).then(|| {
-                    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    (name, modified)
-                })
-            })
-            .collect()
+        let list = |dir: &Path| Some(list_directories(fs::read_dir(dir).ok()?));
+        let listed = self.with_dir(relative, list).ok().flatten();
+        listed.unwrap_or_default()
     }
 }
 
-fn check_no_link(path: &Path) -> Result<(), Refusal> {
+fn list_directories(entries: fs::ReadDir) -> Vec<(String, SystemTime)> {
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            // Not followed if it is a symbolic link.
+            let meta = entry.metadata().ok().filter(Metadata::is_dir)?;
+            let name = entry.file_name().into_string().ok()?;
+            is_plain_name(&name).then(|| {
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                (name, modified)
+            })
+        })
+        .collect()
+}
+
+fn metadata_of_no_link(path: &Path) -> Result<Metadata, Refusal> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Refusal::Forbidden),
-        Ok(_) => Ok(()),
+        Ok(meta) => Ok(meta),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => Err(Refusal::Forbidden),
         Err(_) => Err(Refusal::NotFound),
     }
@@ -164,6 +268,7 @@ mod tests {
             ("shots/shots.json", Refusal::Forbidden),
             ("shots/text.png", Refusal::Forbidden),
             ("shots", Refusal::Forbidden),
+            ("shots/a.png/b.png", Refusal::NotFound),
             ("shots/b.png", Refusal::NotFound),
         ] {
             assert_eq!(files.read_png(path), Err(refusal), "{path:?}");
@@ -192,5 +297,50 @@ mod tests {
         symlink(ws.0.join(".deja"), other.0.join(".deja")).unwrap();
         let files = DejaDir::new(&other.0);
         assert_eq!(files.read_png("shots/a.png"), Err(Refusal::Forbidden));
+    }
+
+    /// Another process can swap a directory for a link right after it was checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_after_the_check_is_refused() {
+        let ws = TempDir::new();
+        let shots = ws.0.join(".deja/shots");
+        let outside = ws.0.join("outside");
+        for dir in [&shots, &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("a.png"), PNG).unwrap();
+        }
+        let files = DejaDir::new(&ws.0);
+        let swap = || {
+            fs::rename(&shots, ws.0.join("moved")).unwrap();
+            std::os::unix::fs::symlink(&outside, &shots).unwrap();
+        };
+        let undo = || {
+            fs::remove_file(&shots).unwrap();
+            fs::rename(ws.0.join("moved"), &shots).unwrap();
+        };
+
+        let path = files.resolve("shots/a.png").unwrap();
+        assert!(files.open_resolved("shots/a.png", &path).is_ok());
+        swap();
+        assert_eq!(
+            files.open_resolved("shots/a.png", &path).err(),
+            Some(Refusal::Forbidden)
+        );
+        // The same if the link was only there while the file was opened.
+        let opened = File::open(&path).unwrap();
+        undo();
+        assert_eq!(
+            files.check_opened("shots/a.png", &path, &opened),
+            Err(Refusal::Forbidden)
+        );
+
+        assert_eq!(files.with_dir("shots", |_| 1), Ok(1));
+        assert_eq!(files.with_dir("shots", |_| swap()), Err(Refusal::Forbidden));
+    }
+
+    #[test]
+    fn store_path_is_the_one_of_the_store() {
+        assert_eq!(format!(".deja/{STORE}"), deja_store::SQLITE_MEMORY_PATH);
     }
 }

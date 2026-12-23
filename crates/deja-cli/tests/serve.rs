@@ -574,6 +574,90 @@ fn nothing_outside_the_deja_directory_is_read() {
 }
 
 #[test]
+fn a_store_behind_a_link_is_not_opened() {
+    let ws = Ws::full("store-link");
+    let outside = ws.0.join("outside-memory");
+    let memory = ws.0.join(".deja/memory");
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let check = |what: &str| {
+        for path in ["/api/overview", "/api/runs", "/api/graph"] {
+            let answer = server.get(path);
+            assert_eq!(answer.status, 403, "{what}: {path}");
+            assert!(answer.text().contains("STORE_REFUSED"), "{what}: {path}");
+        }
+    };
+    assert_eq!(server.get("/api/runs").json()["total"], 4);
+
+    // Inside the workspace, where the store itself would accept it.
+    fs::rename(&memory, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &memory).unwrap();
+    check("directory");
+    fs::remove_file(&memory).unwrap();
+
+    fs::create_dir(&memory).unwrap();
+    let database = memory.join("walks.sqlite");
+    std::os::unix::fs::symlink(outside.join("walks.sqlite"), &database).unwrap();
+    check("database");
+    fs::remove_file(&database).unwrap();
+
+    fs::copy(outside.join("walks.sqlite"), &database).unwrap();
+    assert_eq!(server.get("/api/runs").json()["total"], 4);
+    std::os::unix::fs::symlink(outside.join("wal"), memory.join("walks.sqlite-wal")).unwrap();
+    check("write-ahead log");
+}
+
+#[test]
+fn a_page_of_runs_is_compared_with_runs_outside_of_it() {
+    let ws = Ws::full("run-pages");
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let page = server.get("/api/runs?status=passed&limit=1").json();
+    assert_eq!((&page["total"], &page["offset"]), (&json!(2), &json!(0)));
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(page["runs"][0]["durationMs"], 1500);
+    assert_eq!(page["runs"][0]["previousDurationMs"], 1000);
+    let page = server
+        .get("/api/runs?status=passed&limit=1&offset=1")
+        .json();
+    assert_eq!(page["runs"][0]["durationMs"], 1000);
+    assert_eq!(page["runs"][0]["previousDurationMs"], Value::Null);
+}
+
+#[test]
+fn the_newest_fifty_valid_screenshot_sets_are_listed() {
+    let ws = Ws::empty("shot-sets");
+    let write = |name: &str, age: u64, text: &str| {
+        let path = format!(".deja/shots/{name}/shots.json");
+        ws.write(&path, text);
+        let file = fs::File::options().write(true).open(ws.0.join(path));
+        let modified = SystemTime::now() - Duration::from_secs(age);
+        file.unwrap().set_modified(modified).unwrap();
+    };
+    let valid = json!({"kind": "deja-shots", "passed": true, "shots": []}).to_string();
+    // Written and named so that neither order matches the age.
+    for at in 0..55 {
+        write(
+            &format!("set-{:02}", at * 7 % 55),
+            1000 + at * 7 % 55,
+            &valid,
+        );
+    }
+    // Unusable ones do not take a place, although they are the newest.
+    for (at, text) in ["{", "{}", r#"{"kind": "other"}"#].into_iter().enumerate() {
+        write(&format!("bad-{at}"), 10, text);
+    }
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let shots = server.get("/api/shots").json();
+    let ids: Vec<&str> = shots["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|set| set["id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (0..50).map(|at| format!("shots/set-{at:02}")).collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
 fn requests_from_other_sites_and_unknown_methods_are_refused() {
     let ws = Ws::empty("http");
     let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));

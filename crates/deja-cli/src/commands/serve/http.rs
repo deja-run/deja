@@ -159,6 +159,29 @@ fn parse_head(head: &str) -> Option<Request> {
     Some(request)
 }
 
+/// Length of the head in `buffer`, with the empty line that ends it. `new_from` is where the bytes start
+/// that were not searched before.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadEnd {
+    At(usize),
+    Incomplete,
+    TooLong,
+}
+
+fn find_head_end(buffer: &[u8], new_from: usize) -> HeadEnd {
+    let from = new_from.saturating_sub(3);
+    let end = buffer[from..]
+        .windows(4)
+        .position(|end| end == b"\r\n\r\n")
+        .map(|at| from + at + 4);
+    // One read can bring the end of the head and go past the limit at once.
+    match end {
+        Some(end) if end <= MAX_HEAD_BYTES => HeadEnd::At(end),
+        None if buffer.len() < MAX_HEAD_BYTES => HeadEnd::Incomplete,
+        _ => HeadEnd::TooLong,
+    }
+}
+
 /// Reads one request. The inner `None` is a request that cannot be understood.
 pub(super) async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let read = async {
@@ -168,13 +191,13 @@ pub(super) async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Re
             if stream.read_buf(&mut buffer).await? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let from = seen.saturating_sub(3);
-            if let Some(at) = buffer[from..].windows(4).position(|end| end == b"\r\n\r\n") {
-                let head = std::str::from_utf8(&buffer[..from + at]).ok();
-                return Ok(head.and_then(parse_head));
-            }
-            if buffer.len() > MAX_HEAD_BYTES {
-                return Ok(None);
+            match find_head_end(&buffer, seen) {
+                HeadEnd::At(end) => {
+                    let head = std::str::from_utf8(&buffer[..end - 4]).ok();
+                    return Ok(head.and_then(parse_head));
+                }
+                HeadEnd::TooLong => return Ok(None),
+                HeadEnd::Incomplete => {}
             }
         }
     };
@@ -256,6 +279,22 @@ mod tests {
         ] {
             assert_eq!(parse_head(head), None, "{head:?}");
         }
+    }
+
+    #[test]
+    fn head_limit_also_holds_when_the_end_arrives_with_the_excess() {
+        let head = |len: usize| [vec![b'a'; len - 4], b"\r\n\r\n".to_vec()].concat();
+        let max = MAX_HEAD_BYTES;
+        assert_eq!(find_head_end(&head(max), 0), HeadEnd::At(max));
+        // All in one read, and with only the last byte in a read of its own.
+        assert_eq!(find_head_end(&head(max + 1), 0), HeadEnd::TooLong);
+        assert_eq!(find_head_end(&head(max + 1), max), HeadEnd::TooLong);
+        assert_eq!(find_head_end(&vec![b'a'; max], 0), HeadEnd::TooLong);
+        assert_eq!(find_head_end(&vec![b'a'; max - 1], 0), HeadEnd::Incomplete);
+        // What follows the head does not count.
+        let with_body = [head(20), vec![b'b'; max]].concat();
+        assert_eq!(find_head_end(&with_body, 0), HeadEnd::At(20));
+        assert_eq!(find_head_end(&head(20), 19), HeadEnd::At(20), "split end");
     }
 
     #[test]

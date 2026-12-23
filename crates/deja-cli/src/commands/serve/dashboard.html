@@ -180,6 +180,9 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     return element;
   };
 
+  /** One word for a POSIX shell, whatever `text` holds. */
+  const shellQuote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
+
   // API
   const storage = (area, name, value) => {
     try {
@@ -283,8 +286,19 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     const position = make("span", "dim");
     let offset = 0;
     let status = "";
+    let runsReqSeq = 0;
     const show = guard(async () => {
-      const page = await get(`/api/runs?days=${days}&limit=${PAGE}&offset=${offset}&status=${status}`);
+      // An answer, or an error, only counts while nothing newer was asked for.
+      const seq = ++runsReqSeq;
+      const wanted = { status, offset };
+      let page;
+      try {
+        page = await get(`/api/runs?days=${days}&limit=${PAGE}&offset=${wanted.offset}&status=${wanted.status}`);
+      } catch (error) {
+        if (seq === runsReqSeq) throw error;
+        return;
+      }
+      if (seq !== runsReqSeq) return;
       body.replaceChildren(table(page.runs, [
         ["Status", "", (run) => badge(run.status)],
         ["Goal", "", (run) => run.goal],
@@ -294,9 +308,9 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
         ["Failure", "", (run) => [run.failureCategory, failedStep(run)].filter(Boolean).join(": ")],
         ["Runtime", "", (run) => run.runtime],
       ], "No runs."));
-      position.textContent = page.total ? `${offset + 1}–${offset + page.runs.length} of ${page.total}` : "";
-      newer.disabled = offset === 0;
-      older.disabled = offset + PAGE >= page.total;
+      position.textContent = page.total ? `${wanted.offset + 1}–${wanted.offset + page.runs.length} of ${page.total}` : "";
+      newer.disabled = wanted.offset === 0;
+      older.disabled = wanted.offset + PAGE >= page.total;
     }, body);
     const newer = button("Newer", () => { offset = Math.max(0, offset - PAGE); show(); });
     const older = button("Older", () => { offset += PAGE; show(); });
@@ -442,7 +456,7 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
   const fixPanel = (data) => {
     const packet = data.fixPacket;
     if (!packet) return empty(data.trace.passed ? "The run passed; there is nothing to fix." : "No failure evidence was saved for this run.");
-    const failure = `deja fix .deja/reports/failures/${data.id}`;
+    const failure = `deja fix ${shellQuote(`.deja/reports/failures/${data.id}`)}`;
     return make("div", "",
       make("p", "", make("strong", "", packet.category), ` · ${percent(packet.confidence)} sure · `, packet.repairableFlow ? "the flow can be repaired" : "no safe flow repair is known"),
       make("p", "", packet.errorSummary),
@@ -581,11 +595,20 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
       }));
     };
     const more = button("Load more", guard(() => load(), detail));
+    let tracesLoading = false;
     const load = async () => {
-      const page = await get(`/api/traces?offset=${entries.length}`);
-      entries.push(...page.traces);
-      more.hidden = entries.length >= page.total || !page.traces.length;
-      renderList();
+      if (tracesLoading) return;
+      tracesLoading = true;
+      more.disabled = true;
+      try {
+        const page = await get(`/api/traces?offset=${entries.length}`);
+        entries.push(...page.traces);
+        more.hidden = entries.length >= page.total || !page.traces.length;
+        renderList();
+      } finally {
+        tracesLoading = false;
+        more.disabled = false;
+      }
     };
     const search = input("Search loaded runs", renderList);
     await load();
