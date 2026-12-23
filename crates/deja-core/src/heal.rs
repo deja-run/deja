@@ -427,7 +427,11 @@ pub fn validate_assertion_locked_patch(
     if let Some(key) = first_header_change(&original.header, &candidate.header) {
         return Err(HealGuardError::HeaderChanged { key });
     }
-    check_steps_stay_between_assertions(&original, &candidate, cfg.asserting_files.as_ref())?;
+    check_steps_stay_between_assertions(
+        &original.steps,
+        &candidate.steps,
+        cfg.asserting_files.as_ref(),
+    )?;
 
     let before: Vec<&str> = original.steps.iter().map(|s| s.identity.as_str()).collect();
     let after: Vec<&str> = candidate
@@ -532,193 +536,58 @@ fn first_header_change(
 /// The assertion hash fixes the order of assertions, but not where they are among the other steps:
 /// `assertVisible` before the tap that it checks proves less than after it.
 ///
-/// Steps are compared by [`step_action`], so that a moved step cannot pass as a new one by being written
-/// differently.
+/// Assertions, and calls of flows that have one, cut a flow into segments. The hash holds all of them in
+/// order, so both flows have the same segments. Between them, no kind of step (`tapOn`, `launchApp`, ...)
+/// may become fewer in one segment and more in another. This does not look at what the step says, so no
+/// way to write a moved step gets around it. It also refuses to remove a step and add a different one of
+/// that kind elsewhere, which no change of a selector needs. A repair can still edit steps in place in any
+/// segment, and add or remove steps.
+///
+/// Two steps of one kind that trade places leave these counts alone, so the same rule applies to steps
+/// that are exactly equal.
 fn check_steps_stay_between_assertions(
-    original: &FlatFlow,
-    candidate: &FlatFlow,
+    original: &[FlatStep],
+    candidate: &[FlatStep],
     asserting_files: Option<&BTreeSet<String>>,
 ) -> Result<(), HealGuardError> {
-    // For each step, how many of it there are after each number of assertions.
-    fn by_segment(
-        flow: &FlatFlow,
-        asserting_files: Option<&BTreeSet<String>>,
-    ) -> BTreeMap<String, BTreeMap<usize, usize>> {
-        let app_id = flow.header.iter().find(|(key, _)| key == "appId");
-        let app_id = app_id.and_then(|(_, value)| scalar_text(value));
+    let kind = |step: &FlatStep| step.command.clone();
+    let exact = |step: &FlatStep| step.canonical.clone();
+    let moved = moved_between_segments(original, candidate, asserting_files, exact)
+        .or_else(|| moved_between_segments(original, candidate, asserting_files, kind));
+    match moved {
+        Some(step) => Err(HealGuardError::MovedAcrossAssertion {
+            step: shorten(&step, 80),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The first `key` that fewer steps of one segment have in `candidate`, and more steps of another.
+fn moved_between_segments(
+    original: &[FlatStep],
+    candidate: &[FlatStep],
+    asserting_files: Option<&BTreeSet<String>>,
+    key: impl Fn(&FlatStep) -> String,
+) -> Option<String> {
+    // For each key, the steps that each segment gained or lost.
+    let mut changes: BTreeMap<String, BTreeMap<usize, i64>> = BTreeMap::new();
+    for (steps, one) in [(original, -1), (candidate, 1)] {
         let mut segment = 0;
-        let mut found: BTreeMap<String, BTreeMap<usize, usize>> = BTreeMap::new();
-        for step in &flow.steps {
+        for step in steps {
             if step.is_boundary(asserting_files) {
                 segment += 1;
             } else {
-                *found
-                    .entry(step_action(step, app_id.as_deref()))
-                    .or_default()
-                    .entry(segment)
-                    .or_default() += 1;
+                let segments = changes.entry(key(step)).or_default();
+                *segments.entry(segment).or_default() += one;
             }
         }
-        found
     }
-    let original = by_segment(original, asserting_files);
-    let candidate = by_segment(candidate, asserting_files);
-    for (step, before) in &original {
-        let Some(after) = candidate.get(step) else {
-            continue;
-        };
-        let missing = before
-            .iter()
-            .any(|(segment, n)| after.get(segment).copied().unwrap_or(0) < *n);
-        let extra = after
-            .iter()
-            .any(|(segment, n)| before.get(segment).copied().unwrap_or(0) < *n);
-        if missing && extra {
-            return Err(HealGuardError::MovedAcrossAssertion {
-                step: shorten(step, 80),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// What `step` does, the same for every way to write it: `tapOn: Save` is
-/// `tapOn: {text: Save, optional: false}`. `app_id` is the one in the header, which app commands use by
-/// default.
-///
-/// Leaves out what only says how patiently or under which name a step runs, so changing that does not
-/// make it another step either. Only for comparing steps; the assertion hash never sees this.
-fn step_action(step: &FlatStep, app_id: Option<&str>) -> String {
-    let command = step.command.as_str();
-    let fields = match step.parameters() {
-        None | Some(YamlValue::Null) => Vec::new(),
-        Some(YamlValue::Map(entries)) => action_fields(command, entries, app_id),
-        // A plain value stands for the main field.
-        Some(value) => {
-            let main = match command {
-                "launchApp" | "stopApp" | "killApp" | "clearState" => "appId",
-                "openLink" => "link",
-                "addMedia" => "files",
-                "eraseText" => "charactersToErase",
-                "pressKey" => "key",
-                "takeScreenshot" => "path",
-                "runFlow" | "runScript" => "file",
-                "evalScript" => "script",
-                "setOrientation" => "orientation",
-                "openBrowser" => "url",
-                "setAirplaneMode" => "value",
-                // Every selector, `inputText` and `setClipboard`.
-                _ => "text",
-            };
-            action_fields(command, &[(main.to_string(), value.clone())], app_id)
-        }
-    };
-    format!("{command} {}", canonical_json(&YamlValue::Map(fields)))
-}
-
-fn action_fields(
-    command: &str,
-    entries: &[(String, YamlValue)],
-    app_id: Option<&str>,
-) -> Vec<(String, YamlValue)> {
-    const NOT_THE_ACTION: &[&str] = &[
-        "label",
-        "optional",
-        "timeout",
-        "delay",
-        "waitToSettleTimeoutMs",
-        "retryTapIfNoChange",
-    ];
-    entries
-        .iter()
-        .filter(|(key, _)| !NOT_THE_ACTION.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), action_value(command, key, value, app_id)))
-        .filter(|(key, value)| !is_default(command, key, value, app_id))
-        .collect()
-}
-
-/// `value` as the parser of flows reads it. Scalars become text, since `5` and `"5"` are the same there.
-fn action_value(command: &str, key: &str, value: &YamlValue, app_id: Option<&str>) -> YamlValue {
-    let plain =
-        |value: &YamlValue| scalar_text(value).map_or_else(|| value.clone(), YamlValue::String);
-    let selector = |value: &YamlValue| {
-        let entries = match value {
-            YamlValue::Map(entries) => entries.clone(),
-            text => vec![("text".to_string(), text.clone())],
-        };
-        YamlValue::Map(action_fields(command, &entries, app_id))
-    };
-    match (key, value) {
-        (
-            "element" | "from" | "below" | "above" | "leftOf" | "rightOf" | "childOf"
-            | "containsChild" | "visible" | "notVisible",
-            value,
-        ) => selector(value),
-        ("containsDescendants", YamlValue::Seq(items)) => {
-            YamlValue::Seq(items.iter().map(selector).collect())
-        }
-        // Names that the author of the flow chose.
-        ("env" | "arguments" | "permissions", YamlValue::Map(entries)) => {
-            let entries = entries.iter();
-            YamlValue::Map(entries.map(|(k, v)| (k.clone(), plain(v))).collect())
-        }
-        (_, YamlValue::Map(entries)) => YamlValue::Map(action_fields(command, entries, app_id)),
-        (_, YamlValue::Seq(items)) => {
-            let item = |item| action_value(command, key, item, app_id);
-            YamlValue::Seq(items.iter().map(item).collect())
-        }
-        (_, value) => {
-            let Some(text) = scalar_text(value) else {
-                return YamlValue::Null;
-            };
-            YamlValue::String(match key {
-                "file" | "files" => trim_es_whitespace(&text).to_string(),
-                "point" | "start" | "end" => text.split_whitespace().collect(),
-                "direction" | "platform" => text.trim().to_ascii_uppercase(),
-                "orientation" => text.trim().replace('_', "").to_ascii_uppercase(),
-                "value" if command == "setAirplaneMode" => text.trim().to_ascii_uppercase(),
-                "index"
-                | "repeat"
-                | "count"
-                | "charactersToErase"
-                | "duration"
-                | "length"
-                | "speed"
-                | "visibilityPercentage"
-                | "times"
-                | "maxRetries" => text.trim().parse::<f64>().map_or(text, js_number_to_string),
-                _ => text,
-            })
-        }
-    }
-}
-
-/// Whether the field may as well be missing. `value` comes from [`action_value`].
-fn is_default(command: &str, key: &str, value: &YamlValue, app_id: Option<&str>) -> bool {
-    let value = match value {
-        YamlValue::Null => return true,
-        YamlValue::String(text) => text.as_str(),
-        YamlValue::Seq(items) => return items.is_empty(),
-        YamlValue::Map(entries) => return entries.is_empty(),
-        _ => return false,
-    };
-    match (command, key) {
-        (_, "appId") => value.trim().is_empty() || Some(value) == app_id,
-        (_, "clearState" | "clearKeychain" | "centerElement" | "autoVerify" | "browser") => {
-            value == "false"
-        }
-        ("launchApp", "stopApp") => value == "true",
-        (_, "index") => value == "0",
-        (_, "repeat" | "count") => matches!(value, "0" | "1"),
-        ("eraseText", "charactersToErase") => value == "50",
-        ("swipe", "duration") => value == "400",
-        ("scrollUntilVisible", "direction") => value == "DOWN",
-        ("scrollUntilVisible", "speed") => value == "40",
-        ("scrollUntilVisible", "visibilityPercentage") => value == "100",
-        ("inputRandomText" | "inputRandomNumber", "length") => matches!(value, "0" | "8"),
-        ("travel", "speed") => value == "14.4",
-        _ => false,
-    }
+    changes
+        .into_iter()
+        .find(|(_, segments)| {
+            segments.values().any(|n| *n < 0) && segments.values().any(|n| *n > 0)
+        })
+        .map(|(key, _)| key)
 }
 
 /// A maximal run of differences: `before[b0..b1]` was replaced by `after[a0..a1]`.
@@ -2103,78 +1972,88 @@ appId: com.example.notes
     }
 
     #[test]
-    fn rejects_a_moved_step_that_is_also_written_differently() {
-        let run = |before: &str, after: &str, call: &str| {
-            let original = format!("appId: a.b\n---\n- {before}\n- {call}\n- tapOn: Back\n");
-            let candidate = format!("appId: a.b\n---\n- {call}\n- {after}\n- tapOn: Back\n");
-            let files = [
-                ("main.yaml", original.as_str()),
-                ("check.yaml", "- assertVisible: Saved\n"),
-            ];
-            let moved = [("main.yaml", candidate.as_str()), files[1]];
-            assert_eq!(
-                assertions_sha256(&closure(&files)).unwrap(),
-                assertions_sha256(&closure(&moved)).unwrap()
-            );
-            let cfg = HealGuardConfig {
-                asserting_files: Some(
-                    asserting_flow_references(&closure(&files), "main.yaml").unwrap(),
-                ),
-                ..HealGuardConfig::default()
-            };
-            validate_assertion_locked_patch(&original, &candidate, &cfg)
-        };
-        let same = [
+    fn rejects_a_moved_step_however_it_is_written() {
+        let moves = [
+            ("stopApp", "stopApp: c.d"),
+            ("launchApp", "launchApp: {permissions: {all: allow}}"),
+            ("tapOn: {point: '5%,10%'}", "tapOn: {point: '05.0%,10.0%'}"),
+            (
+                "scrollUntilVisible: {element: X}",
+                "scrollUntilVisible: {element: X, visibilityPercentage: 101}",
+            ),
             ("tapOn: Save", "tapOn: {text: Save}"),
-            ("tapOn: {text: Save}", "tapOn: Save"),
-            ("tapOn: 5", "tapOn: {text: '5'}"),
-            (
-                "tapOn: Save",
-                "tapOn: {optional: true, text: Save, label: x}",
-            ),
-            ("tapOn: Save", "tapOn: {text: Save, index: 0, timeout: 9}"),
-            (
-                "tapOn: {id: a, below: B}",
-                "tapOn: {below: {text: B}, id: a}",
-            ),
-            ("launchApp", "launchApp: {appId: a.b, clearState: false}"),
+            ("tapOn: Save", "tapOn: {text: ^Save$, optional: true}"),
+            ("inputText: Foo", "inputText: {text: Foo}"),
+            // Not the same step, but no selector repair needs this either.
+            ("launchApp", "launchApp: {clearState: true}"),
         ];
-        for (before, after) in same {
-            for call in ["runFlow: check.yaml", "assertVisible: Saved"] {
-                let result = run(before, after, call);
-                assert!(
-                    matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
-                    "{before} -> {after}: {result:?}"
-                );
+        for (one, other) in moves {
+            for (before, after) in [(one, other), (other, one)] {
+                for call in ["runFlow: check.yaml", "assertVisible: Saved"] {
+                    let original = format!("appId: c.d\n---\n- {before}\n- {call}\n- back\n");
+                    let candidate = format!("appId: c.d\n---\n- {call}\n- {after}\n- back\n");
+                    let with_main = |main| {
+                        closure(&[
+                            ("main.yaml", main),
+                            ("check.yaml", "- assertVisible: Saved\n"),
+                        ])
+                    };
+                    assert_eq!(
+                        assertions_sha256(&with_main(&original)).unwrap(),
+                        assertions_sha256(&with_main(&candidate)).unwrap()
+                    );
+                    let cfg = HealGuardConfig {
+                        asserting_files: Some(
+                            asserting_flow_references(&with_main(&original), "main.yaml").unwrap(),
+                        ),
+                        ..HealGuardConfig::default()
+                    };
+                    // Both directions across the call.
+                    for (from, to) in [(&original, &candidate), (&candidate, &original)] {
+                        let result = validate_assertion_locked_patch(from, to, &cfg);
+                        assert!(
+                            matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+                            "{before} -> {after}: {result:?}"
+                        );
+                    }
+                }
             }
         }
-        // The call itself may be written differently too, and is not a step that can move.
-        let original = "- tapOn: Save\n- runFlow: check.yaml\n- assertVisible: Done\n";
-        for candidate in [
-            "- runFlow: {file: check.yaml}\n- tapOn: {text: Save}\n- assertVisible: Done\n",
-            "- tapOn: Save\n- assertVisible: Done\n- runFlow: {file: check.yaml}\n",
+    }
+
+    #[test]
+    fn rejects_steps_that_trade_places_across_an_assertion() {
+        let result = validate_assertion_locked_patch(
+            "- tapOn: Save\n- assertVisible: Saved\n- tapOn: Back\n",
+            "- tapOn: Back\n- assertVisible: Saved\n- tapOn: Save\n",
+            &HealGuardConfig::default(),
+        );
+        assert!(
+            matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_repairs_that_stay_in_their_segments() {
+        let flow = "- launchApp\n- tapOn: Old\n- tapOn: Extra\n- runFlow: check.yaml\n- tapOn: Last\n- assertVisible: Done\n";
+        for edits in [
+            &[("Old", "New")][..],
+            &[("Old", "{id: new}"), ("Last", "{text: Final, index: 1}")],
+            &[("- tapOn: Old", "- scroll\n- tapOn: Old")],
+            &[("- tapOn: Extra\n", "")],
+            &[
+                ("Old", "New"),
+                ("- tapOn: Last", "- tapOn: Menu\n- tapOn: Last"),
+            ],
         ] {
-            let cfg = HealGuardConfig::default();
-            let result = validate_assertion_locked_patch(original, candidate, &cfg);
-            assert!(
-                matches!(
-                    result,
-                    Err(HealGuardError::MovedAcrossAssertion { .. }
-                        | HealGuardError::AssertionMismatch { .. })
-                ),
-                "{candidate}: {result:?}"
-            );
-        }
-        // Another step is not a moved one.
-        for (before, after) in [
-            ("tapOn: Save", "tapOn: Next"),
-            ("tapOn: Save", "tapOn: {id: Save}"),
-            ("tapOn: Save", "tapOn: {text: Save, index: 1}"),
-            ("tapOn: Save", "longPressOn: Save"),
-            ("launchApp", "launchApp: {clearState: true}"),
-        ] {
-            let result = run(before, after, "runFlow: check.yaml");
-            assert!(result.is_ok(), "{before} -> {after}: {result:?}");
+            let candidate = edits.iter().fold(flow.to_string(), |yaml, (from, to)| {
+                assert!(yaml.contains(from), "{from}");
+                yaml.replacen(from, to, 1)
+            });
+            let result =
+                validate_assertion_locked_patch(flow, &candidate, &HealGuardConfig::default());
+            assert!(result.is_ok(), "{edits:?}: {result:?}");
         }
     }
 
