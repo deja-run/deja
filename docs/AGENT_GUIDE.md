@@ -78,7 +78,7 @@ deja mcp --device <udid1> --store <udid1>
 deja mcp --device <udid2> --store <udid2>
 ```
 
-Or give each server its own `--config` with a different `device`, and still pass a different `--store`.
+Or give each server its own `--config` with a different `device`, and still pass a different `--store`. `DEJA_DEVICE` overrides `device` in every config file, so unset it first, or pass an explicit `--device <id>` to each server. Otherwise all servers use the same device.
 
 ## Platforms and Limits
 

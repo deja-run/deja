@@ -70,7 +70,7 @@ jobs:
     name: Build native ${{ matrix.artifact_target }}
     needs: resolve
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -146,6 +146,11 @@ jobs:
           chmod +x deja-*
           sha256sum deja-* | sort -k2 > SHA256SUMS
           cat SHA256SUMS
+      - name: Add the installer and write the release notes
+        run: |
+          cp scripts/install.sh dist-bin/install.sh
+          scripts/release-notes.sh "${RELEASE_TAG#v}" "$PINNED_SHA" > release-notes.md
+          cat release-notes.md
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -153,5 +158,5 @@ jobs:
           gh release create "$RELEASE_TAG" \
             --draft --verify-tag \
             --title "deja ${RELEASE_TAG#v}" \
-            --notes "Standalone native Rust deja binaries (built from ${PINNED_SHA}). Verify with SHA256SUMS. See docs/RELEASING.md." \
-            dist-bin/deja-* dist-bin/SHA256SUMS
+            --notes-file release-notes.md \
+            dist-bin/deja-* dist-bin/SHA256SUMS dist-bin/install.sh

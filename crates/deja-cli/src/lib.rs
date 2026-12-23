@@ -150,6 +150,7 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
             commands::migrate::run(args, explicit_config, cli.json, effective_deps)
         }
         Some(Commands::Guide) => commands::guide::run(effective_deps),
+        Some(Commands::Completions(ref args)) => commands::completions::run(args, effective_deps),
         Some(Commands::Engine(ref args)) => commands::engine::run(args, cli.json, effective_deps),
         Some(Commands::Mcp(ref args)) => {
             commands::mcp::run(args, explicit_config, cli.json, effective_deps).await

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -178,11 +179,15 @@ const SYNTHETIC_HOME_USERS: &[&str] = &["example", "user"];
 /// `/Users/<name>/`, and `/home/$USER` do not count.
 fn contains_private_home_path(text: &str) -> bool {
     ["/Users/", "/home/"].iter().any(|root| {
+        // Matches and URL spans both come in order, so one pass over each is enough.
+        let mut url_paths = http_url_path_spans(text).peekable();
         text.match_indices(root).any(|(pos, _)| {
-            if *root == "/home/"
-                && (continues_relative_path(&text[..pos]) || continues_http_url(&text[..pos]))
-            {
-                return false;
+            if *root == "/home/" {
+                while url_paths.next_if(|span| span.end <= pos).is_some() {}
+                let in_url_path = url_paths.peek().is_some_and(|span| span.contains(&pos));
+                if in_url_path || continues_relative_path(&text[..pos]) {
+                    return false;
+                }
             }
             let rest = &text[pos + root.len()..];
             let end = rest
@@ -207,28 +212,39 @@ fn continues_relative_path(before: &str) -> bool {
     }
 }
 
-/// Whether the text before `/home/` is an HTTP(S) URL up to there, as in `http://[::1]:3000`.
+/// Byte ranges of the paths of HTTP(S) URLs in `text`, in order, as in `http://[::1]:3000/app`.
 ///
-/// Queries, fragments and `:`-separated lists do not count: `/home/` after those can be a real path.
-fn continues_http_url(before: &str) -> bool {
-    let is_url_char = |c: char| c.is_ascii_alphanumeric() || "-._~%/:[]@".contains(c);
-    let start = before
-        .char_indices()
-        .rev()
-        .take_while(|&(_, c)| is_url_char(c))
-        .last()
-        .map_or(before.len(), |(index, _)| index);
-    let Some((scheme, rest)) = before[start..].rsplit_once("://") else {
-        return false;
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if !(scheme.ends_with("http") || scheme.ends_with("https")) {
-        return false;
-    }
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if path.contains([':', '[', ']', '@']) {
-        return false;
-    }
+/// A path starts at its first `/`. It ends before a query, a fragment or a `:`-separated list,
+/// because `/home/` after those can be a real path. No range or host is read more than a fixed
+/// number of times, so the scan is linear even for one long unbroken token.
+fn http_url_path_spans(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let is_path_char = |c: char| c.is_ascii_alphanumeric() || "-._~%/".contains(c);
+    let is_authority_char =
+        move |c: char| c != '/' && (is_path_char(c) || matches!(c, ':' | '[' | ']' | '@'));
+    text.match_indices("://").filter_map(move |(colon, _)| {
+        let ends_with_scheme = |scheme: &str| {
+            colon.checked_sub(scheme.len()).is_some_and(|start| {
+                text.as_bytes()[start..colon].eq_ignore_ascii_case(scheme.as_bytes())
+            })
+        };
+        if !(ends_with_scheme("http") || ends_with_scheme("https")) {
+            return None;
+        }
+        let authority_start = colon + "://".len();
+        let rest = &text[authority_start..];
+        let authority = &rest[..rest.find(|c| !is_authority_char(c))?];
+        let path = &rest[authority.len()..];
+        if !path.starts_with('/') || !is_url_authority(authority) {
+            return None;
+        }
+        let path_start = authority_start + authority.len();
+        let path_len = path.find(|c| !is_path_char(c)).unwrap_or(path.len());
+        Some(path_start..path_start + path_len)
+    })
+}
+
+/// Whether `authority` is `[user@]host[:port]` with a host name, an IPv4 or a bracketed IPv6 address.
+fn is_url_authority(authority: &str) -> bool {
     let host_and_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
@@ -1009,6 +1025,26 @@ mod tests {
         ] {
             assert_eq!(scan_secret_leaks(&text), ["private home path"], "{text}");
         }
+    }
+
+    #[test]
+    fn scans_long_tokens_with_many_home_segments_in_linear_time() {
+        const SEGMENTS: usize = 200_000;
+        let leak = home("home", "alice/project");
+        // `-` before each segment keeps the cheaper relative-path rule from settling it.
+        let segment = home("home", "dashboard-");
+        let one_url = format!("http://[::1]:3000{}", segment.repeat(SEGMENTS));
+        let many_urls = format!("http://[::1]{segment}").repeat(SEGMENTS);
+
+        let started = std::time::Instant::now();
+        for token in [one_url, many_urls] {
+            assert!(scan_secret_leaks(&token).is_empty());
+            for text in [format!("{token} {leak}"), format!("{token}:{leak}")] {
+                assert_eq!(scan_secret_leaks(&text), ["private home path"]);
+            }
+        }
+        // Takes well under a second in a debug build. A scan back from each match takes hours.
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
