@@ -200,7 +200,7 @@ screenshots, raw UI dumps, or environment state. Matching reports repeated, ambi
 unknown observations conservatively and always returns `cacheHit: false`; unsafe/unrecognized states
 fall back to the existing exact replay/exploration lifecycle rather than weakening identity.
 
-The [route-graph guide](ROUTE_GRAPH.md) links the four-node Android graph derived solely from accepted
+The [route-graph guide](design/ROUTE_GRAPH.md) links the four-node Android graph derived solely from accepted
 curated WALK-020 cold/warm evidence. No new device run is claimed. This diagnostic memory does not
 make transitions independently executable or establish complete app coverage.
 
@@ -228,7 +228,7 @@ performs no goal write; goal metadata failure preserves its old bytes and never 
 segment bytes. Ordinary `Deja.run` then replays the stored composed flow under the unchanged
 exact identity and zero-model lookup behavior.
 
-See [the WALK-018 composition guide](SUBFLOW_COMPOSITION.md) for curated YAML, clean-state and failure
+See [the WALK-018 composition guide](design/SUBFLOW_COMPOSITION.md) for curated YAML, clean-state and failure
 logs, exact WALK-020 provenance, reproduction commands, and the deliberately narrow acceptance
 limits. No new device execution is claimed.
 
@@ -455,8 +455,8 @@ counts proxied `tools/call` requests, excluding initialization and discovery. Wa
 are zero because those subprocesses are not spawned.
 
 Historical WALK-001 and WALK-005 measurements belong to their recorded spike lifecycles and build
-identities. The current CLI has no controlled comparative wall-clock benchmark; its reports expose
-current per-run values without claiming a measured speedup. Nested runner time and complete command
+identities. The current benchmark against plain Maestro is in [PERFORMANCE.md](PERFORMANCE.md); run
+reports expose per-run values and claim no speedup. Nested runner time and complete command
 time answer different questions and must not be mixed.
 
 Provider authentication remains in OpenClaw's existing credential configuration. The generated
@@ -481,7 +481,6 @@ src/, viewer/             Optional read-only local report viewer
 spikes/001-.../           Preserved Android fixture and curated evidence
 spikes/002-.../           Chromium fixture and explicit unsupported boundaries
 spikes/003-.../           Native iOS simulator fixture and reviewed-YAML/replay evidence
-TODO.md                   Standing rules; the backlog is in Linear (team DEJA)
 ```
 
 Platform support is established only by real execution evidence in this repo (`spikes/*/evidence/`),

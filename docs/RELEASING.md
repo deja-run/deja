@@ -21,7 +21,7 @@ create a GitHub release on your own. Everything below describes the steps for wh
    `main`, or the workflow stops.
 
    ```sh
-   git fetch origin && git tag v0.1.0 origin/main && git push origin v0.1.0
+   git fetch origin && git tag v0.3.0 origin/main && git push origin v0.3.0
    ```
 
 3. The [Release workflow](../.github/workflows/release.yml) runs on the tag push (or on manual
@@ -66,8 +66,8 @@ Record the version and SHA-256 of your platform's binary in your repository from
 the release page:
 
 ```sh
-DEJA_VERSION=0.1.0
-DEJA_SHA256=<sha256 of deja-0.1.0-darwin-arm64>
+DEJA_VERSION=0.3.0
+DEJA_SHA256=<sha256 of deja-0.3.0-darwin-arm64>
 ```
 
 [`docs/examples/install-deja.sh`](examples/install-deja.sh) downloads the pinned binary, verifies

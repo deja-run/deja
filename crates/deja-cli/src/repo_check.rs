@@ -1,7 +1,6 @@
 //! Pure-Rust repository artifact validator and results-chart SVG generator.
 //!
-//! Replaces `scripts/validate-release-artifacts.ts` and `scripts/render-results-chart.ts`
-//! with zero Bun/Node runtime dependency and zero new external crates beyond the workspace.
+//! Needs no runtime besides `git`, and no external crates beyond the workspace.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -96,20 +95,6 @@ fn is_forbidden_tracked_path(path: &str) -> bool {
         return true;
     }
 
-    if path.starts_with("demo/assets/") || path.contains("/demo/assets/") {
-        return true;
-    }
-
-    if let Some(rest) = path
-        .strip_prefix("demo/rehearsal/scene-")
-        .or_else(|| path.split_once("/demo/rehearsal/scene-").map(|(_, r)| r))
-        && let Some(digits) = rest.strip_suffix(".png")
-        && !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-
     false
 }
 
@@ -184,9 +169,45 @@ fn contains_openai_credential(text: &str) -> bool {
     false
 }
 
+/// Obvious placeholder account names that docs and tests may use in home paths.
+const SYNTHETIC_HOME_USERS: &[&str] = &["example", "user"];
+
+/// Finds `/Users/<name>` and `/home/<name>` paths whose account is not a placeholder.
+///
+/// `<name>` must start with a letter, digit, or `_`, so prose and patterns such as `/Users/...`,
+/// `/Users/<name>/`, and `/home/$USER` do not count.
+fn contains_private_home_path(text: &str) -> bool {
+    ["/Users/", "/home/"].iter().any(|root| {
+        text.match_indices(root).any(|(pos, _)| {
+            if *root == "/home/" && continues_relative_path(&text[..pos]) {
+                return false;
+            }
+            let rest = &text[pos + root.len()..];
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
+                .unwrap_or(rest.len());
+            // A path that ends a sentence keeps its full stop out of the name.
+            let name = rest[..end].trim_end_matches('.');
+            name.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                && !SYNTHETIC_HOME_USERS.contains(&name)
+        })
+    })
+}
+
+/// Whether the text before `/home/` makes it part of a longer path or URL (`example.com/home/page`)
+/// rather than an absolute path. A compiler flag such as `-L` is not part of the path.
+fn continues_relative_path(before: &str) -> bool {
+    let mut chars = before.chars().rev();
+    match (chars.next(), chars.next()) {
+        (Some(flag), Some('-')) if flag.is_ascii_uppercase() => false,
+        (Some(last), _) => last.is_alphanumeric(),
+        (None, _) => false,
+    }
+}
+
 fn scan_secret_leaks(contents: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
-    if contents.contains(concat!("/Users/", "seankim")) {
+    if contains_private_home_path(contents) {
         found.push("private home path");
     }
     if contains_private_key_header(contents) {
@@ -612,14 +633,10 @@ pub fn validate_repo(root: &Path, options: RepoCheckOptions) -> Result<RepoCheck
         let chart_path = canonical_root.join("docs/results-chart.svg");
         let current = fs::read_to_string(&chart_path).unwrap_or_default();
         if current != expected {
-            let regen_cmd = if canonical_root.join("Cargo.toml").exists() {
-                "cargo run --bin deja-repo-check -- --render-chart"
-            } else {
-                "cargo run --manifest-path rust/Cargo.toml --bin deja-repo-check -- --render-chart"
-            };
-            return Err(format!(
-                "docs/results-chart.svg is out of date; run `{regen_cmd}`"
-            ));
+            return Err(
+                "docs/results-chart.svg is out of date; run `cargo run --bin deja-repo-check -- --render-chart`"
+                    .to_string(),
+            );
         }
         Some(true)
     } else {
@@ -656,51 +673,45 @@ pub fn validate_repo(root: &Path, options: RepoCheckOptions) -> Result<RepoCheck
     })
 }
 
+/// Benchmark data behind `docs/results-chart.svg`, relative to the repository root.
+const BENCHMARK_PATH: &str = "docs/benchmarks/ios-maestro-vs-deja.json";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RunReport {
-    model_calls: u64,
-    duration_ms: f64,
-    #[serde(default)]
-    repair: Option<RepairTiming>,
+struct Benchmark {
+    environment: String,
+    deja_version: String,
+    flows: Vec<BenchmarkFlow>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RepairTiming {
-    duration_ms: f64,
+struct BenchmarkFlow {
+    name: String,
+    maestro_seconds: f64,
+    deja_seconds: f64,
 }
 
+/// One flow of the results chart.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChartRow {
-    pub label: &'static str,
-    pub model_calls: u64,
-    pub seconds: f64,
+    pub label: String,
+    pub maestro_seconds: f64,
+    pub deja_seconds: f64,
 }
 
-const CHART_RUNS: &[(&str, &str)] = &[
-    ("Android cold explore", "android/cold-run-report.json"),
-    ("Android warm replay", "android/warm-run-report.json"),
-    (
-        "Android stale selector repair",
-        "android/stale-repair-run-report.json",
-    ),
-    ("Chromium warm replay", "chromium/run-run-report.json"),
-];
-
-fn js_round(x: f64) -> f64 {
-    // Match ECMAScript Math.round for non-negative durations (round half toward +inf).
-    (x + 0.5).floor()
-}
-
-fn bar_path(x: f64, y: f64, w: f64, h: f64) -> String {
-    if w <= 0.0 {
-        return String::new();
+impl ChartRow {
+    fn speedup(&self) -> f64 {
+        self.maestro_seconds / self.deja_seconds
     }
+}
+
+/// A bar that is square at the baseline and rounded at its data end.
+fn bar_path(x: f64, y: f64, w: f64, h: f64) -> String {
     let r = 4.0_f64.min(w / 2.0).min(h / 2.0);
     format!(
-        "M{x},{y}H{x_r}Q{x_w},{y} {x_w},{y_r}V{y_h_r}Q{x_w},{y_h} {x_r},{y_h}H{x}Z",
+        "M{x:.1},{y:.1}H{x_r:.1}Q{x_w:.1},{y:.1} {x_w:.1},{y_r:.1}V{y_h_r:.1}Q{x_w:.1},{y_h:.1} {x_r:.1},{y_h:.1}H{x:.1}Z",
         x_r = x + w - r,
         x_w = x + w,
         y_r = y + r,
@@ -713,169 +724,166 @@ fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-/// Loads the saved live-evidence run reports used by `docs/results-chart.svg`.
-pub fn load_chart_rows(root: &Path) -> Result<Vec<ChartRow>, String> {
-    let mut rows = Vec::with_capacity(CHART_RUNS.len());
-    for &(label, rel) in CHART_RUNS {
-        let path = root.join("demo/live-evidence").join(rel);
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        let report: RunReport = serde_json::from_str(&raw)
-            .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
-        let duration_ms = report
-            .repair
-            .as_ref()
-            .map(|r| r.duration_ms)
-            .unwrap_or(report.duration_ms);
-        let seconds = js_round(duration_ms / 100.0) / 10.0;
-        rows.push(ChartRow {
-            label,
-            model_calls: report.model_calls,
-            seconds,
-        });
+fn load_benchmark(root: &Path) -> Result<Benchmark, String> {
+    let path = root.join(BENCHMARK_PATH);
+    let raw = fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let benchmark: Benchmark = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    if benchmark.flows.is_empty() {
+        return Err(format!("{BENCHMARK_PATH} lists no flows"));
     }
-    Ok(rows)
+    for flow in &benchmark.flows {
+        if flow.maestro_seconds <= 0.0 || flow.deja_seconds <= 0.0 {
+            return Err(format!(
+                "{BENCHMARK_PATH}: durations of `{}` must be positive",
+                flow.name
+            ));
+        }
+    }
+    Ok(benchmark)
 }
 
-/// Renders the deterministic `docs/results-chart.svg` markup from `demo/live-evidence/`.
+fn chart_rows(benchmark: &Benchmark) -> Vec<ChartRow> {
+    benchmark
+        .flows
+        .iter()
+        .map(|flow| ChartRow {
+            label: flow.name.clone(),
+            maestro_seconds: flow.maestro_seconds,
+            deja_seconds: flow.deja_seconds,
+        })
+        .collect()
+}
+
+/// Loads the benchmark flows shown in `docs/results-chart.svg`.
+pub fn load_chart_rows(root: &Path) -> Result<Vec<ChartRow>, String> {
+    Ok(chart_rows(&load_benchmark(root)?))
+}
+
+const CHART_STYLE: &str = r#"<style>
+  .ink { fill: #15131a } .muted { fill: #5b5a57 } .axis { stroke: #c9c8c2 } .maestro { fill: #8a8984 } .deja { fill: #e8553a }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif }
+  @media (prefers-color-scheme: dark) {
+    .ink { fill: #f4f1ea } .muted { fill: #b0aea6 } .axis { stroke: #45444a } .maestro { fill: #6f6e69 } .deja { fill: #f0694f }
+  }
+</style>"#;
+
+/// Renders the deterministic `docs/results-chart.svg` markup from the benchmark data.
 pub fn render_results_chart_svg(root: &Path) -> Result<String, String> {
-    let rows = load_chart_rows(root)?;
-    let width: f64 = 820.0;
-    let top: f64 = 100.0;
-    let row_height: f64 = 46.0;
-    let bar_height: f64 = 16.0;
-    let plot_bottom = top + (rows.len() as f64) * row_height;
-    let height = plot_bottom + 64.0;
+    const WIDTH: f64 = 820.0;
+    const TOP: f64 = 104.0;
+    const ROW_HEIGHT: f64 = 46.0;
+    const BAR_HEIGHT: f64 = 14.0;
+    const BAR_GAP: f64 = 2.0;
+    const PLOT_X: f64 = 130.0;
+    const PLOT_WIDTH: f64 = 560.0;
+
+    let benchmark = load_benchmark(root)?;
+    let rows = chart_rows(&benchmark);
+    let version = xml_escape(&benchmark.deja_version);
+    let maestro_total: f64 = rows.iter().map(|r| r.maestro_seconds).sum();
+    let deja_total: f64 = rows.iter().map(|r| r.deja_seconds).sum();
+    let total_speedup = maestro_total / deja_total;
+    let longest = rows
+        .iter()
+        .map(|r| r.maestro_seconds.max(r.deja_seconds))
+        .fold(0.0, f64::max);
+    let plot_bottom = TOP + (rows.len() as f64) * ROW_HEIGHT;
+    let height = plot_bottom + 34.0;
 
     let desc_rows: Vec<String> = rows
         .iter()
         .map(|r| {
             format!(
-                "{}: {} model calls, {} s",
-                r.label, r.model_calls, r.seconds
+                "{}: Maestro {:.1} s, Déjà {:.1} s, {:.1}x",
+                xml_escape(&r.label),
+                r.maestro_seconds,
+                r.deja_seconds,
+                r.speedup()
             )
         })
         .collect();
 
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-labelledby=\"t d\">"
-    ));
-    parts.push("<title id=\"t\">Déjà run results: model calls and duration</title>".to_string());
-    parts.push(format!(
-        "<desc id=\"d\">{}. Source: demo/live-evidence run reports.</desc>",
-        desc_rows.join(". ")
-    ));
-    parts.push(
-        "<style>\n  .ink { fill: #0b0b0b } .muted { fill: #52514e } .grid { stroke: #a9a8a2 } .axis { stroke: #a9a8a2 } .bar { fill: #2a78d6 }\n  text { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Helvetica, Arial, sans-serif }\n  @media (prefers-color-scheme: dark) {\n    .ink { fill: #f0efec } .muted { fill: #c3c2b7 } .grid { stroke: #6b6a64 } .axis { stroke: #6b6a64 } .bar { fill: #3987e5 }\n  }\n</style>"
-            .to_string(),
-    );
-    parts.push(
-        "<text class=\"ink\" x=\"0\" y=\"22\" font-size=\"16\" font-weight=\"600\">Replay and repair make 0 model calls</text>"
-            .to_string(),
-    );
-    parts.push(
-        "<text class=\"muted\" x=\"0\" y=\"46\" font-size=\"12\">Saved run reports in demo/live-evidence. Different run types, so durations are not a speedup claim.</text>"
-            .to_string(),
-    );
-
-    for (i, row) in rows.iter().enumerate() {
-        let y = top + (i as f64) * row_height + row_height / 2.0;
-        parts.push(format!(
-            "<text class=\"ink\" x=\"0\" y=\"{}\" font-size=\"13\">{}</text>",
-            y + 4.0,
-            xml_escape(row.label)
-        ));
-    }
-
-    struct Panel {
-        title: &'static str,
-        x: f64,
-        width: f64,
-        max: f64,
-        ticks: &'static [u64],
-        is_duration: bool,
-    }
-
-    let panels = [
-        Panel {
-            title: "Model calls",
-            x: 236.0,
-            width: 180.0,
-            max: 15.0,
-            ticks: &[0, 5, 10, 15],
-            is_duration: false,
-        },
-        Panel {
-            title: "Duration (s)",
-            x: 490.0,
-            width: 230.0,
-            max: 100.0,
-            ticks: &[0, 25, 50, 75, 100],
-            is_duration: true,
-        },
+    let mut parts: Vec<String> = vec![
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" role="img" aria-labelledby="t d">"#
+        ),
+        format!(r#"<title id="t">Plain Maestro vs Déjà {version}: seconds per iOS flow</title>"#),
+        format!(
+            r#"<desc id="d">{}. Total: Déjà {deja_total:.1} s, Maestro {maestro_total:.1} s, {total_speedup:.1}x faster.</desc>"#,
+            desc_rows.join(". ")
+        ),
+        CHART_STYLE.to_string(),
+        format!(
+            r#"<text class="ink" x="0" y="22" font-size="18" font-weight="600">{deja_total:.1} s vs {maestro_total:.1} s — {total_speedup:.1}x faster, 0 JVM</text>"#
+        ),
+        format!(
+            r#"<text class="muted" x="0" y="45" font-size="13">Total time for {} iOS end-to-end flows. Shorter is better.</text>"#,
+            rows.len()
+        ),
+        // Legend, in the same order as the bars of each row.
+        format!(
+            r#"<rect class="maestro" x="{PLOT_X}" y="69" width="12" height="12" rx="2"/><text class="ink" x="{}" y="79.5" font-size="13">Plain Maestro</text>"#,
+            PLOT_X + 18.0
+        ),
+        format!(
+            r#"<rect class="deja" x="{}" y="69" width="12" height="12" rx="2"/><text class="ink" x="{}" y="79.5" font-size="13">Déjà {version}</text>"#,
+            PLOT_X + 126.0,
+            PLOT_X + 144.0
+        ),
+        format!(
+            r#"<text class="muted" x="{WIDTH}" y="79.5" font-size="13" text-anchor="end">Speedup</text>"#
+        ),
     ];
 
-    for panel in panels {
+    for (i, row) in rows.iter().enumerate() {
+        let middle = TOP + (i as f64) * ROW_HEIGHT + ROW_HEIGHT / 2.0;
         parts.push(format!(
-            "<text class=\"muted\" x=\"{}\" y=\"{}\" font-size=\"12\" font-weight=\"600\">{}</text>",
-            panel.x,
-            top - 14.0,
-            panel.title
+            r#"<text class="ink" x="{}" y="{}" font-size="13" text-anchor="end">{}</text>"#,
+            PLOT_X - 12.0,
+            middle + 4.5,
+            xml_escape(&row.label)
         ));
-        for &tick in panel.ticks {
-            let x = panel.x + ((tick as f64) / panel.max) * panel.width;
-            if tick == 0 {
-                parts.push(format!(
-                    "<line class=\"axis\" x1=\"{x}\" x2=\"{x}\" y1=\"{top}\" y2=\"{plot_bottom}\" stroke-width=\"1\"/>"
-                ));
-            } else {
-                parts.push(format!(
-                    "<line class=\"grid\" x1=\"{x}\" x2=\"{x}\" y1=\"{plot_bottom}\" y2=\"{}\" stroke-width=\"1\"/>",
-                    plot_bottom + 4.0
-                ));
-            }
+        let bars = [
+            (
+                "maestro",
+                "muted",
+                "400",
+                row.maestro_seconds,
+                middle - BAR_GAP / 2.0 - BAR_HEIGHT,
+            ),
+            (
+                "deja",
+                "ink",
+                "600",
+                row.deja_seconds,
+                middle + BAR_GAP / 2.0,
+            ),
+        ];
+        for (bar_class, text_class, weight, seconds, y) in bars {
+            let w = seconds / longest * PLOT_WIDTH;
             parts.push(format!(
-                "<text class=\"muted\" x=\"{x}\" y=\"{}\" font-size=\"11\" text-anchor=\"middle\">{tick}</text>",
-                plot_bottom + 18.0
+                r#"<path class="{bar_class}" d="{}"/><text class="{text_class}" x="{:.1}" y="{}" font-size="12" font-weight="{weight}">{seconds:.1} s</text>"#,
+                bar_path(PLOT_X, y, w, BAR_HEIGHT),
+                PLOT_X + w + 7.0,
+                y + BAR_HEIGHT / 2.0 + 4.0
             ));
         }
-
-        for (i, row) in rows.iter().enumerate() {
-            let value = if panel.is_duration {
-                row.seconds
-            } else {
-                row.model_calls as f64
-            };
-            let y = top + (i as f64) * row_height + (row_height - bar_height) / 2.0;
-            let w = (value / panel.max) * panel.width;
-            if w > 0.0 {
-                parts.push(format!(
-                    "<path class=\"bar\" d=\"{}\"/>",
-                    bar_path(panel.x, y, w, bar_height)
-                ));
-            }
-            let formatted = if panel.is_duration {
-                format!("{value:.1} s")
-            } else {
-                format!("{}", row.model_calls)
-            };
-            parts.push(format!(
-                "<text class=\"ink\" x=\"{}\" y=\"{}\" font-size=\"12\">{formatted}</text>",
-                panel.x + w + 6.0,
-                y + bar_height / 2.0 + 4.0
-            ));
-        }
+        parts.push(format!(
+            r#"<text class="ink" x="{WIDTH}" y="{}" font-size="15" font-weight="600" text-anchor="end">{:.1}x</text>"#,
+            middle + 5.0,
+            row.speedup()
+        ));
     }
 
-    let generator = if root.join("scripts/render-results-chart.ts").exists() {
-        "scripts/render-results-chart.ts"
-    } else {
-        "deja-repo-check"
-    };
     parts.push(format!(
-        "<text class=\"muted\" x=\"0\" y=\"{}\" font-size=\"11\">Repair duration is the repair step only. Generated by {generator}.</text>",
-        height - 8.0
+        r#"<line class="axis" x1="{PLOT_X}" x2="{PLOT_X}" y1="{TOP}" y2="{plot_bottom}" stroke-width="1"/>"#
+    ));
+    parts.push(format!(
+        r#"<text class="muted" x="0" y="{}" font-size="12">{}. Same app build and simulators.</text>"#,
+        height - 8.0,
+        xml_escape(&benchmark.environment)
     ));
     parts.push("</svg>".to_string());
     Ok(format!("{}\n", parts.join("\n")))
@@ -889,4 +897,53 @@ pub fn write_results_chart_svg(root: &Path) -> Result<Vec<ChartRow>, String> {
     fs::write(&output, svg)
         .map_err(|err| format!("failed to write {}: {err}", output.display()))?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_secret_leaks;
+
+    // The paths are assembled at run time so that this file passes its own scan.
+    fn home(root: &str, rest: &str) -> String {
+        format!("/{root}/{rest}")
+    }
+
+    #[test]
+    fn flags_real_home_paths() {
+        for path in [
+            home("Users", "alice/project"),
+            home("home", "bob/work"),
+            home("Users", "alice"),
+            home("Users", "example-corp/app"),
+            home("home", "username/app"),
+            home("Users", "jos\u{e9}/app"),
+        ] {
+            for text in [
+                path.clone(),
+                format!("-I{path}"),
+                format!("see file://{path}."),
+                format!("{} then {path}", home("Users", "example/app")),
+            ] {
+                assert_eq!(scan_secret_leaks(&text), ["private home path"], "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn allows_placeholder_home_paths() {
+        for text in [
+            home("Users", "example/app"),
+            home("home", "example/app"),
+            home("Users", "user/project"),
+            home("home", "user/project"),
+            home("Users", "<name>/project"),
+            home("home", "<name>/project"),
+            home("Users", "..."),
+            home("home", "$USER/project"),
+            format!("https://example.com{}", home("home", "page")),
+            format!("Do not commit {}.", home("Users", "example")),
+        ] {
+            assert!(scan_secret_leaks(&text).is_empty(), "{text}");
+        }
+    }
 }

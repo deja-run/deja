@@ -95,11 +95,11 @@ fn secret_scan_enforces_min_length_and_detects_all_encoded_spellings() {
 fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
     let redactor = create_redactor(
         "/work/repo",
-        Some("/home/tester"),
+        Some("/home/example"),
         &["hunter2-fixture".into()],
     );
     assert_eq!(
-        redactor.redact("file /work/repo/a.yaml home /home/tester val hunter2-fixture"),
+        redactor.redact("file /work/repo/a.yaml home /home/example val hunter2-fixture"),
         "file <workspace>/a.yaml home <home> val <redacted-fixture-value>"
     );
 
@@ -111,7 +111,7 @@ fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
             "apiSecret": "top-secret",
             "authToken": "tok-value",
             "credential": "cred-value",
-            "safe": "/home/tester/file",
+            "safe": "/home/example/file",
             "count": 42,
         },
         "items": ["/work/repo/x"]

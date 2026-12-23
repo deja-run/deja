@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "deja",
     version,
-    about = "Verified app test memory: explore once, replay with zero model calls"
+    about = "Native Rust test runner and verified flow memory for maestro/v1 YAML"
 )]
 pub struct Cli {
     /// Path to `deja.config.json` (default: `./deja.config.json`).

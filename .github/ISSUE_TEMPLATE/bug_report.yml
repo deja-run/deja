@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in Déjà does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove credentials, personal data and local home paths before you post. Failure screenshots are **not** redacted.
+        For a security problem, follow the [security policy](https://github.com/deja-run/deja/security/policy) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Déjà version
+      description: Output of `deja --version`
+      placeholder: deja 0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: OS and architecture
+      options:
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Linux x86-64
+        - Other (say which below)
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform under test
+      options:
+        - iOS Simulator
+        - Web (Chromium)
+        - Android (in progress)
+        - None or not relevant
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The command you ran and, if possible, a minimal flow
+      placeholder: |
+        1. Save this flow as login.yaml
+        2. Run `deja test login.yaml`
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `deja doctor`
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs
+      description: Error output, or the relevant part of `.deja/reports/latest.json`
+      render: text
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Before you submit
+      options:
+        - label: I removed credentials, personal data and local paths.
+          required: true

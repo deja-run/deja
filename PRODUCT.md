@@ -12,13 +12,13 @@ Three audiences:
 
 - Mobile developers on small teams who skip end-to-end QA because writing and maintaining tests costs too much.
 - QA and test engineers who maintain Maestro suites that break when selectors change.
-- Developers whose AI coding agents need a cheap way to check app flows via CLI or MCP (`DEJA-67`).
+- Developers whose AI coding agents need a cheap way to check app flows via CLI or MCP (`deja mcp`).
 
 They work in a terminal, in CI and in a code editor, usually next to an iOS simulator, an Android emulator, or headless Chromium.
 
 ## Product Purpose
 
-Déjà is an open-source verified app test memory and native `maestro/v1` runner built in Rust. A test comes from an AI model exploring the app once, or from YAML you already have, which needs no model. Déjà verifies that test by running it again on its own, and saves it only if every check passes. Later runs replay the saved test with zero model calls. A changed selector gets one small, scoped repair proposal; a real product bug still fails.
+Déjà is an open-source verified app test memory and native `maestro/v1` runner built in Rust. Today a test comes from YAML you already have, which needs no model. Déjà runs it and saves it only if every check passes. Later runs replay the saved test with zero model calls, and a real product bug still fails. Planned: an AI model that explores the app once to write the test, and one small, scoped repair proposal when a selector changes.
 
 Success means a team owns plain test files that keep working across builds, with no model cost after the first run and no external JVM/Maestro runtime dependency.
 
@@ -26,13 +26,14 @@ Success means a team owns plain test files that keep working across builds, with
 
 Déjà is a memory layer and native runner for app testing. It learns a flow once, then remembers and replays it, and teams use one standalone Rust binary for all of that.
 
-Learn once with a model, then replay with no model. Verification gates every saved test. Déjà can verify and save `maestro/v1` test YAML a team already has (`remember --flow`), including the subflows it calls.
+Verification gates every saved test, and replay uses no model. Learning a flow with a model is planned, not shipped. Déjà can verify and save `maestro/v1` test YAML a team already has (`remember --flow`), including the subflows it calls.
 
 ## Operating Context
 
+- Current version: `0.3.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
-- Native platform drivers in priority order: iOS Simulator (`xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (`adb` + bundled UiAutomator2 APK, zero host JDK), and Web (direct Chromium CDP over WebSocket, zero Node/Playwright).
-- Optional cold exploration uses an OpenAI-compatible chooser (`DEJA-71`). Remember, replay, and gating work with zero model calls and no API key.
+- Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (in progress: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
+- Optional cold exploration with an OpenAI-compatible chooser is planned (`DEJA-71`). `deja test`, remember, replay, and gating work with zero model calls and no API key.
 
 ## Capabilities and Constraints
 
@@ -51,9 +52,9 @@ Learn once with a model, then replay with no model. Verification gates every sav
 
 ## Evidence on Hand
 
-- Demo GIF and narrated 55-second demo: `demo/deja-preview.gif`, `demo/deja-demo.mp4` (recorded on the retired prototype).
+- iOS benchmark, Déjà `0.3.0` vs plain Maestro: `176.2 s` vs `318.3 s` over six SwiftUI flows (1.8x faster). Data in `docs/benchmarks/ios-maestro-vs-deja.json`, chart in `docs/results-chart.svg`.
 - Live native iOS Simulator proof (`DEJA-60`): `drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md`.
-- Measured exploration results for Kimi K3.1 Pro on Cerebras only (`demo/live-evidence/`). No other model has been measured, and none should be claimed.
+- No exploration results exist for the Rust CLI. The retired prototype measured one model only, Kimi K3.1 Pro on Cerebras; claim no other.
 - No customers, testimonials or pricing exist yet. Don't invent any.
 
 ## Product Principles

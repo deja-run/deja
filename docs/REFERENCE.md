@@ -4,39 +4,23 @@ Long reference material moved from the README.
 
 ## Verified support and limitations
 
-| Platform | Verified behavior | Not supported or not claimed |
+| Platform | Status in 0.3.0 | Limits |
 | --- | --- | --- |
-| Android emulator, API 34, Maestro 2.12.0 | Cold exploration, independent verification/`remember`, exact warm replay, build invalidation, one bounded Checkout selector repair, and genuine product-regression handling | General-purpose repair, other apps/selectors without a new policy, physical devices, or other Android versions |
-| Chromium Desktop via Maestro Web 2.12.0 **Beta/Experimental** | Independently reviewed YAML via `remember`, exact warm replay, static-build invalidation, and product-regression handling on the loopback fixture | **Cold exploration and repair are unsupported.** Firefox, Safari, mobile web, non-loopback targets, and parallel sharding are not claimed |
-| iPhone 17 simulator, iOS 27.0, Xcode 27.2, Maestro 2.12.0 | Independently reviewed YAML via `remember`, exact warm replay, native `.app` build invalidation, and product-regression handling | **Cold exploration and repair are unsupported.** Physical devices, other runtimes/models, and other Maestro versions are not claimed |
+| iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
+| Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
+| Android | In progress. Runs fail with a configuration error | No driver yet |
 
-Shared Maestro YAML does not establish cross-platform support. See the
-[Android evidence](../spikes/001-android-deja/README.md),
-[Chromium fixture and command boundary](../spikes/002-web-deja/README.md),
-[native iOS fixture and command boundary](../spikes/003-ios-deja/README.md), and
-the WALK-010/WALK-011 evidence files in those folders for the evidence behind this matrix. The
-post-WALK-011 Android compatibility attempt was blocked before boot by insufficient emulator disk
-space ([its record](../spikes/003-ios-deja/evidence/walk011-android-compatibility.txt)).
+Cold exploration and repair do not ship on any platform yet (DEJA-71 to DEJA-72). A flow that works on
+one platform is not proof that it works on another. For timings against plain Maestro, see
+[PERFORMANCE.md](PERFORMANCE.md).
 
-**No measured wall-clock speedup is claimed for the current CLI.** Warm replay eliminates model
-calls; it does not make Maestro itself instant. Historical WALK-005 spike samples measured complete
-cold commands at 96.5–97.0 seconds and warm commands at 24.3–25.9 seconds, while nested Maestro
-runner ranges overlapped. Those historical spike measurements are not a current end-to-end CLI
-benchmark or a performance guarantee. Current reports record per-run durations and metric scope;
-compare like-for-like lifecycles before drawing timing conclusions. See
-[the historical comparison](../spikes/001-android-deja/evidence/walk005-comparison.md).
+The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Android](../spikes/001-android-deja/README.md),
+[Chromium](../spikes/002-web-deja/README.md) and [iOS](../spikes/003-ios-deja/README.md) fixtures.
 
 ## CLI
 
-On the promoted pure-Rust workspace, runnable commands today are:
-
-```sh
-cargo run -- --help
-cargo run -- guide
-cargo run --bin deja-repo-check -- --require-clean --check-chart
-```
-
-The native Rust CLI implements the commands below (`deja --help` lists them), except rows marked prototype only. Some sections still describe behavior first validated on the retired TypeScript/Bun prototype (pre-`DEJA-75` commit `fedb4e5`); a full rewrite is tracked in `DEJA-34`.
+`deja --help` lists the commands. Some sections below still describe behavior first validated on the
+retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prototype only are not in the CLI.
 
 | Command | Behavior |
 | --- | --- |
@@ -967,10 +951,7 @@ validation, when it is still in `.deja/reports`). It goes through the same redac
 ### MCP server
 
 `deja mcp [--config <file>] [--store <id>]` (DEJA-9) is a stdio MCP server, so a coding agent in a
-worktree can run the loop: edit the app, build, call `deja_run`, read a structured result. It is
-part of the CLI (`@deja-run/cli`) rather than a separate `@deja-run/mcp` package. It reuses the CLI's
-config loader, engine pick, store and runner assembly and report redaction, and a subcommand avoids
-widening the CLI's public exports. A separate package with its own `deja-mcp` bin stays possible.
+worktree can run the loop: edit the app, build, call `deja_run`, read a structured result.
 Stdout carries the protocol and nothing else; warnings go to stderr. It exits when the host closes stdin.
 
 The device, app ID, workspace and store come from the host's config and flags. No tool can name
@@ -1030,14 +1011,14 @@ Errors that stop a tool (a locked store, a bad path, bad configuration) come bac
 `{ "error": { "code", "message" } }`. A failing replay is not an error: it is a result with its failure
 label and failing step. A bad argument is a JSON-RPC invalid-params error.
 
-Claude Code, in the project's `.mcp.json`, from a source checkout (the packages are not on npm yet):
+Claude Code, in the project's `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "deja": {
-      "command": "bun",
-      "args": ["/path/to/deja/apps/cli/deja.ts", "mcp", "--config", "/path/to/project/deja.config.json"]
+      "command": "/path/to/deja",
+      "args": ["mcp", "--config", "/path/to/project/deja.config.json"]
     }
   }
 }
@@ -1047,12 +1028,11 @@ Codex, in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.deja]
-command = "bun"
-args = ["/path/to/deja/apps/cli/deja.ts", "mcp", "--config", "/path/to/project/deja.config.json"]
+command = "/path/to/deja"
+args = ["mcp", "--config", "/path/to/project/deja.config.json"]
 ```
 
-After the packages are published, use `bunx @deja-run/cli mcp --config deja.config.json` instead. The
-agent then sees `mcp__deja__deja_run` and its siblings. The server starts in the client's working
+The agent then sees `mcp__deja__deja_run` and its siblings. The server starts in the client's working
 directory, so give an absolute `--config` path unless the client starts in the project.
 
 ### Exit codes
@@ -1122,13 +1102,13 @@ replay never needs a provider key.
 Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71 to DEJA-72) and does not ship
 yet, so there is no model setting today. The design is not tied to one model, provider or agent
 framework: action choosers talk to any OpenAI-compatible chat API, and a scripted chooser needs no
-model at all. See [Exploration, AI testing and optimization](PATH_MEMORY_AND_EXPLORATION.md).
+model at all. See [Exploration, AI testing and optimization](design/PATH_MEMORY_AND_EXPLORATION.md).
 
 The retired TypeScript prototype explored through OpenClaw with Kimi K3.1 Pro on Cerebras, set by
 `openClawModel` and `openClawBaseUrl`. That was the hackathon setup, not a requirement. The Rust CLI
 ignores those two keys and rejects an `openClaw` section. Every measured exploration result so far
-comes from that prototype, for example the runs in `demo/live-evidence/` and the cold-run samples in
-`spikes/001-android-deja/evidence/`.
+comes from that prototype, for example the cold-run samples in `spikes/001-android-deja/evidence/` and
+the [recorded runs](https://github.com/deja-run/deja/tree/v0.3.0/demo/live-evidence) in the `v0.3.0` tag.
 
 ## Safety rules
 
@@ -1149,16 +1129,6 @@ comes from that prototype, for example the runs in `demo/live-evidence/` and the
 
 See [Architecture](ARCHITECTURE.md) for exact cache identity, memory schemas, plugin contracts,
 failure classification, and atomic-write ordering.
-
-## Demo
-
-[`demo/deja-demo.mp4`](../demo/deja-demo.mp4) is a **58-second, 1080p captioned fallback**
-built from committed real-run evidence. It covers Android cold exploration, verified YAML, exact
-zero-model warm replay, bounded repair, the product-regression guard, and the explicit Chromium
-support boundary. It does not claim instant replay. [`demo/SCRIPT.md`](../demo/SCRIPT.md) links every
-claim to raw artifacts; [`demo/rehearsal/`](../demo/rehearsal/REVIEW.md) records the rejected 65-second
-take and two complete 58-second decode/evidence rehearsals. Regenerate with
-`python3 demo/generate_video.py && python3 demo/rehearse.py` (Pillow and FFmpeg required).
 
 ## Tech stack
 
@@ -1195,15 +1165,14 @@ The legacy TypeScript/Bun packages and optional read-only Vite viewer were retir
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — implementation and persistence contracts.
 - [`docs/PERFORMANCE.md`](PERFORMANCE.md) — latency baselines and native Rust optimization roadmap.
 - [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) — embedded agent guide printed by `deja guide`.
-- [`docs/ROUTE_GRAPH.md`](ROUTE_GRAPH.md) — diagnostic-only bounded Android route graphs, exact
+- [`docs/design/ROUTE_GRAPH.md`](design/ROUTE_GRAPH.md) — diagnostic-only bounded Android route graphs, exact
   WALK-020 evidence provenance, conservative screen matching, and acceptance limits.
-- [`docs/SUBFLOW_COMPOSITION.md`](SUBFLOW_COMPOSITION.md) — WALK-018 typed verified login reuse,
+- [`docs/design/SUBFLOW_COMPOSITION.md`](design/SUBFLOW_COMPOSITION.md) — WALK-018 typed verified login reuse,
   clean-state composed/exact replay, byte-preservation evidence, and narrow composition limits.
 - [`spikes/001-android-deja/`](../spikes/001-android-deja/README.md) — preserved Android fixture/evidence.
 - [`spikes/002-web-deja/`](../spikes/002-web-deja/README.md) — bounded Chromium fixture/evidence.
 - [`spikes/003-ios-deja/`](../spikes/003-ios-deja/README.md) — bounded native iOS simulator fixture/evidence.
-- [`TODO.md`](../TODO.md) — standing rules. The backlog, status and dependencies are in the Linear team DEJA.
-- [`docs/PROJECT_PLAN.md`](PROJECT_PLAN.md) — historical hackathon scope and plan; current verified behavior is defined by ticket evidence, not aspirations.
+- [`docs/design/PROJECT_PLAN.md`](design/PROJECT_PLAN.md) — historical hackathon scope and plan; current verified behavior is defined by ticket evidence, not aspirations.
 
 The backlog lives in the Linear team DEJA (open work moved there from the old repo-local `WALK-`
 tickets, which stay in git history). An issue is done only when all acceptance criteria link

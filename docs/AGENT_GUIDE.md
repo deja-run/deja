@@ -1,42 +1,86 @@
 # Déjà Agent Guide
 
-Déjà is a verified app test memory and native `maestro/v1` runner across iOS, Android, and Web. It verifies flows deterministically, saves their closure in a committed walk manifest (`deja.walks.json`), and replays them with **zero model calls**.
+Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YAML. It runs flows on iOS Simulators and Chromium, saves the ones that pass in a committed manifest (`deja.walks.json`), and replays them with **zero model calls**. It needs no Maestro, JVM or Node.
 
 ## Working Method
 
-1. **Inspect before asking.** Check local toolchains and device readiness first. Report what is ready and name only the exact missing prerequisite — never retry-loop on manual steps.
-2. **Verify before trusting.** Save a flow only after Déjà verifies it cleanly on its own. Never edit `deja.walks.json` checksums by hand.
-3. **Replay with zero model calls.** Replay remembered goals after code edits, pinning the target device per invocation (`--device` / `DEJA_DEVICE`) once the native CLI lands so parallel agents never clobber shared config.
-4. **Gate releases deterministically.** Run static manifest checks before running device suites, and require every goal in the release gate to pass on the current build fingerprint.
-5. **Respect product assertions.** A broken UI selector may receive a scoped repair proposal, but a failing product assertion must stay failed — never weaken assertions to force a green run.
+1. **Inspect before asking.** Run `deja doctor --json` first. Report what is ready and name only the exact missing prerequisite. Do not retry in a loop on a step a person has to do.
+2. **Verify before trusting.** Save a flow with `deja remember`, which keeps it only after a full pass. Never edit the checksums in `deja.walks.json` by hand.
+3. **Replay after each code edit.** Rebuild the app, then run `deja run <goal>`. Pin the device per call (`--device` or `DEJA_DEVICE`) so that parallel agents never share one.
+4. **Gate releases.** Run `deja manifest check` before device suites. `deja gate` must exit `0` on the current build.
+5. **Respect product assertions.** A failing assertion may be a real bug. Never weaken or remove one to get a green run.
 
-## Native Rust Binary (Available Now)
-
-During the Rust migration, the standalone Rust CLI exposes:
+## Commands
 
 ```sh
-deja --version                                   # print binary version
-deja --help                                      # list available native subcommands
-deja guide                                       # print this embedded agent guide
-deja-repo-check --require-clean --check-chart    # validate repository links, JSON, leaks & chart SVG
+# Check the environment
+deja doctor [--json]                             # Xcode, simulators, runner cache, Chromium; changes nothing
+deja runner warmup                               # build the iOS runner ahead of time
+deja daemon status                               # warm driver daemon (also: start, stop)
+
+# Run Maestro flows as they are
+deja test .maestro                               # a suite directory or one flow file
+deja test .maestro --include-tags core -e USER=qa@example.com
+deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
+deja test .maestro --shard 1/2 --junit out/junit.xml
+
+# Remember, replay and gate
+deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it only on a full pass
+deja run <goal> [--device <id>]                  # replay a remembered goal
+deja run <goal> --verify                         # re-verify after the flow file changed
+deja run --all [--devices <d1,d2>]               # replay every goal in the manifest
+deja manifest check                              # do flows still match deja.walks.json? (no device)
+deja gate --goals deja.walks.json                # did every goal pass on this exact build?
+
+# Look at results
+deja list                                        # remembered flows
+deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
+deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+
+# Integrate
+deja mcp --config deja.config.json               # MCP server on stdio
+deja guide                                       # print this guide
 ```
 
-## Planned Native Rust Commands (`DEJA-65` / `DEJA-66` / `DEJA-67`)
+Commands that work with an app read `deja.config.json` in the current directory, or the file given with `--config`. Add `--json` for machine-readable output. `deja <command> --help` lists every option.
 
-The full native CLI surface below is tracked in Linear (`DEJA-65`..`DEJA-67`) and will become directly runnable on the Rust binary as each phase lands:
+`--shards <n>` needs at least `n` different `--devices`. Déjà never boots or picks a simulator itself.
 
-```sh
-deja doctor [--json]                             # inspect local Xcode/simctl, adb, and Chromium readiness
-deja manifest check                              # static check: flows match deja.walks.json
-deja remember <goal> --flow <path.yaml>          # verify a flow cleanly and record its closure
-deja run <goal> [--device <id>] [--verify]       # replay a remembered goal (0 model calls)
-deja run --all [--devices <d1,d2>] [--junit out] # batch replay across one or more devices
-deja gate --goals <file> [--store <id>...]       # verify all required goals passed on this build
-deja mcp --config deja.config.json               # expose confined tools over stdio JSON-RPC 2.0
-```
+## When a Run Fails
 
-## Platform Priority & Rules
+1. Read the failure class, failing step and `file:line` in the output or in `.deja/reports/latest.json`.
+2. Open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save no evidence there.
+3. Decide whether the app or the flow is wrong. Fix the app for a product bug. For an intended UI change, edit the flow and verify it again.
+4. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
 
-- Priority order: **iOS Simulator → Android Emulator/Device → Web (Chromium CDP)**.
-- Never leak local home paths (`/Users/...`) or credentials in committed flows, configs, or reports.
-- Keep flows plain `maestro/v1` YAML committed in the app repository alongside `deja.walks.json`.
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Passed |
+| `1` | A flow failed, the goal is not in the manifest, or `deja doctor` is not ready |
+| `2` | Usage or configuration error |
+| `3` | No remembered flow for this goal, in a project without a manifest: use `deja remember` |
+| `4` | Local memory is invalid or corrupt |
+| `5` | Another run holds the store lock |
+| `6` | The flow, its assertions or its validation do not match the manifest |
+| `7` | Flaky: it failed, then passed or failed differently on a rerun |
+| `8` | `deja manifest check` found a mismatch |
+| `10` | `deja gate`: a required goal has not passed on this build |
+| `11` | `deja gate`: it could not decide, so treat it as closed |
+
+## MCP Tools
+
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember` and `deja_exec_batch`. The app, device and store come from the config and flags; no tool can change them. One run at a time can write to a store, so start one `deja mcp --store <id>` per device.
+
+## Platforms and Limits
+
+- **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
+- **Web (Chromium):** available, for loopback URLs only.
+- **Android:** in progress. Runs fail with a configuration error today.
+- **AI exploration and automatic repair:** planned. Write or edit the flow YAML yourself.
+
+## Privacy Rules
+
+- Never commit `.deja/`. It is local state.
+- Failure screenshots are not redacted. Check them before you share them.
+- Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
+- Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.
