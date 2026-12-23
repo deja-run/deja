@@ -13,10 +13,19 @@ create a GitHub release on your own. Everything below describes the steps for wh
 | `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-latest`) |
 | `deja-<version>-linux-x64` | Linux x86-64, `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04`; the smoke test fails if the binary needs a newer glibc) |
 | `SHA256SUMS` | SHA-256 checksum of each binary above |
+| `install.sh` | The one-line installer, a copy of [`scripts/install.sh`](../scripts/install.sh) from the tagged commit |
+
+The release notes are the version's section of [`CHANGELOG.md`](../CHANGELOG.md), followed by the
+commit the binaries were built from. Without such a section, only that last part is posted.
+[`scripts/release-notes.sh`](../scripts/release-notes.sh) writes them. A manual run for an older tag
+without these scripts leaves out `install.sh` and posts only the last part.
 
 ## Cut a release (only when Sean asks)
 
-1. Set `[workspace.package].version` in root `Cargo.toml` and merge it to `main` through a pull request.
+1. Set `[workspace.package].version` in root `Cargo.toml`. In `CHANGELOG.md`, move the
+   `[Unreleased]` entries to a `## [<version>] - <date>` section and update the links at the end of
+   the file. Merge both to `main` through a pull request. Preview the release notes with
+   `scripts/release-notes.sh <version> <commit>`.
 2. Tag the merge commit. The tag must be `v` plus that version, and the tagged commit must be on
    `main`, or the workflow stops.
 
@@ -30,8 +39,11 @@ create a GitHub release on your own. Everything below describes the steps for wh
    `deja-repo-check --require-clean --check-chart`, and build the native binaries. Each binary then
    runs [`scripts/release-smoke.sh`](../scripts/release-smoke.sh), the clean-PATH behavioral smoke
    test (see below). Only when both pass does the workflow re-verify that the tag did not move,
-   compute `SHA256SUMS`, and create a **draft** GitHub release.
-4. Open the draft, verify the files and `SHA256SUMS`, then publish it by hand.
+   compute `SHA256SUMS`, add `install.sh`, and create a **draft** GitHub release with the notes from
+   `CHANGELOG.md`.
+4. Open the draft, verify the files, `SHA256SUMS` and the notes, then publish it by hand. The
+   one-line installer reads `releases/latest`, which skips drafts and pre-releases. Publish with
+   **Set as a pre-release** off and **Set as the latest release** on, or the installer URL returns 404.
 
 The workflow runs only on a pushed `v*` tag or manual dispatch, never on pull requests or pushes to
 `main`. Only the `release` job has `contents: write`.
@@ -56,6 +68,7 @@ requests that touch the release path, so the gate is proven before any tag exist
 
 ```sh
 cargo build --locked --release --bin deja
+scripts/test-install.sh                        # offline test of install.sh and release-notes.sh
 scripts/release-smoke.sh target/release/deja   # needs Chromium/Chrome and /usr/bin/python3
 cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart
 ```

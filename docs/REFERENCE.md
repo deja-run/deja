@@ -37,6 +37,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `mcp [--device <id>] [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
+| `completions <shell>` | Print a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell` to stdout, for example `deja completions fish > ~/.config/fish/completions/deja.fish`. |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
 `-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--store <id>` keeps this run's history in its own store (see
@@ -281,7 +282,8 @@ no runner to build yet; a failed build exits `1`.
 Déjà runs `maestro/v1` flows itself: the `deja` binary is a native Rust interpreter with its own
 drivers (`DejaXCTestRunner` on iOS, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
 install, pin or override, and Déjà never reads or writes `~/.maestro`. Install a release binary
-with [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
+with [`scripts/install.sh`](../scripts/install.sh), or pin its checksum with
+[`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
 
 - `deja doctor [--json]` reports the native engine, Xcode and the iOS Simulator runtimes, the cached
   `DejaXCTestRunner` build, and (on Web) Chromium. It is read-only and boots nothing.

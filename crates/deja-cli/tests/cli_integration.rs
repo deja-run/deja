@@ -584,6 +584,42 @@ fn default_probes() -> Arc<dyn DoctorProbes> {
 // ===========================================================================
 
 #[test]
+fn completions_print_a_script_for_every_shell() {
+    for (shell, marker) in [
+        ("bash", "complete -F _deja"),
+        ("zsh", "#compdef deja"),
+        ("fish", "complete -c deja"),
+        ("elvish", "edit:completion:arg-completer[deja]"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let out = deja_bin().args(["completions", shell]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{shell}");
+        assert!(out.stderr.is_empty(), "{shell}");
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains(marker), "{shell} script lacks `{marker}`");
+        assert!(script.contains("remember"), "{shell} lacks subcommands");
+    }
+    for args in [&["completions"][..], &["completions", "tcsh"]] {
+        let out = deja_bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn completions_fail_when_stdout_cannot_be_written() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = deja_bin()
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not write completions"));
+}
+
+#[test]
 fn subprocess_version_help_guide_engine_install_and_usage_errors() {
     let ver = deja_bin().arg("--version").output().unwrap();
     assert_eq!(ver.status.code(), Some(0));
@@ -593,7 +629,16 @@ fn subprocess_version_help_guide_engine_install_and_usage_errors() {
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
     for cmd in [
-        "run", "remember", "list", "inspect", "manifest", "gate", "doctor", "migrate", "guide",
+        "run",
+        "remember",
+        "list",
+        "inspect",
+        "manifest",
+        "gate",
+        "doctor",
+        "migrate",
+        "guide",
+        "completions",
     ] {
         assert!(help_text.contains(cmd), "help missing subcommand `{cmd}`");
     }

@@ -8,15 +8,20 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 - iOS benchmark data for plain Maestro and Déjà 0.3.0, and a new results chart drawn from it.
 - Changelog, security policy, and issue and pull request templates.
+- One-line installer, `install.sh`, attached to each release. It verifies the binary against `SHA256SUMS`, and takes `DEJA_VERSION` and `DEJA_INSTALL_DIR`.
+- `deja completions <shell>` for `bash`, `zsh`, `fish`, `elvish` and `powershell`.
 
 ### Changed
 
 - Rewrote the README and the guide printed by `deja guide` for the native CLI.
 - Moved historical design documents to `docs/design/`.
+- GitHub release notes now come from this changelog.
+- The agent guide explains that `DEJA_DEVICE` overrides `device` in config files when several MCP servers run in parallel.
 
 ### Fixed
 
 - `deja-repo-check` now flags any private home path under `/Users/` or `/home/`, not only one hardcoded name.
+- `deja-repo-check` scans long tokens with many `/home/` segments in linear time.
 - Error messages no longer turn every `.` or `/` into `<workspace>` when the workspace root or home directory is a relative path or `/`.
 - A walk that times out on every attempt is now `failed` (exit `1`), not `flaky` (exit `7`), even if the attempts timed out at different steps.
 

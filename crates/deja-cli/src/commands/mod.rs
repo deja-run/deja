@@ -1,5 +1,6 @@
 //! Déjà CLI subcommand implementations.
 
+pub mod completions;
 pub mod daemon;
 pub mod doctor;
 pub mod engine;

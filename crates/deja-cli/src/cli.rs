@@ -64,6 +64,9 @@ pub enum Commands {
     /// Print the embedded Déjà agent workflow guide (`docs/AGENT_GUIDE.md`).
     Guide,
 
+    /// Print a shell completion script to stdout.
+    Completions(CompletionsArgs),
+
     /// Legacy engine command (Déjà now executes flows natively without Maestro).
     Engine(EngineArgs),
 
@@ -75,6 +78,14 @@ pub enum Commands {
 
     /// Build the native device runner ahead of time, or print its cache key for CI.
     Runner(RunnerArgs),
+}
+
+/// Arguments for `deja completions <shell>`.
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell to print completions for.
+    #[arg(value_enum, value_name = "SHELL")]
+    pub shell: clap_complete::Shell,
 }
 
 /// Arguments for `deja run [<goal>... | --goals <FILE> | --all]`.

@@ -36,9 +36,18 @@ Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAM
 
 ## Install
 
-### Pre-built binary
+### Install script
 
-[Releases](https://github.com/deja-run/deja/releases) have binaries for `darwin-arm64` and `linux-x64`. Copy the checksum for your platform from `SHA256SUMS` on the [v0.3.0 release](https://github.com/deja-run/deja/releases/tag/v0.3.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it and prints its path:
+```sh
+install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/download/install.sh)" &&
+  printf '%s\n' "$install_sh" | sh
+```
+
+This works from the first release after 0.3.0; until then, use one of the options below. [`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
+
+### Pinned, for CI
+
+Copy the checksum for your platform from `SHA256SUMS` on the [v0.3.0 release](https://github.com/deja-run/deja/releases/tag/v0.3.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.3.0/docs/examples/install-deja.sh
@@ -150,6 +159,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |
 | `deja daemon <start\|status\|stop>` | Manage the daemon that keeps drivers warm between runs |
 | `deja mcp` | Start the MCP server on stdio |
+| `deja completions <shell>` | Print completions for `bash`, `zsh`, `fish`, `elvish` or `powershell` |
 | `deja guide` | Print the [agent guide](docs/AGENT_GUIDE.md) |
 
 Add `--json` for machine-readable output. [Exit codes](docs/REFERENCE.md#exit-codes) are stable.
