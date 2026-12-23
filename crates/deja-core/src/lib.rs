@@ -1,6 +1,7 @@
 //! Pure domain core for Déjà: contracts, YAML 1.2 closure, assertion hashing,
 //! manifest handling, secret scanning, redaction, and streaming build fingerprinting.
 
+pub mod audit;
 pub mod canonical_json;
 pub mod contracts;
 pub mod error;
@@ -18,6 +19,9 @@ pub mod yaml;
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-core";
 
+pub use audit::{
+    AuditCategories, AuditCategory, AuditFinding, AuditReport, AuditSeverity, SnapshotAudit,
+};
 pub use canonical_json::{
     canonical_json, cmp_utf16, js_json_number_to_string, js_number_to_string,
 };

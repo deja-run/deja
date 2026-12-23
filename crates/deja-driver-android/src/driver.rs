@@ -233,6 +233,8 @@ pub struct AndroidDriver {
     agent_pid: AtomicU32,
     consecutive_tree_busy: AtomicU32,
     last_wake_check: StdMutex<Option<Instant>>,
+    /// From the output of the last wake check.
+    density: StdMutex<Option<f64>>,
     last_keep_awake: StdMutex<Option<Instant>>,
     installed_agent_sha: StdMutex<Option<String>>,
     resolved_lock_key: StdMutex<Option<String>>,
@@ -260,6 +262,7 @@ impl AndroidDriver {
             agent_pid: AtomicU32::new(0),
             consecutive_tree_busy: AtomicU32::new(0),
             last_wake_check: StdMutex::new(None),
+            density: StdMutex::new(None),
             last_keep_awake: StdMutex::new(None),
             installed_agent_sha: StdMutex::new(None),
             resolved_lock_key: StdMutex::new(None),
@@ -449,7 +452,8 @@ impl AndroidDriver {
         }
         let res = adb.ensure_awake_and_unlocked(&self.serial, cancel).await;
         match res {
-            Ok(()) => {
+            Ok(density) => {
+                *self.density.lock().unwrap_or_else(|p| p.into_inner()) = density;
                 *self
                     .last_wake_check
                     .lock()
@@ -975,6 +979,7 @@ impl AndroidDriver {
         {
             ui.viewport = Some(bounds);
         }
+        ui.density = *self.density.lock().unwrap_or_else(|p| p.into_inner());
         ui
     }
 
@@ -2233,6 +2238,7 @@ pub fn hierarchy_response_to_ui(resp: &HierarchyResponse) -> UiHierarchy {
         app_id: resp.app_id.clone(),
         state: resp.state.clone(),
         viewport,
+        density: None,
         truncated: resp.truncated,
         hierarchy_hash: resp.hierarchy_hash.clone(),
         unchanged: resp.unchanged,

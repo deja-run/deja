@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod contact_sheet;
 pub mod daemon;
 pub mod driver_factory;
 pub mod exit_codes;
@@ -125,6 +126,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Test(ref args)) => {
             commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
+        }
+        Some(Commands::Shots(ref args)) => {
+            commands::shots::run(args, explicit_config, cli.json, effective_deps).await
         }
         Some(Commands::Remember(ref args)) => {
             commands::remember::run(args, explicit_config, cli.json, effective_deps).await

@@ -9,6 +9,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Preview of the native Android driver. `deja test`, `run` and `remember` work with emulators and devices over `adb`, using an agent APK embedded in the binary. Clipboard, location and orientation commands are not supported yet.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
+- `--audit <a11y,layout,perf|all>` for `deja run` and `deja test` finds small tap targets, missing labels, duplicate ids, clipped and overlapping controls, slow steps and slower runs, without extra device calls. `--audit-strict` exits `1` on errors.
+- `deja stats --budget-ms` and `--budget-regression-pct` exit `10` when the latest passed run of a goal is too slow.
+- `deja shots` runs flows and collects their screenshots, with an offline HTML contact sheet, light and dark themes, a clean status bar (both iOS) and a comparison with an earlier run.
 
 ### Changed
 

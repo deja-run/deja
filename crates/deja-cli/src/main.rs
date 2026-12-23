@@ -108,6 +108,7 @@ mod tests {
             "manifest check",
             "list",
             "stats",
+            "shots",
             "inspect",
             "runner warmup",
             "daemon",

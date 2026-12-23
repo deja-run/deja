@@ -2,6 +2,7 @@
 //! selector matching, structured failure classification, adaptive polling/settle primitives,
 //! driver capability contracts, latency telemetry, and JUnit XML writer.
 
+mod audit;
 pub mod backoff;
 pub mod capabilities;
 pub mod checkpoint;

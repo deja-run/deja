@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use deja_core::audit::{AuditCategories, SnapshotAudit, SnapshotAuditor};
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
     WalkFailure, create_redactor, provider_key_redactor, redact_combined,
@@ -21,6 +22,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audit::ScreenAudit;
 use crate::backoff::{PollSchedule, SettleTracker};
 use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
@@ -360,6 +362,9 @@ pub struct FlowExecutionConfig {
     pub random_seed: Option<u64>,
     /// Filled while flows run. Redact with these too when reporting anything about a run.
     pub runtime_secrets: RuntimeSecrets,
+    /// Checks the screens that steps capture for accessibility and layout problems. Makes no extra
+    /// driver calls.
+    pub audit: Option<AuditCategories>,
 }
 
 impl FlowExecutionConfig {
@@ -394,6 +399,7 @@ impl FlowExecutionConfig {
             allow_system_clipboard: true,
             random_seed: None,
             runtime_secrets: RuntimeSecrets::default(),
+            audit: None,
         }
     }
 
@@ -462,6 +468,9 @@ pub struct FlowExecutionOutcome {
     /// outcome; callers must redact it before saving it.
     #[serde(skip)]
     pub last_hierarchy: Option<UiHierarchy>,
+    /// What [`FlowExecutionConfig::audit`] found. Redacted with the secrets known at that time.
+    #[serde(skip)]
+    pub audit: SnapshotAudit,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -537,6 +546,29 @@ struct RuntimeState {
     scripts: ScriptRuntime,
     script_logs: Vec<String>,
     random: Random,
+    audit: Option<ScreenAudit>,
+    /// Whether the current step acted on the app, so that the last screen can be mid-transition.
+    step_acted: bool,
+}
+
+impl RuntimeState {
+    /// Audits the last screen, if auditing is on.
+    fn audit_screen(&mut self) {
+        if let (Some(audit), Some(screen)) = (&mut self.audit, &self.last_hierarchy) {
+            // The counter already points to the next step.
+            let step_index = self.step_counter.saturating_sub(1);
+            audit.observe(step_index, self.app_id.as_deref(), screen);
+        }
+    }
+
+    /// Audits the last screen of the run and returns everything found.
+    fn finish_audit(&mut self) -> SnapshotAudit {
+        self.audit_screen();
+        self.audit
+            .take()
+            .map(ScreenAudit::finish)
+            .unwrap_or_default()
+    }
 }
 
 impl FlowExecutor {
@@ -920,6 +952,8 @@ impl FlowExecutor {
             ),
             script_logs: Vec::new(),
             random: Random::new(self.config.random_seed),
+            audit: self.screen_audit(driver.platform()),
+            step_acted: false,
         };
 
         let exec_started = Instant::now();
@@ -1012,6 +1046,7 @@ impl FlowExecutor {
                     None
                 };
 
+                let audit = state.finish_audit();
                 let total_ms = started.elapsed().as_millis() as u64;
                 state.timing.total_ms = total_ms;
 
@@ -1030,6 +1065,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context,
                     last_hierarchy: None,
+                    audit,
                 }
             }
             Ok(()) => {
@@ -1051,6 +1087,7 @@ impl FlowExecutor {
                     crash_signal: None,
                     raw_artifact_path: self.config.raw_artifact_path.clone(),
                 });
+                let audit = state.finish_audit();
                 FlowExecutionOutcome {
                     passed: false,
                     app_id: scrubbed_app_id,
@@ -1066,6 +1103,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    audit,
                 }
             }
             Err(mut failed_step) => {
@@ -1152,6 +1190,7 @@ impl FlowExecutor {
                     raw_artifact_path: self.config.raw_artifact_path.clone(),
                 });
 
+                let audit = state.finish_audit();
                 FlowExecutionOutcome {
                     passed: false,
                     app_id: scrubbed_app_id,
@@ -1167,6 +1206,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    audit,
                 }
             }
         }
@@ -1221,7 +1261,24 @@ impl FlowExecutor {
             checkpoint: None,
             final_visible_context: None,
             last_hierarchy: None,
+            audit: SnapshotAudit::default(),
         }
+    }
+
+    fn screen_audit(&self, platform: &'static str) -> Option<ScreenAudit> {
+        let categories = self
+            .config
+            .audit
+            .clone()
+            .filter(AuditCategories::needs_snapshots)?;
+        let redactor = self.config.redactor.clone();
+        let provider = self.config.provider_redactor.clone();
+        let secrets = self.config.runtime_secrets.clone();
+        let redact = move |text: &str| redact_combined(&redactor, &secrets.add_to(&provider), text);
+        Some(ScreenAudit::new(
+            platform,
+            SnapshotAuditor::new(categories, redact),
+        ))
     }
 
     fn scrub(&self, text: &str) -> String {
@@ -2413,6 +2470,7 @@ impl FlowExecutor {
         Box::pin(async move {
             let step_index = state.step_counter;
             state.step_counter = state.step_counter.saturating_add(1);
+            state.step_acted = false;
             let command = step.command_name();
             let started = Instant::now();
             let mut settled_early = false;
@@ -2589,6 +2647,9 @@ impl FlowExecutor {
                 retries,
                 settled_early,
             });
+            if !state.step_acted {
+                state.audit_screen();
+            }
 
             res
         })
@@ -3508,6 +3569,9 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<bool, DriverError> {
+        // The screen that the step waited for, before the action changes it.
+        state.audit_screen();
+        state.step_acted = true;
         if driver
             .capabilities()
             .supports(DriverCapability::CompoundAct)

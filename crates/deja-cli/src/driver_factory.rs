@@ -22,8 +22,9 @@ use deja_driver_android::{
 };
 use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
 use deja_driver_ios::{
-    IosDriver, IosDriverConfig, IosRunnerCacheKey, Simctl, SimctlEnv, default_crash_report_dir,
-    find_device_runtime_version, ios_runner_cache_dir, validate_bundle_id,
+    Appearance, IosDriver, IosDriverConfig, IosDriverError, IosRunnerCacheKey, ScreenSetup, Simctl,
+    SimctlEnv, default_crash_report_dir, find_device_runtime_version, ios_runner_cache_dir,
+    validate_bundle_id,
 };
 use deja_driver_web::{
     ScreenSize, WebDriver, WebDriverConfig, WebDriverError, discover_working_chromium,
@@ -183,6 +184,33 @@ pub struct DriverContext {
     pub resolved_runtime: Option<String>,
 }
 
+/// Changes how a simulator looks for `deja shots`. Blocking, so that a destructor can undo it.
+pub trait SimulatorScreen: Send + Sync {
+    fn override_status_bar(&self) -> Result<(), String>;
+    fn clear_status_bar(&self) -> Result<(), String>;
+    /// `None` if the simulator has no light and dark appearance.
+    fn appearance(&self) -> Result<Option<Appearance>, String>;
+    fn set_appearance(&self, appearance: Appearance) -> Result<(), String>;
+}
+
+impl SimulatorScreen for ScreenSetup {
+    fn override_status_bar(&self) -> Result<(), String> {
+        Self::override_status_bar(self).map_err(|err: IosDriverError| err.to_string())
+    }
+
+    fn clear_status_bar(&self) -> Result<(), String> {
+        Self::clear_status_bar(self).map_err(|err| err.to_string())
+    }
+
+    fn appearance(&self) -> Result<Option<Appearance>, String> {
+        Self::appearance(self).map_err(|err| err.to_string())
+    }
+
+    fn set_appearance(&self, appearance: Appearance) -> Result<(), String> {
+        Self::set_appearance(self, appearance).map_err(|err| err.to_string())
+    }
+}
+
 /// Abstract factory for constructing concrete [`PlatformDriver`] instances.
 pub trait DriverFactory: Send + Sync {
     /// Resolve the normalized OS runtime identifier for the target device (for example `"ios-27.2"`).
@@ -227,6 +255,14 @@ pub trait DriverFactory: Send + Sync {
     /// with exit `2`.
     fn validate_warm_context(&self, _ctx: &DriverContext) -> Result<(), DriverFactoryError> {
         Ok(())
+    }
+
+    /// Controls the status bar and appearance of the target device. `None` where that is unsupported.
+    fn simulator_screen(
+        &self,
+        _ctx: &DriverContext,
+    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
+        Ok(None)
     }
 
     /// Return the wrapped direct [`DriverFactory`] when this factory proxies through a daemon,
@@ -397,6 +433,18 @@ pub(crate) fn simctl_env_from_map(env: &BTreeMap<String, String>) -> SimctlEnv {
 }
 
 impl DriverFactory for RealDriverFactory {
+    fn simulator_screen(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
+        if ctx.platform != "ios" {
+            return Ok(None);
+        }
+        let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
+            .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
+        Ok(Some(Arc::new(screen)))
+    }
+
     fn resolve_runtime<'a>(
         &'a self,
         ctx: &'a DriverContext,

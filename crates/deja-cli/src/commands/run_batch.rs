@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
+use crate::commands::audit::{attach_audit, earlier_passed_ms};
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, GoalTargetFilter, INSTALLED_APP_FINGERPRINT, RunEvidence,
@@ -404,6 +405,7 @@ async fn run_batch_inner(
                 }
                 // `run` already refused values that do not parse.
                 cfg.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+                cfg.audit = args.audit.settings();
                 note_ad_hoc_run(&cfg, deps);
                 Arc::new(cfg)
             }
@@ -2498,6 +2500,8 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             }
         };
 
+        let earlier_ms = earlier_passed_ms(ctx.config.audit.as_ref(), &shard.store, &identity);
+        let recorded_ms = goal_t0.elapsed().as_millis() as u64;
         if persist_res.is_ok() {
             record_run_event(
                 &shard.store,
@@ -2511,7 +2515,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 },
                 &attempts_raw,
                 shard.runtime.as_deref(),
-                goal_t0.elapsed().as_millis() as u64,
+                recorded_ms,
                 &ctx.redaction,
                 &ctx.deps,
             );
@@ -2670,6 +2674,13 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         } else {
             first.failed_step.clone()
         };
+        attach_audit(
+            &mut report,
+            ctx.config.audit.as_ref(),
+            first,
+            earlier_ms,
+            recorded_ms,
+        );
 
         persist_per_goal_internal_report(
             &ctx.config.workspace_root,
@@ -3146,6 +3157,7 @@ mod tests {
                         app_id: app,
                         state: "foreground".to_string(),
                         viewport: Some(UiSize::new(390.0, 844.0)),
+                        density: None,
                         truncated: false,
                         hierarchy_hash: String::new(),
                         unchanged: false,
@@ -3370,6 +3382,7 @@ mod tests {
             summary: false,
             rerun_failed: false,
             retries: None,
+            audit: Default::default(),
         };
 
         // Hold `manifest_mutex` BEFORE starting `run_batch_inner` so the worker blocks right at

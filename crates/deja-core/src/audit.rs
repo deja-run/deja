@@ -1,0 +1,1039 @@
+//! Passive accessibility, layout and performance audits.
+//!
+//! The rules are pure functions of UI snapshots and timings that a run captured anyway, so an audit
+//! never talks to a device. Findings hold text from the app: callers redact them with
+//! [`AuditFinding::map_text`] before showing or saving them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+pub const AUDIT_SCHEMA_VERSION: u32 = 1;
+
+/// Smallest tap target on iOS and the web, in points or CSS pixels.
+pub const MIN_TAP_TARGET: f64 = 44.0;
+/// Smallest tap target on Android, in density-independent pixels.
+pub const MIN_TAP_TARGET_ANDROID_DP: f64 = 48.0;
+/// How far an element may reach outside the viewport before it counts as clipped.
+pub const VIEWPORT_TOLERANCE: f64 = 2.0;
+/// Share of the smaller control that has to be covered for an overlap.
+pub const MAX_OVERLAP_RATIO: f64 = 0.4;
+pub const DEFAULT_SLOW_STEP_MS: u64 = 5_000;
+pub const DEFAULT_BUDGET_PCT: f64 = 25.0;
+/// Fewer earlier runs than this say too little about how long a flow normally takes.
+pub const MIN_BASELINE_RUNS: usize = 3;
+/// Snapshot findings kept for one attempt at a flow.
+pub const MAX_AUDIT_FINDINGS: usize = 500;
+
+const MAX_ELEMENT_TEXT_CHARS: usize = 80;
+/// Layout engines place 44-point controls at fractions such as 43.999.
+const SIZE_EPSILON: f64 = 0.01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditCategory {
+    A11y,
+    Layout,
+    Perf,
+}
+
+impl AuditCategory {
+    pub const ALL: [Self; 3] = [Self::A11y, Self::Layout, Self::Perf];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::A11y => "a11y",
+            Self::Layout => "layout",
+            Self::Perf => "perf",
+        }
+    }
+}
+
+/// A non-empty selection of categories, parsed from `a11y,layout,perf` or `all`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AuditCategories(BTreeSet<AuditCategory>);
+
+impl AuditCategories {
+    #[must_use]
+    pub fn all() -> Self {
+        Self(AuditCategory::ALL.into())
+    }
+
+    #[must_use]
+    pub fn contains(&self, category: AuditCategory) -> bool {
+        self.0.contains(&category)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = AuditCategory> + '_ {
+        self.0.iter().copied()
+    }
+
+    /// Whether any selected rule looks at UI snapshots.
+    #[must_use]
+    pub fn needs_snapshots(&self) -> bool {
+        self.contains(AuditCategory::A11y) || self.contains(AuditCategory::Layout)
+    }
+}
+
+impl FromStr for AuditCategories {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut selected = BTreeSet::new();
+        for part in raw.split(',') {
+            let part = part.trim().to_ascii_lowercase();
+            if part == "all" {
+                selected.extend(AuditCategory::ALL);
+                continue;
+            }
+            let category = AuditCategory::ALL
+                .into_iter()
+                .find(|category| category.as_str() == part)
+                .ok_or_else(|| {
+                    format!("unknown audit category {part:?}; use a11y, layout, perf or all")
+                })?;
+            selected.insert(category);
+        }
+        Ok(Self(selected))
+    }
+}
+
+impl fmt::Display for AuditCategories {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.iter().map(AuditCategory::as_str).collect();
+        f.write_str(&names.join(","))
+    }
+}
+
+/// `Error` findings fail a strict audit; the others never do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl AuditSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditFinding {
+    pub category: AuditCategory,
+    pub rule_id: String,
+    pub severity: AuditSeverity,
+    /// First step on whose screen this was seen. `None` when it is about the whole flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    /// Names the element or step, for people and for comparing reports.
+    pub element_key: String,
+    pub summary: String,
+    /// `[x, y, width, height]` in the driver's coordinates (raw pixels on Android).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f64; 4]>,
+    pub remediation: String,
+}
+
+impl AuditFinding {
+    /// Applies `redact` to the fields that can hold text from the app.
+    #[must_use]
+    pub fn map_text(mut self, redact: impl Fn(&str) -> String) -> Self {
+        self.element_key = redact(&self.element_key);
+        self.summary = redact(&self.summary);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditReport {
+    pub schema_version: u32,
+    pub categories: AuditCategories,
+    pub strict: bool,
+    /// Errors first.
+    pub findings: Vec<AuditFinding>,
+    pub error_count: usize,
+    pub warning_count: usize,
+    /// `false` only for a strict audit with errors.
+    pub passed: bool,
+    /// Why a selected rule could not be checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl AuditReport {
+    #[must_use]
+    pub fn new(
+        categories: AuditCategories,
+        strict: bool,
+        mut findings: Vec<AuditFinding>,
+        notes: Vec<String>,
+    ) -> Self {
+        findings.sort_by_key(|finding| finding.severity);
+        let count = |severity| findings.iter().filter(|f| f.severity == severity).count();
+        let error_count = count(AuditSeverity::Error);
+        let warning_count = count(AuditSeverity::Warning);
+        Self {
+            schema_version: AUDIT_SCHEMA_VERSION,
+            categories,
+            strict,
+            error_count,
+            warning_count,
+            passed: !strict || error_count == 0,
+            findings,
+            notes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AuditRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl AuditRect {
+    #[must_use]
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn is_drawn(self) -> bool {
+        self.to_array().iter().all(|value| value.is_finite())
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+
+    fn area(self) -> f64 {
+        self.width * self.height
+    }
+
+    fn overlap_area(self, other: Self) -> f64 {
+        let width = (self.x + self.width).min(other.x + other.width) - self.x.max(other.x);
+        let height = (self.y + self.height).min(other.y + other.height) - self.y.max(other.y);
+        width.max(0.0) * height.max(0.0)
+    }
+
+    const fn to_array(self) -> [f64; 4] {
+        [self.x, self.y, self.width, self.height]
+    }
+}
+
+/// One element of an [`AuditSnapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct AuditNode<'a> {
+    pub index: usize,
+    pub parent_index: Option<usize>,
+    /// `false` for the system's own elements, which the app cannot fix.
+    pub in_app: bool,
+    pub element_type: &'a str,
+    pub identifier: &'a str,
+    pub label: &'a str,
+    pub title: &'a str,
+    pub placeholder: &'a str,
+    pub visible: bool,
+    pub bounds: AuditRect,
+}
+
+impl AuditNode<'_> {
+    fn name(&self) -> Option<&str> {
+        [self.label, self.title, self.placeholder]
+            .into_iter()
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+    }
+}
+
+/// A screen that a driver returned while a step ran.
+#[derive(Debug, Clone, Default)]
+pub struct AuditSnapshot<'a> {
+    pub platform: &'a str,
+    /// Width and height, in the same units as the bounds.
+    pub viewport: Option<(f64, f64)>,
+    /// Physical pixels per density-independent pixel. Android bounds are pixels, so without this
+    /// their size cannot be judged.
+    pub density: Option<f64>,
+    pub nodes: Vec<AuditNode<'a>>,
+}
+
+impl AuditSnapshot<'_> {
+    fn known_density(&self) -> Option<f64> {
+        self.density
+            .filter(|density| density.is_finite() && *density > 0.0)
+    }
+
+    fn known_viewport(&self) -> Option<(f64, f64)> {
+        self.viewport
+            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+    }
+}
+
+fn is_android(platform: &str) -> bool {
+    platform.eq_ignore_ascii_case("android")
+}
+
+/// Whether users operate elements of this type directly. List rows are left out: they usually get
+/// their name from what is inside them.
+fn is_interactive(platform: &str, element_type: &str) -> bool {
+    let kind = element_type.to_ascii_lowercase();
+    if is_android(platform) {
+        // Class names, also from support libraries: `AppCompatImageButton`, `SwitchMaterial`.
+        const CLASSES: [&str; 8] = [
+            "button", "edittext", "checkbox", "switch", "spinner", "seekbar", "slider", "chip",
+        ];
+        return CLASSES.iter().any(|name| kind.contains(name)) && !kind.ends_with("group")
+            || kind == "checkedtextview";
+    }
+    matches!(
+        kind.as_str(),
+        "button"
+            | "link"
+            | "textfield"
+            | "securetextfield"
+            | "searchfield"
+            | "textarea"
+            | "switch"
+            | "toggle"
+            | "checkbox"
+            | "radiobutton"
+            | "slider"
+            | "menuitem"
+            | "tab"
+            | "popupbutton"
+            | "menubutton"
+            | "toolbarbutton"
+            | "combobox"
+            | "stepper"
+            | "disclosuretriangle"
+    ) || (kind == "textview" && platform.eq_ignore_ascii_case("ios"))
+}
+
+fn is_scroll_container(element_type: &str) -> bool {
+    let kind = element_type.to_ascii_lowercase();
+    kind.contains("scrollview")
+        || kind.contains("recyclerview")
+        || kind.contains("viewpager")
+        || matches!(
+            kind.as_str(),
+            "table" | "collectionview" | "webview" | "listview" | "gridview"
+        )
+}
+
+fn is_keyboard(element_type: &str) -> bool {
+    element_type.eq_ignore_ascii_case("keyboard")
+}
+
+fn shorten(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= MAX_ELEMENT_TEXT_CHARS {
+        return text;
+    }
+    let mut short: String = text.chars().take(MAX_ELEMENT_TEXT_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+/// A name for the element that stays the same from one screen to the next where possible.
+fn element_key(node: &AuditNode<'_>, text: &dyn Fn(&str) -> String) -> String {
+    let id = node.identifier.trim();
+    if !id.is_empty() {
+        return shorten(&text(id));
+    }
+    let kind = if node.element_type.is_empty() {
+        "Element"
+    } else {
+        node.element_type
+    };
+    match node.name() {
+        Some(name) => format!("{kind} \"{}\"", shorten(&text(name))),
+        None => format!("{kind}@{:.0},{:.0}", node.bounds.x, node.bounds.y),
+    }
+}
+
+/// What differs between the snapshot rules.
+struct Rule {
+    category: AuditCategory,
+    id: &'static str,
+    severity: AuditSeverity,
+    remediation: &'static str,
+}
+
+const SMALL_TAP_TARGET: Rule = Rule {
+    category: AuditCategory::A11y,
+    id: "a11y.small-tap-target",
+    severity: AuditSeverity::Warning,
+    remediation: "Make the control, or its touch area, at least the minimum size.",
+};
+const MISSING_LABEL: Rule = Rule {
+    category: AuditCategory::A11y,
+    id: "a11y.missing-label",
+    severity: AuditSeverity::Error,
+    remediation: "Give the control an accessibility label, or visible text.",
+};
+/// Only a warning: rows of an Android list share a resource id by design.
+const DUPLICATE_ID: Rule = Rule {
+    category: AuditCategory::A11y,
+    id: "a11y.duplicate-id",
+    severity: AuditSeverity::Warning,
+    remediation: "Give each control its own accessibility id, so that an `id` selector matches one.",
+};
+const OFFSCREEN_CLIP: Rule = Rule {
+    category: AuditCategory::Layout,
+    id: "layout.offscreen-clip",
+    severity: AuditSeverity::Warning,
+    remediation: "Keep the control inside the screen, or put it in a scroll view.",
+};
+const INTERACTIVE_OVERLAP: Rule = Rule {
+    category: AuditCategory::Layout,
+    id: "layout.interactive-overlap",
+    severity: AuditSeverity::Error,
+    remediation: "Move the controls apart, or hide the one that is covered.",
+};
+
+/// What a [`SnapshotAuditor`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnapshotAudit {
+    pub findings: Vec<AuditFinding>,
+    /// Why a rule could not be checked.
+    pub notes: Vec<String>,
+}
+
+/// Applies the snapshot rules to each screen of one attempt and keeps every distinct finding once.
+pub struct SnapshotAuditor {
+    categories: AuditCategories,
+    /// Applied to text from the app before it is shortened, so that no part of a secret is left over.
+    redact: Box<dyn Fn(&str) -> String + Send + Sync>,
+    seen: BTreeSet<(&'static str, String)>,
+    findings: Vec<AuditFinding>,
+    dropped: bool,
+    unknown_density: bool,
+}
+
+impl SnapshotAuditor {
+    #[must_use]
+    pub fn new(
+        categories: AuditCategories,
+        redact: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            categories,
+            redact: Box::new(redact),
+            seen: BTreeSet::new(),
+            findings: Vec::new(),
+            dropped: false,
+            unknown_density: false,
+        }
+    }
+
+    fn key(&self, node: &AuditNode<'_>) -> String {
+        element_key(node, &self.redact)
+    }
+
+    /// Checks one screen. `step_index` is the step during which it was captured.
+    pub fn observe(&mut self, step_index: usize, snapshot: &AuditSnapshot<'_>) {
+        let by_index: BTreeMap<usize, &AuditNode<'_>> = snapshot
+            .nodes
+            .iter()
+            .map(|node| (node.index, node))
+            .collect();
+        let is_inside = |node: &AuditNode<'_>, container: fn(&str) -> bool| {
+            let mut parent = node.parent_index;
+            // Bounded, since a malformed tree could have a cycle.
+            for _ in 0..snapshot.nodes.len() {
+                let Some(ancestor) = parent.and_then(|index| by_index.get(&index)) else {
+                    return false;
+                };
+                if container(ancestor.element_type) {
+                    return true;
+                }
+                parent = ancestor.parent_index;
+            }
+            false
+        };
+        let controls: Vec<&AuditNode<'_>> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.in_app
+                    && node.visible
+                    && node.bounds.is_drawn()
+                    && is_interactive(snapshot.platform, node.element_type)
+                    && !is_inside(node, is_keyboard)
+            })
+            .collect();
+        let mut siblings: BTreeMap<Option<usize>, Vec<&AuditNode<'_>>> = BTreeMap::new();
+        for &control in &controls {
+            siblings
+                .entry(control.parent_index)
+                .or_default()
+                .push(control);
+        }
+
+        if self.categories.contains(AuditCategory::A11y) {
+            self.check_tap_targets(step_index, snapshot, &controls);
+            self.check_labels(step_index, &by_index, &controls);
+            for group in siblings.values() {
+                self.check_duplicate_ids(step_index, group);
+            }
+        }
+        if self.categories.contains(AuditCategory::Layout) {
+            for control in &controls {
+                if !is_inside(control, is_scroll_container) {
+                    self.check_viewport(step_index, snapshot, control);
+                }
+            }
+            for group in siblings.values() {
+                self.check_overlaps(step_index, group);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn finish(self) -> SnapshotAudit {
+        let mut notes = Vec::new();
+        if self.unknown_density {
+            notes.push(format!(
+                "{} was not checked: the screen density is unknown",
+                SMALL_TAP_TARGET.id
+            ));
+        }
+        if self.dropped {
+            notes.push(format!(
+                "only the first {MAX_AUDIT_FINDINGS} a11y and layout findings are listed"
+            ));
+        }
+        SnapshotAudit {
+            findings: self.findings,
+            notes,
+        }
+    }
+
+    fn add(
+        &mut self,
+        rule: &Rule,
+        step_index: usize,
+        element_key: String,
+        bounds: AuditRect,
+        summary: String,
+    ) {
+        let seen = (rule.id, element_key);
+        if self.seen.contains(&seen) {
+            return;
+        }
+        if self.findings.len() >= MAX_AUDIT_FINDINGS {
+            self.dropped = true;
+            return;
+        }
+        self.findings.push(AuditFinding {
+            category: rule.category,
+            rule_id: rule.id.to_string(),
+            severity: rule.severity,
+            step_index: Some(step_index),
+            element_key: seen.1.clone(),
+            summary,
+            bounds: Some(bounds.to_array()),
+            remediation: rule.remediation.to_string(),
+        });
+        self.seen.insert(seen);
+    }
+
+    fn check_tap_targets(
+        &mut self,
+        step_index: usize,
+        snapshot: &AuditSnapshot<'_>,
+        controls: &[&AuditNode<'_>],
+    ) {
+        let (minimum, unit, scale) = if is_android(snapshot.platform) {
+            let Some(density) = snapshot.known_density() else {
+                self.unknown_density |= !controls.is_empty();
+                return;
+            };
+            (MIN_TAP_TARGET_ANDROID_DP, "dp", density)
+        } else {
+            (MIN_TAP_TARGET, "pt", 1.0)
+        };
+        for control in controls {
+            let (width, height) = (control.bounds.width / scale, control.bounds.height / scale);
+            if width.min(height) + SIZE_EPSILON < minimum {
+                let key = self.key(control);
+                let summary = format!(
+                    "{key} is {width:.1}×{height:.1} {unit}; the minimum is {minimum:.0}×{minimum:.0} {unit}"
+                );
+                self.add(&SMALL_TAP_TARGET, step_index, key, control.bounds, summary);
+            }
+        }
+    }
+
+    fn check_labels(
+        &mut self,
+        step_index: usize,
+        by_index: &BTreeMap<usize, &AuditNode<'_>>,
+        controls: &[&AuditNode<'_>],
+    ) {
+        // Screen readers name a control after the text inside it, so a named descendant is enough.
+        let mut named: BTreeSet<usize> = BTreeSet::new();
+        for node in by_index.values().filter(|node| node.name().is_some()) {
+            let mut current = Some(node.index);
+            while let Some(index) = current
+                && named.insert(index)
+            {
+                current = by_index.get(&index).and_then(|node| node.parent_index);
+            }
+        }
+        for control in controls {
+            if control.identifier.trim().is_empty() && !named.contains(&control.index) {
+                let key = self.key(control);
+                let summary = format!("{key} has no label, text or accessibility id");
+                self.add(&MISSING_LABEL, step_index, key, control.bounds, summary);
+            }
+        }
+    }
+
+    fn check_duplicate_ids(&mut self, step_index: usize, siblings: &[&AuditNode<'_>]) {
+        let mut by_id: BTreeMap<&str, Vec<&AuditNode<'_>>> = BTreeMap::new();
+        for node in siblings {
+            if !node.identifier.trim().is_empty() {
+                by_id.entry(node.identifier).or_default().push(node);
+            }
+        }
+        for nodes in by_id.values().filter(|nodes| nodes.len() > 1) {
+            let key = self.key(nodes[0]);
+            let count = nodes.len();
+            let summary = format!("{count} controls next to each other share the id {key}");
+            self.add(&DUPLICATE_ID, step_index, key, nodes[1].bounds, summary);
+        }
+    }
+
+    fn check_viewport(
+        &mut self,
+        step_index: usize,
+        snapshot: &AuditSnapshot<'_>,
+        control: &AuditNode<'_>,
+    ) {
+        let Some((width, height)) = snapshot.known_viewport() else {
+            return;
+        };
+        let tolerance = VIEWPORT_TOLERANCE * snapshot.known_density().unwrap_or(1.0);
+        let bounds = control.bounds;
+        // A web page itself scrolls down, so only its sides are a boundary.
+        let fixed_height = !snapshot.platform.eq_ignore_ascii_case("web");
+        let sides: Vec<&str> = [
+            ("left", -bounds.x, true),
+            ("right", bounds.x + bounds.width - width, true),
+            ("top", -bounds.y, fixed_height),
+            ("bottom", bounds.y + bounds.height - height, fixed_height),
+        ]
+        .into_iter()
+        .filter(|(_, overshoot, is_boundary)| *is_boundary && *overshoot > tolerance)
+        .map(|(side, ..)| side)
+        .collect();
+        if !sides.is_empty() {
+            let key = self.key(control);
+            let sides = sides.join(" and ");
+            let summary = format!("{key} is cut off at the {sides} of the screen");
+            self.add(&OFFSCREEN_CLIP, step_index, key, bounds, summary);
+        }
+    }
+
+    fn check_overlaps(&mut self, step_index: usize, siblings: &[&AuditNode<'_>]) {
+        for (i, first) in siblings.iter().enumerate() {
+            for second in &siblings[i + 1..] {
+                let smaller = first.bounds.area().min(second.bounds.area());
+                let ratio = first.bounds.overlap_area(second.bounds) / smaller;
+                if ratio > MAX_OVERLAP_RATIO {
+                    let (a, b) = (self.key(first), self.key(second));
+                    let percent = ratio * 100.0;
+                    let summary =
+                        format!("{a} and {b} overlap by {percent:.0}% of the smaller one");
+                    let key = format!("{a} + {b}");
+                    self.add(
+                        &INTERACTIVE_OVERLAP,
+                        step_index,
+                        key,
+                        second.bounds,
+                        summary,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `perf.slow-step`, for a step that took longer than `threshold_ms`.
+#[must_use]
+pub fn audit_step_duration(
+    step_index: usize,
+    command: &str,
+    duration_ms: u64,
+    threshold_ms: u64,
+) -> Option<AuditFinding> {
+    (duration_ms > threshold_ms).then(|| AuditFinding {
+        category: AuditCategory::Perf,
+        rule_id: "perf.slow-step".to_string(),
+        severity: AuditSeverity::Warning,
+        step_index: Some(step_index),
+        element_key: format!("step {step_index} {command}"),
+        summary: format!("{command} took {duration_ms} ms; the limit is {threshold_ms} ms"),
+        bounds: None,
+        remediation: "Look for slow loading or long animations during this step.".to_string(),
+    })
+}
+
+/// `perf.regression`, for a run that took over `budget_pct` percent longer than `baseline_p95_ms`.
+#[must_use]
+pub fn audit_flow_duration(
+    duration_ms: u64,
+    baseline_p95_ms: u64,
+    budget_pct: f64,
+) -> Option<AuditFinding> {
+    exceeds_baseline(duration_ms, baseline_p95_ms, budget_pct).then(|| AuditFinding {
+        category: AuditCategory::Perf,
+        rule_id: "perf.regression".to_string(),
+        severity: AuditSeverity::Error,
+        step_index: None,
+        element_key: "flow".to_string(),
+        summary: format!(
+            "the run took {duration_ms} ms, over {budget_pct}% more than the p95 of earlier runs ({baseline_p95_ms} ms)"
+        ),
+        bounds: None,
+        remediation: "Compare the step timings with an earlier report to find the slower step."
+            .to_string(),
+    })
+}
+
+/// Whether `duration_ms` is more than `budget_pct` percent above `baseline_ms`.
+#[must_use]
+pub fn exceeds_baseline(duration_ms: u64, baseline_ms: u64, budget_pct: f64) -> bool {
+    duration_ms as f64 > baseline_ms as f64 * (1.0 + budget_pct / 100.0)
+}
+
+/// Nearest-rank 95th percentile, or `None` without values.
+#[must_use]
+pub fn p95(values: &[u64]) -> Option<u64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * 95).div_ceil(100);
+    sorted.get(rank.checked_sub(1)?).copied()
+}
+
+/// [`p95`] of earlier runs, or `None` with fewer than [`MIN_BASELINE_RUNS`].
+#[must_use]
+pub fn baseline_p95(earlier_ms: &[u64]) -> Option<u64> {
+    if earlier_ms.len() < MIN_BASELINE_RUNS {
+        return None;
+    }
+    p95(earlier_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn button<'a>(index: usize, id: &'a str, rect: [f64; 4]) -> AuditNode<'a> {
+        AuditNode {
+            index,
+            in_app: true,
+            element_type: "Button",
+            identifier: id,
+            label: id,
+            visible: true,
+            bounds: AuditRect::new(rect[0], rect[1], rect[2], rect[3]),
+            ..AuditNode::default()
+        }
+    }
+
+    fn screen<'a>(platform: &'a str, nodes: Vec<AuditNode<'a>>) -> AuditSnapshot<'a> {
+        AuditSnapshot {
+            platform,
+            viewport: Some((390.0, 844.0)),
+            density: None,
+            nodes,
+        }
+    }
+
+    fn audit(snapshot: &AuditSnapshot<'_>) -> SnapshotAudit {
+        let mut auditor = SnapshotAuditor::new(AuditCategories::all(), str::to_string);
+        auditor.observe(3, snapshot);
+        auditor.finish()
+    }
+
+    /// `(rule, element)` of every finding.
+    fn found(snapshot: &AuditSnapshot<'_>) -> Vec<(String, String)> {
+        let findings = audit(snapshot).findings.into_iter();
+        findings.map(|f| (f.rule_id, f.element_key)).collect()
+    }
+
+    fn pair(rule: &str, key: &str) -> (String, String) {
+        (rule.to_string(), key.to_string())
+    }
+
+    #[test]
+    fn categories_parse_lists_and_all() {
+        let parse = |raw: &str| raw.parse::<AuditCategories>();
+        assert_eq!(parse("all").unwrap(), AuditCategories::all());
+        assert_eq!(parse("perf, A11Y,perf").unwrap().to_string(), "a11y,perf");
+        assert!(!parse("perf").unwrap().needs_snapshots());
+        for bad in ["", "a11y,", "speed", "a11y layout"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn small_tap_targets_use_the_minimum_of_the_platform() {
+        let nodes = || vec![button(1, "ok", [0.0, 0.0, 44.0, 44.0])];
+        assert!(found(&screen("ios", nodes())).is_empty());
+        assert!(found(&screen("web", nodes())).is_empty());
+        let mut android = screen("android", nodes());
+        android.density = Some(1.0);
+        assert_eq!(found(&android), [pair("a11y.small-tap-target", "ok")]);
+
+        for rect in [[0.0, 0.0, 43.0, 90.0], [0.0, 0.0, 90.0, 43.0]] {
+            let small = screen("ios", vec![button(1, "ok", rect)]);
+            assert_eq!(found(&small), [pair("a11y.small-tap-target", "ok")]);
+        }
+        let rounded = screen("ios", vec![button(1, "ok", [0.0, 0.0, 43.995, 44.0])]);
+        assert!(found(&rounded).is_empty());
+    }
+
+    #[test]
+    fn android_pixels_are_converted_to_dp() {
+        // 40 dp at 420 dpi: well over 48 pixels, but too small.
+        let mut snapshot = screen("android", vec![button(1, "ok", [0.0, 0.0, 105.0, 126.0])]);
+        snapshot.viewport = Some((1080.0, 2400.0));
+        snapshot.density = Some(2.625);
+        let result = audit(&snapshot);
+        assert_eq!(result.findings.len(), 1);
+        assert!(result.findings[0].summary.contains("40.0×48.0 dp"));
+
+        snapshot.density = None;
+        let result = audit(&snapshot);
+        assert!(result.findings.is_empty());
+        assert!(result.notes[0].contains("density is unknown"));
+    }
+
+    #[test]
+    fn hidden_zero_size_static_and_system_elements_are_ignored() {
+        let mut hidden = button(1, "", [0.0, 0.0, 10.0, 10.0]);
+        hidden.visible = false;
+        let empty = button(2, "", [0.0, 0.0, 0.0, 0.0]);
+        let nan = button(3, "", [f64::NAN, 0.0, 10.0, 10.0]);
+        let mut text = button(4, "", [0.0, 0.0, 10.0, 10.0]);
+        text.element_type = "StaticText";
+        let mut system = button(5, "", [0.0, 0.0, 10.0, 10.0]);
+        system.in_app = false;
+        let mut keyboard = button(6, "kb", [0.0, 500.0, 390.0, 300.0]);
+        keyboard.element_type = "Keyboard";
+        let mut key = button(7, "", [0.0, 500.0, 30.0, 40.0]);
+        key.parent_index = Some(6);
+        let nodes = vec![hidden, empty, nan, text, system, keyboard, key];
+        assert!(found(&screen("ios", nodes)).is_empty());
+    }
+
+    #[test]
+    fn missing_label_needs_neither_name_nor_id() {
+        let rect = [10.0, 20.0, 50.0, 50.0];
+        assert_eq!(
+            found(&screen("ios", vec![button(1, "", rect)])),
+            [pair("a11y.missing-label", "Button@10,20")]
+        );
+
+        let mut only_id = button(1, "close", rect);
+        only_id.label = "";
+        assert!(found(&screen("ios", vec![only_id])).is_empty());
+
+        let mut field = button(1, "", rect);
+        field.element_type = "TextField";
+        field.placeholder = "Email";
+        assert!(found(&screen("ios", vec![field])).is_empty());
+
+        // Compose puts the text of a button in a descendant.
+        let mut text = button(3, "", rect);
+        text.element_type = "TextView";
+        text.label = "Buy";
+        text.parent_index = Some(2);
+        let mut wrapper = text.clone();
+        wrapper.index = 2;
+        wrapper.label = "";
+        wrapper.parent_index = Some(1);
+        let mut compose = screen("android", vec![button(1, "", rect), wrapper, text]);
+        compose.density = Some(1.0);
+        assert!(found(&compose).is_empty());
+    }
+
+    #[test]
+    fn duplicate_ids_count_only_between_visible_siblings() {
+        let at = |index, x, parent| AuditNode {
+            parent_index: Some(parent),
+            ..button(index, "row", [x, 0.0, 50.0, 50.0])
+        };
+        let result = audit(&screen(
+            "ios",
+            vec![at(1, 0.0, 0), at(2, 60.0, 0), at(3, 120.0, 0)],
+        ));
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].rule_id, "a11y.duplicate-id");
+        assert!(result.findings[0].summary.starts_with("3 controls"));
+
+        assert!(found(&screen("ios", vec![at(1, 0.0, 0), at(2, 60.0, 9)])).is_empty());
+        let mut hidden = at(2, 60.0, 0);
+        hidden.visible = false;
+        assert!(found(&screen("ios", vec![at(1, 0.0, 0), hidden])).is_empty());
+        let mut no_id = vec![at(1, 0.0, 0), at(2, 60.0, 0)];
+        for node in &mut no_id {
+            node.identifier = "";
+        }
+        assert!(found(&screen("ios", no_id)).is_empty());
+    }
+
+    #[test]
+    fn offscreen_clip_has_a_tolerance_and_skips_scrolled_content() {
+        let clip = [pair("layout.offscreen-clip", "ok")];
+        let at = |rect| screen("ios", vec![button(1, "ok", rect)]);
+        assert!(found(&at([-2.0, -2.0, 394.0, 848.0])).is_empty());
+        assert_eq!(found(&at([-3.0, 0.0, 50.0, 50.0])), clip);
+        assert_eq!(found(&at([343.0, 0.0, 50.0, 50.0])), clip);
+        assert_eq!(found(&at([0.0, 797.0, 50.0, 50.0])), clip);
+
+        let mut list = button(1, "list", [0.0, 0.0, 390.0, 844.0]);
+        list.element_type = "ScrollView";
+        let mut row = button(2, "ok", [0.0, 820.0, 50.0, 50.0]);
+        row.parent_index = Some(1);
+        assert!(found(&screen("ios", vec![list, row.clone()])).is_empty());
+
+        // Pages scroll down, not sideways.
+        row.parent_index = None;
+        assert!(found(&screen("web", vec![row.clone()])).is_empty());
+        row.bounds.x = 370.0;
+        assert_eq!(found(&screen("web", vec![row.clone()])), clip);
+
+        let mut no_viewport = screen("ios", vec![row]);
+        no_viewport.viewport = None;
+        assert!(found(&no_viewport).is_empty());
+    }
+
+    #[test]
+    fn overlap_needs_siblings_and_more_than_forty_percent() {
+        let two = |second| {
+            let first = button(1, "a", [0.0, 0.0, 100.0, 100.0]);
+            screen("ios", vec![first, button(2, "b", second)])
+        };
+        let exactly_40_percent = two([60.0, 0.0, 100.0, 100.0]);
+        assert!(found(&exactly_40_percent).is_empty());
+        assert_eq!(
+            found(&two([59.0, 0.0, 100.0, 100.0])),
+            [pair("layout.interactive-overlap", "a + b")]
+        );
+        // Measured against the smaller control.
+        assert_eq!(found(&two([50.0, 50.0, 44.0, 44.0])).len(), 1);
+
+        let mut nested = two([10.0, 10.0, 50.0, 50.0]);
+        nested.nodes[1].parent_index = Some(1);
+        assert!(found(&nested).is_empty(), "a child lies on its parent");
+    }
+
+    #[test]
+    fn findings_are_listed_once_with_the_first_step_and_only_for_chosen_categories() {
+        let snapshot = screen("ios", vec![button(1, "ok", [-10.0, 0.0, 20.0, 20.0])]);
+        let mut auditor = SnapshotAuditor::new("layout".parse().unwrap(), str::to_string);
+        auditor.observe(1, &snapshot);
+        auditor.observe(2, &snapshot);
+        let findings = auditor.finish().findings;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "layout.offscreen-clip");
+        assert_eq!(findings[0].step_index, Some(1));
+        assert_eq!(findings[0].bounds, Some([-10.0, 0.0, 20.0, 20.0]));
+    }
+
+    #[test]
+    fn long_text_is_redacted_before_it_is_shortened() {
+        let secret = "s3cret-value-that-is-long";
+        let label = format!("{}{secret}", "x".repeat(MAX_ELEMENT_TEXT_CHARS - 10));
+        let mut node = button(1, "", [0.0, 0.0, 20.0, 20.0]);
+        node.label = &label;
+        let mut auditor = SnapshotAuditor::new(AuditCategories::all(), move |text: &str| {
+            text.replace(secret, "***")
+        });
+        auditor.observe(0, &screen("ios", vec![node]));
+        let findings = auditor.finish().findings;
+        assert_eq!(findings.len(), 1);
+        assert!(!findings[0].summary.contains("s3c"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_tree_with_a_parent_cycle_ends() {
+        let mut nodes = vec![
+            button(1, "", [0.0, 0.0, 50.0, 50.0]),
+            button(2, "", [60.0, 0.0, 50.0, 50.0]),
+        ];
+        nodes[0].parent_index = Some(2);
+        nodes[1].parent_index = Some(1);
+        nodes[1].label = "named";
+        let _ = audit(&screen("ios", nodes));
+    }
+
+    #[test]
+    fn slow_steps_and_regressions_need_to_exceed_their_limit() {
+        assert!(audit_step_duration(2, "tapOn", 5_000, 5_000).is_none());
+        let slow = audit_step_duration(2, "tapOn", 5_001, 5_000).unwrap();
+        assert_eq!(slow.rule_id, "perf.slow-step");
+        assert_eq!(slow.step_index, Some(2));
+
+        assert!(audit_flow_duration(1_250, 1_000, 25.0).is_none());
+        let slower = audit_flow_duration(1_251, 1_000, 25.0).unwrap();
+        assert_eq!(slower.rule_id, "perf.regression");
+        assert_eq!(slower.severity, AuditSeverity::Error);
+    }
+
+    #[test]
+    fn p95_is_nearest_rank_and_baselines_need_enough_runs() {
+        assert_eq!(p95(&[]), None);
+        assert_eq!(p95(&[7]), Some(7));
+        let twenty: Vec<u64> = (1..=20).rev().collect();
+        assert_eq!(p95(&twenty), Some(19));
+        assert_eq!(baseline_p95(&[1, 2]), None);
+        assert_eq!(baseline_p95(&[1, 3, 2]), Some(3));
+    }
+
+    #[test]
+    fn only_a_strict_audit_with_errors_fails() {
+        let error = audit_flow_duration(10, 1, 0.0).unwrap();
+        let warning = audit_step_duration(0, "back", 2, 1).unwrap();
+        let report = |strict, findings: &[&AuditFinding]| {
+            let findings = findings.iter().map(|f| (*f).clone()).collect();
+            AuditReport::new(AuditCategories::all(), strict, findings, Vec::new())
+        };
+        assert!(report(false, &[&error]).passed);
+        assert!(report(true, &[&warning]).passed);
+        let failed = report(true, &[&warning, &error]);
+        assert!(!failed.passed);
+        assert_eq!((failed.error_count, failed.warning_count), (1, 1));
+        assert_eq!(failed.findings[0], error, "errors come first");
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["schemaVersion"], 1);
+        assert_eq!(
+            json["categories"],
+            serde_json::json!(["a11y", "layout", "perf"])
+        );
+        assert_eq!(json["findings"][0]["ruleId"], "perf.regression");
+    }
+}

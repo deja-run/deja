@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use deja_core::audit::SnapshotAudit;
 use deja_core::{
     ArtifactKind, CacheMissReason, CacheStatus, DEFAULT_FLOW_SCHEMA_VERSION, ExecutionResult,
     FailureCategory, FlowClosure, FlowReferenceKind, Goal, RunArtifact, RunCommand, RunOutcome,
@@ -797,8 +798,20 @@ pub struct ExecutedAttempt {
     pub timing: RunTimingBreakdown,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
+    /// What `takeScreenshot` wrote, in order.
+    pub screenshots: Vec<TakenScreenshot>,
     /// How the attempt used app-state checkpoints (`None` when disabled).
     pub checkpoint: Option<deja_flow::CheckpointReport>,
+    /// Redacted accessibility and layout findings. Empty without `--audit`.
+    pub audit: SnapshotAudit,
+}
+
+/// A file from `takeScreenshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenScreenshot {
+    pub path: PathBuf,
+    /// Path inside [`AttemptOutput::screenshot_dir`], or else inside the workspace. Redacted.
+    pub name: String,
 }
 
 /// Where one attempt writes its files.
@@ -854,6 +867,7 @@ pub async fn execute_single_attempt(
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();
     exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
@@ -918,6 +932,13 @@ pub async fn execute_single_attempt(
         errors.push(redaction.redact_str(hook_err));
     }
 
+    let mut audit = std::mem::take(&mut outcome.audit);
+    audit.findings = audit
+        .findings
+        .into_iter()
+        .map(|finding| finding.map_text(|text| redaction.redact_str(text)))
+        .collect();
+
     let mut artifacts = Vec::new();
     for shot in &outcome.screenshots {
         artifacts.push(RunArtifact {
@@ -927,6 +948,15 @@ pub async fn execute_single_attempt(
             attempt: None,
         });
     }
+    let screenshot_root = output.screenshot_dir.unwrap_or(&config.workspace_root);
+    let screenshots = outcome
+        .screenshots
+        .iter()
+        .map(|path| TakenScreenshot {
+            path: path.clone(),
+            name: redaction.redact_str(&workspace_relative_display(screenshot_root, path)),
+        })
+        .collect();
     if !outcome.passed && !cancel.is_cancelled() {
         let evidence = FailureEvidence {
             config,
@@ -950,7 +980,9 @@ pub async fn execute_single_attempt(
         timing: outcome.timing,
         errors,
         artifacts,
+        screenshots,
         checkpoint: outcome.checkpoint.clone(),
+        audit,
     }
 }
 
@@ -1102,6 +1134,7 @@ pub fn build_base_report(
         visible_context: None,
         selection_reason: None,
         failed_step: None,
+        audit: None,
     }
 }
 

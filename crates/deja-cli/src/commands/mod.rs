@@ -1,5 +1,6 @@
 //! Déjà CLI subcommand implementations.
 
+pub mod audit;
 pub mod changed_from;
 pub mod completions;
 pub mod daemon;
@@ -18,5 +19,6 @@ pub mod remember;
 pub mod run;
 pub mod run_batch;
 pub mod runner;
+pub mod shots;
 pub mod stats;
 pub mod test_suite;

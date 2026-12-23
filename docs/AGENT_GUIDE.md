@@ -24,6 +24,7 @@ deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
+deja test .maestro --audit all                   # also check accessibility, layout and slow steps
 
 # Remember, replay and gate
 deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it only on a full pass
@@ -38,6 +39,8 @@ deja gate --goals deja.walks.json                # did every goal pass on this e
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+deja stats --budget-ms 60000 --budget-regression-pct 25          # exit 10 if a goal got too slow
+deja shots .maestro --themes light,dark --status-bar-clean       # screenshots and a contact sheet (themes: iOS)
 
 # Integrate
 deja mcp --config deja.config.json               # MCP server on stdio
@@ -58,7 +61,7 @@ Commands that work with an app read `deja.config.json` in the current directory,
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Passed |
-| `1` | A flow failed, the goal is not in the manifest, or `deja doctor` is not ready |
+| `1` | A flow failed, `--audit-strict` found errors, the goal is not in the manifest, or `deja doctor` is not ready |
 | `2` | Usage or configuration error |
 | `3` | No remembered flow for this goal, in a project without a manifest: use `deja remember` |
 | `4` | Local memory is invalid or corrupt |
@@ -66,7 +69,7 @@ Commands that work with an app read `deja.config.json` in the current directory,
 | `6` | The flow, its assertions or its validation do not match the manifest |
 | `7` | Flaky: it failed, then passed or failed differently on a rerun |
 | `8` | `deja manifest check` found a mismatch |
-| `10` | `deja gate`: a required goal has not passed on this build |
+| `10` | `deja gate`: a required goal has not passed on this build. `deja stats`: a goal is over its time budget |
 | `11` | `deja gate`: it could not decide, so treat it as closed |
 
 ## MCP Tools
@@ -92,6 +95,6 @@ Or give each server its own `--config` with a different `device`, and still pass
 ## Privacy Rules
 
 - Never commit `.deja/`. It is local state.
-- Failure screenshots are not redacted. Check them before you share them.
+- Failure screenshots and `deja shots` output are not redacted. Check them before you share them.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.
