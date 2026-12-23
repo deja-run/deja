@@ -87,6 +87,127 @@ pub enum Commands {
 
     /// Build the native device runner ahead of time, or print its cache key for CI.
     Runner(RunnerArgs),
+
+    /// Record, replay, or break an app's HTTP traffic with a local proxy.
+    Net(NetArgs),
+
+    /// List or remove saved app-state checkpoints (`$DEJA_HOME/checkpoints`).
+    Checkpoints(CheckpointsArgs),
+}
+
+/// Network flags of `deja run` and `deja test`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct NetFlags {
+    /// Record the app's HTTP traffic to this cassette (`.json`, inside the workspace).
+    #[arg(long, value_name = "CASSETTE", conflicts_with = "replay_net")]
+    pub record_net: Option<PathBuf>,
+
+    /// Answer the app's HTTP requests from this cassette, without any server.
+    #[arg(long, value_name = "CASSETTE")]
+    pub replay_net: Option<PathBuf>,
+
+    /// Break matching requests (repeatable; the first match wins): `POST:/api/checkout=503`,
+    /// `GET:/api/*=delay:400`, or `*:/api/feed=offline`.
+    #[arg(long, value_name = "RULE")]
+    pub net_fault: Vec<String>,
+
+    /// Fail every request that goes through the proxy, like `--net-fault '*=offline'`.
+    #[arg(long)]
+    pub offline: bool,
+}
+
+impl NetFlags {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.record_net.is_some()
+            || self.replay_net.is_some()
+            || !self.net_fault.is_empty()
+            || self.offline
+    }
+}
+
+/// Arguments for `deja net <subcommand>`.
+#[derive(Debug, Args)]
+pub struct NetArgs {
+    #[command(subcommand)]
+    pub command: NetCommand,
+}
+
+/// Subcommands under `deja net`.
+#[derive(Debug, Subcommand)]
+pub enum NetCommand {
+    /// Run the proxy on `127.0.0.1` until it is stopped with Ctrl-C or SIGTERM.
+    Proxy(NetProxyArgs),
+
+    /// Show the requests in a cassette, without the bodies.
+    Inspect(NetInspectArgs),
+}
+
+/// Arguments for `deja net proxy`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("work").required(true).multiple(true)
+    .args(["record", "replay", "fault", "offline"]))]
+pub struct NetProxyArgs {
+    /// Record to this cassette (`.json`, inside the current directory). Written when the proxy stops.
+    #[arg(long, value_name = "FILE", conflicts_with = "replay")]
+    pub record: Option<PathBuf>,
+
+    /// Answer from this cassette, without any server.
+    #[arg(long, value_name = "FILE")]
+    pub replay: Option<PathBuf>,
+
+    /// Break matching requests, like `--net-fault` (repeatable).
+    #[arg(long, value_name = "RULE")]
+    pub fault: Vec<String>,
+
+    /// Fail every request.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Port to listen on (default: any free one).
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 0,
+        hide_default_value = true
+    )]
+    pub port: u16,
+}
+
+/// Arguments for `deja net inspect`.
+#[derive(Debug, Args)]
+pub struct NetInspectArgs {
+    #[arg(value_name = "CASSETTE")]
+    pub cassette: PathBuf,
+}
+
+/// Arguments for `deja checkpoints <subcommand>`.
+#[derive(Debug, Args)]
+pub struct CheckpointsArgs {
+    #[command(subcommand)]
+    pub command: CheckpointsCommand,
+}
+
+/// Subcommands under `deja checkpoints`.
+#[derive(Debug, Subcommand)]
+pub enum CheckpointsCommand {
+    /// List saved checkpoints, most recently used first.
+    List,
+
+    /// Remove checkpoints that are too old or over the size limit, and leftovers of broken runs.
+    Prune(CheckpointsPruneArgs),
+}
+
+/// Arguments for `deja checkpoints prune`.
+#[derive(Debug, Args)]
+pub struct CheckpointsPruneArgs {
+    /// Remove every checkpoint.
+    #[arg(long, conflicts_with = "max_age_days")]
+    pub all: bool,
+
+    /// Remove checkpoints that were not used for N days (default: `DEJA_CHECKPOINTS_TTL_DAYS` or 7).
+    #[arg(long, value_name = "N")]
+    pub max_age_days: Option<u64>,
 }
 
 /// Arguments for `deja completions <shell>`.
@@ -176,6 +297,9 @@ pub struct RunArgs {
     /// Set a flow variable for this run (repeatable). Wins over the config's and the flow's `env`.
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
+
+    #[command(flatten)]
+    pub net: NetFlags,
 
     /// Record every step and save an HTML trace viewer, by default in `.deja/reports/traces/`.
     /// Each flow gets its own directory. Needs `=` before DIR, which must be in the workspace.
@@ -283,6 +407,9 @@ pub struct TestArgs {
     /// Write a redacted Markdown summary to this path (for example `$GITHUB_STEP_SUMMARY`).
     #[arg(long, value_name = "PATH")]
     pub markdown_summary: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub net: NetFlags,
 
     /// Record every step and save an HTML trace viewer, by default in `.deja/reports/traces/`.
     /// Each flow gets its own directory. Needs `=` before DIR, which must be in the workspace.
@@ -851,10 +978,40 @@ mod tests {
             &["--fail-fast", "--continue-on-failure"],
             &["--checkpoints", "--no-checkpoints"],
             &["--platform", "windows"],
+            &["--record-net", "a.json", "--replay-net", "a.json"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         assert!(Cli::try_parse_from(["deja", "test"]).is_err());
+        assert!(!args.net.is_active());
+        let faults = parse(&["--net-fault", "*:/a=503", "--net-fault", "*=offline"]).unwrap();
+        assert_eq!(faults.net.net_fault, ["*:/a=503", "*=offline"]);
+        assert!(faults.net.is_active());
+    }
+
+    #[test]
+    fn net_and_checkpoints_subcommands_parse() {
+        for good in [
+            &["net", "proxy", "--record", "a.json"][..],
+            &["net", "proxy", "--replay", "a.json", "--fault", "*=503"],
+            &["net", "proxy", "--offline", "--port", "8080"],
+            &["net", "inspect", "a.json", "--json"],
+            &["checkpoints", "list", "--json"],
+            &["checkpoints", "prune", "--all"],
+            &["checkpoints", "prune", "--max-age-days", "3"],
+        ] {
+            let args = ["deja"].iter().chain(good);
+            assert!(Cli::try_parse_from(args).is_ok(), "{good:?}");
+        }
+        for bad in [
+            &["net", "proxy"][..],
+            &["net", "proxy", "--port", "8080"],
+            &["net", "proxy", "--record", "a.json", "--replay", "a.json"],
+            &["checkpoints", "prune", "--all", "--max-age-days", "3"],
+        ] {
+            let args = ["deja"].iter().chain(bad);
+            assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -2000,6 +2000,12 @@ impl FlowExecutor {
         };
 
         let env = state.env.merged();
+        let mut execution = settings.execution.clone();
+        // Decides which elements a screen signature covers.
+        execution.insert(
+            "includeSystemUi".to_string(),
+            self.config.include_system_ui.to_string(),
+        );
         let key = match checkpoint_key(&KeyInputs {
             salt: &settings.salt,
             scope: &scope,
@@ -2007,6 +2013,8 @@ impl FlowExecutor {
             prefix_steps: &flow.steps[..shape.prefix_len],
             files: &files,
             env: &env,
+            execution: &execution,
+            volatile_env: &settings.volatile_env,
         }) {
             Ok(key) => key,
             Err(reason) => {
@@ -2055,6 +2063,8 @@ impl FlowExecutor {
                     }
                     return None;
                 }
+                // Before the restore, so that a run in parallel does not evict it meanwhile.
+                store.touch(&key);
                 match driver.restore_app_state(&app_id, &state_dir, cancel).await {
                     Ok(()) => {
                         // From here the app runs on restored state, so any failure reruns cold.
@@ -2299,7 +2309,19 @@ impl FlowExecutor {
                             &staging,
                             &ready_manifest(&active.app_id, &before),
                         ) {
-                            Ok(()) => state.checkpoint_info.set(CheckpointStatus::Created, None),
+                            Ok(()) => {
+                                state.checkpoint_info.set(CheckpointStatus::Created, None);
+                                let limits = settings.limits;
+                                let evicted = tokio::task::spawn_blocking(move || {
+                                    store.evict(limits, &active.key)
+                                })
+                                .await;
+                                match evicted {
+                                    Ok(Ok(report)) => debug!(?report, "checkpoint eviction"),
+                                    Ok(Err(reason)) => debug!(%reason, "checkpoint eviction"),
+                                    Err(err) => debug!(%err, "checkpoint eviction"),
+                                }
+                            }
                             Err(reason) => state
                                 .checkpoint_info
                                 .set(CheckpointStatus::Replayed, Some(self.scrub(&reason))),

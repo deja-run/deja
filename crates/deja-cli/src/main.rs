@@ -115,6 +115,9 @@ mod tests {
             "trace inspect",
             "runner warmup",
             "daemon",
+            "net proxy",
+            "net inspect",
+            "checkpoints",
             "mcp",
             "guide",
         ] {

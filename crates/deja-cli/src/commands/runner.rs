@@ -346,6 +346,7 @@ mod tests {
             doctor_probes: Arc::new(NoProbes),
             cancel: CancellationToken::new(),
             cancel_signal: Arc::new(AtomicU8::new(0)),
+            net: None,
         };
         (deps, captured)
     }
