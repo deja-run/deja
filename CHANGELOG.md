@@ -22,6 +22,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 - `deja-repo-check` now flags any private home path under `/Users/` or `/home/`, not only one hardcoded name.
 - `deja-repo-check` scans long tokens with many `/home/` segments in linear time.
+- Error messages no longer turn every `.` or `/` into `<workspace>` when the workspace root or home directory is a relative path or `/`.
+- A walk that times out on every attempt is now `failed` (exit `1`), not `flaky` (exit `7`), even if the attempts timed out at different steps.
 
 ### Removed
 

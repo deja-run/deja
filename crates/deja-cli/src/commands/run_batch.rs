@@ -13,7 +13,7 @@ use std::time::Instant;
 use deja_core::{
     ArtifactKind, CacheMissReason, CacheStatus, CoreError, Goal, RunArtifact, RunAttempt,
     RunCommand, RunOutcome, WALK_RESULT_SCHEMA_VERSION, assertions_sha256, collect_flow_closure,
-    normalize_goal,
+    failure_signature, normalize_goal,
 };
 use deja_driver_ios::validate_udid;
 use deja_flow::{
@@ -44,7 +44,7 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run::{
-    ExecMode, ExecutionPlan, RunPlan, failure_signature, plan_execution, verify_unchanged_closure,
+    ExecMode, ExecutionPlan, RunPlan, plan_execution, verify_unchanged_closure,
 };
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};

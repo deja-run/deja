@@ -555,9 +555,9 @@ It also applies to the iOS stale-build replay and to `--verify`.
 
 | First attempt | Second attempt | Outcome | Exit |
 | --- | --- | --- | --- |
-| failed | failed, same label and same failing step | the failure as today (`failed` or `product-regression`), with both attempts | `1` |
+| failed | failed, same label and same failing step (two timeouts are the same failure at any step) | the failure as today (`failed` or `product-regression`), with both attempts | `1` |
 | failed | passed | `flaky` | `7` |
-| failed | failed, different label or step | `flaky` | `7` |
+| failed | failed, different label, or different step unless both timed out | `flaky` | `7` |
 | failed | the flow's files changed between the attempts (manifest mode) | `flow-changed`, not rerun | `6` |
 
 - `flaky` is an outcome, never a pass, and the host decides what to do with exit `7`. The first
