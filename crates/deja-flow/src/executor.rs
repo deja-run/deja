@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use deja_core::audit::{AuditCategories, SnapshotAudit, SnapshotAuditor};
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
     StepTraceError, StepTraceRecord, StepTraceStatus, TraceHierarchy, TraceTapPoint, WalkFailure,
@@ -22,6 +23,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audit::ScreenAudit;
 use crate::backoff::{PollSchedule, SettleTracker};
 use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
@@ -306,6 +308,9 @@ const CHECKPOINT_POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Upper bound on one hierarchy request while reading the settled prefix screen.
 const CHECKPOINT_SETTLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on [`FlowExecutionConfig::capture_final_screenshot`].
+const FINAL_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration for [`FlowExecutor`].
 #[derive(Debug, Clone)]
 pub struct FlowExecutionConfig {
@@ -375,6 +380,12 @@ pub struct FlowExecutionConfig {
     /// Continue where the last flow on this driver stopped. Otherwise a flow starts with
     /// [`PlatformDriver::ensure_session`], which on the web closes the page the last flow used.
     pub continue_session: bool,
+    /// Checks the screens that steps capture for accessibility and layout problems. Makes no extra
+    /// driver calls.
+    pub audit: Option<AuditCategories>,
+    /// Takes a screenshot when the steps of the root flow have passed without a `takeScreenshot`, before
+    /// any `onFlowComplete` hook can close the app. See [`FlowExecutionOutcome::final_screenshot`].
+    pub capture_final_screenshot: bool,
     /// Receives what every step saw and did. `None` (the default) makes no extra device calls.
     pub trace: Option<Arc<dyn StepTraceSink>>,
 }
@@ -413,6 +424,8 @@ impl FlowExecutionConfig {
             runtime_secrets: RuntimeSecrets::default(),
             step_observations: None,
             continue_session: false,
+            audit: None,
+            capture_final_screenshot: false,
             trace: None,
         }
     }
@@ -482,6 +495,12 @@ pub struct FlowExecutionOutcome {
     /// outcome; callers must redact it before saving it.
     #[serde(skip)]
     pub last_hierarchy: Option<UiHierarchy>,
+    /// What [`FlowExecutionConfig::audit`] found. Redacted with the secrets known at that time.
+    #[serde(skip)]
+    pub audit: SnapshotAudit,
+    /// The PNG for [`FlowExecutionConfig::capture_final_screenshot`], or why there is none.
+    #[serde(skip)]
+    pub final_screenshot: Option<Result<Vec<u8>, String>>,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -576,6 +595,10 @@ struct RuntimeState {
     script_logs: Vec<String>,
     random: Random,
     recorder: StepRecorder,
+    audit: Option<ScreenAudit>,
+    final_screenshot: Option<Result<Vec<u8>, String>>,
+    /// Whether the current step acted on the app, so that the last screen can be mid-transition.
+    step_acted: bool,
     /// The running step, when [`FlowExecutionConfig::trace`] is set.
     trace: Option<Box<ActiveStepTrace>>,
 }
@@ -620,6 +643,24 @@ impl RuntimeState {
         let mut recorder = std::mem::take(&mut self.recorder);
         recorder.finish_run(self.fresh_hierarchy());
         self.recorder = recorder;
+    }
+
+    /// Audits the last screen, if auditing is on.
+    fn audit_screen(&mut self) {
+        if let (Some(audit), Some(screen)) = (&mut self.audit, &self.last_hierarchy) {
+            // The counter already points to the next step.
+            let step_index = self.step_counter.saturating_sub(1);
+            audit.observe(step_index, self.app_id.as_deref(), screen);
+        }
+    }
+
+    /// Audits the last screen of the run and returns everything found.
+    fn finish_audit(&mut self) -> SnapshotAudit {
+        self.audit_screen();
+        self.audit
+            .take()
+            .map(ScreenAudit::finish)
+            .unwrap_or_default()
     }
 
     /// Notes that an optional step found nothing to do.
@@ -1012,6 +1053,9 @@ impl FlowExecutor {
             script_logs: Vec::new(),
             random: Random::new(self.config.random_seed),
             recorder: StepRecorder::new(self.config.step_observations.clone()),
+            audit: self.screen_audit(driver.platform()),
+            step_acted: false,
+            final_screenshot: None,
             trace: self.config.trace.as_ref().map(|sink| {
                 sink.begin();
                 Box::default()
@@ -1117,6 +1161,7 @@ impl FlowExecutor {
                 };
                 state.record_run_end();
 
+                let audit = state.finish_audit();
                 let total_ms = started.elapsed().as_millis() as u64;
                 state.timing.total_ms = total_ms;
 
@@ -1135,6 +1180,8 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context,
                     last_hierarchy: None,
+                    audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
             Ok(()) => {
@@ -1156,6 +1203,7 @@ impl FlowExecutor {
                     crash_signal: None,
                     raw_artifact_path: self.config.raw_artifact_path.clone(),
                 });
+                let audit = state.finish_audit();
                 FlowExecutionOutcome {
                     passed: false,
                     app_id: scrubbed_app_id,
@@ -1171,6 +1219,8 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
             Err(mut failed_step) => {
@@ -1257,6 +1307,7 @@ impl FlowExecutor {
                     raw_artifact_path: self.config.raw_artifact_path.clone(),
                 });
 
+                let audit = state.finish_audit();
                 FlowExecutionOutcome {
                     passed: false,
                     app_id: scrubbed_app_id,
@@ -1272,6 +1323,8 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
         }
@@ -1326,7 +1379,25 @@ impl FlowExecutor {
             checkpoint: None,
             final_visible_context: None,
             last_hierarchy: None,
+            audit: SnapshotAudit::default(),
+            final_screenshot: None,
         }
+    }
+
+    fn screen_audit(&self, platform: &'static str) -> Option<ScreenAudit> {
+        let categories = self
+            .config
+            .audit
+            .clone()
+            .filter(AuditCategories::needs_snapshots)?;
+        let redactor = self.config.redactor.clone();
+        let provider = self.config.provider_redactor.clone();
+        let secrets = self.config.runtime_secrets.clone();
+        let redact = move |text: &str| redact_combined(&redactor, &secrets.add_to(&provider), text);
+        Some(ScreenAudit::new(
+            platform,
+            SnapshotAuditor::new(categories, redact),
+        ))
     }
 
     fn scrub(&self, text: &str) -> String {
@@ -1726,6 +1797,16 @@ impl FlowExecutor {
                     self.execute_steps(driver, main_steps, main_lines, flow_dir, state, cancel)
                         .await
                 };
+            }
+
+            if self.config.capture_final_screenshot
+                && !is_child_flow
+                && primary_result.is_ok()
+                && state.screenshots.is_empty()
+                && !cancel.is_cancelled()
+            {
+                state.final_screenshot =
+                    Some(self.take_final_screenshot(driver, state, cancel).await);
             }
 
             // Capture the primary failing app target BEFORE running `onFlowComplete` hooks so
@@ -2543,6 +2624,7 @@ impl FlowExecutor {
         Box::pin(async move {
             let step_index = state.step_counter;
             state.step_counter = state.step_counter.saturating_add(1);
+            state.step_acted = false;
             let command = step.command_name();
             let started = Instant::now();
             let mut settled_early = false;
@@ -2739,6 +2821,9 @@ impl FlowExecutor {
                 retries,
                 settled_early,
             });
+            if !state.step_acted {
+                state.audit_screen();
+            }
 
             res
         })
@@ -3996,6 +4081,9 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<bool, DriverError> {
+        // The screen that the step waited for, before the action changes it.
+        state.audit_screen();
+        state.step_acted = true;
         if state.trace.is_some() {
             Box::pin(self.trace_before_gesture(driver, app_id, &action, state, cancel)).await;
         }
@@ -5433,6 +5521,25 @@ impl FlowExecutor {
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
+        }
+    }
+
+    async fn take_final_screenshot<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        state: &RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
+        let app_id = state.app_id.as_deref().unwrap_or_default();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("cancelled".to_string()),
+            taken = tokio::time::timeout(
+                FINAL_SCREENSHOT_TIMEOUT,
+                driver.take_screenshot(app_id, cancel),
+            ) => taken
+                .map_err(|_| "the device did not answer in time".to_string())?
+                .map_err(|err| self.scrub(&err.to_string())),
         }
     }
 

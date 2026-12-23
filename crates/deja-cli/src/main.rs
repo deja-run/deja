@@ -100,6 +100,7 @@ mod tests {
     fn embedded_agent_guide_is_present_and_well_formed() {
         assert!(EMBEDDED_AGENT_GUIDE_MD.starts_with("# Déjà Agent Guide\n"));
         for command in [
+            "init",
             "doctor",
             "test",
             "run",
@@ -110,6 +111,7 @@ mod tests {
             "stats",
             "graph",
             "explore",
+            "shots",
             "inspect",
             "trace build",
             "trace inspect",

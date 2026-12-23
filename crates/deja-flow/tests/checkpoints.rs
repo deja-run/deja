@@ -316,6 +316,7 @@ impl PlatformDriver for AppModel {
                 app_id: "app.test".to_string(),
                 state: "running_foreground".to_string(),
                 viewport: Some(UiSize::new(390.0, 844.0)),
+                density: None,
                 truncated: unreadable == Some(true),
                 hierarchy_hash: String::new(),
                 unchanged: false,

@@ -14,6 +14,7 @@ use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::commands::audit::AuditSettings;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::NetSession;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
@@ -157,6 +158,8 @@ pub struct LoadedConfig {
     pub step_timeout_ms: Option<u64>,
     /// Hooks from the Maestro `config.yaml` of a `deja test` suite.
     pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
+    /// What `--audit` asks for.
+    pub audit: Option<AuditSettings>,
     /// The network proxy of this run, set with [`Self::attach_net`].
     pub net: Option<Arc<NetSession>>,
 }
@@ -211,9 +214,6 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         ));
     }
 
-    let raw_config_arg = opts
-        .explicit_config
-        .map(|p| p.to_string_lossy().into_owned());
     let unresolved = opts
         .explicit_config
         .unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
@@ -238,10 +238,23 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
             }
         })?;
 
-    let root_val: Value = serde_json::from_str(&contents)
+    parse_config(&contents, config_path, opts)
+}
+
+/// Validate the text of a `deja.config.json` that is, or will be, at `config_path` (absolute).
+/// `deja init` uses it to check a config before anything is written.
+pub fn parse_config(
+    contents: &str,
+    config_path: PathBuf,
+    opts: &LoadConfigOptions<'_>,
+) -> Result<LoadedConfig, ConfigError> {
+    let raw_config_arg = opts
+        .explicit_config
+        .map(|p| p.to_string_lossy().into_owned());
+    let root_val: Value = serde_json::from_str(contents)
         .map_err(|err| ConfigError(format!("invalid JSON in configuration file: {err}")))?;
 
-    if let Some(dup) = find_duplicate_json_key(&contents) {
+    if let Some(dup) = find_duplicate_json_key(contents) {
         return Err(ConfigError(format!(
             "configuration file contains duplicate JSON key {dup:?}"
         )));
@@ -846,6 +859,7 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         env_overrides: BTreeMap::new(),
         step_timeout_ms: None,
         workspace_hooks: None,
+        audit: None,
         net: None,
     })
 }

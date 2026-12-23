@@ -734,6 +734,7 @@ pub(crate) fn dom_snapshot_to_hierarchy(
         app_id: app_id.to_string(),
         state: "running".to_string(),
         viewport: viewport.is_positive().then_some(viewport),
+        density: None,
         truncated,
         hierarchy_hash: String::new(),
         unchanged: false,

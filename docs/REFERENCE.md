@@ -26,9 +26,11 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | --- | --- |
 | `explore <goal>` | Find a way to a goal in the running app, write it as a flow, and verify that flow from a clean state. Works without a model. See [Explore](#explore-deja-explore). |
 | `graph show`, `graph path`, `graph diff`, `graph clear` | The map of screens and actions that runs recorded. Never touches a device. See [UI graph](#ui-graph-deja-graph). |
+| `init` | Detect the platform, app and Maestro flows, and write `deja.config.json`. See [Set up a project](#set-up-a-project-deja-init). |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: use `deja explore` for that; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. `--changed-from <git-ref>` runs only the goals a change affects: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
+| `shots <flows...> [--out <dir>] [--themes light,dark]` | Run flows and collect their screenshots, with an HTML contact sheet. See [Collect screenshots](#collect-screenshots-deja-shots). |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
@@ -36,7 +38,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
-| `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
+| `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...] [--budget-ms <n>] [--budget-regression-pct <n>]` | Read-only pass and flake rates, durations and the steps that fail most. Can fail on slow goals. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `net proxy`, `net inspect <cassette>` | Record, replay or break HTTP traffic with a local proxy, or show what a cassette holds. See [Network record, replay and faults](#network-record-replay-and-faults). |
 | `checkpoints list`, `checkpoints prune` | List or remove saved app states. See [Checkpoint storage](#checkpoint-storage). |
@@ -54,6 +56,68 @@ as one shell argument.
 and in the flows. Such a run is ad hoc: it tests other values than your project's own, so neither a pass
 nor a failure is recorded as a validation. It cannot open or close `deja gate`, and with `--verify` it does
 not update the manifest. A note on stderr says so. `deja stats` still counts the run.
+
+### Set up a project: `deja init`
+
+```sh
+deja init                             # detect everything
+deja init --dry-run --json            # show the plan, write nothing
+deja init --from-maestro e2e/flows --platform android --app-id com.example.app --ci
+```
+
+Run it in the project folder. It needs no flags and writes:
+
+| File | When |
+| --- | --- |
+| `deja.config.json` | Always. It has no `buildPath`, and no `device` on iOS and Android: add them, or pass `--device`. |
+| `flows/smoke.yaml` | Only if the project has no flows |
+| `deja.walks.json` | Only if it has flows. Lists each flow Déjà can run. |
+| `.github/workflows/deja.yml` | With `--ci`. It uses [`setup-deja`](#github-action-setup-deja) and `deja run --all --verify`, so every flow runs. A comment in it explains how to add `--changed-from` once `affectedSources` is set. Its build step fails until you fill it in. |
+| `.gitignore` | With `--update-gitignore`, if `.deja/` is not in it. Without the flag you only get a note. |
+
+- **Flows** come from `.maestro/`, `maestro/` or `flows/`, the first that has any, or from `--from-maestro <dir>`.
+  `--from-maestro` without a folder fails if there are none. Flows without a header count too.
+- **The suite's `config.yaml`:** its `flows` patterns apply, and its `env` is copied to `deja.config.json`. `deja run`
+  does not run its `onFlowStart` and `onFlowComplete`, so with those no flow is listed: move the steps into each flow's
+  header first.
+- **Platform:** project files in the root, `ios/` and `android/` (`*.xcodeproj`, `*.xcworkspace` or `Package.swift`;
+  `build.gradle`, `build.gradle.kts` or `gradlew`; `package.json`). If several match, the order is iOS, Android, Web.
+  A bundle ID in the flows rules out Web, and a URL rules out iOS and Android. If nothing matches, it is iOS.
+- **`appId`:** the most common one in the flow headers that is valid on the platform, or else a placeholder.
+- **Flows with problems** are not in `deja.walks.json`. The report gives the first problem of each, as `flows[].issue.code`:
+  `unsupported-command`, `invalid-flow`, `other-app`, `workspace-hooks`, `invalid-suite-config`, `unreadable` or `not-allowed-in-manifest`.
+
+The entries in `deja.walks.json` have real checksums, but no pass is recorded, so `deja gate` stays closed until
+the flows have passed. `deja run --all --verify` runs them.
+
+If a file already exists, nothing is written and the exit code is `2`. `--force` overwrites, and that includes
+reviewed entries and `ownerRules` in `deja.walks.json`. Overwritten files keep their
+permissions. If one write fails, the others are undone. A link anywhere in an output path is refused, also by `--dry-run`, and nothing outside the project folder is changed.
+
+### GitHub Action: `setup-deja`
+
+```yaml
+- uses: deja-run/deja/.github/actions/setup-deja@main
+  with:
+    version: v0.4.0
+- run: deja --version
+```
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | `latest` | A release such as `v0.4.0`, or `latest` |
+| `github-token` | `${{ github.token }}` | Used only to look up `latest` without hitting GitHub's rate limit |
+| `cache-runner` | `true` | On macOS with Xcode, cache the iOS runner under `deja runner cache-key` |
+
+Outputs: `deja-path`, `version` (without `v`) and `runner-cache-key` (empty if nothing is cached).
+
+The action downloads the binary for the runner and compares it with the release's `SHA256SUMS`. If the
+checksum is missing or different, the step fails and the binary never runs. Releases have binaries for macOS arm64
+and Linux x64 (glibc 2.35 or newer); other runners fail with a clear error. `SHA256SUMS` comes from the same release,
+so it does not protect against a replaced release. To pin a checksum yourself, use
+[`install-deja.sh`](examples/install-deja.sh).
+
+Run `deja runner warmup` after this action to build the runner in its own step. The cache is saved when the job passes.
 
 ### Run only affected goals: `--changed-from`
 
@@ -130,6 +194,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--record-net`, `--replay-net`, `--net-fault`, `--offline` | See [Network record, replay and faults](#network-record-replay-and-faults). Also for `deja run`. |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
+| `--audit <list>`, `--audit-strict` | See [Audit accessibility, layout and speed](#audit-accessibility-layout-and-speed---audit). |
 | `--trace[=<dir>]` | Record every step for an HTML viewer. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
@@ -834,6 +899,82 @@ deja stats --store shard-a --store shard-b  # combine device shards; each databa
 - Recording starts with the first run after you upgrade. The newest 1,000 runs of each goal and target
   are kept.
 
+Budgets turn it into a check for CI:
+
+```sh
+deja stats --budget-ms 60000                # no goal slower than a minute
+deja stats --budget-regression-pct 25       # no goal over 25% slower than before
+```
+
+Both look at the latest passed run of each goal. `--budget-regression-pct` compares it with the p95 of the passed runs
+before it, within `--days`, and needs at least 3 of those. The output gets a table with every goal (`budget` in
+the JSON), and the command exits `10` if a goal is over a budget. A goal with too few passed runs is shown but
+does not fail.
+
+### Audit accessibility, layout and speed: `--audit`
+
+`deja run` and `deja test` can check the screens and timings that a run captures anyway:
+
+```sh
+deja test .maestro --audit all
+deja run checkout --audit a11y,layout --audit-strict
+```
+
+An audit makes no extra device calls. It therefore only covers screens that a step looked at: the screen before
+each action, the screen a wait or assertion ended on, and the last one. With retries, it covers the first attempt.
+
+| Rule | Severity | Finds |
+| --- | --- | --- |
+| `a11y.small-tap-target` | warning | A control under 44×44 points (iOS) or CSS pixels (web), or 48×48 dp (Android). |
+| `a11y.missing-label` | error | A control with no label, title, placeholder or accessibility id. Text inside the control counts as its label. |
+| `a11y.duplicate-id` | warning | Controls next to each other (same parent) with the same id. |
+| `layout.offscreen-clip` | warning | A control that reaches more than 2 points outside the screen. Content of scroll views is skipped, and so are the top and bottom of web pages. |
+| `layout.interactive-overlap` | error | Two controls with the same parent, where over 40% of the smaller one is covered. |
+| `perf.slow-step` | warning | A step slower than `--audit-slow-step-ms` (default `5000`). |
+| `perf.regression` | error | A passed run over `--budget-pct` percent (default `25`) slower than the p95 of the goal's passed runs in the last 30 days. Needs at least 3 of them in the same store. |
+
+Only visible controls of the app itself count: no system UI, no keyboard, nothing hidden or of zero size. Each
+finding is listed once, with the first step it was seen in.
+
+Findings do not change the result unless you add `--audit-strict`. Then a run with at least one error is reported as
+`failed` and exits `1`. The flow itself did pass, so it is still recorded as passed for `deja gate`, the manifest
+and `deja stats`.
+
+With `--json`, and in the saved report, each run gets an `audit` object: `schemaVersion`, `categories`, `strict`,
+`findings` (`category`, `ruleId`, `severity`, `stepIndex`, `elementKey`, `summary`, `bounds`, `remediation`), `errorCount`,
+`warningCount`, `passed`, and `notes` on rules that could not be checked. `bounds` is `[x, y, width, height]`, in raw
+pixels on Android. At most 500 a11y and layout findings are listed, errors first; the counts include all of them. Findings are redacted like the rest of the report.
+
+### Collect screenshots: `deja shots`
+
+```sh
+deja shots .maestro/login.yaml checkout                       # flow files, suite directories or goals
+deja shots .maestro --themes light,dark --status-bar-clean    # iOS: both themes, 9:41, full battery
+deja shots .maestro --out shots/new --baseline shots/old      # compare with an earlier run
+```
+
+It runs each flow, once per theme, and collects what `takeScreenshot` captures. A flow without that step gets one
+`final` screenshot after its last step, before any `onFlowComplete` hook. An argument that is not an existing path is the name of a remembered goal; quote it
+if it has spaces.
+
+| Option | Meaning |
+| --- | --- |
+| `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`. |
+| `--themes light,dark` | iOS simulators only. Switches the appearance between passes and restores it afterwards. |
+| `--status-bar-clean` | iOS simulators only. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. |
+| `--contact-sheet=false` | Do not write `contact-sheet.html`. |
+| `--baseline <dir>` | Compare with the `--out` directory of an earlier run. Screenshots are matched by flow, name and theme from its `shots.json`, or by file name if that file is gone. A difference does not fail the command. |
+| `--device <id>`, `-e KEY=VAL` | As for `deja run`. |
+
+The directory gets `<theme>/<flow>/<name>.png` (`default/` without `--themes`), `shots.json` (also printed with
+`--json`) and `contact-sheet.html`. The sheet is one file that loads nothing from elsewhere. It shows light
+and dark side by side, with the share of pixels that changed between them and since the baseline. Large
+screenshots are scaled down in the sheet; the PNG files are the originals. On macOS and Linux only your user can
+read the files.
+
+`deja shots` exits `0` if every flow passed and `1` if one failed; the screenshots taken so far are kept. It records
+no run and no validation. **Screenshots are not redacted**, so check them before you share them.
+
 ### UI graph: `deja graph`
 
 Every `deja run`, `deja test`, `deja remember` and `deja explore`, and the same tools over MCP, also records which
@@ -1332,14 +1473,14 @@ directory, so give an absolute `--config` path unless the client starts in the p
 | Code | Meaning |
 | --- | --- |
 | `0` | Successful `run`/`test`/`explore`/`remember`, `list`, `inspect` of a passing report, or help |
-| `1` | Product/unknown/runner failure (including a Maestro executable-launch failure), rejected candidate, rejected/failed bounded repair, or `deja doctor` not ready |
+| `1` | Product/unknown/runner failure, or errors with `--audit-strict` (including a Maestro executable-launch failure), rejected candidate, rejected/failed bounded repair, or `deja doctor` not ready |
 | `2` | Usage, configuration, engine (not installed, checksum mismatch, untested version), report-inspection, or direct I/O error; also no command, or a `test` suite with no matching flow. Also `closure-error` (below) |
 | `3` | `explore` found no flow that passes on its own, or `run` has no remembered walk for the goal |
 | `4` | Invalid/corrupt local memory; quarantine it and recover through verified cold exploration |
 | `7` | Flaky (`--rerun-failed`): the replay failed, then passed or failed differently on a rerun of the same YAML. Not a pass; the first failure is recorded |
 | `6` | Manifest mode: `flow-changed`, `not-validated`, `needs-migration` or `assertions-changed`. Nothing was replayed or written. Run with `--verify`, or review the change and run `remember` |
 | `8` | `manifest check`: at least one entry is `flow-changed`, `assertions-changed`, `identity-mismatch`, `missing-file` or `closure-error`. A manifest that is malformed, of an unknown version or missing exits `2` |
-| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed` |
+| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed`. `stats`: a goal is over `--budget-ms` or `--budget-regression-pct` |
 | `11` | `gate`: it could not decide. The store, a stored walk or flow, or the build could not be read or trusted (`invalid`), or the evidence file could not be written |
 | `5` | The store is locked by another run (`STORE_LOCKED`), two runs collided taking over a stale lock (`STORE_LOCK_CONTENTION`), or the filesystem cannot hold the lock (`STORE_LOCK_UNAVAILABLE`). Use a different `--store <id>` per device; for contention, run again |
 
@@ -1378,6 +1519,7 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
   reports/<run-id>/                           # runner stdout/stderr/combined output
   reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
   reports/traces/<report name>/               # trace.html, trace.json and a PNG per step, with --trace
+  shots/                                      # screenshots and contact sheet of `deja shots`
 ```
 
 `.deja/` is local state, not release evidence. Preserve it for diagnosis or move the whole
