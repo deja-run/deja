@@ -46,6 +46,9 @@ pub enum CommandCapability {
     Gate,
     /// Live device execution (`run`, `remember`): requires `buildPath` on disk and resolved `device`.
     Execute,
+    /// Ad-hoc flows (`deja test`): like `Execute`, but on iOS a missing `buildPath`, or
+    /// `--installed-app`, means the app that is already on the simulator.
+    Test { installed_app: bool },
 }
 
 /// Deterministic fixture credential entry configured in `deja.config.json`.
@@ -94,6 +97,8 @@ pub struct LoadedConfig {
     pub browser: Option<String>,
     /// Optional resolved build path (`.app`, `.apk`, static dir).
     pub build_path: Option<PathBuf>,
+    /// `true` when `deja test` drives the app already on the simulator. `build_path` is then `None`.
+    pub installed_app: bool,
     /// Resolved target device (`--device` > `DEJA_DEVICE` > `config.device`).
     pub device: Option<String>,
     /// Default flow execution timeout in milliseconds.
@@ -669,6 +674,20 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
     };
     let device = resolve_device(opts.device_override, opts.env, config_device.as_deref())?;
 
+    // Only `deja test` stores nothing that is bound to a build, so only it can go without one.
+    let installed_app = match opts.capability {
+        CommandCapability::Test { installed_app } => {
+            if installed_app && platform != "ios" {
+                return Err(ConfigError(format!(
+                    "`--installed-app` is only supported on platform \"ios\" (the config is for {platform:?})"
+                )));
+            }
+            installed_app || (platform == "ios" && build_path.is_none())
+        }
+        _ => false,
+    };
+    let build_path = if installed_app { None } else { build_path };
+
     // Capability-scoped requirements (`DEJA-47`):
     match opts.capability {
         CommandCapability::Standalone | CommandCapability::Doctor | CommandCapability::Static => {
@@ -700,18 +719,21 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
                 ));
             }
         }
-        CommandCapability::Execute => {
-            let Some(ref bp) = build_path else {
-                return Err(ConfigError(
-                    "`buildPath` is required in deja.config.json for `run` and `remember`"
-                        .to_string(),
-                ));
-            };
-            if !bp.exists() {
-                return Err(ConfigError(format!(
-                    "`buildPath` does not exist on disk: {}",
-                    bp.display()
-                )));
+        CommandCapability::Execute | CommandCapability::Test { .. } => {
+            match build_path {
+                Some(ref bp) if !bp.exists() => {
+                    return Err(ConfigError(format!(
+                        "`buildPath` does not exist on disk: {}",
+                        bp.display()
+                    )));
+                }
+                None if !installed_app => {
+                    return Err(ConfigError(
+                        "`buildPath` is required in deja.config.json for `run` and `remember`, and for `test` on Android and Web"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
             }
             let Some(ref dev) = device else {
                 return Err(ConfigError(
@@ -750,6 +772,7 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         adapter,
         browser,
         build_path,
+        installed_app,
         device,
         timeout_ms,
         verification_timeout_ms,
@@ -1097,6 +1120,62 @@ mod tests {
         .expect_err("execute must require buildPath");
         assert!(err.to_string().contains("buildPath"));
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn only_the_test_capability_may_go_without_a_build() {
+        let ws = temp_ws("installed-app");
+        let load = |platform: &str, build: Option<&str>, capability| {
+            let mut config = serde_json::json!({
+                "platform": platform,
+                "appId": if platform == "web" { "http://127.0.0.1:4174" } else { "dev.deja.app" },
+                "adapter": "a",
+                "browser": "chromium",
+                "device": if platform == "web" { "chromium" } else { "11111111-2222-3333-4444-555555555555" },
+            });
+            if let Some(build) = build {
+                config["buildPath"] = build.into();
+            }
+            fs::write(ws.join("deja.config.json"), config.to_string()).unwrap();
+            load_config(&LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: None,
+                capability,
+                device_override: None,
+                build_override: None,
+                env: &BTreeMap::new(),
+            })
+        };
+        let test = |installed_app| CommandCapability::Test { installed_app };
+        fs::write(ws.join("App.bin"), "app").unwrap();
+
+        // The flag wins over a `buildPath`, whether or not the build exists.
+        for build in [None, Some("App.bin"), Some("gone.app")] {
+            let config = load("ios", build, test(true)).unwrap();
+            assert!(
+                config.installed_app && config.build_path.is_none(),
+                "{build:?}"
+            );
+        }
+        assert!(load("ios", None, test(false)).unwrap().installed_app);
+        let config = load("ios", Some("App.bin"), test(false)).unwrap();
+        assert!(!config.installed_app && config.build_path.is_some());
+        let err = load("ios", Some("gone.app"), test(false)).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        for platform in ["android", "web"] {
+            let err = load(platform, Some("App.bin"), test(true)).unwrap_err();
+            assert!(err.to_string().contains("--installed-app"), "{err}");
+            let err = load(platform, None, test(false)).unwrap_err();
+            assert!(err.to_string().contains("`buildPath` is required"), "{err}");
+        }
+        for capability in [CommandCapability::Execute, CommandCapability::Gate] {
+            let err = load("ios", None, capability).unwrap_err();
+            assert!(err.to_string().contains("`buildPath`"), "{err}");
+            let config = load("ios", Some("App.bin"), capability).unwrap();
+            assert!(!config.installed_app);
+        }
         let _ = fs::remove_dir_all(&ws);
     }
 

@@ -23,6 +23,7 @@ deja test .maestro                               # a suite directory or one flow
 deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
+deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 
 # Remember, replay and gate
 deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it only on a full pass

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::driver::{DeviceOrientation, GeoPoint};
-use crate::executor::EnvStack;
+use crate::executor::{EnvStack, screenshot_file_path};
 use crate::selector::{PointSpec, Selector, SelectorError};
 use crate::template::strip_wrapper;
 use crate::workspace_config::WorkspaceHooks;
@@ -687,7 +687,13 @@ impl FlowStep {
                 .unwrap_or_else(|| format!("Scroll until visible {}", s.element.describe())),
             Self::Swipe(s) => s.label.clone().unwrap_or_else(|| "Swipe".to_string()),
             Self::WaitForAnimationToEnd(_) => "Wait for animation to end".to_string(),
-            Self::TakeScreenshot(s) => format!("Take screenshot \"{}\"", s.path),
+            // An expression may itself end in `.png`, so only a literal path gets its file name here.
+            Self::TakeScreenshot(s) if s.path.contains("${") => {
+                format!("Take screenshot \"{}\"", s.path)
+            }
+            Self::TakeScreenshot(s) => {
+                format!("Take screenshot \"{}\"", screenshot_file_path(&s.path))
+            }
             Self::Back => "Back".to_string(),
             Self::AssertVisible(s) => s
                 .label

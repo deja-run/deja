@@ -97,6 +97,14 @@ pub fn validate_bundle_id(bundle_id: &str) -> Result<String> {
     Ok(bundle_id.to_string())
 }
 
+/// Whether `bundle_id` is in Apple's `com.apple.` namespace, as every simulator system app is.
+#[must_use]
+pub fn is_system_bundle_id(bundle_id: &str) -> bool {
+    bundle_id
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("com.apple."))
+}
+
 /// Normalizes Apple CoreSimulator runtime identifiers into a canonical `<platform>-<version>` string.
 ///
 /// Examples:
@@ -689,6 +697,24 @@ impl Simctl {
         Ok(())
     }
 
+    /// Whether `bundle_id`, a system app or an installed one, is present on the booted simulator.
+    pub async fn is_app_installed(&self, udid: &str, bundle_id: &str) -> Result<bool> {
+        let canonical = validate_udid(udid)?;
+        let bundle = validate_bundle_id(bundle_id)?;
+        // `get_app_container` is not reliable for system apps on every runtime; `appinfo` is.
+        match self.run_simctl(&["appinfo", &canonical, &bundle]).await {
+            // Some Xcode versions exit 0 for an unknown app and print a record without a type.
+            Ok(output) => Ok(String::from_utf8_lossy(&output.stdout).contains("ApplicationType")),
+            Err(IosDriverError::CommandFailed { stderr, .. })
+                if stderr.contains("No application record found")
+                    || stderr.contains("Application not found") =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn terminate_app(&self, udid: &str, bundle_id: &str) -> Result<()> {
         let canonical = validate_udid(udid)?;
         let bundle = validate_bundle_id(bundle_id)?;
@@ -813,6 +839,13 @@ impl Simctl {
     ) -> Result<ClearStateTargets> {
         let canonical = validate_udid(udid)?;
         let bundle = validate_bundle_id(bundle_id)?;
+        // System apps share their App Group containers (Messages lists Safari's, for example), so a
+        // wipe would damage other apps, and a system app cannot be reinstalled to recover.
+        if is_system_bundle_id(&bundle) {
+            return Err(IosDriverError::UnsupportedPlatform(format!(
+                "cannot clear or restore the state of the system app `{bundle}`; remove `clearState` from the flow, or erase the simulator to reset it"
+            )));
+        }
         if cancel.is_cancelled() {
             return Err(IosDriverError::Cancelled);
         }
@@ -2357,6 +2390,82 @@ exit 0
         );
         assert!(!group_container.join("shared.db").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_apps_are_found_but_their_state_is_never_touched() {
+        use super::{Simctl, SimctlEnv, is_system_bundle_id};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio_util::sync::CancellationToken;
+
+        let root = std::env::temp_dir().join(format!("deja-simctl-system-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("calls.log");
+        let xcrun = root.join("xcrun");
+        std::fs::write(
+            &xcrun,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$4" in
+  com.apple.MobileSMS) echo '    ApplicationType = System;' ;;
+  dev.deja.stub) echo '{{ CFBundleIdentifier = "dev.deja.stub"; }}' ;;
+  dev.deja.broken) echo "Unable to boot" >&2; exit 5 ;;
+  *) echo "No application record found for that bundle identifier" >&2; exit 3 ;;
+esac
+"#,
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let simctl = Simctl::with_env(SimctlEnv {
+            env_path: Some(root.clone().into_os_string()),
+            developer_dir: None,
+        });
+
+        let sms = "com.apple.MobileSMS";
+        assert!(simctl.is_app_installed(TEST_UDID, sms).await.unwrap());
+        for missing in ["dev.deja.none", "dev.deja.stub"] {
+            assert!(!simctl.is_app_installed(TEST_UDID, missing).await.unwrap());
+        }
+        assert!(
+            simctl
+                .is_app_installed(TEST_UDID, "dev.deja.broken")
+                .await
+                .is_err()
+        );
+
+        std::fs::remove_file(&log).unwrap();
+        let cancel = CancellationToken::new();
+        for result in [
+            simctl
+                .clear_state_cancellable(TEST_UDID, sms, &cancel)
+                .await,
+            simctl
+                .snapshot_app_state_cancellable(TEST_UDID, sms, &root.join("snap"), &cancel)
+                .await,
+            simctl
+                .restore_app_state_cancellable(TEST_UDID, sms, &root.join("snap"), &cancel)
+                .await,
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("system app `com.apple.MobileSMS`"), "{err}");
+        }
+        assert!(!log.exists(), "a refusal must not run simctl");
+
+        assert!(is_system_bundle_id("COM.Apple.mobilesafari"));
+        for other in [
+            "com.applesauce.app",
+            "com.apple",
+            "dev.com.apple.x",
+            "com.appl\u{e9}.x",
+        ] {
+            assert!(!is_system_bundle_id(other), "{other}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

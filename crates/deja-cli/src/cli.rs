@@ -192,6 +192,11 @@ pub struct TestArgs {
     #[arg(long, value_name = "ID")]
     pub app_id: Option<String>,
 
+    /// iOS: drive the app already on the simulator, such as `com.apple.MobileSMS`, and ignore
+    /// `buildPath`. Nothing is installed or fingerprinted. This is the default without `buildPath`.
+    #[arg(long)]
+    pub installed_app: bool,
+
     /// Target device(s) (repeatable or comma-separated). Flows are spread over all of them.
     #[arg(
         long = "device",

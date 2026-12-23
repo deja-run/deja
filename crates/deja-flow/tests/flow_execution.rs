@@ -5884,3 +5884,72 @@ fn junit_redaction_hides_a_url_password_when_a_fixture_value_covers_the_scheme()
         assert!(!redacted.contains(secret), "{redacted}");
     }
 }
+
+#[tokio::test]
+async fn deja113_take_screenshot_appends_png_before_every_check() {
+    async fn shoot(ws: &TempDir, path: &str, no_clobber: bool) -> deja_flow::FlowExecutionOutcome {
+        let driver = MockDriver::full();
+        driver.set_screen(hierarchy_of(vec![]));
+        let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+        cfg.screenshot_no_clobber = no_clobber;
+        let yaml = format!("appId: dev.deja.checkout\n---\n- takeScreenshot: \"{path}\"\n");
+        FlowExecutor::new(cfg)
+            .execute_yaml(&driver, &yaml, &CancellationToken::new())
+            .await
+    }
+
+    let ws = TempDir::new("deja113-png");
+    let root = std::fs::canonicalize(ws.path()).unwrap();
+    for (path, file) in [
+        ("01-home", "01-home.png"),
+        ("02-home.png", "02-home.png"),
+        ("03-home.PNG", "03-home.PNG"),
+        ("screens/01-home", "screens/01-home.png"),
+        // A dot in the name is no extension.
+        ("v1.2-home", "v1.2-home.png"),
+        ("photo.jpg", "photo.jpg.png"),
+        (
+            "\u{e9}cran-\u{65e5}\u{672c}",
+            "\u{e9}cran-\u{65e5}\u{672c}.png",
+        ),
+    ] {
+        let out = shoot(&ws, path, false).await;
+        assert!(out.passed, "{path}: {:#?}", out.failed_step);
+        assert_eq!(out.screenshots, [root.join(file)], "{path}");
+        assert!(root.join(file).is_file(), "{path}");
+        let yaml = format!("appId: a.b\n---\n- takeScreenshot: \"{path}\"\n");
+        let label = deja_flow::parse_flow(&yaml).unwrap().steps[0].display_label();
+        assert_eq!(label, format!("Take screenshot \"{file}\""));
+    }
+
+    // The existing file is the one with the suffix, not the one the flow names.
+    std::fs::write(root.join("taken.png"), "keep").unwrap();
+    std::fs::write(root.join("free"), "keep").unwrap();
+    assert!(!shoot(&ws, "taken", true).await.passed);
+    assert_eq!(std::fs::read(root.join("taken.png")).unwrap(), b"keep");
+    assert!(shoot(&ws, "free", true).await.passed);
+    assert_eq!(std::fs::read(root.join("free")).unwrap(), b"keep");
+
+    let outside = TempDir::new("deja113-outside");
+    let absolute = outside.path().join("abs").display().to_string();
+    for path in ["../escape", "a/../../escape", absolute.as_str()] {
+        let out = shoot(&ws, path, false).await;
+        assert!(!out.passed, "{path}");
+        assert!(out.screenshots.is_empty(), "{path}");
+    }
+    assert!(!root.parent().unwrap().join("escape.png").exists());
+
+    #[cfg(unix)]
+    {
+        let target = outside.path().join("target.png");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("dir")).unwrap();
+        for path in ["link", "link.png", "dir/shot"] {
+            assert!(!shoot(&ws, path, false).await.passed, "{path}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(!outside.path().join("shot.png").exists());
+    }
+    assert!(!outside.path().join("abs.png").exists());
+}

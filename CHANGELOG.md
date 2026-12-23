@@ -4,6 +4,18 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
+
+### Changed
+
+- `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
+
+### Fixed
+
+- `takeScreenshot` adds `.png` to every path that does not end in it, as Maestro does. Before, a name with a dot, such as `home.v2`, was written without it.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

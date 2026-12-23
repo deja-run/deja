@@ -44,7 +44,7 @@ pub use executor::{
     DEFAULT_ACTION_FAIL_FAST_MIN_WAIT, DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS,
     DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig, FlowExecutionError,
     FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
-    MAX_REPEAT_ITERATIONS, MAX_RETRIES,
+    MAX_REPEAT_ITERATIONS, MAX_RETRIES, screenshot_file_path,
 };
 pub use js::{
     DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptHttpClient, ScriptHttpRequest,

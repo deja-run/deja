@@ -54,7 +54,7 @@ not update the manifest. A note on stderr says so. `deja stats` still counts the
 ### Run a Maestro suite: `deja test`
 
 `deja test` runs the flows you already have. It needs a `deja.config.json` for the platform, app,
-build and device, but no `deja.walks.json`:
+build and device, but no `deja.walks.json` (on iOS the [build is optional](#installed-and-system-apps-ios)):
 
 ```sh
 deja test .maestro                              # a suite directory
@@ -74,6 +74,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--include-tags`, `--exclude-tags` | Repeatable or comma-separated. A flow runs if it has any included tag and no excluded one. Each option, when given, replaces the config's list. |
 | `-e`, `--env KEY=VAL` | Repeatable. Order of precedence, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, `env` in the flow, `-e`. |
 | `--platform`, `--app-id` | `--platform` must match the config's platform. `--app-id` replaces its `appId`. |
+| `--installed-app` | iOS only. Drive the app that is already on the simulator and ignore `buildPath`. See [Installed and system apps](#installed-and-system-apps-ios). |
 | `--device`, `--devices` | Repeatable or comma-separated. Flows are spread over all of them, each with its own store. Without it, the configured device runs everything. |
 | `--shards <n>` | Use the first `n` of `--devices`. Fewer than `n` different devices is an error (exit `2`): Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down. |
 | `--shard <k/n>` | Run part `k` of `n`, for splitting one suite over CI jobs. The parts never overlap and together cover the suite. A part with no flows passes. |
@@ -100,6 +101,30 @@ a new file outside the suite directory. Existing files outside the workspace, su
 
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
+
+#### Installed and system apps (iOS)
+
+`--installed-app` runs flows on an app that is already on the simulator, such as Messages:
+
+```sh
+deja test sms.yaml --installed-app --app-id com.apple.MobileSMS
+```
+
+It overrides `buildPath`, so a project can keep its normal `deja.config.json`. An iOS config without
+`buildPath` does the same without the flag. Déjà installs nothing and only checks that the app is on the
+simulator; if it is not, the run fails with exit `2`.
+
+- There is no build to verify, so `buildFingerprint` in the report is `installed-app` and checkpoints are off.
+- `clearState` works for an app you installed. For a system app (`com.apple.*`) the step fails and changes
+  nothing: these apps share data with each other and cannot be reinstalled.
+- `deja remember`, `deja run` and `deja gate` do not have this option. They need the exact build.
+
+#### Screenshot paths
+
+`takeScreenshot: 01-home` writes `01-home.png`, as in Maestro. Déjà adds `.png` unless the path already ends in
+it (`.PNG` counts too), so `home.v2` becomes `home.v2.png`. Reports list the file that was written. `deja test`
+and `deja run --all` write to `.deja/reports/batch-screenshots/`, and a path that leaves that directory
+fails the step.
 
 #### `config.yaml`
 

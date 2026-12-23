@@ -24,7 +24,7 @@ use deja_flow::{
     FailureClassifier, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep,
     MAX_PREFLIGHT_VISITS, OpenBrowserStep, OpenLinkStep, ParsedFlow, PlatformDriver, RunFlowTarget,
     RunTimingBreakdown, VisibleContext, count_assertions_in_closure, parse_flow,
-    validate_closure_app_id_confinement, validate_flow_app_id_confinement,
+    screenshot_file_path, validate_closure_app_id_confinement, validate_flow_app_id_confinement,
 };
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan, ConsumerRunRequest,
@@ -4487,11 +4487,7 @@ fn check_mcp_steps_recursive(
                     // fully interpolated path inside the isolated per-attempt directory.
                     continue;
                 }
-                let with_ext = if Path::new(&resolved).extension().is_none() {
-                    format!("{resolved}.png")
-                } else {
-                    resolved.clone()
-                };
+                let with_ext = screenshot_file_path(&resolved);
                 let segments = parse_safe_relative_segments(&with_ext).map_err(|msg| {
                     (
                         "PATH_CONFINEMENT",
