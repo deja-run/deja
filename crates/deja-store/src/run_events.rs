@@ -192,7 +192,7 @@ fn failed_step_integrity(run_event_id: i64, step: &FailedStepEvent) -> String {
     )
 }
 
-fn to_i64(field: &str, value: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_i64(field: &str, value: u64) -> Result<i64, StoreError> {
     i64::try_from(value)
         .map_err(|_| StoreError::InvalidIdentity(format!("{field} exceeds i64::MAX")))
 }

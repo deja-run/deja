@@ -7,6 +7,7 @@ pub mod cas;
 pub mod consumer_flows;
 pub mod error;
 pub mod gate;
+pub mod graph_store;
 pub mod lock;
 pub mod migrate;
 pub mod run_events;

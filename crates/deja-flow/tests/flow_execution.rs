@@ -5957,3 +5957,417 @@ async fn deja113_take_screenshot_appends_png_before_every_check() {
     }
     assert!(!outside.path().join("abs.png").exists());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Passive UI graph recording
+
+fn graph_screen(title: &str, buttons: &[(&str, &str)]) -> UiHierarchy {
+    let frame = |row: usize| UiRect::new(20.0, 80.0 * (row + 1) as f64, 200.0, 40.0);
+    let mut heading = node(0, None, "", title, frame(0));
+    heading.element_type = "Heading".to_string();
+    let mut nodes = vec![heading];
+    for (index, (id, label)) in buttons.iter().enumerate() {
+        nodes.push(node(index + 1, None, id, label, frame(index + 1)));
+    }
+    hierarchy_of(nodes)
+}
+
+fn observed_run_config(ws: &TempDir) -> (FlowExecutionConfig, deja_flow::StepObservationLog) {
+    let log = deja_flow::StepObservationLog::default();
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::from_millis(60);
+    config.step_observations = Some(log.clone());
+    (config, log)
+}
+
+fn to_graph(steps: &[deja_flow::StepObservation]) -> deja_flow::GraphObservations {
+    let build = "a".repeat(64);
+    deja_flow::graph_observations(
+        steps,
+        deja_flow::ObservationContext {
+            platform: "ios",
+            build_fingerprint: &build,
+            at: "2026-12-01T00:00:00Z",
+        },
+        &|text| text.replace("hunter2", "<redacted>"),
+    )
+}
+
+const OBSERVED_FLOW: &str = "appId: dev.deja.checkout\n---\n- launchApp\n- assertVisible: Welcome\n\
+    - tapOn: Settings\n- assertVisible: Preferences\n- tapOn:\n    id: missing\n";
+
+fn observed_driver() -> MockDriver {
+    let driver = MockDriver::full();
+    driver.set_screen(graph_screen(
+        "Welcome",
+        &[("settings_btn", "Settings"), ("", "Account hunter2")],
+    ));
+    driver.push_tap_screen(graph_screen("Preferences", &[("", "Dark mode")]));
+    driver
+}
+
+#[tokio::test]
+async fn records_the_screens_around_each_action() {
+    let ws = TempDir::new("observe");
+    let (config, log) = observed_run_config(&ws);
+    let outcome = FlowExecutor::new(config)
+        .execute_yaml(&observed_driver(), OBSERVED_FLOW, &CancellationToken::new())
+        .await;
+    assert!(!outcome.passed);
+
+    let graph = to_graph(&log.take());
+    let titles: Vec<&str> = graph.screens.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["Welcome", "Preferences"], "one entry per visit");
+    assert_eq!(graph.screens[0].elements[2].label, "Account <redacted>");
+
+    let (welcome, preferences) = (
+        &graph.screens[0].screen_fingerprint,
+        &graph.screens[1].screen_fingerprint,
+    );
+    let edges: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|seen| {
+            let e = &seen.edge;
+            (
+                e.action_kind.as_str(),
+                &e.from_screen,
+                &e.to_screen,
+                e.selector.as_str(),
+                seen.succeeded,
+            )
+        })
+        .collect();
+    let launch = deja_core::LAUNCH_SCREEN.to_string();
+    assert_eq!(
+        edges,
+        [
+            ("launch", &launch, welcome, "", true),
+            // The flow says `Settings`; the edge names the element that this found.
+            ("tap", welcome, preferences, "id=settings_btn", true),
+            ("tap", preferences, preferences, "id=missing", false),
+        ]
+    );
+    assert!(log.take().is_empty());
+}
+
+#[tokio::test]
+async fn recording_adds_no_driver_calls() {
+    // The flow without its failing last step, whose number of polls depends on time.
+    let flow = OBSERVED_FLOW.split("- tapOn:\n").next().unwrap();
+    let mut runs = Vec::new();
+    for record in [false, true] {
+        let ws = TempDir::new("observe-calls");
+        let (mut config, log) = observed_run_config(&ws);
+        if !record {
+            config.step_observations = None;
+        }
+        let driver = observed_driver();
+        let outcome = FlowExecutor::new(config)
+            .execute_yaml(&driver, flow, &CancellationToken::new())
+            .await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(log.take().len(), if record { 2 } else { 0 });
+        runs.push(driver.events());
+    }
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[tokio::test]
+async fn an_unseen_result_is_not_guessed() {
+    let ws = TempDir::new("observe-unseen");
+    let (config, log) = observed_run_config(&ws);
+    let driver = observed_driver();
+    // Nothing looks at the screen between the tap and the text, or after the text.
+    let flow =
+        "appId: dev.deja.checkout\n---\n- launchApp\n- tapOn: Settings\n- inputText: hunter2\n";
+    let outcome = FlowExecutor::new(config)
+        .execute_yaml(&driver, flow, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed);
+    let graph = to_graph(&log.take());
+    assert_eq!(graph.screens.len(), 1);
+    assert_eq!(graph.edges.len(), 1, "only the launch: {:?}", graph.edges);
+}
+
+#[test]
+fn a_screen_is_its_structure_without_keyboard_chrome_or_typed_text() {
+    let redact = |text: &str| text.to_string();
+    let plain = graph_screen("Log in", &[("email", "Email"), ("go", "Continue")]);
+    let base = deja_flow::observe_screen(&plain, &redact);
+    assert_eq!(base.title, "Log in");
+    assert_eq!(base.elements[1].bounds_bucket, [1, 4, 10, 1]);
+
+    let mut busy = plain.clone();
+    busy.nodes[1].value = Some("user@example.com".to_string());
+    busy.nodes[1].frame.y += 3.0;
+    busy.nodes[1].has_focus = true;
+    let mut extra = |index, parent, kind: &str, label: &str| {
+        let mut n = node(index, parent, "", label, UiRect::new(0.0, 0.0, 10.0, 10.0));
+        n.element_type = kind.to_string();
+        busy.nodes.push(n);
+    };
+    extra(10, None, "Keyboard", "");
+    extra(11, Some(10), "Button", "Return");
+    extra(12, None, "StatusBar", "");
+    extra(13, Some(12), "StaticText", "10:42");
+    let busy = deja_flow::observe_screen(&busy, &redact);
+    assert_eq!(base.fingerprint, busy.fingerprint);
+    assert!(!format!("{busy:?}").contains("user@example.com"));
+
+    // Without a heading, the topmost text tells screens apart.
+    let bare = |text: &str| {
+        let mut n = node(0, None, "", text, UiRect::new(0.0, 0.0, 10.0, 10.0));
+        n.element_type = "StaticText".to_string();
+        deja_flow::observe_screen(&hierarchy_of(vec![n]), &redact)
+    };
+    assert_ne!(bare("Order placed").fingerprint, bare("Failed").fingerprint);
+}
+
+#[test]
+fn text_typed_into_a_field_is_neither_observed_nor_a_new_screen() {
+    use deja_core::GraphActionKind;
+    const TYPED: &str = "my-private-typed-text";
+    let redact = |text: &str| text.to_string();
+    let frame = UiRect::new(20.0, 200.0, 200.0, 40.0);
+    for (kind, id, hint) in [
+        ("EditText", "", Some("Street")),
+        ("EditText", "street", None),
+        ("android.widget.EditText", "", None),
+        ("TextInputEditText", "street", Some("Street")),
+        ("AutoCompleteTextView", "", Some("Street")),
+        ("TextField", "street", Some("Street")),
+        ("SecureTextField", "", Some("Street")),
+        ("SearchField", "", Some("Street")),
+        ("TextArea", "", Some("Street")),
+        ("XCUIElementTypeTextField", "", Some("Street")),
+    ] {
+        // No heading, so the topmost text names the screen.
+        let mut empty = graph_screen("", &[(id, ""), ("go", "Continue")]);
+        empty.nodes.remove(0);
+        let field = empty.nodes[0].index;
+        empty.nodes[0].element_type = kind.to_string();
+        empty.nodes[0].placeholder_value = hint.map(str::to_string);
+        // Android reports the hint as text, or else the description.
+        empty.nodes[0].label = hint.unwrap_or("Where you live").to_string();
+
+        let mut filled = empty.clone();
+        filled.nodes[0].label = TYPED.to_string();
+        filled.nodes[0].title = "Where you live".to_string();
+        filled.nodes[0].value = Some(TYPED.to_string());
+        filled.nodes[0].has_focus = true;
+        for (index, kind, id, label) in [
+            (20, "StaticText", "", TYPED),
+            (21, "StaticText", "line", TYPED),
+            (22, "Button", "", "Clear text"),
+            (23, "Link", "", TYPED),
+        ] {
+            let mut inside = node(index, Some(field), id, label, frame);
+            inside.element_type = kind.to_string();
+            filled.nodes.push(inside);
+        }
+
+        let before = deja_flow::observe_screen(&empty, &redact);
+        let after = deja_flow::observe_screen(&filled, &redact);
+        assert_eq!(before, after, "{kind}");
+        assert_eq!(after.elements[0].label, hint.unwrap_or_default());
+        let controls: Vec<_> = deja_flow::live_controls(&filled, &redact)
+            .into_iter()
+            .map(|(element, _)| element)
+            .collect();
+        assert!(!format!("{controls:?}").contains(TYPED), "{kind}");
+        assert_eq!(deja_flow::find_text(&filled, TYPED, &redact), None);
+        assert!(deja_flow::static_texts(&filled, &redact).is_empty());
+
+        // Neither do the actions on the field, or on something in it.
+        let (empty, filled) = (Arc::new(empty), Arc::new(filled));
+        let step = |action_kind, before: &Arc<UiHierarchy>, target| deja_flow::StepObservation {
+            app_id: "dev.deja.checkout".to_string(),
+            before: Some(Arc::clone(before)),
+            action_kind,
+            selector: None,
+            target,
+            after: Some(Arc::clone(&filled)),
+            succeeded: true,
+            duration_ms: 1,
+        };
+        let steps = [
+            step(GraphActionKind::Input, &empty, Some(empty.nodes[0].clone())),
+            step(GraphActionKind::Input, &filled, None),
+            step(GraphActionKind::Tap, &filled, Some(filled.nodes[2].clone())),
+            step(GraphActionKind::Tap, &filled, Some(filled.nodes[5].clone())),
+        ];
+        let graph = to_graph(&steps);
+        assert_eq!(graph.screens.len(), 1, "{kind}");
+        assert_eq!(graph.edges.len(), 4);
+        assert!(!format!("{graph:?}").contains(TYPED), "{kind}: {graph:#?}");
+        let key = &before.elements[0].element_key;
+        assert!(graph.edges.iter().all(|seen| seen.edge.selector == *key));
+    }
+}
+
+#[test]
+fn text_that_an_ancestor_copies_from_a_field_is_not_observed() {
+    const TYPED: &str = "my-private-typed-text";
+    let redact = |text: &str| text.to_string();
+    let frame = UiRect::new(20.0, 10.0, 200.0, 40.0);
+    for around in ["StaticText", "Heading", "Dialog", "Group", "Cell", "Button"] {
+        for field in ["TextField", "TextArea", "EditText"] {
+            for id in ["", "note"] {
+                // The field is not a direct child, and out of view, so only its ancestors show.
+                let screen = |typed: &str| {
+                    let mut nodes = Vec::new();
+                    let mut add = |parent, kind: &str, id: &str, label: &str| {
+                        let mut n = node(nodes.len(), parent, id, label, frame);
+                        n.element_type = kind.to_string();
+                        nodes.push(n);
+                    };
+                    let copied = format!("Note: {typed}");
+                    add(None, "Application", "", &copied);
+                    add(Some(0), around, id, &copied);
+                    add(Some(1), "StaticText", "", &copied);
+                    add(Some(2), field, "", typed);
+                    add(Some(0), "StaticText", "", "Your notes");
+                    nodes[1].title = copied;
+                    nodes[3].placeholder_value = Some("Write here".to_string());
+                    nodes[3].is_on_screen = false;
+                    hierarchy_of(nodes)
+                };
+                let (empty, filled) = (screen(""), screen(TYPED));
+                let before = deja_flow::observe_screen(&empty, &redact);
+                let after = deja_flow::observe_screen(&filled, &redact);
+                assert_eq!(before, after, "{around} around {field}");
+                assert!(!after.title.contains("Note:"), "{after:?}");
+                let around_node = &filled.nodes[1];
+                assert_eq!(deja_flow::element_text(&filled, around_node), "");
+                assert_eq!(deja_flow::find_text(&filled, "Note: ", &redact), None);
+                assert_eq!(deja_flow::static_texts(&filled, &redact), ["Your notes"]);
+                let controls = deja_flow::live_controls(&filled, &redact);
+                assert!(controls.iter().all(|(element, _)| element.label.is_empty()));
+            }
+        }
+    }
+
+    // A parent loop in a malformed tree ends.
+    let mut looped = graph_screen("Loop", &[("a", "A"), ("b", "B")]);
+    looped.nodes[1].parent_index = Some(2);
+    looped.nodes[2].parent_index = Some(1);
+    looped.nodes[2].element_type = "TextField".to_string();
+    let _ = deja_flow::observe_screen(&looped, &redact);
+}
+
+#[test]
+fn elements_that_share_an_id_have_different_keys() {
+    let rows = graph_screen("List", &[("row", "Privacy"), ("row", "About")]);
+    let screen = deja_flow::observe_screen(&rows, &|text| text.to_string());
+    let keys: Vec<&str> = screen
+        .elements
+        .iter()
+        .map(|el| el.element_key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        ["text=list", "id=row&text=privacy", "id=row&text=about"]
+    );
+}
+
+#[tokio::test]
+async fn long_presses_and_double_taps_are_recorded_as_what_they_are() {
+    let ws = TempDir::new("observe-gestures");
+    let (config, log) = observed_run_config(&ws);
+    let flow = "appId: dev.deja.checkout\n---\n- launchApp\n- longPressOn: Settings\n\
+        - assertVisible: Welcome\n- doubleTapOn: Settings\n- assertVisible: Welcome\n";
+    let outcome = FlowExecutor::new(config)
+        .execute_yaml(&observed_driver(), flow, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let graph = to_graph(&log.take());
+    let actions: Vec<(&str, &str)> = graph
+        .edges
+        .iter()
+        .map(|seen| (seen.edge.action_kind.as_str(), seen.edge.selector.as_str()))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("launch", ""),
+            ("longPress", "id=settings_btn"),
+            ("doubleTap", "id=settings_btn"),
+        ]
+    );
+}
+
+#[test]
+fn secrets_with_whitespace_are_redacted_before_it_is_collapsed() {
+    let secrets = ["open  sesame\tnow".to_string(), "two words".to_string()];
+    let redactor = deja_core::create_redactor("/work/app", None, &secrets);
+    let redact = |text: &str| redactor.redact(text);
+    let mut screen = graph_screen(
+        "Code open  sesame\tnow",
+        &[
+            ("open  sesame\tnow", "Use open  sesame\tnow"),
+            ("", "two\n words"),
+        ],
+    );
+    let mut text = node(
+        9,
+        None,
+        "",
+        "It is open  sesame\tnow",
+        screen.nodes[0].frame,
+    );
+    text.element_type = "StaticText".to_string();
+    screen.nodes.push(text);
+    let seen = format!(
+        "{:?} {:?}",
+        deja_flow::observe_screen(&screen, &redact),
+        deja_flow::static_texts(&screen, &redact)
+    );
+    for leak in ["sesame", "two words"] {
+        assert!(!seen.contains(leak), "{leak} in {seen}");
+    }
+    assert!(seen.contains("Use <redacted"), "{seen}");
+    // Nor does shortening leave the start of a secret behind.
+    let long = format!("{} open  sesame\tnow", "x".repeat(110));
+    assert!(!deja_flow::redacted_line(&long, 120, &redact).contains("open"));
+}
+
+#[test]
+fn controls_with_the_same_key_get_handles_of_their_own() {
+    let redact = |text: &str| text.to_string();
+    let rows = graph_screen(
+        "Orders",
+        &[
+            ("", "Order 1234"),
+            ("", "Order 5678"),
+            ("", "Order 5678"),
+            ("", "Help"),
+            ("order", "Total 1"),
+            ("order", "Total 2"),
+        ],
+    );
+    let controls = deja_flow::live_controls(&rows, &redact);
+    let handles: Vec<(&str, &str)> = controls
+        .iter()
+        .map(|(element, node)| (element.element_key.as_str(), node.label.as_str()))
+        .collect();
+    assert_eq!(
+        handles,
+        [
+            ("text=order #@1", "Order 1234"),
+            ("text=order #@2", "Order 5678"),
+            ("text=help", "Help"),
+            ("id=order&text=total #@1", "Total 1"),
+            ("id=order&text=total #@2", "Total 2"),
+        ]
+    );
+    for (handle, label) in handles {
+        let found = deja_flow::find_element(&rows, handle, &redact).unwrap();
+        assert_eq!(found.label, label);
+    }
+    assert!(deja_flow::find_element(&rows, "text=order #", &redact).is_none());
+    // The graph still knows them as one kind of row.
+    let screen = deja_flow::observe_screen(&rows, &redact);
+    assert_eq!(screen.elements[1].element_key, "text=order #");
+    assert_eq!(screen.elements[2].element_key, "text=order #");
+}

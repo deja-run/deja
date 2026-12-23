@@ -10,6 +10,7 @@ pub mod flow_assertions;
 pub mod flow_closure;
 pub mod flow_references;
 pub mod flow_scalars;
+pub mod graph;
 pub mod manifest;
 pub mod network;
 pub mod redaction;
@@ -61,6 +62,11 @@ pub use flow_references::{
     FlowReference, FlowReferenceCommand, FlowReferenceKind, find_flow_references,
 };
 pub use flow_scalars::find_flow_strings;
+pub use graph::{
+    BrokenEdge, BrokenEdgeReason, EdgeObservation, GraphActionKind, GraphDiff, GraphEdge,
+    GraphPath, GraphPathStep, LAUNCH_SCREEN, ObservedElement, ScreenNode, UiTransitionGraph,
+    compute_screen_fingerprint_v2, diff_graphs, element_key, normalize_volatile_text,
+};
 pub use manifest::{
     LaunchArgumentValue, MANIFEST_HASH_VERSION, ManifestOwnerRules, ManifestProfile, ManifestWalk,
     TextSelectorViolation, WALK_MANIFEST_VERSION, WalkManifest, check_manifest_flow_path,

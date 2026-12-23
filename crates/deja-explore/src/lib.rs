@@ -1,4 +1,27 @@
-//! Graph explorer, choosers, path memory, and bounded step repair.
+//! Bounded, graph-guided exploration: finds a way to a goal in a running app, writes it as a
+//! `maestro/v1` flow with an assertion, and passes only when that flow also passes on its own from a
+//! clean state.
+
+mod explorer;
+mod frontier;
+mod openai;
+mod passive;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use deja_core::UiTransitionGraph;
+use deja_flow::ObservedScreen;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use explorer::{
+    DEFAULT_MAX_STEPS, ExploreError, ExploreOptions, ExploreReport, ExploreStep, MAX_STEPS_LIMIT,
+    StopReason, explore_goal,
+};
+pub use frontier::GraphFrontierChooser;
+pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
+pub use passive::{observe_run, record_run_graph};
 
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-explore";
@@ -9,6 +32,90 @@ pub const UPSTREAM_CRATES: &[&str] = &[
     deja_flow::CRATE_NAME,
     deja_store::CRATE_NAME,
 ];
+
+/// One step of an exploration. These are the only things a [`Chooser`] can do to an app.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum ExploreAction {
+    /// `element` is the `elementKey` of an element on the current screen.
+    TapOn {
+        element: String,
+    },
+    /// Taps `element` first if there is one. `text` can hold `${NAME}` of a configured variable.
+    InputText {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element: Option<String>,
+        text: String,
+    },
+    Scroll,
+    Back,
+    /// `text` is a text on the current screen, as shown to the chooser.
+    AssertVisible {
+        text: String,
+    },
+    /// The goal is reached. Refused unless the step before was a passed assertion.
+    Done,
+}
+
+/// Something the exploration already did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// Fingerprint of the screen it was done on.
+    pub screen: String,
+    pub action: ExploreAction,
+    /// Label and id of the element it used.
+    pub target: String,
+    pub ok: bool,
+    /// Whether the app looked different afterwards.
+    pub changed: bool,
+    /// Why it failed or was refused.
+    pub note: String,
+}
+
+/// Everything a [`Chooser`] gets to know. All text is redacted.
+#[derive(Debug)]
+pub struct ChooseContext<'a> {
+    pub goal: &'a str,
+    /// Without elements that cannot be used because their name holds a secret or that are disabled.
+    pub screen: &'a ObservedScreen,
+    /// Texts on the screen that are not part of a control.
+    pub texts: &'a [String],
+    pub graph: &'a UiTransitionGraph,
+    pub history: &'a [HistoryEntry],
+    /// Names of the variables that `inputText` can use. Values are never shown.
+    pub variables: &'a [String],
+    pub can_go_back: bool,
+    pub steps_left: usize,
+}
+
+#[derive(Debug, Error)]
+pub enum ChooserError {
+    /// There is nothing left to try.
+    #[error("nothing left to try from here")]
+    NothingLeft,
+    /// The answer made no sense. The exploration goes on.
+    #[error("the model's answer is not a valid action: {0}")]
+    InvalidAnswer(String),
+    /// The model cannot be reached or refuses. The exploration ends.
+    #[error("the model request failed: {0}")]
+    Unavailable(String),
+}
+
+pub type ChooserFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ExploreAction, ChooserError>> + Send + 'a>>;
+
+/// Picks the next action of an exploration.
+pub trait Chooser: Send + Sync {
+    /// Short name for reports.
+    fn name(&self) -> &str;
+
+    fn choose<'a>(&'a self, context: &'a ChooseContext<'a>) -> ChooserFuture<'a>;
+
+    /// Requests sent to a model so far.
+    fn model_calls(&self) -> u64 {
+        0
+    }
+}
 
 #[cfg(test)]
 mod tests {

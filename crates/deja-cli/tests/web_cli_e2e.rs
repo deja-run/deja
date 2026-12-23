@@ -751,6 +751,99 @@ async fn live_web_dom_ancestor_opacity_and_clipped_visible_frame_in_chromium() {
     let _ = srv_handle.join();
 }
 
+/// Real elements that a user types into, and elements that are named by what is in them.
+#[tokio::test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+async fn live_web_typed_text_is_only_ever_a_value() {
+    use deja_driver_web::{WebDriver, WebDriverConfig};
+    use deja_flow::{OpenLinkOptions, PlatformDriver, observe_screen};
+    use std::collections::BTreeMap;
+    use tokio_util::sync::CancellationToken;
+
+    const TYPED: &str = "my-private-typed-text";
+    let ws = TempDirGuard::new("typed");
+    fs::write(
+        ws.path().join("index.html"),
+        r#"<!doctype html><title>Editor</title>
+<h1>Notes</h1>
+<p id="bare" contenteditable></p>
+<div id="plain" contenteditable="plaintext-only"></div>
+<p id="around">Dear <span class="fill" contenteditable="true">x</span></p>
+<h2 id="heading" class="fill" contenteditable aria-label="Headline">x</h2>
+<div id="rich" contenteditable><p class="fill">x</p><h2 class="fill">x</h2><a href="/" class="fill">x</a></div>
+<div id="aria" role="textbox" class="fill">x</div>
+<div id="combo" role="combobox" class="fill" contenteditable>x</div>
+<label id="label">Bio <textarea class="fill">x</textarea></label>
+<span id="name" hidden>Send <b class="fill" contenteditable>x</b></span>
+<button id="send" aria-labelledby="name">Go</button>
+<button id="fill">Fill</button>
+<script src="app.js"></script>"#,
+    )
+    .unwrap();
+    // Like a framework that renders the state of a text area as its content.
+    let app = format!(
+        "document.getElementById('fill').onclick = () => {{\n  for (const el of document.querySelectorAll('.fill')) el.textContent = '{TYPED}';\n}};\n"
+    );
+    fs::write(ws.path().join("app.js"), app).unwrap();
+    let server = FixtureWebServer::start(ws.path().to_path_buf(), "WC-1001");
+    let url = format!("http://127.0.0.1:{}/", server.port());
+
+    let mut env = BTreeMap::from([("PATH".to_string(), SANITIZED_SYSTEM_PATH.to_string())]);
+    for name in ["DEJA_CHROME", "CHROME_PATH"] {
+        if let Ok(path) = std::env::var(name) {
+            env.insert(name.to_string(), path);
+        }
+    }
+    let driver = WebDriver::new(WebDriverConfig::new().with_headless(true).with_env(env));
+    let cancel = CancellationToken::new();
+    driver.ensure_session(&cancel).await.unwrap();
+    driver
+        .open_link(None, &url, &OpenLinkOptions::default(), &cancel)
+        .await
+        .unwrap();
+    let empty = driver.hierarchy(&url, false, None, &cancel).await.unwrap();
+    let by_id = |hierarchy: &deja_flow::UiHierarchy, id: &str| {
+        let found = hierarchy.nodes.iter().find(|node| node.identifier == id);
+        found.unwrap_or_else(|| panic!("no {id}")).clone()
+    };
+    for id in ["bare", "plain"] {
+        let point = by_id(&empty, id).tap_point();
+        driver.tap_point(&url, point, &cancel).await.unwrap();
+        driver.input_text(&url, TYPED, &cancel).await.unwrap();
+    }
+    // Typing can move what is below.
+    let typed = driver.hierarchy(&url, false, None, &cancel).await.unwrap();
+    let fill = by_id(&typed, "fill").tap_point();
+    driver.tap_point(&url, fill, &cancel).await.unwrap();
+    let filled = driver.hierarchy(&url, false, None, &cancel).await.unwrap();
+    driver.shutdown().await.unwrap();
+
+    for id in ["bare", "plain", "heading", "rich", "combo"] {
+        assert_eq!(by_id(&filled, id).element_type, "TextArea", "{id}");
+    }
+    for id in ["bare", "plain", "heading", "rich", "aria", "combo"] {
+        let value = by_id(&filled, id).value.unwrap_or_default();
+        assert!(value.contains(TYPED), "{id}: {value:?}");
+    }
+    for node in &filled.nodes {
+        assert!(!node.label.contains(TYPED), "{node:#?}");
+        assert!(!node.title.contains(TYPED), "{node:#?}");
+    }
+    assert_eq!(by_id(&filled, "around").label, "Dear");
+    assert_eq!(by_id(&filled, "heading").label, "Headline");
+    assert_eq!(by_id(&filled, "label").label, "Bio");
+    assert_eq!(by_id(&filled, "send").label, "Send");
+
+    let redact = |text: &str| text.to_string();
+    let (before, after) = (
+        observe_screen(&empty, &redact),
+        observe_screen(&filled, &redact),
+    );
+    assert_eq!(before.fingerprint, after.fingerprint);
+    assert_eq!(after.title, "Notes");
+    assert!(!format!("{after:?}").contains(TYPED), "{after:#?}");
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live local Chromium / Google Chrome binary"]

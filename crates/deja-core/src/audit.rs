@@ -347,6 +347,10 @@ fn is_keyboard(element_type: &str) -> bool {
     element_type.eq_ignore_ascii_case("keyboard")
 }
 
+fn is_text_area(element_type: &str) -> bool {
+    element_type.eq_ignore_ascii_case("textarea")
+}
+
 fn shorten(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= MAX_ELEMENT_TEXT_CHARS {
@@ -491,6 +495,8 @@ impl SnapshotAuditor {
                     && node.bounds.is_drawn()
                     && is_interactive(snapshot.platform, node.element_type)
                     && !is_inside(node, is_keyboard)
+                    // The Web driver reports each line of a rich text editor as a text area too.
+                    && !(is_text_area(node.element_type) && is_inside(node, is_text_area))
             })
             .collect();
         let mut siblings: BTreeMap<Option<usize>, Vec<&AuditNode<'_>>> = BTreeMap::new();
@@ -1078,6 +1084,24 @@ mod tests {
         for kind in ["ListItem", "Group", "Heading", "List"] {
             assert!(!is_interactive("web", kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn the_lines_of_a_rich_text_editor_are_not_controls() {
+        let area = |index: usize, id, parent, rect| {
+            let mut node = button(index, id, rect);
+            node.element_type = "TextArea";
+            node.label = "";
+            node.parent_index = parent;
+            node
+        };
+        let editor = area(1, "", None, [0.0, 0.0, 300.0, 200.0]);
+        let line = area(2, "", Some(1), [0.0, 0.0, 300.0, 18.0]);
+        let bold = area(3, "", Some(2), [0.0, 0.0, 30.0, 18.0]);
+        assert_eq!(
+            found(&screen("web", vec![editor, line, bold])),
+            [pair("a11y.missing-label", "TextArea@0,0")]
+        );
     }
 
     #[test]
