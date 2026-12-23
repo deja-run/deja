@@ -6,9 +6,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use deja_core::{
-    DEFAULT_FLOW_SCHEMA_VERSION, FailureCategory, FlowClosure, ManifestWalk, ReceiptGoalEntry,
-    ReceiptSubject, SelectorQuery, VerificationReceipt, WalkIdentity, WalkManifest, WalkOrigin,
-    assertions_sha256, collect_flow_closure, empty_walk_manifest,
+    DEFAULT_FLOW_SCHEMA_VERSION, FailureCategory, FlowClosure, HealGuardConfig, HealGuardError,
+    ManifestWalk, ReceiptGoalEntry, ReceiptSubject, SelectorQuery, VerificationReceipt,
+    WalkIdentity, WalkManifest, WalkOrigin, assertions_sha256, collect_flow_closure,
+    empty_walk_manifest, validate_assertion_locked_patch,
 };
 use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, ChooserFuture, CleanState, ElementChoice,
@@ -16,7 +17,7 @@ use deja_explore::{
     HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_added_forbidden_values,
     check_receipt, heal_flow, is_healed_closure, manifest_sha256, resolve_flow,
 };
-use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
+use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig, parse_flow};
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, PersistVerifiedCandidateOptions, RecordValidationInput,
     SqliteStoreOptions, SqliteWalkStore,
@@ -308,6 +309,79 @@ async fn a_candidate_must_not_move_a_step_across_a_flow_that_asserts() {
     let report = heal(&ws, &App::renamed(), options).await;
     assert_eq!((report.status, report.runs), (HealStatus::Rejected, 1));
     assert!(report.detail.contains("other side"), "{}", report.detail);
+}
+
+/// The guard has its own idea of which spellings are one step. It must agree with the parser.
+#[test]
+fn spellings_that_the_parser_treats_alike_are_one_step_to_the_guard() {
+    let spellings = [
+        ("tapOn: Save", "tapOn: {text: Save, optional: false}"),
+        ("doubleTapOn: X", "doubleTapOn: {text: X}"),
+        ("longPressOn: X", "longPressOn: {text: X}"),
+        ("copyTextFrom: X", "copyTextFrom: {text: X}"),
+        ("tapOn: {point: '1%,2%'}", "tapOn: {point: '1%, 2%'}"),
+        ("tapOn: {id: a, index: 1}", "tapOn: {index: '1', id: a}"),
+        (
+            "tapOn: {id: a, containsDescendants: [B]}",
+            "tapOn: {id: a, containsDescendants: [{text: B}]}",
+        ),
+        ("inputText: Foo", "inputText: {text: Foo}"),
+        ("inputText: 5", "inputText: '5'"),
+        ("eraseText", "eraseText: {charactersToErase: 50}"),
+        ("eraseText: 7", "eraseText: {charactersToErase: '7'}"),
+        (
+            "pressKey: Enter",
+            "pressKey: {key: Enter, count: 1, modifiers: []}",
+        ),
+        ("openLink: 'a://b'", "openLink: {link: 'a://b'}"),
+        ("takeScreenshot: a", "takeScreenshot: {path: a}"),
+        ("addMedia: [a.png]", "addMedia: {files: [' a.png ']}"),
+        ("back", "back: {}"),
+        ("stopApp", "stopApp: {appId: null}"),
+        ("killApp: a.b", "killApp: {appId: a.b}"),
+        (
+            "launchApp",
+            "launchApp: {stopApp: true, clearState: false, clearKeychain: false}",
+        ),
+        (
+            "scrollUntilVisible: {element: X}",
+            "scrollUntilVisible: {element: {text: X}, direction: down, speed: 40, visibilityPercentage: 100, centerElement: false}",
+        ),
+        (
+            "swipe: {direction: LEFT, from: X}",
+            "swipe: {from: {text: X}, direction: left, duration: 400}",
+        ),
+        ("setClipboard: a", "setClipboard: {text: a}"),
+        (
+            "setOrientation: PORTRAIT",
+            "setOrientation: {orientation: PORTRAIT}",
+        ),
+        ("openBrowser: 'a://b'", "openBrowser: {url: 'a://b'}"),
+        (
+            "setAirplaneMode: enabled",
+            "setAirplaneMode: {value: Enabled}",
+        ),
+        ("inputRandomText", "inputRandomText: {length: 8}"),
+        (
+            "travel: {points: ['1,2']}",
+            "travel: {speed: 14.4, points: ['1,2']}",
+        ),
+    ];
+    for (one, other) in spellings {
+        let step = |step: &str| parse_flow(&format!("- {step}\n")).unwrap().steps.remove(0);
+        assert_eq!(step(one), step(other), "{one} / {other}");
+        for (before, after) in [(one, other), (other, one)] {
+            let result = validate_assertion_locked_patch(
+                &format!("- {before}\n- assertVisible: Done\n- back\n- back\n"),
+                &format!("- assertVisible: Done\n- {after}\n- back\n- back\n"),
+                &HealGuardConfig::default(),
+            );
+            assert!(
+                matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+                "{before} -> {after}: {result:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
