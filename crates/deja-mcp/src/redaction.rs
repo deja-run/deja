@@ -106,19 +106,30 @@ impl RedactionContext {
     /// fixture + provider patterns).
     #[must_use]
     pub fn redact_json(&self, value: &Value) -> Value {
-        let redacted = redact_json_combined(value, &self.redactor, &self.provider);
-        self.redact_json_keys(redacted)
+        self.redact_json_keeping_keys(value, &[])
     }
 
-    fn redact_json_keys(&self, value: Value) -> Value {
+    /// Like [`Self::redact_json`], but leaves the keys in `fixed` as they are: they are words of a schema
+    /// and not data.
+    #[must_use]
+    pub fn redact_json_keeping_keys(&self, value: &Value, fixed: &[&str]) -> Value {
+        let redacted = redact_json_combined(value, &self.redactor, &self.provider);
+        self.redact_json_keys(redacted, fixed)
+    }
+
+    fn redact_json_keys(&self, value: Value, fixed: &[&str]) -> Value {
         match value {
             Value::Array(items) => items
                 .into_iter()
-                .map(|item| self.redact_json_keys(item))
+                .map(|item| self.redact_json_keys(item, fixed))
                 .collect(),
             Value::Object(map) => map
                 .into_iter()
-                .map(|(key, entry)| (self.redact_str(&key), self.redact_json_keys(entry)))
+                .map(|(key, entry)| {
+                    let is_fixed = fixed.contains(&key.as_str());
+                    let key = if is_fixed { key } else { self.redact_str(&key) };
+                    (key, self.redact_json_keys(entry, fixed))
+                })
                 .collect(),
             other => other,
         }
@@ -143,6 +154,24 @@ fn slugify_for_redaction(lower: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_keys_stay_but_other_keys_and_all_values_are_redacted() {
+        let secrets = ["verification".to_string(), "jane-secret".to_string()];
+        let redaction =
+            RedactionContext::new(Path::new("/tmp/ws"), None, &secrets, &BTreeMap::new());
+        let value = serde_json::json!({
+            "verification": [{ "verification": "verification", "jane-secret": 1 }],
+        });
+        assert_eq!(
+            redaction.redact_json_keeping_keys(&value, &["verification"]),
+            serde_json::json!({ "verification": [{
+                "verification": "<redacted-fixture-value>",
+                "<redacted-fixture-value>": 1,
+            }] })
+        );
+        assert!(redaction.redact_json(&value).get("verification").is_none());
+    }
 
     /// A fixture value covers the scheme of a URL with a password, and a fixture value overlaps an
     /// environment secret.

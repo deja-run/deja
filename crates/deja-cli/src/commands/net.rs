@@ -17,7 +17,7 @@ use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
 use crate::net_proxy::{
-    NetMode, NetOutcome, NetProxy, NetProxyOptions, load_cassette, save_cassette,
+    NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette, save_cassette,
 };
 use crate::output::RedactionContext;
 
@@ -47,8 +47,8 @@ struct Plan {
 #[derive(Debug, Clone)]
 struct Recording {
     path: PathBuf,
-    /// Whether a cassette was already there.
-    replaces: bool,
+    /// The cassette that was already there.
+    original: Option<OriginalCassette>,
 }
 
 /// Reads the flags. `check_record_path` returns the path to write to.
@@ -97,18 +97,16 @@ fn check_record_path(root: &Path, path: &Path) -> Result<Recording, String> {
     if path.extension().is_none_or(|extension| extension != "json") {
         return Err(format!("the cassette path must end in `.json`: {shown}"));
     }
-    let replaces = match path.symlink_metadata() {
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!("refusing to replace a link or directory: {shown}"));
-        }
-        Ok(_) => {
-            load_cassette(path).map_err(|err| {
+    let original =
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("refusing to replace a link or directory: {shown}"));
+            }
+            Ok(_) => Some(OriginalCassette::read(path).map_err(|err| {
                 format!("refusing to replace a file that is not a cassette: {err}")
-            })?;
-            true
-        }
-        Err(_) => false,
-    };
+            })?),
+            Err(_) => None,
+        };
     let resolved = resolve_with_nearest_ancestor(path)
         .map_err(|err| format!("cannot resolve cassette path {shown}: {err}"))?;
     if !path_inside(root, &resolved) {
@@ -119,7 +117,7 @@ fn check_record_path(root: &Path, path: &Path) -> Result<Recording, String> {
     }
     Ok(Recording {
         path: resolved,
-        replaces,
+        original,
     })
 }
 
@@ -376,7 +374,7 @@ fn report(
             stats.upstream_errors
         ));
     }
-    let (Some((root, Recording { path, replaces })), Some(cassette)) = (record, &outcome.cassette)
+    let (Some((root, Recording { path, original })), Some(cassette)) = (record, &outcome.cassette)
     else {
         return true;
     };
@@ -384,7 +382,7 @@ fn report(
         say("deja warning: nothing was recorded, so no cassette was written");
         return true;
     }
-    match save_cassette(root, path, cassette, *replaces) {
+    match save_cassette(root, path, cassette, original.as_ref()) {
         Ok(()) => {
             say(&format!("deja net: wrote {}", path.display()));
             true

@@ -23,13 +23,14 @@ use deja_store::now_iso8601;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::fs_safe::{
-    ensure_confined_parent_dir, read_to_string_nofollow_bounded,
+    FileIdentity, ensure_confined_parent_dir, read_to_string_nofollow_bounded,
     write_atomic_nofollow_excl_with_mode, write_new_confined_with_mode,
 };
 use crate::output::RedactionContext;
@@ -216,26 +217,53 @@ pub fn load_cassette(path: &Path) -> Result<(NetworkCassette, String), String> {
     Ok((cassette, text))
 }
 
+/// The cassette that a recording is going to replace, as it was when the recording began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalCassette {
+    identity: FileIdentity,
+    sha256: String,
+}
+
+impl OriginalCassette {
+    /// Fails for anything that is not a cassette.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let identity = || {
+            path.symlink_metadata()
+                .map(|meta| FileIdentity::from_metadata(&meta))
+                .map_err(|err| format!("cannot read cassette {}: {err}", path.display()))
+        };
+        let before = identity()?;
+        let (_, text) = load_cassette(path)?;
+        if identity()? != before {
+            return Err(format!("{} is being replaced", path.display()));
+        }
+        Ok(Self {
+            identity: before,
+            sha256: hex::encode(Sha256::digest(text)),
+        })
+    }
+}
+
 /// Atomically writes a cassette inside `root`, readable only by the current user: response bodies can
 /// hold data that no redactor knows about. A cassette that [`load_cassette`] would refuse as too large is
 /// not written, and an existing file stays as it is.
 ///
-/// Without `replaces`, there was nothing at `path` when the recording began, so a file that appeared
-/// since is somebody else's and stays. With it, only a file that still is a cassette is replaced.
+/// Without `original`, there was nothing at `path` when the recording began, so a file that appeared
+/// since is somebody else's and stays. With it, only that same file with the same contents is replaced.
 pub fn save_cassette(
     root: &Path,
     path: &Path,
     cassette: &NetworkCassette,
-    replaces: bool,
+    original: Option<&OriginalCassette>,
 ) -> io::Result<()> {
-    save_cassette_within(root, path, cassette, replaces, MAX_CASSETTE_FILE_BYTES)
+    save_cassette_within(root, path, cassette, original, MAX_CASSETTE_FILE_BYTES)
 }
 
 fn save_cassette_within(
     root: &Path,
     path: &Path,
     cassette: &NetworkCassette,
-    replaces: bool,
+    original: Option<&OriginalCassette>,
     max_bytes: u64,
 ) -> io::Result<()> {
     let json = cassette.to_json().map_err(io::Error::other)?;
@@ -254,7 +282,8 @@ fn save_cassette_within(
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
     let path = parent.join(name);
     let mode = Some(0o600);
-    if !replaces || path.symlink_metadata().is_err() {
+    let original = original.filter(|_| path.symlink_metadata().is_ok());
+    let Some(original) = original else {
         return write_new_confined_with_mode(root, &path, json.as_bytes(), mode).map_err(|err| {
             if err.kind() == ErrorKind::AlreadyExists {
                 io::Error::new(
@@ -265,13 +294,13 @@ fn save_cassette_within(
                 err
             }
         });
-    }
-    load_cassette(&path).map_err(|_| {
-        io::Error::new(
+    };
+    if OriginalCassette::read(&path).as_ref() != Ok(original) {
+        return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "the file there is no longer a cassette",
-        )
-    })?;
+            "the file there changed during the recording",
+        ));
+    }
     write_atomic_nofollow_excl_with_mode(&path, json.as_bytes(), mode)
 }
 
@@ -1112,15 +1141,17 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let path = root.join("shop.json");
         let old = NetworkCassette::new("old".to_string(), Vec::new());
-        save_cassette(&root, &path, &old, false).unwrap();
+        save_cassette(&root, &path, &old, None).unwrap();
 
         let new = NetworkCassette::new("new".to_string(), Vec::new());
         let size = new.to_json().unwrap().len() as u64;
-        let err = save_cassette_within(&root, &path, &new, true, size - 1).unwrap_err();
+        let original = OriginalCassette::read(&path).unwrap();
+        let original = Some(&original);
+        let err = save_cassette_within(&root, &path, &new, original, size - 1).unwrap_err();
         assert!(err.to_string().contains("can be replayed"), "{err}");
         assert_eq!(load_cassette(&path).unwrap().0, old);
         let missing = root.join("sub/new.json");
-        assert!(save_cassette_within(&root, &missing, &new, false, size - 1).is_err());
+        assert!(save_cassette_within(&root, &missing, &new, None, size - 1).is_err());
         assert_eq!(
             fs::read_dir(&root).unwrap().count(),
             1,
@@ -1128,7 +1159,7 @@ mod tests {
         );
 
         // The limit itself is fine, for the writer and for the reader.
-        save_cassette_within(&root, &path, &new, true, size).unwrap();
+        save_cassette_within(&root, &path, &new, original, size).unwrap();
         assert_eq!(
             read_to_string_nofollow_bounded(&path, size).unwrap().len() as u64,
             size
@@ -1146,18 +1177,39 @@ mod tests {
         let cassette = NetworkCassette::new("new".to_string(), Vec::new());
 
         // Replaces an existing cassette, but nothing that appeared later, not even a cassette.
-        save_cassette(&root, &path, &cassette, false).unwrap();
-        save_cassette(&root, &path, &cassette, true).unwrap();
-        assert!(save_cassette(&root, &path, &cassette, false).is_err());
+        save_cassette(&root, &path, &cassette, None).unwrap();
+        let original = OriginalCassette::read(&path).unwrap();
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
+        assert!(save_cassette(&root, &path, &cassette, None).is_err());
 
-        fs::write(&path, "{\"name\":\"shop\"}").unwrap();
-        for replaces in [true, false] {
-            assert!(save_cassette(&root, &path, &cassette, replaces).is_err());
+        let original = OriginalCassette::read(&path).unwrap();
+        let own = fs::read_to_string(&path).unwrap();
+        let other = NetworkCassette::new("other".to_string(), Vec::new());
+        for text in [other.to_json().unwrap(), "{\"name\":\"shop\"}".to_string()] {
+            // The same file with other contents, also if they are a cassette.
+            fs::write(&path, &text).unwrap();
+            for original in [Some(&original), None] {
+                assert!(save_cassette(&root, &path, &cassette, original).is_err());
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"name\":\"shop\"}");
+        fs::write(&path, &own).unwrap();
+        #[cfg(unix)]
+        {
+            // Another file with the same contents.
+            let copy = root.join("copy.json");
+            fs::write(&copy, &own).unwrap();
+            let moved = root.join("moved.json");
+            fs::rename(&path, &moved).unwrap();
+            fs::rename(&copy, &path).unwrap();
+            let err = save_cassette(&root, &path, &cassette, Some(&original)).unwrap_err();
+            assert!(err.to_string().contains("changed during"), "{err}");
+            fs::rename(&moved, &path).unwrap();
+        }
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
 
         fs::remove_file(&path).unwrap();
-        save_cassette(&root, &path, &cassette, true).unwrap();
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
         assert_eq!(load_cassette(&path).unwrap().0, cassette);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&root);

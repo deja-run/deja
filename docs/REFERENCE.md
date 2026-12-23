@@ -966,15 +966,15 @@ if it has spaces.
 
 | Option | Meaning |
 | --- | --- |
-| `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`, whose screenshots are deleted. |
+| `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`, whose screenshots are deleted unless they changed since. |
 | `--themes light,dark` | iOS simulators only. Switches the appearance between passes and restores it afterwards. |
 | `--status-bar-clean` | iOS simulators only. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. |
 | `--contact-sheet=false` | Do not write `contact-sheet.html`. |
 | `--baseline <dir>` | Compare with the `--out` directory of an earlier run. Screenshots are matched by flow, name and theme from its `shots.json`, or by file name if that file is gone. A difference does not fail the command. |
 | `--device <id>`, `-e KEY=VAL` | As for `deja run`. |
 
-The directory gets `<theme>/<flow>/<name>.png` (`default/` without `--themes`), `shots.json` (also printed with
-`--json`) and `contact-sheet.html`. The sheet is one file that loads nothing from elsewhere. It shows light
+The directory gets `<theme>/<flow>/<name>.png` (`default/` without `--themes`), `shots.json` (with the SHA-256 of each
+screenshot; also printed with `--json`) and `contact-sheet.html`. The sheet is one file that loads nothing from elsewhere. It shows light
 and dark side by side, with the share of pixels that changed between them and since the baseline. Large
 screenshots are scaled down in the sheet; the PNG files are the originals. On macOS and Linux only your user can
 read the files.
@@ -1482,11 +1482,12 @@ does not run: review it and use `deja run <goal> --verify` first. A flaky goal d
 there is no build to verify. If the manifest changes during the run, no receipt is written.
 
 The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `browser` (Web only), `runtime`, `buildFingerprint`, `manifestSha256`, the sorted
-`goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`, and `goalDigest` if a secret was removed from the goal's text), `allPassed`, `passedCount`, `failedCount`,
+`goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`, and `goalRedacted: true` if a secret was removed from the goal's text), `allPassed`, `passedCount`, `failedCount`,
 `healedCount`, `generatedAt` and `receiptSha256`, the SHA-256 of all other fields.
 
 `--check` fails if the digest is wrong, the receipt is for another app, platform, adapter or browser, a goal did not pass, a goal of `--goals` is missing, or a flow or its assertions
-differ from the files or the manifest now. It does not look at the build, so compare `buildFingerprint` yourself if you need that.
+differ from the files or the manifest now. A goal whose text is redacted is found by the rest of its text and its hashes, so check with the same
+secrets configured. If several goals look the same and have the same hashes, the receipt must have all of them; otherwise it is not clear which ran, and the check fails. It does not look at the build, so compare `buildFingerprint` yourself if you need that.
 **The digest is not a signature.** It shows that a receipt was damaged or edited by accident, but anyone can compute a new one. Only trust
 a receipt from a place you trust, such as your own CI job.
 

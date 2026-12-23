@@ -1,9 +1,9 @@
 //! Explores without a model: matches words of the goal with what the screen and the graph offer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use deja_core::{
-    GraphActionKind, GraphEdge, GraphPath, ObservedElement, canonical_goal_tokens, element_key,
+    GraphActionKind, GraphEdge, GraphRoute, ObservedElement, canonical_goal_tokens, element_key,
     normalize_volatile_text,
 };
 
@@ -260,21 +260,25 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
     // Nearest first.
     let routes = context
         .graph
-        .shortest_paths_from(here, |edge| is_replayable(context, &goal, edge));
-    let first_step =
-        |path: &GraphPath| step_on_screen(context, &goal, path).filter(|action| !tried(action));
-    let mut known: Vec<(usize, &GraphPath)> = routes
+        .routes_from(here, |edge| is_replayable(context, &goal, edge));
+    let first_step = |route: &GraphRoute<'_>| {
+        step_on_screen(context, &goal, route.first_edge).filter(|action| !tried(action))
+    };
+    let titles: BTreeMap<&str, &str> = context
+        .graph
+        .nodes
+        .iter()
+        .map(|node| (node.screen_fingerprint.as_str(), node.title.as_str()))
+        .collect();
+    let mut known: Vec<(usize, &GraphRoute<'_>)> = routes
         .iter()
         .filter_map(|route| {
-            let node = context.graph.node(&route.to_screen)?;
-            Some((matches(&open, &keywords(&node.title)), route))
+            let title = titles.get(route.to_screen)?;
+            Some((matches(&open, &keywords(title)), route))
         })
         .filter(|(score, _)| *score > 0)
         .collect();
-    known.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_screen.cmp(&b.1.to_screen))
-    });
+    known.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_screen.cmp(b.1.to_screen)));
     if let Some(action) = known.iter().find_map(|(_, route)| first_step(route)) {
         return Ok(action);
     }
@@ -296,7 +300,7 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         let action = first_step(route)?;
         let is_unexplored = !context
             .graph
-            .frontier_candidates(&route.to_screen)
+            .frontier_candidates(route.to_screen)
             .is_empty();
         is_unexplored.then_some(action)
     });
@@ -384,9 +388,8 @@ fn text_for(field: &ObservedElement, context: &ChooseContext<'_>) -> Option<Stri
 fn step_on_screen(
     context: &ChooseContext<'_>,
     goal: &BTreeSet<String>,
-    path: &GraphPath,
+    edge: &GraphEdge,
 ) -> Option<ExploreAction> {
-    let edge = &path.steps.first()?.edge;
     if !is_replayable(context, goal, edge) {
         return None;
     }

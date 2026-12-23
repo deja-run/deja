@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError};
 
 use deja_core::{
     Goal, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, VerificationReceipt,
-    WalkIdentity, format_receipt_markdown, goal_digest, is_receipt_text,
+    WalkIdentity, format_receipt_markdown, is_receipt_text,
 };
 use deja_explore::{
     ReceiptCheckContext, check_receipt, is_healed_closure, manifest_sha256, stored_walk,
@@ -166,6 +166,7 @@ fn check(
             store: store.as_ref(),
             consumer: consumer.as_ref(),
             required_goals: required.as_deref(),
+            redact: &|goal| redaction.redact_str(goal),
         },
     );
     if json_mode {
@@ -416,9 +417,7 @@ fn build_receipt(
         });
         let shown = redaction.redact_str(&goal.goal);
         goals.push(ReceiptGoalEntry {
-            goal_digest: (shown != goal.goal)
-                .then(|| goal_digest(&goal.goal))
-                .flatten(),
+            goal_redacted: shown != goal.goal,
             goal: shown,
             outcome: if goal.passed {
                 RECEIPT_OUTCOME_PASSED.to_string()

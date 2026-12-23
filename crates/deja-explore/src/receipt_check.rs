@@ -5,14 +5,14 @@ use std::fs;
 use std::path::Path;
 
 use deja_core::{
-    FlowClosure, RECEIPT_OUTCOME_PASSED, VerificationReceipt, WalkIdentity, assertions_sha256,
-    goal_digest, normalize_goal, verify_receipt_digest,
+    FlowClosure, ManifestWalk, RECEIPT_OUTCOME_PASSED, VerificationReceipt, WalkIdentity,
+    assertions_sha256, normalize_goal, verify_receipt_digest,
 };
 use deja_store::{ConsumerFlows, InspectedConsumerEntry, SqliteWalkStore, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::target::{stored_closure, stored_walk};
+use crate::target::{is_stored_target, stored_closure, stored_walk};
 
 /// Whether a receipt still says something about this workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub struct ReceiptCheckContext<'a> {
     pub consumer: Option<&'a ConsumerFlows>,
     /// Goals that the receipt has to contain, or `None` if any will do.
     pub required_goals: Option<&'a [String]>,
+    /// How this workspace hides secrets in goals. Finds the goals that the receipt does not show in full.
+    pub redact: &'a dyn Fn(&str) -> String,
 }
 
 /// SHA-256 of the manifest's bytes, or `None` if there is no manifest file.
@@ -99,11 +101,21 @@ pub fn check_receipt(
     }
 
     let mut keys = BTreeSet::new();
-    let mut digests = BTreeSet::new();
-    let mut known = None;
+    // How many entries look like this, by text, flow and assertions.
+    let mut redacted: BTreeMap<Look<'_>, usize> = BTreeMap::new();
     for goal in &receipt.goals {
-        if let Some(ref digest) = goal.goal_digest {
-            digests.insert(digest.as_str());
+        if goal.goal_redacted {
+            let hashes = goal
+                .closure_sha256
+                .as_ref()
+                .zip(goal.assertions_sha256.as_ref());
+            if let Some((closure, assertions)) = hashes
+                && let Ok(normalized) = normalize_goal(&goal.goal)
+            {
+                *redacted
+                    .entry((normalized.key, closure, assertions))
+                    .or_default() += 1;
+            }
         } else if let Ok(normalized) = normalize_goal(&goal.goal) {
             keys.insert(normalized.key);
         }
@@ -111,17 +123,10 @@ pub fn check_receipt(
             problems.push(format!("{:?} did not pass ({})", goal.goal, goal.outcome));
             continue;
         }
-        let hashes = match goal.goal_digest {
-            Some(ref digest) => known
-                .get_or_insert_with(|| known_goals(context))
-                .get(digest)
-                .map_or_else(
-                    || Err(StoreError::ConsumerFlow("it is not known here".to_string())),
-                    |name| current_hashes(name, context),
-                ),
-            None => current_hashes(&goal.goal, context),
-        };
-        let (closure, assertions) = match hashes {
+        if goal.goal_redacted {
+            continue;
+        }
+        let (closure, assertions) = match current_hashes(&goal.goal, context) {
             Ok(hashes) => hashes,
             Err(err) => {
                 problems.push(format!("{:?}: {err}", goal.goal));
@@ -134,13 +139,22 @@ pub fn check_receipt(
             problems.push(format!("the flow of {:?} changed", goal.goal));
         }
     }
+    let known = if redacted.is_empty() {
+        Vec::new()
+    } else {
+        known_redacted_goals(context)
+    };
+    for (look, listed) in &redacted {
+        if let Err(problem) = find_redacted(look, *listed, &known) {
+            problems.push(format!("{:?}: {problem}", look.0));
+        }
+    }
     if receipt.goals.is_empty() {
         problems.push("the receipt has no goals".to_string());
     }
     for goal in context.required_goals.unwrap_or_default() {
         let is_listed = normalize_goal(goal).is_ok_and(|goal| keys.contains(&goal.key))
-            || (!digests.is_empty()
-                && goal_digest(goal).is_some_and(|digest| digests.contains(digest.as_str())));
+            || (!redacted.is_empty() && is_listed_redacted(goal, &redacted, context));
         if !is_listed {
             problems.push(format!("{goal:?} is required, but not in the receipt"));
         }
@@ -154,24 +168,117 @@ pub fn check_receipt(
     }
 }
 
-/// All goals of the manifest or, without one, of the store, by [`goal_digest`]. Those that cannot be read
-/// are missing, so that a receipt with them is not valid.
-fn known_goals(context: &ReceiptCheckContext<'_>) -> BTreeMap<String, String> {
-    let goals: BTreeSet<String> = match (context.consumer, context.store) {
-        (Some(consumer), _) => consumer
-            .load()
-            .map(|manifest| manifest.walks.into_iter().map(|walk| walk.goal).collect())
-            .unwrap_or_default(),
-        (None, Some(store)) => store
-            .list_walks()
-            .map(|walks| walks.into_iter().map(|walk| walk.goal).collect())
-            .unwrap_or_default(),
-        (None, None) => BTreeSet::new(),
+/// What a receipt says about a goal that it does not show in full: the [`normalize_goal`] key of the text
+/// that is left, the flow and the assertions.
+type Look<'a> = (String, &'a str, &'a str);
+
+/// A goal of this workspace whose text is redacted, with the hashes of its flow as it is now.
+struct RedactedGoal {
+    /// [`normalize_goal`] of the redacted text.
+    key: String,
+    hashes: Result<(String, String), StoreError>,
+}
+
+/// The key of `goal` after redaction, or `None` if there is nothing to hide in it.
+fn redacted_key(goal: &str, context: &ReceiptCheckContext<'_>) -> Option<String> {
+    let shown = (context.redact)(goal);
+    let key = (shown != goal).then(|| normalize_goal(&shown).ok())??.key;
+    Some(key)
+}
+
+/// Whether the workspace has exactly the goals behind the `listed` entries that look like this. Entries
+/// that look the same ran the same flow with the same assertions, so it does not matter which is which,
+/// but with more or fewer such goals here, nobody can tell which of them ran.
+fn find_redacted(look: &Look<'_>, listed: usize, known: &[RedactedGoal]) -> Result<(), String> {
+    let (key, closure, assertions) = look;
+    let same_text: Vec<_> = known.iter().filter(|known| known.key == *key).collect();
+    if same_text.is_empty() {
+        return Err("it is not known here, or other secrets are configured".to_string());
+    }
+    let mut found = 0;
+    for known in &same_text {
+        match &known.hashes {
+            Ok(hashes) if (hashes.0.as_str(), hashes.1.as_str()) == (*closure, *assertions) => {
+                found += 1;
+            }
+            Ok(_) => {}
+            // It could be one of them.
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    match found {
+        0 => Err("its flow or assertions changed, or it is not known here".to_string()),
+        _ if found == listed => Ok(()),
+        _ => Err(format!(
+            "{listed} goal(s) that look like this ran, but {found} are known here, so it is not clear which"
+        )),
+    }
+}
+
+/// Whether the receipt has an entry that looks like `goal`. That there are as many as there are such goals
+/// is up to [`find_redacted`].
+fn is_listed_redacted(
+    goal: &str,
+    listed: &BTreeMap<Look<'_>, usize>,
+    context: &ReceiptCheckContext<'_>,
+) -> bool {
+    let Some(key) = redacted_key(goal, context) else {
+        return false;
     };
-    goals
+    let Ok((closure, assertions)) = current_hashes(goal, context) else {
+        return false;
+    };
+    listed.contains_key(&(key, closure.as_str(), assertions.as_str()))
+}
+
+/// The goals of the manifest or, without one, of the store that have something to hide, for this app and
+/// target. There are none if they cannot be read, so that a receipt with them is not valid.
+fn known_redacted_goals(context: &ReceiptCheckContext<'_>) -> Vec<RedactedGoal> {
+    let identity = context.identity;
+    let goals: Vec<String> = match (context.consumer, context.store) {
+        (Some(consumer), _) => consumer.load().map_or_else(
+            |_| Vec::new(),
+            |manifest| {
+                let walks = manifest.walks.into_iter();
+                walks
+                    .filter(|walk| is_manifest_target(walk, identity))
+                    .map(|walk| walk.goal)
+                    .collect()
+            },
+        ),
+        (None, Some(store)) => store.list_walks().map_or_else(
+            |_| Vec::new(),
+            |walks| {
+                let walks = walks.into_iter();
+                walks
+                    .filter(|walk| is_stored_target(walk, identity))
+                    .map(|walk| walk.goal)
+                    .collect()
+            },
+        ),
+        (None, None) => Vec::new(),
+    };
+    // The store has a goal once for each build.
+    let goals: BTreeMap<String, String> = goals
         .into_iter()
-        .filter_map(|goal| Some((goal_digest(&goal)?, goal)))
+        .filter_map(|goal| Some((normalize_goal(&goal).ok()?.key, goal)))
+        .collect();
+    goals
+        .into_values()
+        .filter_map(|goal| {
+            Some(RedactedGoal {
+                key: redacted_key(&goal, context)?,
+                hashes: current_hashes(&goal, context),
+            })
+        })
         .collect()
+}
+
+fn is_manifest_target(entry: &ManifestWalk, identity: &WalkIdentity) -> bool {
+    entry.app_id == identity.app_id
+        && entry.platform == identity.platform
+        && Some(entry.adapter.as_str()) == identity.adapter.as_deref()
+        && entry.browser == identity.browser
 }
 
 /// `closureSha256` and `assertionsSha256` of a goal's flow as it is on disk now.
@@ -191,10 +298,7 @@ fn current_hashes(
         let key = normalize_goal(goal)?.key;
         let entry = consumer.load()?.walks.into_iter().find(|entry| {
             normalize_goal(&entry.goal).is_ok_and(|goal| goal.key == key)
-                && entry.app_id == identity.app_id
-                && entry.platform == identity.platform
-                && Some(entry.adapter.as_str()) == identity.adapter.as_deref()
-                && entry.browser == identity.browser
+                && is_manifest_target(entry, &identity)
         });
         let Some(entry) = entry else {
             return drifted("it is not in the walk manifest".to_string());

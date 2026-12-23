@@ -46,9 +46,11 @@ pub enum ReceiptError {
 pub struct ReceiptGoalEntry {
     /// As shown to people, with secrets redacted.
     pub goal: String,
-    /// [`goal_digest`] of the goal, if redaction changed its text. It finds the goal again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal_digest: Option<String>,
+    /// Whether redaction changed the text. Such a goal is found again by what is left of its text and by
+    /// its hashes, so several entries can look the same. Nothing in a receipt is made from the secret: it
+    /// could be guessed from a hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_redacted: bool,
     /// `passed`, or why it does not count as passed, such as `flaky` or `flow-changed`.
     pub outcome: String,
     /// `None` if the flow could not be read, so it did not run.
@@ -61,35 +63,15 @@ pub struct ReceiptGoalEntry {
 }
 
 impl ReceiptGoalEntry {
-    /// What tells this goal from the others.
-    fn key(&self) -> Result<String, ReceiptError> {
-        match self.goal_digest {
-            Some(ref digest) => Ok(digest.clone()),
-            None => normalize_goal(&self.goal)
-                .map(|goal| goal.key)
-                .map_err(|err| ReceiptError::Inconsistent(err.to_string())),
-        }
+    /// Covers every field, so that the order of entries that look the same says nothing about the order
+    /// of the goals behind them.
+    fn order(&self) -> impl Ord + '_ {
+        (
+            (&self.goal, self.goal_redacted),
+            (&self.closure_sha256, &self.assertions_sha256),
+            (&self.outcome, self.duration_ms, self.attempts, self.healed),
+        )
     }
-
-    fn order(&self) -> (&str, Option<&str>) {
-        (&self.goal, self.goal_digest.as_deref())
-    }
-}
-
-/// A lookup key for a goal that holds a secret, so that a receipt need not show it. `None` for text that
-/// is not a goal.
-///
-/// Hashed many times over, because parts of a goal are easy to guess. This is no protection for a secret
-/// that is easy to guess as a whole.
-#[must_use]
-pub fn goal_digest(goal: &str) -> Option<String> {
-    const ROUNDS: usize = 10_000;
-    let key = normalize_goal(goal).ok()?.key;
-    let mut digest = Sha256::digest(format!("deja-receipt-goal-v1\n{key}\n").as_bytes());
-    for _ in 1..ROUNDS {
-        digest = Sha256::digest(digest);
-    }
-    Some(hex::encode(digest))
 }
 
 /// Whether the contents of a file are a receipt, valid or not, which may be replaced by a new one.
@@ -278,12 +260,15 @@ pub fn verify_receipt_digest(receipt: &VerificationReceipt) -> Result<(), Receip
     }
     let mut keys = BTreeSet::new();
     for goal in &receipt.goals {
-        if !keys.insert(goal.key()?) {
+        let key = normalize_goal(&goal.goal)
+            .map_err(|err| ReceiptError::Inconsistent(err.to_string()))?
+            .key;
+        // Different goals can look the same once redacted.
+        if !goal.goal_redacted && !keys.insert(key) {
             return inconsistent(format!("goal {:?} is listed twice", goal.goal));
         }
         let hashes = [&goal.closure_sha256, &goal.assertions_sha256];
-        let all = hashes.into_iter().chain([&goal.goal_digest]);
-        if all.flatten().any(|sha| !is_sha256(sha)) {
+        if hashes.into_iter().flatten().any(|sha| !is_sha256(sha)) {
             return inconsistent(format!("a hash of goal {:?} is not a SHA-256", goal.goal));
         }
         if goal.outcome == RECEIPT_OUTCOME_PASSED
@@ -294,7 +279,7 @@ pub fn verify_receipt_digest(receipt: &VerificationReceipt) -> Result<(), Receip
     }
     if !receipt
         .goals
-        .is_sorted_by(|left, right| left.order() < right.order())
+        .is_sorted_by(|left, right| left.order() <= right.order())
     {
         return inconsistent("goals are not sorted".to_string());
     }
@@ -395,7 +380,7 @@ mod tests {
     fn goal(name: &str, outcome: &str, healed: bool) -> ReceiptGoalEntry {
         ReceiptGoalEntry {
             goal: name.to_string(),
-            goal_digest: None,
+            goal_redacted: false,
             outcome: outcome.to_string(),
             closure_sha256: Some("a".repeat(64)),
             assertions_sha256: Some("b".repeat(64)),
@@ -494,25 +479,27 @@ mod tests {
 
     #[test]
     fn goals_that_look_the_same_when_redacted_stay_apart() {
-        let secret = |name: &str| ReceiptGoalEntry {
-            goal_digest: goal_digest(name),
+        let secret = |duration_ms: u64| ReceiptGoalEntry {
+            goal_redacted: true,
+            duration_ms,
             ..goal("log in as <redacted-secret>", "passed", false)
         };
-        let sealed = receipt(vec![secret("log in as jane-1"), secret("log in as jane-2")]);
-        assert_eq!(sealed.goals.len(), 2);
+        let sealed = receipt(vec![secret(2), secret(1), secret(1)]);
+        assert_eq!(sealed.goals.len(), 3);
+        // Whatever goal is behind which entry.
+        assert_eq!(sealed, receipt(vec![secret(1), secret(2), secret(1)]));
         let json = serde_json::to_string(&sealed).unwrap();
-        assert!(!json.contains("jane"), "{json}");
         assert_eq!(VerificationReceipt::parse(&json).unwrap(), sealed);
-        // Like the goal itself, whatever its case and spaces.
-        assert_eq!(
-            goal_digest(" Log in  as JANE-1"),
-            goal_digest("log in as jane-1")
-        );
 
+        // Goals without a secret are listed once, and do not say that they have none.
         let mut twice = sealed;
-        twice.goals[1] = twice.goals[0].clone();
+        for goal in &mut twice.goals {
+            goal.goal_redacted = false;
+        }
         twice.receipt_sha256 = compute_receipt_sha256(&twice).unwrap();
         assert!(verify_receipt_digest(&twice).is_err());
+        let json = serde_json::to_string(&receipt(vec![goal("a", "passed", false)])).unwrap();
+        assert!(!json.contains("goalRedacted"), "{json}");
     }
 
     #[test]

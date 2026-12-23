@@ -18,7 +18,7 @@ pub struct UnsupportedStep {
 }
 
 /// The first step of `closure` that no driver for `platform` supports. Steps behind a `when` or `while`
-/// for another platform never run and do not count. Files that are not valid flows are left out.
+/// for another platform, or in a `repeat` with `times: 0`, never run and do not count. Files that are not valid flows are left out.
 #[must_use]
 pub fn find_unsupported_step(closure: &FlowClosure, platform: &str) -> Option<UnsupportedStep> {
     let flows: BTreeMap<&str, (&str, ParsedFlow)> = closure
@@ -72,6 +72,7 @@ fn first_unsupported<'a>(
         let target = match step {
             FlowStep::RunFlow(run) if may_run(&run.when) => &run.target,
             FlowStep::Retry(retry) => &retry.target,
+            FlowStep::Repeat(repeat) if repeat.times == Some(0) => return None,
             FlowStep::Repeat(repeat) if may_run(&repeat.while_cond) => {
                 return first_unsupported(&repeat.commands, platform, subflows);
             }
@@ -129,6 +130,22 @@ mod tests {
             sha256: String::new(),
         };
         find_unsupported_step(&closure, platform).map(|step| (step.source, step.command))
+    }
+
+    #[test]
+    fn a_repeat_that_never_runs_does_not_count() {
+        for body in ["- back", "- runFlow: sub/b.yaml"] {
+            let repeat =
+                |times: u32| format!("- repeat:\n    times: {times}\n    commands:\n      {body}");
+            let found = |times: u32| {
+                check(
+                    "ios",
+                    &[("a.yaml", &repeat(times)), ("sub/b.yaml", "- back")],
+                )
+            };
+            assert_eq!(found(0), None, "{body}");
+            assert_eq!(found(1).map(|(_, command)| command), Some("back"), "{body}");
+        }
     }
 
     #[test]

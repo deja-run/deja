@@ -21,6 +21,7 @@ use deja_flow::{
 };
 use deja_store::{RunEvent, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, now_iso8601};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 const APP: &str = "dev.deja.test.app";
@@ -796,6 +797,17 @@ async fn shots_removes_the_screenshots_of_the_last_run() {
         let shot = json!({ "flow": path, "name": path, "images": [image(path)] });
         edited["shots"].as_array_mut().unwrap().push(shot);
     }
+    // Screenshots that were edited, or listed without a digest, may be somebody's.
+    for name in ["edited", "undated"] {
+        let path = format!("out/default/flows-a/{name}.png");
+        ws.write(&path, name);
+        let mut image = image(&path);
+        if name == "edited" {
+            image["sha256"] = "0".repeat(64).into();
+        }
+        let shot = json!({ "flow": name, "name": name, "images": [image] });
+        edited["shots"].as_array_mut().unwrap().push(shot);
+    }
     ws.write("out/shots.json", &edited.to_string());
     ws.write("out/keep.png", "keep");
 
@@ -806,8 +818,32 @@ async fn shots_removes_the_screenshots_of_the_last_run() {
     assert!(!out.join("default/flows-a/old.png").exists());
     assert!(!out.join("default/flows-b").exists());
     assert!(out.join("default/flows-a/new.png").exists());
-    assert!(out.join("default/flows-a/mine.png").exists());
+    for kept in ["mine", "edited", "undated"] {
+        assert!(out.join(format!("default/flows-a/{kept}.png")).exists());
+    }
     assert!(out.join("keep.png").exists());
+}
+
+#[tokio::test]
+async fn shots_keeps_an_old_screenshot_that_somebody_edited() {
+    let ws = Workspace::new("shots-edited");
+    ws.flow("flows/a.yaml", "- launchApp\n- takeScreenshot: old\n");
+    let args = ["shots", "flows/a.yaml", "--out", "out"];
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    assert_eq!(code, 0, "{report}");
+    let old = ws.0.join("out/default/flows-a/old.png");
+    let digest = hex::encode(Sha256::digest(fs::read(&old).unwrap()));
+    assert_eq!(
+        report["shots"][0]["images"][0]["sha256"], digest,
+        "{report}"
+    );
+
+    ws.write("out/default/flows-a/old.png", "with my notes");
+    ws.flow("flows/a.yaml", "- launchApp\n- takeScreenshot: new\n");
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(fs::read(&old).unwrap(), b"with my notes");
+    assert!(ws.0.join("out/default/flows-a/new.png").exists());
 }
 
 #[tokio::test]

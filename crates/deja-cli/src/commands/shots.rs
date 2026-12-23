@@ -16,6 +16,7 @@ use deja_flow::{PlatformDriver, Suite, SuiteOptions, closure_env};
 use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::CliDeps;
@@ -110,6 +111,8 @@ struct ShotImage {
     theme: &'static str,
     /// Workspace-relative.
     path: String,
+    /// Of the PNG file, so that a later run deletes it only if nobody changed it.
+    sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline: Option<PixelDiff>,
 }
@@ -584,7 +587,7 @@ struct Baseline {
     dir: PathBuf,
     /// Files relative to `dir`, from its report. `None` if it has no report, for example because only
     /// the pictures were kept; then files are matched by name.
-    files: Option<BTreeMap<ShotKey, PathBuf>>,
+    files: Option<BTreeMap<ShotKey, ListedShot>>,
 }
 
 impl Baseline {
@@ -626,7 +629,7 @@ impl Baseline {
     ) -> PixelDiff {
         match &self.files {
             Some(files) => match files.get(key) {
-                Some(file) => compare_with_baseline(&self.dir, file, png, pixels),
+                Some(old) => compare_with_baseline(&self.dir, &old.file, png, pixels),
                 None => PixelDiff::Missing,
             },
             None => compare_with_baseline(&self.dir, relative, png, pixels),
@@ -634,8 +637,17 @@ impl Baseline {
     }
 }
 
+/// A screenshot listed in a report.
+#[derive(Debug, Clone)]
+struct ListedShot {
+    /// Below the directory of the report.
+    file: PathBuf,
+    /// Missing in older reports.
+    sha256: Option<String>,
+}
+
 /// The screenshots listed in a report, or `None` if it is not a finished report of `deja shots`.
-fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, PathBuf>> {
+fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, ListedShot>> {
     if report["kind"] != REPORT_KIND || report["schemaVersion"] != REPORT_SCHEMA_VERSION {
         return None;
     }
@@ -657,7 +669,11 @@ fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, PathBuf>> {
                 return None;
             }
             let key = ShotKey::new(flow, name, image["theme"].as_str()?, *count);
-            files.insert(key, file.to_path_buf());
+            let listed = ListedShot {
+                file: file.to_path_buf(),
+                sha256: image["sha256"].as_str().map(str::to_string),
+            };
+            files.insert(key, listed);
         }
         *count += 1;
     }
@@ -1131,6 +1147,7 @@ fn save_shots(
             images.push(ShotImage {
                 theme: capture.theme,
                 path: workspace_relative_display(root, &path),
+                sha256: hex::encode(Sha256::digest(&png)),
                 baseline,
             });
             decoded.push((capture.theme, pixels));
@@ -1158,14 +1175,19 @@ fn save_shots(
 }
 
 /// Deletes the screenshots that the last report in `out` lists, so that none of them looks like a new one.
-/// Leaves everything else alone, also if someone edited the report.
-fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a PathBuf>) -> io::Result<()> {
+/// Leaves everything else alone, also if someone edited the report, and every file that is not exactly
+/// what the report says was written.
+fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a ListedShot>) -> io::Result<()> {
     let themes = [
         theme_name(None),
         theme_name(Some(Appearance::Light)),
         theme_name(Some(Appearance::Dark)),
     ];
-    for relative in old {
+    for ListedShot {
+        file: relative,
+        sha256,
+    } in old
+    {
         let parts: Vec<_> = relative.iter().collect();
         let is_generated = parts.len() == 3
             && themes.iter().any(|theme| parts[0] == *theme)
@@ -1176,6 +1198,11 @@ fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a PathBuf>) -> i
             || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
             || fs::canonicalize(&path)? != fs::canonicalize(out)?.join(relative)
         {
+            continue;
+        }
+        let is_unchanged =
+            read_bounded(&path).is_ok_and(|png| Some(hex::encode(Sha256::digest(png))) == *sha256);
+        if !is_unchanged {
             continue;
         }
         fs::remove_file(&path)?;

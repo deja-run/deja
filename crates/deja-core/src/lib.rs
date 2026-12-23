@@ -72,8 +72,8 @@ pub use flow_references::{
 pub use flow_scalars::find_flow_strings;
 pub use graph::{
     BrokenEdge, BrokenEdgeReason, EdgeObservation, GraphActionKind, GraphDiff, GraphEdge,
-    GraphPath, GraphPathStep, LAUNCH_SCREEN, ObservedElement, ScreenNode, UiTransitionGraph,
-    compute_screen_fingerprint_v2, diff_graphs, element_key, is_text_input,
+    GraphPath, GraphPathStep, GraphRoute, LAUNCH_SCREEN, ObservedElement, ScreenNode,
+    UiTransitionGraph, compute_screen_fingerprint_v2, diff_graphs, element_key, is_text_input,
     normalize_volatile_text,
 };
 pub use heal::{
@@ -96,8 +96,8 @@ pub use network::{
 };
 pub use receipt::{
     RECEIPT_OUTCOME_PASSED, RECEIPT_SCHEMA_VERSION, ReceiptError, ReceiptGoalEntry, ReceiptSubject,
-    VerificationReceipt, compute_receipt_sha256, format_receipt_markdown, goal_digest,
-    is_receipt_text, verify_receipt_digest,
+    VerificationReceipt, compute_receipt_sha256, format_receipt_markdown, is_receipt_text,
+    verify_receipt_digest,
 };
 pub use redaction::{
     KEY_FLOOR, PASSWORD_FLOOR, ProviderKeyRedactor, Redactor, create_redactor, is_json_secret_key,

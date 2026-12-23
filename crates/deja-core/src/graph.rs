@@ -398,6 +398,15 @@ pub struct GraphPathStep {
     pub edge: GraphEdge,
 }
 
+/// The start of the shortest path to a screen, without the rest of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphRoute<'g> {
+    pub to_screen: &'g str,
+    /// How many actions it takes.
+    pub distance: usize,
+    pub first_edge: &'g GraphEdge,
+}
+
 /// The fewest known actions between two screens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -646,41 +655,45 @@ impl UiTransitionGraph {
         Some(self.path_to(screen, &reached_by, stats))
     }
 
-    /// The fewest known actions from the screen with fingerprint `from` to every other screen that the
-    /// edges `usable` accepts lead to, nearest first and then by fingerprint. Each path is the one that
-    /// [`Self::shortest_path_where`] finds, but all of them together take one search.
+    /// How to get from the screen with fingerprint `from` to every other screen that the edges `usable`
+    /// accepts lead to, nearest first and then by fingerprint. Each route starts and is as long as the
+    /// path that [`Self::shortest_path_where`] finds, but all of them together take one search, and none
+    /// holds its whole path.
     #[must_use]
-    pub fn shortest_paths_from(
-        &self,
-        from: &str,
+    pub fn routes_from<'g>(
+        &'g self,
+        from: &'g str,
         usable: impl Fn(&GraphEdge) -> bool,
-    ) -> Vec<GraphPath> {
+    ) -> Vec<GraphRoute<'g>> {
         let stats = ActionStats::new(&self.edges);
         let works = |edge: &GraphEdge| edge.success_count > 0 && usable(edge);
-        let mut found: BTreeSet<&str> = BTreeSet::from([from]);
-        let mut paths = Vec::new();
-        let (reached_by, order) = self.reach(&[from], &stats, |edge| {
+        let reliable = self.reach(&[from], &stats, |edge| {
             works(edge) && stats.is_reliable(edge)
         });
-        for screen in order {
-            if found.insert(screen) {
-                paths.push(self.path_to(screen, &reached_by, &stats));
-            }
-        }
         // Only then over actions that often fail.
-        let (reached_by, order) = self.reach(&[from], &stats, works);
-        for screen in order {
-            if found.insert(screen) {
-                paths.push(self.path_to(screen, &reached_by, &stats));
+        let any = self.reach(&[from], &stats, works);
+        let mut found: BTreeMap<&str, GraphRoute<'_>> = BTreeMap::new();
+        for (reached_by, order) in [reliable, any] {
+            let mut routes: BTreeMap<&str, GraphRoute<'_>> = BTreeMap::new();
+            // The screen before another one comes earlier in `order`.
+            for to_screen in order {
+                let Some(edge) = reached_by.get(to_screen).copied().flatten() else {
+                    continue;
+                };
+                let before = routes.get(edge.from_screen.as_str());
+                let route = GraphRoute {
+                    to_screen,
+                    distance: before.map_or(1, |before| before.distance + 1),
+                    first_edge: before.map_or(edge, |before| before.first_edge),
+                };
+                routes.insert(to_screen, route);
+                found.entry(to_screen).or_insert(route);
             }
         }
-        paths.sort_by(|a, b| {
-            a.steps
-                .len()
-                .cmp(&b.steps.len())
-                .then_with(|| a.to_screen.cmp(&b.to_screen))
-        });
-        paths
+        let mut routes: Vec<_> = found.into_values().collect();
+        // Stable, so equally far screens stay sorted by fingerprint.
+        routes.sort_by_key(|route| route.distance);
+        routes
     }
 
     fn path_to(

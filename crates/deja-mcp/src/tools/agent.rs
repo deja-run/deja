@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 
 use deja_core::{
     RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, SourceDiff, VerificationReceipt,
-    format_fix_markdown, format_receipt_markdown, goal_digest, is_receipt_text, secret_floor,
+    format_fix_markdown, format_receipt_markdown, is_receipt_text, secret_floor,
 };
 use deja_explore::{
     ApplyContext, ApplyError, ElementChooser, FAILURES_DIR, FlowName, FlowOwner, HealLimits,
@@ -298,6 +298,51 @@ impl HealArgs {
     }
 }
 
+/// Every key that the result of `deja_heal` can have. A secret can be equal to one, and tools read them.
+const HEAL_KEYS: &[&str] = &[
+    "affectedFiles",
+    "after",
+    "applied",
+    "assertionsExecuted",
+    "assertionsSha256",
+    "attemptId",
+    "autoCommit",
+    "before",
+    "category",
+    "changedSteps",
+    "cleanState",
+    "closureSha256",
+    "confidence",
+    "contents",
+    "detail",
+    "diff",
+    "durationMs",
+    "flowPath",
+    "goal",
+    "id",
+    "kind",
+    "line",
+    "modelCalls",
+    "notes",
+    "passed",
+    "patchPath",
+    "path",
+    "recorded",
+    "replacements",
+    "role",
+    "runs",
+    "schemaVersion",
+    "score",
+    "source",
+    "status",
+    "text",
+    "uniqueId",
+    "uniqueText",
+    "verification",
+    "warning",
+    "writtenFiles",
+];
+
 pub(super) async fn handle_heal(
     ctx: &ToolContext,
     raw_args: Value,
@@ -327,7 +372,7 @@ pub(super) async fn handle_heal(
     session.release_daemon_lease_if_any().await;
     match result {
         Ok(Some((report, payload))) => {
-            let mut shown = redaction.redact_json(&payload);
+            let mut shown = redaction.redact_json_keeping_keys(&payload, HEAL_KEYS);
             keep_fixed_words(&report, &mut shown);
             ToolDispatchResult::Response(tool_response_as_is(shown, false))
         }
@@ -722,7 +767,7 @@ async fn verify(
         }
         let shown = redaction.redact_str(goal);
         entries.push(ReceiptGoalEntry {
-            goal_digest: (shown != *goal).then(|| goal_digest(goal)).flatten(),
+            goal_redacted: shown != *goal,
             goal: shown,
             outcome: if passed {
                 RECEIPT_OUTCOME_PASSED.to_string()

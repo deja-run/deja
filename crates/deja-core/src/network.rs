@@ -419,20 +419,33 @@ impl CassetteRedactor<'_> {
         let Some((head, fragment)) = url.split_once('#') else {
             return self.url(url);
         };
-        let mut fragment = redact_fragment(fragment).unwrap_or_else(|| {
-            // Encoded parameters cannot be cut out without changing the rest.
-            match redact_fragment(&percent_decode(fragment)) {
-                Some(_) => REDACTED_URL_PART.to_string(),
-                None => fragment.to_string(),
+        format!("{}#{}", self.url(head), self.fragment(fragment))
+    }
+
+    /// Redacts a fragment as it is written, and then looks at what it says when decoded. Encoded secrets
+    /// cannot be cut out without changing the rest, so if decoding shows any that are still there, nothing
+    /// of the fragment is kept.
+    fn fragment(&self, raw: &str) -> String {
+        /// More layers of encoding than this have no honest use.
+        const MAX_LAYERS: usize = 4;
+        let redact = |text: &str| {
+            let text = redact_fragment(text).unwrap_or_else(|| text.to_string());
+            replace_placeholders(&self.text(&text))
+        };
+        let shown = redact(raw);
+        let (mut original, mut kept) = (raw.to_string(), shown.clone());
+        for _ in 0..MAX_LAYERS {
+            let decoded = percent_decode(&original);
+            if decoded == original {
+                return shown;
             }
-        });
-        if self.text(&percent_decode(&fragment)) != percent_decode(&fragment)
-            && self.text(&fragment) == fragment
-        {
-            fragment = REDACTED_URL_PART.to_string();
+            kept = percent_decode(&kept);
+            if replace_placeholders(&kept) != redact(&decoded) {
+                break;
+            }
+            original = decoded;
         }
-        let fragment = replace_placeholders(&self.text(&fragment));
-        format!("{}#{fragment}", self.url(head))
+        REDACTED_URL_PART.to_string()
     }
 
     fn url_without_fragment(&self, url: &str) -> String {
@@ -812,6 +825,36 @@ mod tests {
                 redactor.headers([("Referer", "http://h/a#b")])[0].value,
                 "http://h/a"
             );
+        });
+    }
+
+    #[test]
+    fn a_plain_secret_in_a_fragment_does_not_hide_an_encoded_one() {
+        with_redactor(|redactor| {
+            for (raw, expected) in [
+                // A plain parameter or known secret, and an encoded parameter or known secret.
+                ("/cb#access_token=abc&next=%3Ftoken%3Dxyz", "/cb#REDACTED"),
+                ("/cb#access_token=abc&user=fixture%2Dpass", "/cb#REDACTED"),
+                ("/app#/u/fixture-pass/fixture%2Dpass", "/app#REDACTED"),
+                ("/app#/u/fixture-pass?next=%3Ftoken%3Dxyz", "/app#REDACTED"),
+                // Encoded twice, and too often to look at.
+                ("/cb#access_token=abc&user=fixture%252Dpass", "/cb#REDACTED"),
+                ("/app#/a%2525252525252Db", "/app#REDACTED"),
+                // Encoded text that is not secret, or whose secret is already gone, stays.
+                (
+                    "/cb#access_token=abc&next=%2Fhome%20page",
+                    "/cb#access_token=REDACTED&next=%2Fhome%20page",
+                ),
+                (
+                    "/app#/u/fixture-pass/live%2Dsecret%2Dvalue",
+                    "/app#/u/REDACTED/REDACTED",
+                ),
+                ("/cb#token=a%20b&state=1", "/cb#token=REDACTED&state=1"),
+                ("/app#/say/%3Chello%3E", "/app#/say/%3Chello%3E"),
+            ] {
+                assert_eq!(redactor.redirect_url(raw), expected, "{raw}");
+                assert_eq!(redactor.redirect_url(expected), expected);
+            }
         });
     }
 

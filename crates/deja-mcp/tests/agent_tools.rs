@@ -1,6 +1,6 @@
 //! `deja_heal`, `deja_fix` and `deja_verify` against a simulated app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -470,6 +470,84 @@ env:
     let patch = ws.read(report["applied"]["patchPath"].as_str().unwrap());
     assert!(patch.contains("Save note"), "{patch}");
     assert!(!patch.contains("flow-literal"), "{patch}");
+}
+
+/// The keys of a JSON value, with the path to each.
+fn keys_of(value: &Value, path: &str, keys: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let path = format!("{path}/{key}");
+                keys_of(value, &path, keys);
+                keys.insert(path);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| keys_of(item, path, keys)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn heal_keeps_its_keys_if_a_secret_is_equal_to_one() {
+    const KEYS: &[&str] = &[
+        "schemaVersion",
+        "status",
+        "category",
+        "detail",
+        "source",
+        "confidence",
+        "replacements",
+        "changedSteps",
+        "assertionsSha256",
+        "closureSha256",
+        "verification",
+        "cleanState",
+        "durationMs",
+        "assertionsExecuted",
+        "modelCalls",
+        "flowPath",
+        "applied",
+        "attemptId",
+        "patchPath",
+        "writtenFiles",
+        "recorded",
+        "affectedFiles",
+        "contents",
+        "autoCommit",
+        "uniqueText",
+        "before",
+        "after",
+    ];
+    let mut shapes = Vec::new();
+    for (secret, forbidden) in [("flow-literal", &[][..]), ("verification", KEYS)] {
+        let mut ws = Ws::new(false);
+        ws.forbidden = forbidden;
+        ws.write(
+            "flows/save.yaml",
+            &format!(
+                "appId: com.example.notes\nenv:\n  PIN_PASSWORD: {secret}\n---\n- launchApp\n\
+                 - inputText: {secret}\n- tapOn: Save\n- assertVisible: Saved\n"
+            ),
+        );
+        let args = json!({ "flow": "flows/save.yaml", "apply": true });
+        let (report, is_error) = ws.call(&App::renamed(), "deja_heal", args).await;
+        assert!(!is_error, "{report}");
+        assert_eq!(report["status"], "healed", "{report}");
+        assert_eq!(report["verification"]["passed"], true, "{report}");
+        assert!(report["verification"]["cleanState"].is_string(), "{report}");
+        let diff = report["diff"]["contents"].as_str().unwrap();
+        assert!(!diff.contains(secret), "{report}");
+        let mut keys = BTreeSet::new();
+        keys_of(&report, "", &mut keys);
+        for key in KEYS {
+            assert!(
+                keys.iter().any(|path| path.ends_with(&format!("/{key}"))),
+                "{key}: {report}"
+            );
+        }
+        shapes.push(keys);
+    }
+    assert_eq!(shapes[0], shapes[1]);
 }
 
 #[tokio::test]
