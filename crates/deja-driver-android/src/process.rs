@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -145,8 +145,65 @@ impl DeviceLockGuard {
 
 impl Drop for DeviceLockGuard {
     fn drop(&mut self) {
+        // Clear the holder record first, so it never outlives this lock.
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
+}
+
+/// Upper bound on bytes read back from a lock file's holder record.
+const MAX_LOCK_HOLDER_BYTES: u64 = 4096;
+
+static LOCK_OWNER_NOTE: OnceLock<String> = OnceLock::new();
+
+/// Sets this process's opaque owner note for device locks. It lets a process that finds a device busy
+/// ask an idle daemon to release it. Only the first call takes effect.
+pub fn set_device_lock_owner_note(note: impl Into<String>) {
+    let _ = LOCK_OWNER_NOTE.set(note.into());
+}
+
+/// Who holds a device lock, as recorded in its lock file by the holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLockHolder {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// [`crate::server_scoped_serial`] of the serial that the holder uses. The same phone has another one over Wi-Fi than over USB.
+    pub device: String,
+}
+
+impl DeviceLockGuard {
+    /// Records this process as the holder. Best effort: the lock itself is what matters.
+    pub fn record_holder(&self, device: &str) {
+        let holder = DeviceLockHolder {
+            pid: std::process::id(),
+            owner: LOCK_OWNER_NOTE.get().cloned(),
+            device: device.to_string(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&holder) else {
+            return;
+        };
+        let mut file = &self.file;
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(&bytes);
+    }
+}
+
+/// Reads the holder record of the lock `lock_key`. `None` when there is no valid one, for example
+/// because an older Déjà took the lock.
+#[must_use]
+pub fn read_device_lock_holder_in_dir(
+    locks_dir: &Path,
+    lock_key: &str,
+) -> Option<DeviceLockHolder> {
+    let canonical = validate_serial(lock_key).ok()?;
+    let file = open_read_nofollow(&locks_dir.join(lock_filename_for_serial(&canonical))).ok()?;
+    let mut text = String::new();
+    file.take(MAX_LOCK_HOLDER_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    serde_json::from_str(text.trim()).ok()
 }
 
 /// Resolves the per-user Android device locks directory independent of `$DEJA_HOME`:
@@ -785,10 +842,19 @@ mod tests {
             .expect_err("second lock on same serial must fail with DeviceBusy");
         assert!(matches!(busy, AndroidDriverError::DeviceBusy { .. }));
 
+        // The holder record says which serial the holder uses, and goes away with the lock.
+        let holder = || super::read_device_lock_holder_in_dir(&dir, "emulator-5554");
+        assert_eq!(holder(), None);
+        guard.record_holder("emulator-5554");
+        let record = holder().expect("holder record");
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(record.device, "emulator-5554");
+
         // Distinct serial acquires cleanly.
         let other = acquire_device_lock_in_dir(&dir, "emulator-5556").expect("other serial");
         drop(other);
         drop(guard);
+        assert_eq!(holder(), None);
 
         let reacquired =
             acquire_device_lock_in_dir(&dir, "emulator-5554").expect("reacquire after drop");

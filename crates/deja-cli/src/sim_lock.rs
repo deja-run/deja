@@ -1,17 +1,21 @@
-//! iOS simulator lock preflight (DEJA-89).
+//! Device lock preflight for iOS simulators (DEJA-89) and Android devices (DEJA-120).
 //!
-//! A warm iOS driver pooled in `deja daemon` keeps its simulator's lock while idle. Before a new
-//! iOS driver is created, this module checks the lock: when an idle daemon holds it, the daemon is
-//! asked to release that device; otherwise the caller gets an error naming the holder and what to
-//! do, instead of a bare "simulator busy" once the run is already under way.
+//! A warm driver pooled in `deja daemon` keeps its device's lock while idle. Before a new driver is
+//! created, this module checks the lock: when an idle daemon holds it, the daemon is asked to release
+//! that device; otherwise the caller gets an error naming the holder and what to do, instead of a bare
+//! "device busy" once the run is already under way.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use deja_driver_android::{
+    AndroidDriverError, acquire_device_lock_in_dir, read_device_lock_holder_in_dir,
+    resolve_device_lock_key, resolve_device_locks_dir,
+};
 use deja_driver_ios::{
-    IosDriverError, SimulatorLockHolder, acquire_simulator_lock_in_dir,
-    read_simulator_lock_holder_in_dir,
+    IosDriverError, acquire_simulator_lock_in_dir, read_simulator_lock_holder_in_dir,
 };
 
 use tokio_util::sync::CancellationToken;
@@ -39,6 +43,86 @@ pub enum ReleaseError {
 /// Outcome of asking a daemon to release a device.
 pub type ReleaseResult = Result<ReleaseIdleOutcome, ReleaseError>;
 
+/// The lock file of one device.
+enum DeviceLock<'a> {
+    Ios {
+        locks_dir: &'a Path,
+        udid: &'a str,
+    },
+    Android {
+        locks_dir: &'a Path,
+        lock_key: &'a str,
+        serial: &'a str,
+    },
+}
+
+/// Who holds a [`DeviceLock`], as recorded by the holder.
+struct Holder {
+    pid: u32,
+    owner: Option<String>,
+    /// How the holder addresses the device.
+    device: String,
+}
+
+impl DeviceLock<'_> {
+    fn is_free(&self) -> bool {
+        // Invalid device names or unreadable lock dirs are reported by the driver itself.
+        match *self {
+            Self::Ios { locks_dir, udid } => !matches!(
+                acquire_simulator_lock_in_dir(locks_dir, udid),
+                Err(IosDriverError::SimulatorBusy { .. })
+            ),
+            Self::Android {
+                locks_dir,
+                lock_key,
+                ..
+            } => !matches!(
+                acquire_device_lock_in_dir(locks_dir, lock_key),
+                Err(AndroidDriverError::DeviceBusy { .. })
+            ),
+        }
+    }
+
+    fn holder(&self) -> Option<Holder> {
+        match *self {
+            Self::Ios { locks_dir, udid } => {
+                let holder = read_simulator_lock_holder_in_dir(locks_dir, udid)?;
+                Some(Holder {
+                    pid: holder.pid,
+                    owner: holder.owner,
+                    device: udid.to_string(),
+                })
+            }
+            Self::Android {
+                locks_dir,
+                lock_key,
+                ..
+            } => {
+                let holder = read_device_lock_holder_in_dir(locks_dir, lock_key)?;
+                Some(Holder {
+                    pid: holder.pid,
+                    owner: holder.owner,
+                    device: holder.device,
+                })
+            }
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Ios { udid, .. } => format!("iOS simulator {udid}"),
+            Self::Android { serial, .. } => format!("Android device {serial}"),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Ios { .. } => "simulator",
+            Self::Android { .. } => "device",
+        }
+    }
+}
+
 /// Checks `<locks_dir>/<udid>.lock` and, when an idle daemon holds it, asks that daemon to release
 /// the device through `release` (given the daemon directory and the recorded holder PID, which
 /// `release` must match against the daemon it reaches), then waits for the lock.
@@ -56,63 +140,137 @@ where
     F: FnOnce(PathBuf, u32) -> Fut,
     Fut: Future<Output = ReleaseResult>,
 {
-    if lock_is_free(locks_dir, udid) {
+    let lock = DeviceLock::Ios { locks_dir, udid };
+    preflight(&lock, cancel, |dir, pid, _| release(dir, pid)).await
+}
+
+/// Like [`preflight_simulator_lock_with`] for the Android lock `lock_key` of the device `serial`.
+/// `release` also gets the serial that the holder uses for the device.
+pub async fn preflight_android_lock_with<F, Fut>(
+    locks_dir: &Path,
+    lock_key: &str,
+    serial: &str,
+    cancel: &CancellationToken,
+    release: F,
+) -> Result<(), DriverFactoryError>
+where
+    F: FnOnce(PathBuf, u32, String) -> Fut,
+    Fut: Future<Output = ReleaseResult>,
+{
+    let lock = DeviceLock::Android {
+        locks_dir,
+        lock_key,
+        serial,
+    };
+    preflight(&lock, cancel, release).await
+}
+
+async fn preflight<F, Fut>(
+    lock: &DeviceLock<'_>,
+    cancel: &CancellationToken,
+    release: F,
+) -> Result<(), DriverFactoryError>
+where
+    F: FnOnce(PathBuf, u32, String) -> Fut,
+    Fut: Future<Output = ReleaseResult>,
+{
+    if lock.is_free() {
         return Ok(());
     }
-    let holder = read_simulator_lock_holder_in_dir(locks_dir, udid);
+    let holder = lock.holder();
     let daemon = holder
         .as_ref()
         .filter(|h| h.pid != std::process::id())
         .and_then(|h| {
-            h.owner
-                .as_deref()
-                .and_then(daemon_dir_from_lock_owner)
-                .map(|dir| (dir, h.pid))
+            let dir = daemon_dir_from_lock_owner(h.owner.as_deref()?)?;
+            Some((dir, h.pid, h.device.clone()))
         });
+    let holder_pid = holder.map(|h| h.pid);
 
-    let Some((daemon_dir, holder_pid)) = daemon else {
-        return Err(busy_error(udid, holder.as_ref(), None));
+    let Some((daemon_dir, daemon_pid, device)) = daemon else {
+        return Err(busy_error(lock, holder_pid, None));
     };
 
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(DriverFactoryError::Cancelled),
-        outcome = release(daemon_dir.clone(), holder_pid) => outcome,
+        outcome = release(daemon_dir.clone(), daemon_pid, device) => outcome,
     };
     match outcome {
         Ok(ReleaseIdleOutcome::Released | ReleaseIdleOutcome::NotPooled) => {
-            if wait_for_lock_free(locks_dir, udid, cancel).await? {
+            if wait_for_lock_free(lock, cancel).await? {
                 Ok(())
             } else {
                 Err(busy_error(
-                    udid,
-                    holder.as_ref(),
+                    lock,
+                    holder_pid,
                     Some(DaemonState::DidNotRelease(&daemon_dir)),
                 ))
             }
         }
         Ok(ReleaseIdleOutcome::Busy) => Err(busy_error(
-            udid,
-            holder.as_ref(),
+            lock,
+            holder_pid,
             Some(DaemonState::Leased(&daemon_dir)),
         )),
         Err(ReleaseError::Cancelled) => Err(DriverFactoryError::Cancelled),
         // A different daemon now serves that directory: never ask it to release or tell the user
-        // to stop it, since it does not own this simulator.
+        // to stop it, since it does not own this device.
         Err(ReleaseError::NotHolder) => Err(DriverFactoryError::Runtime(format!(
-            "iOS simulator {udid} is locked by another Déjà process (pid {holder_pid}) that is not the daemon now running in its recorded directory; wait for it to finish or use a different simulator"
+            "{} is locked by another Déjà process (pid {daemon_pid}) that is not the daemon now running in its recorded directory; wait for it to finish or use a different {}",
+            lock.name(),
+            lock.kind()
         ))),
         Err(ReleaseError::Failed(_)) => Err(busy_error(
-            udid,
-            holder.as_ref(),
+            lock,
+            holder_pid,
             Some(DaemonState::Unreachable(&daemon_dir)),
         )),
     }
 }
 
+/// Asks the daemon in `daemon_dir` to release `device`, if it is the process `holder_pid`.
+#[cfg(unix)]
+async fn release_from_daemon(
+    platform: &str,
+    device: &str,
+    daemon_dir: PathBuf,
+    holder_pid: u32,
+    cancel: &CancellationToken,
+) -> ReleaseResult {
+    let paths = crate::daemon::paths::DaemonPaths::from_dir(daemon_dir)
+        .map_err(|err| ReleaseError::Failed(err.to_string()))?;
+    let client = crate::daemon::client::DaemonClient::connect(&paths)
+        .await
+        .map_err(|err| ReleaseError::Failed(err.to_string()))?;
+    if client.metadata().pid != holder_pid {
+        return Err(ReleaseError::NotHolder);
+    }
+    client
+        .release_idle_device(platform, device, cancel)
+        .await
+        .map_err(|err| match err {
+            deja_flow::DriverError::Cancelled => ReleaseError::Cancelled,
+            other => ReleaseError::Failed(other.to_string()),
+        })
+}
+
+/// Non-Unix builds have no daemon; only the holder message applies.
+#[cfg(not(unix))]
+async fn release_from_daemon(
+    _platform: &str,
+    _device: &str,
+    _daemon_dir: PathBuf,
+    _holder_pid: u32,
+    _cancel: &CancellationToken,
+) -> ReleaseResult {
+    Err(ReleaseError::Failed(
+        "no daemon support on this platform".to_string(),
+    ))
+}
+
 /// [`preflight_simulator_lock_with`] in the default simulator locks directory, releasing through
 /// the holder daemon's socket.
-#[cfg(unix)]
 pub async fn preflight_simulator_lock(
     udid: &str,
     cancel: &CancellationToken,
@@ -120,68 +278,47 @@ pub async fn preflight_simulator_lock(
     let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
         return Ok(());
     };
-    preflight_simulator_lock_with(
+    preflight_simulator_lock_with(&locks_dir, udid, cancel, |daemon_dir, pid| {
+        release_from_daemon("ios", udid, daemon_dir, pid, cancel)
+    })
+    .await
+}
+
+/// [`preflight_android_lock_with`] for the device `serial`, with the locks directory and `adb` that a
+/// driver with the environment `env` uses.
+pub async fn preflight_android_lock(
+    serial: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<(), DriverFactoryError> {
+    let Ok(locks_dir) = resolve_device_locks_dir(env) else {
+        return Ok(());
+    };
+    let lock_key = match resolve_device_lock_key(serial, env, cancel).await {
+        Ok(key) => key,
+        Err(AndroidDriverError::Cancelled) => return Err(DriverFactoryError::Cancelled),
+        // The driver reports it.
+        Err(_) => return Ok(()),
+    };
+    preflight_android_lock_with(
         &locks_dir,
-        udid,
+        &lock_key,
+        serial,
         cancel,
-        |daemon_dir, holder_pid| async move {
-            let paths = crate::daemon::paths::DaemonPaths::from_dir(daemon_dir)
-                .map_err(|err| ReleaseError::Failed(err.to_string()))?;
-            let client = crate::daemon::client::DaemonClient::connect(&paths)
-                .await
-                .map_err(|err| ReleaseError::Failed(err.to_string()))?;
-            if client.metadata().pid != holder_pid {
-                return Err(ReleaseError::NotHolder);
-            }
-            client
-                .release_idle_device("ios", udid, cancel)
-                .await
-                .map_err(|err| match err {
-                    deja_flow::DriverError::Cancelled => ReleaseError::Cancelled,
-                    other => ReleaseError::Failed(other.to_string()),
-                })
+        |daemon_dir, pid, device| async move {
+            release_from_daemon("android", &device, daemon_dir, pid, cancel).await
         },
     )
     .await
 }
 
-/// Non-Unix builds have no daemon; only the holder message applies.
-#[cfg(not(unix))]
-pub async fn preflight_simulator_lock(
-    udid: &str,
-    cancel: &CancellationToken,
-) -> Result<(), DriverFactoryError> {
-    let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
-        return Ok(());
-    };
-    preflight_simulator_lock_with(&locks_dir, udid, cancel, |_, _| async {
-        Err(ReleaseError::Failed(
-            "no daemon support on this platform".to_string(),
-        ))
-    })
-    .await
-}
-
-fn lock_is_free(locks_dir: &Path, udid: &str) -> bool {
-    match acquire_simulator_lock_in_dir(locks_dir, udid) {
-        Ok(guard) => {
-            drop(guard);
-            true
-        }
-        Err(IosDriverError::SimulatorBusy { .. }) => false,
-        // Invalid UDIDs or unreadable lock dirs are reported by the driver itself.
-        Err(_) => true,
-    }
-}
-
 async fn wait_for_lock_free(
-    locks_dir: &Path,
-    udid: &str,
+    lock: &DeviceLock<'_>,
     cancel: &CancellationToken,
 ) -> Result<bool, DriverFactoryError> {
     let deadline = tokio::time::Instant::now() + LOCK_FREE_WAIT;
     loop {
-        if lock_is_free(locks_dir, udid) {
+        if lock.is_free() {
             return Ok(true);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -202,28 +339,30 @@ enum DaemonState<'a> {
 }
 
 fn busy_error(
-    udid: &str,
-    holder: Option<&SimulatorLockHolder>,
+    lock: &DeviceLock<'_>,
+    holder_pid: Option<u32>,
     daemon: Option<DaemonState<'_>>,
 ) -> DriverFactoryError {
-    let pid = holder.map_or_else(|| "unknown".to_string(), |h| h.pid.to_string());
+    let name = lock.name();
+    let pid = holder_pid.map_or_else(|| "unknown".to_string(), |pid| pid.to_string());
     let quoted = |dir: &Path| posix_single_quote(&dir.to_string_lossy());
     let msg = match daemon {
         Some(DaemonState::Leased(dir)) => format!(
-            "iOS simulator {udid} is in use by a run in the Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}); wait for that run to finish, or stop the daemon with `DEJA_DAEMON_DIR={} deja daemon stop`",
+            "{name} is in use by a run in the Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}); wait for that run to finish, or stop the daemon with `DEJA_DAEMON_DIR={} deja daemon stop`",
             dir.display(),
             quoted(dir)
         ),
         Some(DaemonState::DidNotRelease(dir) | DaemonState::Unreachable(dir)) => format!(
-            "iOS simulator {udid} is held by a Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}) that did not release it; run `DEJA_DAEMON_DIR={} deja daemon stop`",
+            "{name} is held by a Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}) that did not release it; run `DEJA_DAEMON_DIR={} deja daemon stop`",
             dir.display(),
             quoted(dir)
         ),
-        None if holder.is_some() => format!(
-            "iOS simulator {udid} is in use by another Déjà process (pid {pid}); wait for it to finish or use a different simulator"
+        None if holder_pid.is_some() => format!(
+            "{name} is in use by another Déjà process (pid {pid}); wait for it to finish or use a different {}",
+            lock.kind()
         ),
         None => format!(
-            "iOS simulator {udid} is locked by another Déjà session; if a Déjà daemon is running, `deja daemon stop` releases it"
+            "{name} is locked by another Déjà session; if a Déjà daemon is running, `deja daemon stop` releases it"
         ),
     };
     DriverFactoryError::Runtime(msg)
@@ -232,6 +371,7 @@ fn busy_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deja_driver_ios::SimulatorLockHolder;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -290,6 +430,50 @@ mod tests {
         assert_eq!(
             asked.lock().unwrap().as_deref(),
             Some(Path::new("/tmp/dj-daemon"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A phone connected over Wi-Fi here, which an idle daemon uses over USB.
+    #[tokio::test]
+    async fn idle_daemon_is_asked_to_release_an_android_device_by_its_own_serial() {
+        let dir = temp_locks_dir("android");
+        let hold = || {
+            let guard = acquire_device_lock_in_dir(&dir, "hw-R5CT123").unwrap();
+            guard.record_holder("R5CT123");
+            let mut record = read_device_lock_holder_in_dir(&dir, "hw-R5CT123").unwrap();
+            (record.pid, record.owner) = (4242, Some("deja-daemon:/tmp/dj-daemon".to_string()));
+            std::fs::write(guard.lock_path(), serde_json::to_vec(&record).unwrap()).unwrap();
+            guard
+        };
+        let serial = "10.0.0.5:5555";
+        let cancel = CancellationToken::new();
+
+        let guard = hold();
+        preflight_android_lock_with(
+            &dir,
+            "hw-R5CT123",
+            serial,
+            &cancel,
+            |daemon, pid, device| {
+                assert_eq!(daemon, Path::new("/tmp/dj-daemon"));
+                assert_eq!((pid, device.as_str()), (4242, "R5CT123"));
+                drop(guard);
+                async { Ok(ReleaseIdleOutcome::Released) }
+            },
+        )
+        .await
+        .unwrap();
+
+        let _guard = hold();
+        let busy =
+            preflight_android_lock_with(&dir, "hw-R5CT123", serial, &cancel, |_, _, _| async {
+                Ok(ReleaseIdleOutcome::Busy)
+            });
+        let msg = message(busy.await.unwrap_err());
+        assert!(
+            msg.starts_with("Android device 10.0.0.5:5555 is in use by a run in the Déjà daemon"),
+            "{msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

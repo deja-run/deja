@@ -129,7 +129,13 @@ struct ClassicWalkEntry {
 
 #[derive(Debug)]
 struct GoalClosureInfo {
+    /// Everything whose change affects the goal, including directory symlinks on the way to a file.
     closure_files: Vec<String>,
+    /// The part of `closure_files` that path globs of rules are matched against: files and links to
+    /// files. `flows/*` must not match a linked directory `flows/shared`.
+    rule_files: Vec<String>,
+    /// Symlinks on the way that are outside the workspace, as absolute paths.
+    external_links: BTreeSet<PathBuf>,
     /// Front-matter `tags`, or `None` when a header cannot be read (then any tag might match).
     header_tags: Option<Vec<String>>,
 }
@@ -172,43 +178,45 @@ pub async fn resolve_and_select_goals(
 
     let git_state = collect_git_changes(&config.workspace_root, base_ref, env, cancel).await?;
 
-    let (fallback_all, fallback_reason, changed_files_count, changed_ws_files) = match git_state {
-        Ok(changes) => {
-            let count = changes.total_changed_count();
-            if let Some(reason) = detect_fallback_all_trigger(&changes, config, &fallback_globs) {
-                (true, Some(reason), count, changes.changed_ws_files)
-            } else {
-                (false, None, count, changes.changed_ws_files)
-            }
-        }
-        Err(reason) => (true, Some(reason), 0, BTreeSet::new()),
+    let (changed_files_count, changes) = match git_state {
+        Ok(changes) => (
+            changes.total_changed_count(),
+            match detect_fallback_all_trigger(&changes, config, &fallback_globs) {
+                Some(reason) => Err(reason),
+                None => Ok(changes),
+            },
+        ),
+        Err(reason) => (0, Err(reason)),
     };
 
     if cancel.is_cancelled() {
         return Err(ChangedFromError::Cancelled);
     }
 
-    if fallback_all {
-        let selected: Vec<(Goal, SelectionReason)> = candidate_goals
-            .iter()
-            .cloned()
-            .map(|g| (g, SelectionReason::FallbackAll))
-            .collect();
-        let summary = BatchSelectionSummary {
-            base_ref: base_ref.to_string(),
-            fallback_all: true,
-            fallback_reason,
-            changed_files_count,
-            selected_count: selected.len(),
-            skipped_count: 0,
-            skipped_goals: Vec::new(),
-        };
-        return Ok(SelectionOutcome { selected, summary });
-    }
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err(reason) => {
+            let selected: Vec<(Goal, SelectionReason)> = candidate_goals
+                .iter()
+                .cloned()
+                .map(|g| (g, SelectionReason::FallbackAll))
+                .collect();
+            let summary = BatchSelectionSummary {
+                base_ref: base_ref.to_string(),
+                fallback_all: true,
+                fallback_reason: Some(reason),
+                changed_files_count,
+                selected_count: selected.len(),
+                skipped_count: 0,
+                skipped_goals: Vec::new(),
+            };
+            return Ok(SelectionOutcome { selected, summary });
+        }
+    };
 
     let selection = select_affected_goals(
         candidate_goals,
-        &changed_ws_files,
+        &changes,
         config,
         consumer,
         opened_stores,
@@ -241,7 +249,7 @@ struct SelectedAndSkipped {
 #[allow(clippy::too_many_arguments)]
 fn select_affected_goals(
     candidate_goals: &[Goal],
-    changed_ws_files: &BTreeSet<String>,
+    changes: &GitChangeSet,
     config: &LoadedConfig,
     consumer: Option<&ConsumerFlows>,
     opened_stores: &[Arc<SqliteWalkStore>],
@@ -249,8 +257,23 @@ fn select_affected_goals(
     affected_source_rules: &[CompiledAffectedSourceRule],
     always_include_rules: &[CompiledAlwaysInclude],
 ) -> SelectedAndSkipped {
+    let changed_ws_files = &changes.changed_ws_files;
     let changed_ws_spelling: HashSet<String> =
         changed_ws_files.iter().map(|p| spelling_key(p)).collect();
+    let changed_repo_spelling: HashSet<String> = changes
+        .changed_repo_files
+        .iter()
+        .map(|p| spelling_key(p))
+        .collect();
+    let repo_root = std::fs::canonicalize(&changes.repo_toplevel).ok();
+    // Links outside the repository, such as `/var` on macOS, are not part of any change.
+    let external_link_changed = |link: &PathBuf| match &repo_root {
+        Some(root) if link.starts_with(root) => root_relative(root, link).is_none_or(|path| {
+            matches_path_set(&path, &changes.changed_repo_files, &changed_repo_spelling)
+        }),
+        Some(_) => false,
+        None => true,
+    };
 
     // Preload manifest map once in manifest mode, or stored walks once in classic mode.
     let target_filter = GoalTargetFilter::from_config(config);
@@ -325,7 +348,7 @@ fn select_affected_goals(
         // Precedence 3: Any closure file matches `changed_ws_files` (exact or NFC/case spelling key).
         let closure_changed = info.closure_files.iter().any(|path| {
             changed_ws_files.contains(path) || changed_ws_spelling.contains(&spelling_key(path))
-        });
+        }) || info.external_links.iter().any(external_link_changed);
         if closure_changed {
             selected.push((goal.clone(), SelectionReason::ChangedClosure));
             continue;
@@ -350,7 +373,7 @@ fn select_affected_goals(
                 || rule
                     .glob
                     .as_ref()
-                    .is_some_and(|g| info.closure_files.iter().any(|path| g.matches(path)))
+                    .is_some_and(|g| info.rule_files.iter().any(|path| g.matches(path)))
         });
         if matched_always_include {
             selected.push((goal.clone(), SelectionReason::AlwaysInclude));
@@ -409,7 +432,7 @@ fn affected_source_rule_matches_goal(
         return true;
     }
     if let Some(ref key_glob) = rule.key_glob
-        && info.closure_files.iter().any(|p| key_glob.matches(p))
+        && info.rule_files.iter().any(|p| key_glob.matches(p))
     {
         return true;
     }
@@ -431,12 +454,14 @@ fn resolve_goal_closure_info(
 ) -> Option<GoalClosureInfo> {
     if manifest_mode {
         let entry = manifest_by_key?.get(&goal.key)?;
-        let flow_abs = config.workspace_root.join(&entry.flow);
-        let closure = collect_flow_closure(&config.workspace_root, &flow_abs).ok()?;
-        let closure_files = with_symlink_targets(
-            &config.workspace_root,
-            closure.files.iter().map(|f| f.source.clone()).collect(),
-        )?;
+        // A replay resolves subflows next to the real file (`ConsumerFlows::inspect_entry`), not next to
+        // a link to it. The manifest's own path is added, so that repointing the link counts too.
+        let root = std::fs::canonicalize(&config.workspace_root).ok()?;
+        let main = std::fs::canonicalize(root.join(&entry.flow)).ok()?;
+        let closure = collect_flow_closure(&root, &main).ok()?;
+        let mut files: BTreeSet<String> = closure.files.iter().map(|f| f.source.clone()).collect();
+        files.insert(normalize_rel_posix(&entry.flow));
+        let tracked = with_symlink_targets(&root, files)?;
         let main_bytes = closure
             .files
             .iter()
@@ -445,7 +470,9 @@ fn resolve_goal_closure_info(
             .unwrap_or(&[]);
         let header_tags = extract_flow_header_tags(main_bytes);
         Some(GoalClosureInfo {
-            closure_files,
+            closure_files: tracked.files,
+            rule_files: tracked.rule_files,
+            external_links: tracked.external_links,
             header_tags,
         })
     } else {
@@ -515,8 +542,11 @@ fn resolve_goal_closure_info(
                 closure_files_set.insert(norm);
             }
         }
+        let tracked = with_symlink_targets(&config.workspace_root, closure_files_set)?;
         Some(GoalClosureInfo {
-            closure_files: with_symlink_targets(&config.workspace_root, closure_files_set)?,
+            closure_files: tracked.files,
+            rule_files: tracked.rule_files,
+            external_links: tracked.external_links,
             header_tags,
         })
     }
@@ -525,12 +555,28 @@ fn resolve_goal_closure_info(
 /// Most links followed for one path, like the usual OS limit.
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Result of [`with_symlink_targets`], both sorted.
+#[derive(Debug, PartialEq, Eq)]
+struct TrackedFiles {
+    files: Vec<String>,
+    /// `files` without symlinks to directories.
+    rule_files: Vec<String>,
+    /// Links outside the workspace, as absolute paths with a canonical parent.
+    external_links: BTreeSet<PathBuf>,
+}
+
 /// Adds what git would report for closure files reached through symlinks: every link on the way (a
 /// file or a directory, also in a chain) and the file it finally leads to. `None` (fail closed) when a
 /// path cannot be resolved inside the workspace.
-fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Option<Vec<String>> {
+///
+/// An absolute link may name the workspace by an alias, such as `/var` for `/private/var` on macOS. A
+/// link outside the workspace is only accepted if it leads to the workspace or a directory above it. It is
+/// listed in `external_links`, because it can be a tracked file of the same repository.
+fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Option<TrackedFiles> {
     let root = std::fs::canonicalize(workspace_root).ok()?;
     let mut out = files.clone();
+    let mut directory_links = BTreeSet::new();
+    let mut external_links = BTreeSet::new();
     for file in &files {
         let mut current = root.clone();
         let mut hops = 0;
@@ -549,14 +595,28 @@ fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Optio
             if hops > MAX_SYMLINK_HOPS {
                 return None;
             }
-            out.insert(root_relative(&root, &current)?);
+            let resolved = std::fs::canonicalize(&current).ok()?;
+            if let Some(link) = root_relative(&root, &current) {
+                if resolved.is_dir() {
+                    directory_links.insert(link.clone());
+                }
+                out.insert(link);
+            } else if root.starts_with(&resolved) {
+                external_links.insert(current.clone());
+            } else {
+                return None;
+            }
             let target = std::fs::read_link(&current).ok()?;
             current.pop();
             pending.extend(reversed_components(&target));
         }
         out.insert(root_relative(&root, &current)?);
     }
-    Some(out.into_iter().collect())
+    Some(TrackedFiles {
+        rule_files: out.difference(&directory_links).cloned().collect(),
+        files: out.into_iter().collect(),
+        external_links,
+    })
 }
 
 /// The components of `path` in reverse, without `.`. A leading `/` stays its own component.
@@ -765,57 +825,81 @@ async fn run_git_bytes(
     }
 }
 
+/// The path that `git rev-parse <flag>` prints. Only its line terminator is removed, because a path may
+/// itself contain or end in a newline or space.
+async fn rev_parse_path(
+    workspace_root: &Path,
+    flag: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<Result<String, String>, ChangedFromError> {
+    let out = match run_git_bytes(workspace_root, &["rev-parse", flag], env, cancel).await {
+        Ok(out) => out,
+        Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
+        Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
+    };
+    if !out.status.success() {
+        return Ok(Err(format!("`git rev-parse {flag}` failed")));
+    }
+    let Ok(text) = String::from_utf8(out.stdout) else {
+        return Ok(Err(format!("non-UTF-8 output from `git rev-parse {flag}`")));
+    };
+    Ok(text
+        .strip_suffix('\n')
+        .map(str::to_string)
+        .ok_or_else(|| format!("unexpected output from `git rev-parse {flag}`")))
+}
+
+/// Checks `--show-prefix` against `--show-toplevel`: together they must name the workspace. A wrong
+/// prefix would hide workspace changes, so anything else is an error.
+fn checked_repo_prefix(
+    workspace_root: &Path,
+    repo_toplevel: &Path,
+    raw_prefix: &str,
+) -> Result<String, String> {
+    let names_workspace = (raw_prefix.is_empty() || raw_prefix.ends_with('/'))
+        && matches!(
+            (
+                std::fs::canonicalize(repo_toplevel.join(raw_prefix)),
+                std::fs::canonicalize(workspace_root),
+            ),
+            (Ok(named), Ok(workspace)) if named == workspace
+        );
+    if !names_workspace {
+        return Err("cannot locate the workspace inside the git work tree".to_string());
+    }
+    Ok(raw_prefix.replace('\\', "/"))
+}
+
 async fn collect_git_changes(
     workspace_root: &Path,
     base_ref: &str,
     env: &BTreeMap<String, String>,
     cancel: &CancellationToken,
 ) -> Result<Result<GitChangeSet, String>, ChangedFromError> {
-    // 1. Verify git work tree and gather `--show-toplevel` + `--show-prefix`.
-    let rev_info = match run_git_bytes(
-        workspace_root,
-        &[
-            "rev-parse",
-            "--is-inside-work-tree",
-            "--show-toplevel",
-            "--show-prefix",
-        ],
-        env,
-        cancel,
-    )
-    .await
+    // 1. Verify the git work tree, then read `--show-toplevel` and `--show-prefix` one at a time: in one
+    //    output, a path with a newline could not be told from two paths.
+    match rev_parse_path(workspace_root, "--is-inside-work-tree", env, cancel).await? {
+        Ok(answer) if answer.trim() == "true" => {}
+        _ => return Ok(Err("workspace is not inside a git work tree".to_string())),
+    }
+    let repo_toplevel = match rev_parse_path(workspace_root, "--show-toplevel", env, cancel).await?
     {
-        Ok(out) => out,
-        Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
-        Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
+        Ok(path) if path.is_empty() => {
+            return Ok(Err(
+                "`git rev-parse --show-toplevel` returned an empty path".to_string(),
+            ));
+        }
+        Ok(path) => PathBuf::from(path),
+        Err(msg) => return Ok(Err(msg)),
     };
-    if !rev_info.status.success() {
-        return Ok(Err("workspace is not inside a git work tree".to_string()));
-    }
-    let Ok(rev_text) = std::str::from_utf8(&rev_info.stdout) else {
-        return Ok(Err("non-UTF-8 output from `git rev-parse`".to_string()));
+    let repo_prefix = match rev_parse_path(workspace_root, "--show-prefix", env, cancel)
+        .await?
+        .and_then(|prefix| checked_repo_prefix(workspace_root, &repo_toplevel, &prefix))
+    {
+        Ok(prefix) => prefix,
+        Err(msg) => return Ok(Err(msg)),
     };
-    let lines: Vec<&str> = rev_text
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
-    if lines.first().map(|s| s.trim()) != Some("true") {
-        return Ok(Err("workspace is not inside a git work tree".to_string()));
-    }
-    let Some(toplevel_str) = lines.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return Ok(Err(
-            "`git rev-parse --show-toplevel` returned an empty path".to_string(),
-        ));
-    };
-    let repo_toplevel = PathBuf::from(toplevel_str);
-    let raw_prefix = lines.get(2).copied().unwrap_or("");
-    let mut repo_prefix = raw_prefix.replace('\\', "/");
-    while let Some(stripped) = repo_prefix.strip_prefix('/') {
-        repo_prefix = stripped.to_string();
-    }
-    if !repo_prefix.is_empty() && !repo_prefix.ends_with('/') {
-        repo_prefix.push('/');
-    }
 
     // 2. Resolve `<base_ref>^{commit}` strictly to a commit SHA.
     let commit_expr = format!("{base_ref}^{{commit}}");
@@ -1150,6 +1234,8 @@ mod tests {
         let goal = normalize_goal("checkout").unwrap();
         let info = |header_tags| GoalClosureInfo {
             closure_files: vec!["flows/a.yaml".to_string()],
+            rule_files: vec!["flows/a.yaml".to_string()],
+            external_links: BTreeSet::new(),
             header_tags,
         };
         let matches = |tags| affected_source_rule_matches_goal(&rules[0], &goal, &info(tags));
@@ -1177,11 +1263,12 @@ mod tests {
 
         let resolve = |file: &str| with_symlink_targets(&ws, BTreeSet::from([file.to_string()]));
         assert_eq!(
-            resolve("shared/v1/a.yaml").unwrap(),
+            resolve("shared/v1/a.yaml").unwrap().files,
             vec!["shared/v1/a.yaml"]
         );
+        let linked = resolve("flows/link.yaml").unwrap();
         assert_eq!(
-            resolve("flows/link.yaml").unwrap(),
+            linked.files,
             vec![
                 "flows/hop.yaml",
                 "flows/link.yaml",
@@ -1189,9 +1276,58 @@ mod tests {
                 "shared/v1/a.yaml"
             ]
         );
+        // A rule glob such as `shared/*` must not match the linked directory.
+        assert_eq!(
+            linked.rule_files,
+            vec!["flows/hop.yaml", "flows/link.yaml", "shared/v1/a.yaml"]
+        );
         assert_eq!(resolve("flows/escape.yaml"), None);
         assert_eq!(resolve("flows/loop.yaml"), None);
         assert_eq!(resolve("flows/missing.yaml"), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_links_may_use_an_alias_of_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("deja121-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real/ws/flows")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let ws = base.join("real/ws");
+        std::fs::write(ws.join("a.yaml"), "a").unwrap();
+        // `alias` is to `real` what `/var` is to `/private/var`.
+        symlink("real", base.join("alias")).unwrap();
+        symlink(base.join("alias/ws/a.yaml"), ws.join("flows/a.yaml")).unwrap();
+        // This one gets back into the workspace through a directory that is not above it.
+        symlink("../real/ws/a.yaml", base.join("elsewhere/a.yaml")).unwrap();
+        symlink(base.join("elsewhere/a.yaml"), ws.join("flows/b.yaml")).unwrap();
+
+        for root in [&ws, &base.join("alias/ws")] {
+            let resolve = |file: &str| with_symlink_targets(root, BTreeSet::from([file.into()]));
+            let aliased = resolve("flows/a.yaml").unwrap();
+            assert_eq!(aliased.files, vec!["a.yaml", "flows/a.yaml"]);
+            assert_eq!(aliased.external_links, BTreeSet::from([base.join("alias")]));
+            assert_eq!(resolve("flows/b.yaml"), None);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_prefix_that_does_not_name_the_workspace_is_refused() {
+        let base = std::env::temp_dir().join(format!("deja121-prefix-{}", std::process::id()));
+        let ws = base.join("apps/mobile");
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_eq!(
+            checked_repo_prefix(&ws, &base, "apps/mobile/").unwrap(),
+            "apps/mobile/"
+        );
+        assert_eq!(checked_repo_prefix(&ws, &ws, "").unwrap(), "");
+        for bad in ["", "apps/", "apps/mobile", "missing/"] {
+            assert!(checked_repo_prefix(&ws, &base, bad).is_err(), "{bad:?}");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

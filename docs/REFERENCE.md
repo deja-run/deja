@@ -161,6 +161,7 @@ git root, so it sees files outside the workspace. Globs support `*`, `?`, `**`, 
 With `--json`, the batch report gets a `selection` object (`baseRef`, `fallbackAll`, `fallbackReason`,
 `changedFilesCount`, `selectedCount`, `skippedCount`, `skippedGoals`) and `counts.skippedBySelection`. Each goal
 gets a `selectionReason`: `changed-closure` (also for `affectedSources`), `always-include` or `fallback-all`.
+The text output shows the same as `selection=<reason>` per goal; the `--summary` line does not contain it.
 
 ### Run a Maestro suite: `deja test`
 
@@ -1259,7 +1260,7 @@ Grammar (one physical line, fields in this order, single spaces between them):
 
 ```text
 line        = "deja-summary v=1 outcome=" outcome " cache=" cache " fingerprint=" fingerprint
-              " engine=" engine " model_calls=" calls " failure=" failure [rerun] [selection] " goal=" goal
+              " engine=" engine " model_calls=" calls " failure=" failure [rerun] " goal=" goal
 outcome     = 1*( %x61-7A / "-" )              ; a run outcome, or "error" when no result exists
 cache       = "hit" / "miss" / "not-checked" / "unknown"
 fingerprint = 12LOWHEX / "unknown"             ; first 12 hex characters of the build fingerprint
@@ -1270,7 +1271,6 @@ failure     = 1*( %x61-7A / "_" )              ; selector, navigation, product_a
 rerun       = " attempts=2 attempt1=" label " attempt2=" label
               [" attempt1_step=" enc] [" attempt1_artifact=" enc]
               [" attempt2_step=" enc] [" attempt2_artifact=" enc]   ; only after a --rerun-failed rerun
-selection   = " selection=" ( "changed-closure" / "always-include" / "fallback-all" )   ; only with --changed-from
 label       = 1*32( %x61-7A / "_" )            ; that attempt's failure label, or "none" if it passed
 enc         = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )   ; redacted, at most 200 chars
 goal        = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )

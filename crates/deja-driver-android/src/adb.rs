@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::LaunchArgumentValue;
 use deja_flow::UiSize;
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -74,6 +75,94 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     } else {
         transport_serial.to_string()
     }
+}
+
+/// `path` without symlinks. The socket may not exist yet, so this resolves the nearest directory that does
+/// and keeps the rest of the path.
+fn resolve_socket_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .find_map(|ancestor| {
+            let resolved = fs::canonicalize(ancestor).ok()?;
+            let rest = path.strip_prefix(ancestor).ok()?;
+            // Joining an empty path would add a trailing slash.
+            Some(if rest.as_os_str().is_empty() {
+                resolved
+            } else {
+                resolved.join(rest)
+            })
+        })
+        .unwrap_or(path)
+}
+
+/// The ADB server that `env` selects, or `None` for the default one on this computer. Different spellings
+/// of one endpoint give the same result.
+fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
+    const DEFAULT_PORT: &str = "5037";
+    let var = |name: &str| env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+    // Like `adb`, which ignores the other two variables if this one is set.
+    let (host, port) = match var("ADB_SERVER_SOCKET") {
+        Some(socket) => {
+            if let Some(path) = socket.strip_prefix("localfilesystem:") {
+                let path = resolve_socket_path(Path::new(path));
+                return Some(format!("localfilesystem:{}", path.display()));
+            }
+            let Some(address) = socket.strip_prefix("tcp:") else {
+                return Some(socket.to_string());
+            };
+            let is_port = |text: &str| text.parse::<u16>().is_ok();
+            match address.rsplit_once(':') {
+                Some((host, port)) if is_port(port) => (host, port),
+                None if is_port(address) => ("localhost", address),
+                _ => (address, DEFAULT_PORT),
+            }
+        }
+        None => (
+            var("ANDROID_ADB_SERVER_ADDRESS").unwrap_or("localhost"),
+            var("ANDROID_ADB_SERVER_PORT").unwrap_or(DEFAULT_PORT),
+        ),
+    };
+    // `adb` tries IPv4 first for `localhost`. A server on `::1` is a different one, even on the same port.
+    let host = match host.to_ascii_lowercase().as_str() {
+        "127.0.0.1" => "localhost".to_string(),
+        "::1" => "[::1]".to_string(),
+        host => host.to_string(),
+    };
+    (host != "localhost" || port != DEFAULT_PORT).then(|| format!("tcp:{host}:{port}"))
+}
+
+/// `serial` with the ADB server it belongs to, for use in locks. Every server can have its own
+/// `emulator-5554`; other serials name one device wherever they are used. With the default server, the
+/// result is `serial` itself.
+#[must_use]
+pub fn server_scoped_serial(serial: &str, env: &BTreeMap<String, String>) -> String {
+    match custom_adb_server(env) {
+        Some(server) if serial.starts_with("emulator-") => {
+            let digest = hex::encode(Sha256::digest(server.as_bytes()));
+            format!("{serial}@{}", &digest[..16])
+        }
+        _ => serial.to_string(),
+    }
+}
+
+/// [`device_lock_key`] of a device that no driver exists for yet. Only a wireless transport needs `adb`
+/// for this: an emulator locks by its [`server_scoped_serial`], and a USB serial is the hardware serial.
+pub async fn resolve_device_lock_key(
+    serial: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let serial = validate_serial(serial)?;
+    if serial.starts_with("emulator-") {
+        return Ok(device_lock_key(&server_scoped_serial(&serial, env), None));
+    }
+    if !is_wireless_or_tcp_serial(&serial) {
+        return Ok(device_lock_key(&serial, Some(&serial)));
+    }
+    let device = Adb::discover(env.clone())?
+        .resolve_target_device(&serial, cancel)
+        .await?;
+    Ok(device_lock_key(&serial, device.hardware_serial.as_deref()))
 }
 
 /// Parses device wall-clock epoch milliseconds from `date +%s%3N` (12+ digits) or `date +%s`
@@ -538,6 +627,15 @@ pub fn parse_android_runtime_sdk(raw_sdk: &str) -> Result<String> {
     Ok(format!("android-{sdk}"))
 }
 
+/// Oldest Android API level that the agent APK can be installed on (its `minSdkVersion`).
+pub const MIN_ANDROID_API_LEVEL: u32 = 24;
+
+/// API level of a runtime identifier made by [`parse_android_runtime_sdk`].
+#[must_use]
+pub fn android_runtime_api_level(runtime: &str) -> Option<u32> {
+    runtime.strip_prefix("android-")?.parse().ok()
+}
+
 /// Known platform runtime permissions (API 23–36). Used to recognize runtime entries in
 /// `dumpsys package <pkg>` and as the `all` fallback when the package dump is unavailable.
 const KNOWN_ANDROID_RUNTIME_PERMISSIONS: &[&str] = &[
@@ -673,9 +771,16 @@ pub fn map_android_permissions(raw_key: &str) -> Result<Vec<String>> {
     let mapped: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
         "all" => KNOWN_ANDROID_RUNTIME_PERMISSIONS,
         "camera" => &["android.permission.CAMERA"],
-        "location" | "location-always" | "location_always" => &[
+        "location" => &[
             "android.permission.ACCESS_FINE_LOCATION",
             "android.permission.ACCESS_COARSE_LOCATION",
+        ],
+        // Background access can only be granted after foreground access. API levels below 29 do not know
+        // it, and `set_permissions` skips it there.
+        "location-always" | "location_always" => &[
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION",
         ],
         "contacts" | "contacts-limited" | "contacts_limited" => &[
             "android.permission.READ_CONTACTS",
@@ -1914,6 +2019,135 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_keys_without_a_driver_match_those_of_the_driver() {
+        let (env, cancel) = (BTreeMap::new(), CancellationToken::new());
+        for (serial, hardware) in [("emulator-5554", None), ("R5CT123", Some("R5CT123"))] {
+            assert_eq!(
+                super::resolve_device_lock_key(serial, &env, &cancel)
+                    .await
+                    .unwrap(),
+                super::device_lock_key(serial, hardware)
+            );
+        }
+    }
+
+    #[test]
+    fn emulator_locks_are_separate_per_adb_server() {
+        let scoped = |serial: &str, vars: &[(&str, &str)]| {
+            let env = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            super::server_scoped_serial(serial, &env)
+        };
+        let emulator = |vars: &[(&str, &str)]| scoped("emulator-5554", vars);
+        for default in [
+            &[][..],
+            &[("ANDROID_ADB_SERVER_PORT", "5037")],
+            &[("ANDROID_ADB_SERVER_ADDRESS", "127.0.0.1")],
+            &[("ADB_SERVER_SOCKET", "tcp:5037")],
+            &[
+                ("ADB_SERVER_SOCKET", "tcp:localhost:5037"),
+                ("ANDROID_ADB_SERVER_PORT", "5038"),
+            ],
+        ] {
+            assert_eq!(emulator(default), "emulator-5554", "{default:?}");
+        }
+        let other_port = emulator(&[("ANDROID_ADB_SERVER_PORT", "5038")]);
+        assert_eq!(
+            other_port,
+            emulator(&[("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5038")])
+        );
+        let keys = std::collections::BTreeSet::from([
+            emulator(&[]),
+            other_port,
+            emulator(&[("ANDROID_ADB_SERVER_ADDRESS", "build-host")]),
+            emulator(&[("ADB_SERVER_SOCKET", "localfilesystem:/tmp/adb.sock")]),
+        ]);
+        assert_eq!(keys.len(), 4);
+        for key in &keys {
+            assert_eq!(crate::validate_serial(key).unwrap(), *key);
+        }
+        // A phone is the same one on every server.
+        assert_eq!(
+            scoped("R5CT123", &[("ANDROID_ADB_SERVER_PORT", "5038")]),
+            "R5CT123"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_of_one_adb_socket_path_share_the_emulator_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "deja-android-adb-socket-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        let alias = dir.join("alias");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let key = |path: &std::path::Path| {
+            let socket = format!("localfilesystem:{}", path.display());
+            let env = [("ADB_SERVER_SOCKET".to_string(), socket)].into();
+            super::server_scoped_serial("emulator-5554", &env)
+        };
+
+        // Neither the socket nor its directory exists yet.
+        let before = key(&real.join("run/adb.sock"));
+        assert_eq!(key(&alias.join("run/adb.sock")), before);
+        assert_ne!(key(&real.join("run/other.sock")), before);
+
+        // The key stays the same after the server creates the socket.
+        std::fs::create_dir(real.join("run")).unwrap();
+        std::fs::write(real.join("run/adb.sock"), "").unwrap();
+        assert_eq!(key(&real.join("run/adb.sock")), before);
+        assert_eq!(key(&alias.join("run/adb.sock")), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_loopback_adb_servers_have_separate_emulator_locks() {
+        let key = |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())].into();
+            super::server_scoped_serial("emulator-5554", &env)
+        };
+        let socket = |value: &str| key("ADB_SERVER_SOCKET", value);
+        for port in ["5037", "5038"] {
+            let v4 = socket(&format!("tcp:127.0.0.1:{port}"));
+            assert_eq!(socket(&format!("tcp:localhost:{port}")), v4);
+            assert_ne!(socket(&format!("tcp:[::1]:{port}")), v4);
+        }
+        // With and without brackets, it is the same IPv6 server.
+        let v6 = socket("tcp:[::1]:5037");
+        assert_eq!(key("ANDROID_ADB_SERVER_ADDRESS", "::1"), v6);
+        assert_eq!(key("ANDROID_ADB_SERVER_ADDRESS", "[::1]"), v6);
+    }
+
+    #[test]
+    fn location_always_includes_background_access() {
+        let last = |key: &str| super::map_android_permissions(key).unwrap().pop().unwrap();
+        for key in ["location-always", "location_always"] {
+            assert_eq!(last(key), "android.permission.ACCESS_BACKGROUND_LOCATION");
+        }
+        assert_eq!(
+            last("location"),
+            "android.permission.ACCESS_COARSE_LOCATION"
+        );
+    }
+
+    #[test]
+    fn api_levels_come_from_runtime_identifiers() {
+        assert_eq!(super::android_runtime_api_level("android-24"), Some(24));
+        for other in ["android-", "android-x", "ios-27.2", "24"] {
+            assert_eq!(super::android_runtime_api_level(other), None);
+        }
     }
 
     #[test]

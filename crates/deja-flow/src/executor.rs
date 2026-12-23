@@ -2944,6 +2944,9 @@ impl FlowExecutor {
     /// Captures the screen for a gesture on `target`, which was just found, and then looks where the
     /// target is now: taking a screenshot can be slow. Returns `None` if it is gone, so that the caller
     /// looks it up again. Without a trace, `target` comes back as it is.
+    ///
+    /// The screenshot is kept only if the target was still in the same place after it. A tap point drawn
+    /// on any other would be beside the target.
     #[allow(clippy::too_many_arguments)]
     async fn trace_gesture_target<D: PlatformDriver + ?Sized>(
         &self,
@@ -2988,6 +2991,10 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<Option<UiNode>, DriverError> {
+        if let Some(ref mut trace) = state.trace {
+            // From an earlier lookup of a target that was lost again.
+            trace.before_gesture = Some(StepScreen::default());
+        }
         let Ok(compiled) = CompiledSelector::compile(selector) else {
             return Ok(Some(target));
         };
@@ -2996,12 +3003,6 @@ impl FlowExecutor {
                 break;
             }
             let screenshot = self.trace_screenshot(driver, app_id, state, cancel).await;
-            if let Some(ref mut trace) = state.trace {
-                trace
-                    .before_gesture
-                    .get_or_insert_with(StepScreen::default)
-                    .screenshot = screenshot;
-            }
             let fetched = tokio::time::timeout(
                 CAPTURE_TIMEOUT,
                 self.fetch_fresh_hierarchy_with_cache(driver, app_id, false, state, cancel),
@@ -3027,6 +3028,12 @@ impl FlowExecutor {
                 || node.frame != target.frame;
             target = node.clone();
             if !has_moved {
+                if let Some(ref mut trace) = state.trace {
+                    trace
+                        .before_gesture
+                        .get_or_insert_with(StepScreen::default)
+                        .screenshot = screenshot;
+                }
                 break;
             }
         }

@@ -1509,35 +1509,83 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
         "child process {child_pid} in Chromium process group must not survive teardown"
     );
 
-    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile.
-    let crash_chrome = ws_dir.path().join("crash-chrome.sh");
-    write_executable(
-        &crash_chrome,
-        "#!/bin/sh\necho 'fatal gpu error' >&2\nexit 42\n",
-    );
-    let err = ManagedBrowser::launch(
-        &BrowserLaunchOptions {
-            executable: crash_chrome,
-            headless: true,
-            screen_size: ScreenSize::default(),
-            startup_timeout: Duration::from_secs(5),
-            env: BTreeMap::new(),
-            isolate_network: false,
-        },
-        &cancel,
-    )
-    .await
-    .expect_err("early exit must fail launch");
-    match err {
-        WebDriverError::BrowserExitedEarly {
-            status,
-            stderr_tail,
-        } => {
-            assert_eq!(status, Some(42));
-            assert!(stderr_tail.contains("fatal gpu error"));
+    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile, also
+    // when stderr closes well before the exit status is there.
+    for (name, last_lines) in [
+        ("crash-chrome.sh", "exit 42"),
+        ("slow-crash-chrome.sh", "exec 2>&-\n/bin/sleep 0.2\nexit 42"),
+    ] {
+        let crash_chrome = ws_dir.path().join(name);
+        write_executable(
+            &crash_chrome,
+            &format!("#!/bin/sh\necho 'fatal gpu error' >&2\n{last_lines}\n"),
+        );
+        let err = ManagedBrowser::launch(
+            &BrowserLaunchOptions {
+                executable: crash_chrome,
+                headless: true,
+                screen_size: ScreenSize::default(),
+                startup_timeout: Duration::from_secs(5),
+                env: BTreeMap::new(),
+                isolate_network: false,
+            },
+            &cancel,
+        )
+        .await
+        .expect_err("early exit must fail launch");
+        match err {
+            WebDriverError::BrowserExitedEarly {
+                status,
+                stderr_tail,
+            } => {
+                assert_eq!(status, Some(42), "{name}");
+                assert!(stderr_tail.contains("fatal gpu error"), "{name}");
+            }
+            other => panic!("expected BrowserExitedEarly, got {other:?}"),
         }
-        other => panic!("expected BrowserExitedEarly, got {other:?}"),
     }
+}
+
+/// A helper process keeps stderr open past the startup deadline, but the exit was seen before it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exit_seen_before_the_startup_deadline_is_never_reported_as_a_timeout() {
+    let dir = TempDir::new("exit-near-deadline");
+    let chrome = dir.path().join("chrome.sh");
+    write_executable(
+        &chrome,
+        "#!/bin/sh\necho 'fatal gpu error' >&2\n/bin/sleep 5 &\nexit 42\n",
+    );
+    let options = BrowserLaunchOptions {
+        executable: chrome,
+        headless: true,
+        screen_size: ScreenSize::default(),
+        // Shorter than the wait for the end of stderr.
+        startup_timeout: Duration::from_millis(400),
+        env: BTreeMap::new(),
+        isolate_network: false,
+    };
+    // On a busy computer the script itself can take too long to start, which is a real timeout.
+    for _ in 0..10 {
+        let started = std::time::Instant::now();
+        let err = ManagedBrowser::launch(&options, &CancellationToken::new())
+            .await
+            .expect_err("early exit must fail launch");
+        assert!(started.elapsed() < Duration::from_secs(4), "{err:?}");
+        match err {
+            WebDriverError::BrowserExitedEarly {
+                status,
+                stderr_tail,
+            } => {
+                assert_eq!(status, Some(42));
+                assert!(stderr_tail.contains("fatal gpu error"), "{stderr_tail}");
+                return;
+            }
+            WebDriverError::Timeout { .. } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+    panic!("the exit was always reported as a timeout");
 }
 
 #[test]

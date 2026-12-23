@@ -258,8 +258,17 @@ fn plan(
         }
         ("CONFIG_ERROR", msg)
     })?;
+    // The suite can add more values to hide, but looking for it can already fail with a text to hide.
+    reporting.redaction = Arc::new(RedactionContext::with_flow_env(
+        &config.workspace_root,
+        deps.home_dir.as_deref(),
+        &config.forbidden_values,
+        &deps.env,
+        config.env.iter().chain(&env_overrides),
+    ));
     for warning in &config.warnings {
-        deps.output.writeln_stderr(warning);
+        deps.output
+            .writeln_stderr(&reporting.redaction.redact_str(warning));
     }
     if let Some(platform) = args.platform
         && platform.as_str() != config.platform

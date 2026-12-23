@@ -29,7 +29,7 @@ use deja_cli::daemon::paths::{
     connect_verified, current_uid, probe_daemon_lock_held, read_daemon_metadata,
     write_daemon_metadata,
 };
-use deja_cli::daemon::pool::ReleaseIdleOutcome;
+use deja_cli::daemon::pool::{DriverPool, ReleaseIdleOutcome};
 use deja_cli::daemon::protocol::{ClientMessage, DriverOp, WireDriverContext};
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
@@ -2739,9 +2739,65 @@ async fn deja89_release_idle_device_frees_only_unleased_slots() {
 }
 
 #[tokio::test]
+async fn deja120_release_idle_device_frees_an_idle_android_device() {
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("android")));
+    let pool = DriverPool::new(Arc::clone(&factory) as Arc<dyn DriverFactory>);
+    let cancel = CancellationToken::new();
+    let (used, other) = ("emulator-5554", "emulator-5556");
+    let lease = pool
+        .acquire_lease(&sample_ctx("android", used, "dev.deja.app"), &cancel)
+        .await
+        .unwrap();
+    let release = async |device| pool.release_idle_device("android", device).await;
+
+    assert_eq!(release(used).await, ReleaseIdleOutcome::Busy);
+    assert_eq!(factory.total_shutdowns(), 0);
+    lease.release_clean().await;
+    assert_eq!(release(other).await, ReleaseIdleOutcome::NotPooled);
+    assert_eq!(factory.total_shutdowns(), 0);
+    assert_eq!(release(used).await, ReleaseIdleOutcome::Released);
+    assert_eq!(factory.total_shutdowns(), 1);
+    assert_eq!(release(used).await, ReleaseIdleOutcome::NotPooled);
+}
+
+/// Two ADB servers each have an `emulator-5554`. Releasing one never touches the other.
+#[tokio::test]
+async fn regression_deja120_r1_release_only_affects_the_emulator_of_that_adb_server() {
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("android")));
+    let pool = DriverPool::new(Arc::clone(&factory) as Arc<dyn DriverFactory>);
+    let cancel = CancellationToken::new();
+    let serial = "emulator-5554";
+    let default_server = sample_ctx("android", serial, "dev.deja.app");
+    let mut other_server = default_server.clone();
+    other_server
+        .env
+        .insert("ANDROID_ADB_SERVER_PORT".to_string(), "5038".to_string());
+    let release = async |ctx: &DriverContext| {
+        let key = deja_driver_android::resolve_device_lock_key(serial, &ctx.env, &cancel).await;
+        pool.release_idle_device("android", &key.unwrap()).await
+    };
+
+    let lease = pool.acquire_lease(&other_server, &cancel).await.unwrap();
+    lease.release_clean().await;
+    assert_eq!(
+        release(&default_server).await,
+        ReleaseIdleOutcome::NotPooled
+    );
+    assert_eq!(factory.total_shutdowns(), 0);
+
+    // The daemon can use both at once.
+    let lease = pool.acquire_lease(&default_server, &cancel).await.unwrap();
+    assert_eq!(factory.total_shutdowns(), 0);
+    assert_eq!(release(&other_server).await, ReleaseIdleOutcome::Released);
+    assert_eq!(release(&default_server).await, ReleaseIdleOutcome::Busy);
+    assert_eq!(factory.total_shutdowns(), 1);
+    lease.release_clean().await;
+}
+
+#[tokio::test]
 async fn deja89_r1_busy_release_leaves_every_matching_slot_intact() {
-    // Two Web configurations share device `chromium` but use separate slots. Releases are iOS-only
-    // (one slot per simulator), so Web always reports Busy and no driver is ever shut down.
+    // Two Web configurations share device `chromium` but use separate slots. Releases need one slot
+    // per device, so Web always reports Busy and no driver is ever shut down.
     let dir = ShortDaemonDir::new("d89-busy");
     let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
     let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("web")));
