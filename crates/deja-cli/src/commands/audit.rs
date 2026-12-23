@@ -1,6 +1,6 @@
 //! `--audit` for `deja run` and `deja test`: turns what a run captured into an [`AuditReport`].
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::{
     AuditCategories, AuditCategory, AuditReport, AuditSeverity, MIN_BASELINE_RUNS,
@@ -69,6 +69,13 @@ pub(crate) fn earlier_passed_ms(
     }))
 }
 
+/// How long a run took since `started`, and then what `read` returns. In this order, so that reading the
+/// history does not count as part of the run.
+pub(crate) fn elapsed_ms_before<T>(started: Instant, read: impl FnOnce() -> T) -> (u64, T) {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    (elapsed_ms, read())
+}
+
 /// Adds the audit of the first attempt, which the report is about, to `report`.
 ///
 /// When a strict audit fails a run that passed, only the report and exit code say so: the flow itself
@@ -121,6 +128,7 @@ pub(crate) fn attach_audit(
         settings.categories.clone(),
         settings.strict,
         findings,
+        first.audit.omitted,
         notes,
     );
     if !audit.passed && report.core.passed {
@@ -175,4 +183,20 @@ pub fn audit_lines(audit: &AuditReport) -> Vec<String> {
     }
     lines.extend(audit.notes.iter().map(|note| format!("  note: {note}")));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn reading_the_history_does_not_count_as_run_time() {
+        let (elapsed_ms, read) = elapsed_ms_before(Instant::now(), || {
+            std::thread::sleep(Duration::from_millis(300));
+            "history"
+        });
+        assert_eq!(read, "history");
+        assert!(elapsed_ms < 300, "{elapsed_ms}");
+    }
 }

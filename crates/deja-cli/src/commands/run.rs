@@ -22,7 +22,7 @@ use deja_store::{
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
-use crate::commands::audit::{attach_audit, earlier_passed_ms};
+use crate::commands::audit::{attach_audit, earlier_passed_ms, elapsed_ms_before};
 use crate::commands::changed_from::validate_git_ref_syntax;
 use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
@@ -968,6 +968,7 @@ pub async fn run(
             attempt: 1,
             evidence: &evidence,
             screenshot_dir: None,
+            capture_final_screenshot: false,
         },
         &redaction,
         &deps.cancel,
@@ -1007,6 +1008,7 @@ pub async fn run(
                     attempt,
                     evidence: &evidence,
                     screenshot_dir: None,
+                    capture_final_screenshot: false,
                 },
                 &redaction,
                 &deps.cancel,
@@ -1222,8 +1224,9 @@ pub async fn run(
             Ok(())
         }
     })();
-    let earlier_ms = earlier_passed_ms(config.audit.as_ref(), &store, &identity);
-    let recorded_ms = cmd_t0.elapsed().as_millis() as u64;
+    let (recorded_ms, earlier_ms) = elapsed_ms_before(cmd_t0, || {
+        earlier_passed_ms(config.audit.as_ref(), &store, &identity)
+    });
     if persist_res.is_ok() && !deps.cancel.is_cancelled() {
         record_run_event(
             &store,

@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
-use crate::commands::audit::{attach_audit, earlier_passed_ms};
+use crate::commands::audit::{attach_audit, earlier_passed_ms, elapsed_ms_before};
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, GoalTargetFilter, INSTALLED_APP_FINGERPRINT, RunEvidence,
@@ -2159,6 +2159,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 attempt: 1,
                 evidence: &evidence,
                 screenshot_dir: Some(&first_shot_dir),
+                capture_final_screenshot: false,
             },
             &ctx.redaction,
             &ctx.deps.cancel,
@@ -2216,6 +2217,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                         attempt,
                         evidence: &evidence,
                         screenshot_dir: Some(&retry_shot_dir),
+                        capture_final_screenshot: false,
                     },
                     &ctx.redaction,
                     &ctx.deps.cancel,
@@ -2500,8 +2502,9 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             }
         };
 
-        let earlier_ms = earlier_passed_ms(ctx.config.audit.as_ref(), &shard.store, &identity);
-        let recorded_ms = goal_t0.elapsed().as_millis() as u64;
+        let (recorded_ms, earlier_ms) = elapsed_ms_before(goal_t0, || {
+            earlier_passed_ms(ctx.config.audit.as_ref(), &shard.store, &identity)
+        });
         if persist_res.is_ok() {
             record_run_event(
                 &shard.store,

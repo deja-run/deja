@@ -299,6 +299,9 @@ const CHECKPOINT_POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Upper bound on one hierarchy request while reading the settled prefix screen.
 const CHECKPOINT_SETTLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on [`FlowExecutionConfig::capture_final_screenshot`].
+const FINAL_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Configuration for [`FlowExecutor`].
 #[derive(Debug, Clone)]
 pub struct FlowExecutionConfig {
@@ -365,6 +368,9 @@ pub struct FlowExecutionConfig {
     /// Checks the screens that steps capture for accessibility and layout problems. Makes no extra
     /// driver calls.
     pub audit: Option<AuditCategories>,
+    /// Takes a screenshot when the steps of the root flow have passed without a `takeScreenshot`, before
+    /// any `onFlowComplete` hook can close the app. See [`FlowExecutionOutcome::final_screenshot`].
+    pub capture_final_screenshot: bool,
 }
 
 impl FlowExecutionConfig {
@@ -400,6 +406,7 @@ impl FlowExecutionConfig {
             random_seed: None,
             runtime_secrets: RuntimeSecrets::default(),
             audit: None,
+            capture_final_screenshot: false,
         }
     }
 
@@ -471,6 +478,9 @@ pub struct FlowExecutionOutcome {
     /// What [`FlowExecutionConfig::audit`] found. Redacted with the secrets known at that time.
     #[serde(skip)]
     pub audit: SnapshotAudit,
+    /// The PNG for [`FlowExecutionConfig::capture_final_screenshot`], or why there is none.
+    #[serde(skip)]
+    pub final_screenshot: Option<Result<Vec<u8>, String>>,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -547,6 +557,7 @@ struct RuntimeState {
     script_logs: Vec<String>,
     random: Random,
     audit: Option<ScreenAudit>,
+    final_screenshot: Option<Result<Vec<u8>, String>>,
     /// Whether the current step acted on the app, so that the last screen can be mid-transition.
     step_acted: bool,
 }
@@ -954,6 +965,7 @@ impl FlowExecutor {
             random: Random::new(self.config.random_seed),
             audit: self.screen_audit(driver.platform()),
             step_acted: false,
+            final_screenshot: None,
         };
 
         let exec_started = Instant::now();
@@ -1066,6 +1078,7 @@ impl FlowExecutor {
                     final_visible_context,
                     last_hierarchy: None,
                     audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
             Ok(()) => {
@@ -1104,6 +1117,7 @@ impl FlowExecutor {
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
                     audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
             Err(mut failed_step) => {
@@ -1207,6 +1221,7 @@ impl FlowExecutor {
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
                     audit,
+                    final_screenshot: state.final_screenshot,
                 }
             }
         }
@@ -1262,6 +1277,7 @@ impl FlowExecutor {
             final_visible_context: None,
             last_hierarchy: None,
             audit: SnapshotAudit::default(),
+            final_screenshot: None,
         }
     }
 
@@ -1678,6 +1694,16 @@ impl FlowExecutor {
                     self.execute_steps(driver, main_steps, main_lines, flow_dir, state, cancel)
                         .await
                 };
+            }
+
+            if self.config.capture_final_screenshot
+                && !is_child_flow
+                && primary_result.is_ok()
+                && state.screenshots.is_empty()
+                && !cancel.is_cancelled()
+            {
+                state.final_screenshot =
+                    Some(self.take_final_screenshot(driver, state, cancel).await);
             }
 
             // Capture the primary failing app target BEFORE running `onFlowComplete` hooks so
@@ -4957,6 +4983,25 @@ impl FlowExecutor {
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
+        }
+    }
+
+    async fn take_final_screenshot<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        state: &RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
+        let app_id = state.app_id.as_deref().unwrap_or_default();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("cancelled".to_string()),
+            taken = tokio::time::timeout(
+                FINAL_SCREENSHOT_TIMEOUT,
+                driver.take_screenshot(app_id, cancel),
+            ) => taken
+                .map_err(|_| "the device did not answer in time".to_string())?
+                .map_err(|err| self.scrub(&err.to_string())),
         }
     }
 

@@ -809,6 +809,7 @@ pub async fn run(
             attempt: 1,
             evidence: &evidence,
             screenshot_dir: None,
+            capture_final_screenshot: false,
         },
         &redaction,
         &deps.cancel,

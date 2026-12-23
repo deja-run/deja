@@ -825,7 +825,7 @@ and `deja stats`.
 With `--json`, and in the saved report, each run gets an `audit` object: `schemaVersion`, `categories`, `strict`,
 `findings` (`category`, `ruleId`, `severity`, `stepIndex`, `elementKey`, `summary`, `bounds`, `remediation`), `errorCount`,
 `warningCount`, `passed`, and `notes` on rules that could not be checked. `bounds` is `[x, y, width, height]`, in raw
-pixels on Android. Findings are redacted like the rest of the report.
+pixels on Android. At most 500 a11y and layout findings are listed, errors first; the counts include all of them. Findings are redacted like the rest of the report.
 
 ### Collect screenshots: `deja shots`
 
@@ -836,7 +836,7 @@ deja shots .maestro --out shots/new --baseline shots/old      # compare with an 
 ```
 
 It runs each flow, once per theme, and collects what `takeScreenshot` captures. A flow without that step gets one
-`final` screenshot at the end. An argument that is not an existing path is the name of a remembered goal; quote it
+`final` screenshot after its last step, before any `onFlowComplete` hook. An argument that is not an existing path is the name of a remembered goal; quote it
 if it has spaces.
 
 | Option | Meaning |
@@ -845,7 +845,7 @@ if it has spaces.
 | `--themes light,dark` | iOS simulators only. Switches the appearance between passes and restores it afterwards. |
 | `--status-bar-clean` | iOS simulators only. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. |
 | `--contact-sheet=false` | Do not write `contact-sheet.html`. |
-| `--baseline <dir>` | Compare with the `--out` directory of an earlier run. A difference does not fail the command. |
+| `--baseline <dir>` | Compare with the `--out` directory of an earlier run. Screenshots are matched by flow, name and theme from its `shots.json`, or by file name if that file is gone. A difference does not fail the command. |
 | `--device <id>`, `-e KEY=VAL` | As for `deja run`. |
 
 The directory gets `<theme>/<flow>/<name>.png` (`default/` without `--themes`), `shots.json` (also printed with

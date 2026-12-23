@@ -165,6 +165,7 @@ pub struct AuditReport {
     pub strict: bool,
     /// Errors first.
     pub findings: Vec<AuditFinding>,
+    /// Includes findings that [`MAX_AUDIT_FINDINGS`] left out.
     pub error_count: usize,
     pub warning_count: usize,
     /// `false` only for a strict audit with errors.
@@ -180,12 +181,13 @@ impl AuditReport {
         categories: AuditCategories,
         strict: bool,
         mut findings: Vec<AuditFinding>,
+        omitted: OmittedFindings,
         notes: Vec<String>,
     ) -> Self {
         findings.sort_by_key(|finding| finding.severity);
         let count = |severity| findings.iter().filter(|f| f.severity == severity).count();
-        let error_count = count(AuditSeverity::Error);
-        let warning_count = count(AuditSeverity::Warning);
+        let error_count = count(AuditSeverity::Error) + omitted.errors;
+        let warning_count = count(AuditSeverity::Warning) + omitted.warnings;
         Self {
             schema_version: AUDIT_SCHEMA_VERSION,
             categories,
@@ -326,6 +328,8 @@ fn is_interactive(platform: &str, element_type: &str) -> bool {
             | "stepper"
             | "disclosuretriangle"
     ) || (kind == "textview" && platform.eq_ignore_ascii_case("ios"))
+        // A list box is one control, and its options are clicked one by one.
+        || (matches!(kind.as_str(), "listbox" | "option") && platform.eq_ignore_ascii_case("web"))
 }
 
 fn is_scroll_container(element_type: &str) -> bool {
@@ -410,10 +414,18 @@ const INTERACTIVE_OVERLAP: Rule = Rule {
     remediation: "Move the controls apart, or hide the one that is covered.",
 };
 
+/// Findings that were counted, but are not listed because of [`MAX_AUDIT_FINDINGS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OmittedFindings {
+    pub errors: usize,
+    pub warnings: usize,
+}
+
 /// What a [`SnapshotAuditor`] found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnapshotAudit {
     pub findings: Vec<AuditFinding>,
+    pub omitted: OmittedFindings,
     /// Why a rule could not be checked.
     pub notes: Vec<String>,
 }
@@ -425,7 +437,7 @@ pub struct SnapshotAuditor {
     redact: Box<dyn Fn(&str) -> String + Send + Sync>,
     seen: BTreeSet<(&'static str, String)>,
     findings: Vec<AuditFinding>,
-    dropped: bool,
+    omitted: OmittedFindings,
     unknown_density: bool,
 }
 
@@ -440,7 +452,7 @@ impl SnapshotAuditor {
             redact: Box::new(redact),
             seen: BTreeSet::new(),
             findings: Vec::new(),
-            dropped: false,
+            omitted: OmittedFindings::default(),
             unknown_density: false,
         }
     }
@@ -517,17 +529,22 @@ impl SnapshotAuditor {
                 SMALL_TAP_TARGET.id
             ));
         }
-        if self.dropped {
+        let omitted = self.omitted.errors + self.omitted.warnings;
+        if omitted > 0 {
             notes.push(format!(
-                "only the first {MAX_AUDIT_FINDINGS} a11y and layout findings are listed"
+                "only {} of {} a11y and layout findings are listed",
+                self.findings.len(),
+                self.findings.len() + omitted
             ));
         }
         SnapshotAudit {
             findings: self.findings,
+            omitted: self.omitted,
             notes,
         }
     }
 
+    /// Lists a new finding. When the list is full, an error replaces a warning.
     fn add(
         &mut self,
         rule: &Rule,
@@ -541,8 +558,24 @@ impl SnapshotAuditor {
             return;
         }
         if self.findings.len() >= MAX_AUDIT_FINDINGS {
-            self.dropped = true;
-            return;
+            let last_warning = (rule.severity == AuditSeverity::Error)
+                .then(|| {
+                    self.findings
+                        .iter()
+                        .rposition(|finding| finding.severity != AuditSeverity::Error)
+                })
+                .flatten();
+            if let Some(index) = last_warning {
+                self.findings.remove(index);
+                self.omitted.warnings += 1;
+            } else {
+                match rule.severity {
+                    AuditSeverity::Error => self.omitted.errors += 1,
+                    _ => self.omitted.warnings += 1,
+                }
+                self.seen.insert(seen);
+                return;
+            }
         }
         self.findings.push(AuditFinding {
             category: rule.category,
@@ -980,6 +1013,74 @@ mod tests {
     }
 
     #[test]
+    fn errors_count_and_are_listed_even_after_the_list_is_full() {
+        let ids: Vec<String> = (0..MAX_AUDIT_FINDINGS + 5)
+            .map(|i| format!("id{i}"))
+            .collect();
+        let warnings = ids.iter().enumerate();
+        let warnings = warnings
+            .map(|(i, id)| AuditNode {
+                parent_index: Some(10_000 + i),
+                ..button(i, id, [0.0, 0.0, 20.0, 20.0])
+            })
+            .collect();
+        let unlabeled = |x: usize| button(x, "", [x as f64, 0.0, 50.0, 50.0]);
+        let mut auditor = SnapshotAuditor::new("a11y".parse().unwrap(), str::to_string);
+        auditor.observe(0, &screen("ios", warnings));
+        auditor.observe(1, &screen("ios", vec![unlabeled(7)]));
+        let audit = auditor.finish();
+        assert_eq!(audit.findings.len(), MAX_AUDIT_FINDINGS);
+        assert_eq!((audit.omitted.errors, audit.omitted.warnings), (0, 6));
+        assert!(
+            audit.notes[0].contains("only 500 of 506"),
+            "{:?}",
+            audit.notes
+        );
+        let categories = AuditCategories::all();
+        let report = AuditReport::new(categories, true, audit.findings, audit.omitted, audit.notes);
+        assert!(!report.passed);
+        assert_eq!((report.error_count, report.warning_count), (1, 505));
+        assert_eq!(report.findings[0].rule_id, "a11y.missing-label");
+
+        // More errors than fit are still all counted, each one once.
+        let mut auditor = SnapshotAuditor::new("a11y".parse().unwrap(), str::to_string);
+        for _ in 0..2 {
+            let nodes = (0..MAX_AUDIT_FINDINGS + 3).map(unlabeled).collect();
+            auditor.observe(0, &screen("ios", nodes));
+        }
+        assert_eq!(auditor.finish().omitted.errors, 3);
+    }
+
+    #[test]
+    fn every_interactive_type_of_the_web_driver_is_checked() {
+        for kind in [
+            "Button",
+            "Link",
+            "TextField",
+            "SecureTextField",
+            "SearchField",
+            "TextArea",
+            "CheckBox",
+            "RadioButton",
+            "Switch",
+            "ComboBox",
+            "ListBox",
+            "Option",
+            "Tab",
+            "Slider",
+            "MenuItem",
+        ] {
+            let mut node = button(1, "", [0.0, 0.0, 50.0, 50.0]);
+            node.element_type = kind;
+            let rules = found(&screen("web", vec![node]));
+            assert_eq!(rules, [pair("a11y.missing-label", &format!("{kind}@0,0"))]);
+        }
+        for kind in ["ListItem", "Group", "Heading", "List"] {
+            assert!(!is_interactive("web", kind), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_tree_with_a_parent_cycle_ends() {
         let mut nodes = vec![
             button(1, "", [0.0, 0.0, 50.0, 50.0]),
@@ -1020,7 +1121,13 @@ mod tests {
         let warning = audit_step_duration(0, "back", 2, 1).unwrap();
         let report = |strict, findings: &[&AuditFinding]| {
             let findings = findings.iter().map(|f| (*f).clone()).collect();
-            AuditReport::new(AuditCategories::all(), strict, findings, Vec::new())
+            AuditReport::new(
+                AuditCategories::all(),
+                strict,
+                findings,
+                OmittedFindings::default(),
+                Vec::new(),
+            )
         };
         assert!(report(false, &[&error]).passed);
         assert!(report(true, &[&warning]).passed);

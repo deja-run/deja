@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,6 +116,7 @@ struct Device {
     cancel_on_launch: Option<CancellationToken>,
     hierarchy_calls: Arc<AtomicUsize>,
     shutdowns: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
     screen: Arc<Screen>,
 }
 
@@ -189,6 +190,7 @@ impl Device {
             cancel_on_launch: None,
             hierarchy_calls: Arc::default(),
             shutdowns: Arc::default(),
+            stopped: Arc::default(),
             screen: Arc::new(Screen {
                 appearance: Mutex::new(Appearance::Dark),
                 log: Mutex::default(),
@@ -245,6 +247,7 @@ impl PlatformDriver for Device {
                 run.cancel();
             }
             tokio::time::sleep(self.launch_delay).await;
+            self.stopped.store(false, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -270,12 +273,25 @@ impl PlatformDriver for Device {
         Box::pin(async { Ok(hierarchy) })
     }
 
+    fn stop_app<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
     fn take_screenshot<'a>(
         &'a self,
         _app_id: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        let png = screenshot(*self.screen.appearance.lock().unwrap());
+        let png = if self.stopped.load(Ordering::SeqCst) {
+            b"home screen".to_vec()
+        } else {
+            screenshot(*self.screen.appearance.lock().unwrap())
+        };
         Box::pin(async { Ok(png) })
     }
 
@@ -295,7 +311,6 @@ impl PlatformDriver for Device {
 
     accept! {
         ensure_session();
-        stop_app(app_id: &'a str);
         kill_app(app_id: &'a str);
         clear_state(app_id: &'a str);
         clear_keychain();
@@ -866,4 +881,159 @@ async fn shots_takes_goals_and_checks_its_arguments() {
         assert_eq!(code, 2, "{report}");
         assert!(report["error"]["message"].as_str().unwrap().contains("iOS"));
     }
+}
+
+#[tokio::test]
+async fn shots_planning_errors_hide_suite_secrets() {
+    let ws = Workspace::new("shots-plan-secret");
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+    ws.write(
+        "flows/config.yaml",
+        "appId: ${API_TOKEN}\nenv:\n  API_TOKEN: tok-from-suite-1234\n",
+    );
+    for json in [&[][..], &["--json"]] {
+        let args = [&["shots", "flows"], json].concat();
+        let (code, output) = deja(&ws, &Device::new(), &args).await;
+        assert_eq!(code, 2, "{output:?}");
+        let text = format!("{}{}", output.stdout, output.stderr);
+        assert!(text.contains("config.yaml is for app"), "{text}");
+        assert!(!text.contains("tok-from-suite"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn shots_refuses_a_baseline_that_is_the_output_under_another_name() {
+    let ws = Workspace::new("shots-alias");
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+    let device = Device::new();
+    let first = ["shots", "flows/login.yaml", "--out", "shots"];
+    assert_eq!(deja(&ws, &device, &first).await.0, 0);
+    let before = fs::read(ws.0.join("shots/shots.json")).unwrap();
+    // Where case matters, `Shots` does not exist, which is refused as well.
+    for (out, baseline) in [
+        ("shots", "Shots"),
+        ("Shots", "shots"),
+        ("SHOTS/new", "shots"),
+        ("shots", "SHOTS/default"),
+    ] {
+        if !ws.0.join(out.split('/').next().unwrap()).exists() {
+            continue;
+        }
+        let args = [
+            "shots",
+            "flows/login.yaml",
+            "--out",
+            out,
+            "--baseline",
+            baseline,
+        ];
+        let (code, report) = deja_json(&ws, &device, &args).await;
+        assert_eq!(code, 2, "{out} {baseline}: {report}");
+        assert_eq!(report["error"]["code"], "INVALID_BASELINE", "{report}");
+    }
+    assert_eq!(fs::read(ws.0.join("shots/shots.json")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn final_screenshot_is_taken_before_completion_hooks() {
+    let ws = Workspace::new("shots-hooks");
+    ws.write(
+        "own/a.yaml",
+        &format!("appId: {APP}\nonFlowComplete:\n  - stopApp\n---\n- launchApp\n"),
+    );
+    ws.flow("suite/b.yaml", "- launchApp\n");
+    ws.write("suite/config.yaml", "onFlowComplete:\n  - stopApp\n");
+    let device = Device::new();
+    let (code, report) = deja_json(&ws, &device, &["shots", "own/a.yaml", "suite"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(device.stopped.load(Ordering::SeqCst), "the hooks did run");
+    let shots = report["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 2);
+    for shot in shots {
+        assert_eq!(shot["name"], "final");
+        let file = ws.0.join(shot["images"][0]["path"].as_str().unwrap());
+        assert_eq!(fs::read(file).unwrap(), screenshot(Appearance::Dark));
+    }
+}
+
+#[tokio::test]
+async fn baseline_matches_screens_by_name_and_not_by_file() {
+    let ws = Workspace::new("baseline-identity");
+    let device = Device::new();
+    // `a!` and `a?` both want to be `a.png`. They look different, and swap places in the second run.
+    let flow = |first: &str, second: &str| {
+        format!(
+            "- launchApp\n- takeScreenshot: \"{first}\"\n- stopApp\n- takeScreenshot: \"{second}\"\n"
+        )
+    };
+    ws.flow("flows/login.yaml", &flow("a!", "a?"));
+    let old = ["shots", "flows/login.yaml", "--out", "old"];
+    let (code, report) = deja_json(&ws, &device, &old).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        report["shots"][1]["images"][0]["path"],
+        "old/default/flows-login/a-2.png"
+    );
+
+    ws.flow(
+        "flows/login.yaml",
+        "- stopApp\n- takeScreenshot: \"a?\"\n- launchApp\n- takeScreenshot: \"a!\"\n- takeScreenshot: a\n",
+    );
+    // The baseline can have been moved, for example as a CI artifact.
+    fs::rename(ws.0.join("old"), ws.0.join("moved")).unwrap();
+    let new = [
+        "shots",
+        "flows/login.yaml",
+        "--out",
+        "new",
+        "--baseline",
+        "moved",
+    ];
+    let (code, report) = deja_json(&ws, &device, &new).await;
+    assert_eq!(code, 0, "{report}");
+    let baseline = |i: usize| &report["shots"][i]["images"][0]["baseline"];
+    assert_eq!(baseline(0)["changedPct"], 0.0, "{report}");
+    assert_eq!(baseline(1)["changedPct"], 0.0, "{report}");
+    assert_eq!(baseline(2)["status"], "missing", "{report}");
+
+    // Without a report, file names are all there is. A broken one is an error.
+    fs::remove_file(ws.0.join("moved/shots.json")).unwrap();
+    let (code, report) = deja_json(&ws, &device, &new).await;
+    assert_eq!(code, 0, "{report}");
+    assert_ne!(
+        report["shots"][0]["images"][0]["baseline"]["status"],
+        "missing"
+    );
+    ws.write(
+        "moved/shots.json",
+        "{\"kind\":\"deja-shots\",\"schemaVersion\":1}",
+    );
+    let (code, report) = deja_json(&ws, &device, &new).await;
+    assert_eq!(
+        (code, &report["error"]["code"]),
+        (2, &json!("INVALID_BASELINE"))
+    );
+}
+
+#[tokio::test]
+async fn strict_audit_fails_when_an_error_follows_a_full_list_of_warnings() {
+    let ws = Workspace::new("strict-cap");
+    ws.flow("flows/a.yaml", TAP_FLOW);
+    let mut device = Device::new();
+    for i in 0..600 {
+        let mut small = button(&format!("small {i}"), UiRect::new(300.0, 300.0, 10.0, 10.0));
+        small.index = 10 + i;
+        small.parent_index = Some(10_000 + i);
+        device.nodes.push(small);
+    }
+    let mut icon = button("", UiRect::new(200.0, 20.0, 60.0, 60.0));
+    icon.index = 2;
+    device.nodes.push(icon);
+    let args = ["test", "flows/a.yaml", "--audit", "a11y", "--audit-strict"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 1);
+    let audit = &report["goals"][0]["report"]["audit"];
+    assert_eq!(audit["errorCount"], 1);
+    assert_eq!(audit["warningCount"], 600);
+    assert_eq!(audit["findings"].as_array().unwrap().len(), 500);
 }

@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::{CoreError, FlowClosure, RunCommand, collect_flow_closure};
 use deja_driver_ios::Appearance;
@@ -36,8 +36,8 @@ use crate::exit_codes::{
     exit_code_for_outcome, exit_code_for_store_error,
 };
 use crate::fs_safe::{
-    create_private_dir_confined, is_symlink_or_escapes, lexical_normalize, open_read_nofollow,
-    path_inside, write_atomic_nofollow_excl_with_mode,
+    FileIdentity, create_private_dir_confined, is_symlink_or_escapes, lexical_normalize,
+    open_read_nofollow, path_inside, write_atomic_nofollow_excl_with_mode,
 };
 use crate::output::{OutputSink, RedactionContext, workspace_relative_display};
 
@@ -46,7 +46,6 @@ const REPORT_SCHEMA_VERSION: u32 = 1;
 const REPORT_FILE: &str = "shots.json";
 const SHEET_FILE: &str = "contact-sheet.html";
 const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
-const FINAL_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Name of the screenshot of a flow that takes none itself.
 const FINAL_SHOT: &str = "final";
 const MAX_SLUG_CHARS: usize = 80;
@@ -76,7 +75,7 @@ struct Plan {
     flows: Vec<PlannedFlow>,
     fingerprint: String,
     out: PathBuf,
-    baseline: Option<PathBuf>,
+    baseline: Option<Baseline>,
     /// `None` runs the flows once, with the theme the device has.
     themes: Vec<Option<Appearance>>,
 }
@@ -244,7 +243,7 @@ async fn plan(
     let baseline = args
         .baseline
         .as_deref()
-        .map(|dir| resolve_baseline(dir, &deps.cwd, &out))
+        .map(|dir| Baseline::open(dir, &deps.cwd, &out))
         .transpose()
         .map_err(|message| ShotsError("INVALID_BASELINE", message, EXIT_USAGE_OR_CONFIG))?;
 
@@ -254,16 +253,31 @@ async fn plan(
     for arg in &args.flows {
         let path = lexical_normalize(&deps.cwd.join(arg));
         if path.exists() {
-            plan_path(&path, &config, &mut seen_paths, &mut known_env, &mut flows)?;
+            let mut context = SuiteContext {
+                config: &config,
+                deps,
+                known_env: &mut known_env,
+                redaction,
+            };
+            plan_path(&path, &mut context, &mut seen_paths, &mut flows)?;
         } else if arg.ends_with(".yaml") || arg.ends_with(".yml") {
             return Err(usage(format!("no such flow file: {arg}")));
         } else {
             goals.push(arg.clone());
         }
     }
-    let fingerprint = plan_goals(goals, &config, deps, &mut known_env, &mut flows).await?;
+    let fingerprint = plan_goals(
+        goals,
+        SuiteContext {
+            config: &config,
+            deps,
+            known_env: &mut known_env,
+            redaction,
+        },
+        &mut flows,
+    )
+    .await?;
 
-    *redaction = redaction_with(&config, deps, &known_env);
     let mut slugs = HashSet::new();
     for flow in &mut flows {
         validate_run_app_id_confinement(&flow.closure, &flow.config)
@@ -296,14 +310,31 @@ fn redaction_with(
     )
 }
 
+/// What planning learns about secrets on the way.
+struct SuiteContext<'a> {
+    config: &'a LoadedConfig,
+    deps: &'a CliDeps,
+    known_env: &'a mut BTreeSet<(String, String)>,
+    redaction: &'a mut RedactionContext,
+}
+
+impl SuiteContext<'_> {
+    /// Hides the secrets in `env` from here on. Call this before anything that can fail with a message
+    /// about the flows they come from.
+    fn learn(&mut self, env: impl IntoIterator<Item = (String, String)>) {
+        self.known_env.extend(env);
+        *self.redaction = redaction_with(self.config, self.deps, self.known_env);
+    }
+}
+
 /// Adds the flow at `path`, or all flows of the suite there, set up as `deja test` would.
 fn plan_path(
     path: &Path,
-    config: &LoadedConfig,
+    context: &mut SuiteContext<'_>,
     seen_paths: &mut HashSet<PathBuf>,
-    known_env: &mut BTreeSet<(String, String)>,
     flows: &mut Vec<PlannedFlow>,
 ) -> Result<(), ShotsError> {
+    let config = context.config;
     let invalid = |message: String| ShotsError("INVALID_SUITE", message, EXIT_USAGE_OR_CONFIG);
     let mut suite = Suite::discover(&SuiteOptions {
         workspace_root: &config.workspace_root,
@@ -311,10 +342,6 @@ fn plan_path(
         config_file: None,
     })
     .map_err(|err| invalid(err.to_string()))?;
-    suite
-        .select(&Default::default())
-        .map_err(|err| invalid(err.to_string()))?;
-
     let mut config = config.clone();
     let mut env = suite.config.env.clone();
     env.extend(std::mem::take(&mut config.env));
@@ -330,7 +357,10 @@ fn plan_path(
         closures.insert(flow.to_path_buf(), closure);
         shared
     });
-    known_env.extend(inputs.env);
+    context.learn(inputs.env);
+    suite
+        .select(&Default::default())
+        .map_err(|err| invalid(err.to_string()))?;
     check_suite_app(&suite, &config)
         .map_err(|message| ShotsError("APP_ID_CONFINEMENT", message, EXIT_USAGE_OR_CONFIG))?;
     config.workspace_hooks = suite.hooks.take().map(Arc::new);
@@ -358,11 +388,10 @@ fn plan_path(
 /// any flow runs.
 async fn plan_goals(
     goals: Vec<String>,
-    config: &LoadedConfig,
-    deps: &CliDeps,
-    known_env: &mut BTreeSet<(String, String)>,
+    mut context: SuiteContext<'_>,
     flows: &mut Vec<PlannedFlow>,
 ) -> Result<String, ShotsError> {
+    let (config, deps) = (context.config, context.deps);
     let Some(ref build_path) = config.build_path else {
         if let Some(goal) = goals.first() {
             return Err(usage(format!(
@@ -381,11 +410,11 @@ async fn plan_goals(
         }
         let consumer = build_consumer_flows(config)
             .map_err(|message| ShotsError("INVALID_MANIFEST", message, EXIT_USAGE_OR_CONFIG))?;
-        let context =
+        let driver_context =
             build_driver_context(config, deps, config.timeout_ms, Some(fingerprint.clone()));
         let runtime = deps
             .driver_factory
-            .resolve_runtime(&context, &deps.cancel)
+            .resolve_runtime(&driver_context, &deps.cancel)
             .await
             .map_err(|err| ShotsError("DRIVER_ERROR", err.to_string(), err.exit_code()))?;
         let shared = Arc::new(config.clone());
@@ -418,12 +447,12 @@ async fn plan_goals(
                     ));
                 }
             };
+            context.learn(closure_env(&closure, &config.env, &config.env_overrides));
             if consumer.is_some() {
                 check_closure_forbidden_values(&closure, &config.forbidden_values).map_err(
                     |message| ShotsError("FORBIDDEN_SECRET", message, EXIT_USAGE_OR_CONFIG),
                 )?;
             }
-            known_env.extend(closure_env(&closure, &config.env, &config.env_overrides));
             flows.push(PlannedFlow {
                 label: goal.text,
                 slug: String::new(),
@@ -528,20 +557,124 @@ fn is_shots_report(path: &Path) -> bool {
         .is_some_and(|report| report["kind"] == REPORT_KIND)
 }
 
-fn resolve_baseline(raw: &Path, cwd: &Path, out: &Path) -> Result<PathBuf, String> {
-    let shown = raw.display();
-    let path = lexical_normalize(&cwd.join(raw));
-    let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-    let canonical = fs::canonicalize(&path)
-        .ok()
-        .filter(|_| is_dir)
-        .ok_or_else(|| format!("`--baseline` is not a directory: {shown}"))?;
-    if canonical == out || path_inside(&canonical, out) || path_inside(out, &canonical) {
-        return Err(format!(
-            "`--baseline` and `--out` must be separate directories: {shown}"
-        ));
+/// Identifies a screenshot across runs. File names do not: which one of `a?` and `a!` becomes
+/// `a.png` depends on the order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ShotKey {
+    flow: String,
+    name: String,
+    theme: String,
+    /// Counts screens whose flow and name are the same, which redaction can cause.
+    occurrence: usize,
+}
+
+impl ShotKey {
+    fn new(flow: &str, name: &str, theme: &str, occurrence: usize) -> Self {
+        Self {
+            flow: flow.to_string(),
+            name: name.to_string(),
+            theme: theme.to_string(),
+            occurrence,
+        }
     }
-    Ok(canonical)
+}
+
+/// The results of an earlier `deja shots`.
+struct Baseline {
+    dir: PathBuf,
+    /// Files relative to `dir`, from its report. `None` if it has no report, for example because only
+    /// the pictures were kept; then files are matched by name.
+    files: Option<BTreeMap<ShotKey, PathBuf>>,
+}
+
+impl Baseline {
+    fn open(raw: &Path, cwd: &Path, out: &Path) -> Result<Self, String> {
+        let shown = raw.display();
+        let path = lexical_normalize(&cwd.join(raw));
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        let dir = fs::canonicalize(&path)
+            .ok()
+            .filter(|_| is_dir)
+            .ok_or_else(|| format!("`--baseline` is not a directory: {shown}"))?;
+        if is_same_or_inside(&dir, out) || is_same_or_inside(out, &dir) {
+            return Err(format!(
+                "`--baseline` and `--out` must be separate directories: {shown}"
+            ));
+        }
+        let report = dir.join(REPORT_FILE);
+        let files = match fs::symlink_metadata(&report) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            _ => Some(
+                read_bounded(&report)
+                    .ok()
+                    .and_then(|bytes| baseline_files(&serde_json::from_slice(&bytes).ok()?))
+                    .ok_or_else(|| {
+                        format!("`--baseline` {shown} has no complete report in {REPORT_FILE}")
+                    })?,
+            ),
+        };
+        Ok(Self { dir, files })
+    }
+
+    /// `relative` is where the new screenshot is in its own directory.
+    fn compare(
+        &self,
+        key: &ShotKey,
+        relative: &Path,
+        png: &[u8],
+        pixels: Option<&Pixels>,
+    ) -> PixelDiff {
+        match &self.files {
+            Some(files) => match files.get(key) {
+                Some(file) => compare_with_baseline(&self.dir, file, png, pixels),
+                None => PixelDiff::Missing,
+            },
+            None => compare_with_baseline(&self.dir, relative, png, pixels),
+        }
+    }
+}
+
+/// The screenshots listed in a report, or `None` if it is not a finished report of `deja shots`.
+fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, PathBuf>> {
+    if report["kind"] != REPORT_KIND || report["schemaVersion"] != REPORT_SCHEMA_VERSION {
+        return None;
+    }
+    // The directory can have been moved since, so only the part below it counts.
+    let out_dir = Path::new(report["outDir"].as_str()?);
+    let mut files = BTreeMap::new();
+    let mut occurrences: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for shot in report["shots"].as_array()? {
+        let (flow, name) = (shot["flow"].as_str()?, shot["name"].as_str()?);
+        let count = occurrences.entry((flow, name)).or_insert(0);
+        for image in shot["images"].as_array()? {
+            let file = Path::new(image["path"].as_str()?)
+                .strip_prefix(out_dir)
+                .ok()?;
+            if !file
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return None;
+            }
+            let key = ShotKey::new(flow, name, image["theme"].as_str()?, *count);
+            files.insert(key, file.to_path_buf());
+        }
+        *count += 1;
+    }
+    Some(files)
+}
+
+/// Whether `path` is `dir` or below it. Compares the directories themselves where possible, since a
+/// file system that ignores case knows one directory by several names. `path` need not exist.
+fn is_same_or_inside(path: &Path, dir: &Path) -> bool {
+    let identity = |path: &Path| {
+        let meta = fs::metadata(path).ok().filter(|_| cfg!(unix))?;
+        Some(FileIdentity::from_metadata(&meta))
+    };
+    let dir_identity = identity(dir);
+    path.ancestors().any(|ancestor| {
+        ancestor == dir || (dir_identity.is_some() && identity(ancestor) == dir_identity)
+    })
 }
 
 fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
@@ -874,6 +1007,7 @@ async fn run_flow(
             attempt: 1,
             evidence: &evidence,
             screenshot_dir: Some(dir),
+            capture_final_screenshot: true,
         },
         redaction,
         &deps.cancel,
@@ -903,9 +1037,13 @@ async fn run_flow(
             .map(|artifact| artifact.path)
             .collect(),
     };
-    if run.passed && shots.is_empty() && !deps.cancel.is_cancelled() {
-        match final_screenshot(flow, dir, driver, deps).await {
-            Ok(file) => shots.push((FINAL_SHOT.to_string(), file)),
+    if let Some(taken) = attempt.final_screenshot {
+        let file = dir.join(format!("{FINAL_SHOT}.png"));
+        let saved = taken.and_then(|png| write_private(&file, &png).map_err(|err| err.to_string()));
+        match saved {
+            // The flow's own hooks can have taken one with this name since.
+            Ok(()) if shots.iter().any(|(_, other)| *other == file) => {}
+            Ok(()) => shots.insert(0, (FINAL_SHOT.to_string(), file)),
             Err(message) => {
                 run.passed = false;
                 run.errors.push(
@@ -916,26 +1054,6 @@ async fn run_flow(
         }
     }
     (run, shots)
-}
-
-async fn final_screenshot(
-    flow: &PlannedFlow,
-    dir: &Path,
-    driver: &dyn PlatformDriver,
-    deps: &CliDeps,
-) -> Result<PathBuf, String> {
-    let png = tokio::select! {
-        () = deps.cancel.cancelled() => return Err("cancelled".to_string()),
-        taken = tokio::time::timeout(
-            FINAL_SCREENSHOT_TIMEOUT,
-            driver.take_screenshot(&flow.config.app_id, &deps.cancel),
-        ) => taken
-            .map_err(|_| "the device did not answer in time".to_string())?
-            .map_err(|err| err.to_string())?,
-    };
-    let path = dir.join(format!("{FINAL_SHOT}.png"));
-    write_private(&path, &png).map_err(|err| err.to_string())?;
-    Ok(path)
 }
 
 /// Copies the screenshots from staging into the output directory and compares them. Handles one screen
@@ -968,10 +1086,14 @@ fn save_shots(
     }
     screens.sort_by_key(|(flow, ..)| *flow);
 
+    let mut occurrences: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut taken: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
     let (mut shots, mut cards) = (Vec::new(), Vec::new());
     for (flow_index, name, captures) in screens {
         let flow = &plan.flows[flow_index];
+        let count = occurrences.entry((flow.label.as_str(), name)).or_insert(0);
+        let occurrence = *count;
+        *count += 1;
         let file_name = format!(
             "{}.png",
             unique_slug(name, taken.entry(flow_index).or_default())
@@ -986,11 +1108,12 @@ fn save_shots(
             create_private_dir_confined(root, &plan.out.join(capture.theme))?;
             create_private_dir_confined(root, &plan.out.join(capture.theme).join(&flow.slug))?;
             let path = plan.out.join(&relative);
+            let key = ShotKey::new(&flow.label, name, capture.theme, occurrence);
             write_private(&path, &png)?;
             let baseline = plan
                 .baseline
-                .as_deref()
-                .map(|dir| compare_with_baseline(dir, &relative, &png, pixels.as_ref()));
+                .as_ref()
+                .map(|baseline| baseline.compare(&key, &relative, &png, pixels.as_ref()));
             if with_cards {
                 sheet_images.push(SheetImage {
                     theme: capture.theme.to_string(),

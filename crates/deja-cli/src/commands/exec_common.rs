@@ -800,6 +800,8 @@ pub struct ExecutedAttempt {
     pub artifacts: Vec<RunArtifact>,
     /// What `takeScreenshot` wrote, in order.
     pub screenshots: Vec<TakenScreenshot>,
+    /// Only with [`AttemptOutput::capture_final_screenshot`]. The error is redacted.
+    pub final_screenshot: Option<Result<Vec<u8>, String>>,
     /// How the attempt used app-state checkpoints (`None` when disabled).
     pub checkpoint: Option<deja_flow::CheckpointReport>,
     /// Redacted accessibility and layout findings. Empty without `--audit`.
@@ -823,6 +825,8 @@ pub struct AttemptOutput<'a> {
     /// Isolates `takeScreenshot` paths per goal and attempt in batch runs, via
     /// [`FlowExecutionConfig::screenshot_dir_override`].
     pub screenshot_dir: Option<&'a Path>,
+    /// See [`FlowExecutionConfig::capture_final_screenshot`].
+    pub capture_final_screenshot: bool,
 }
 
 /// Execute a single flow closure on an already-attached `driver` exclusively from the
@@ -867,6 +871,7 @@ pub async fn execute_single_attempt(
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();
     exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    exec_cfg.capture_final_screenshot = output.capture_final_screenshot;
     exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
@@ -981,6 +986,10 @@ pub async fn execute_single_attempt(
         errors,
         artifacts,
         screenshots,
+        final_screenshot: outcome
+            .final_screenshot
+            .take()
+            .map(|taken| taken.map_err(|err| redaction.redact_str(&err))),
         checkpoint: outcome.checkpoint.clone(),
         audit,
     }
