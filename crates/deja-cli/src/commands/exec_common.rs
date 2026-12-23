@@ -874,6 +874,13 @@ pub async fn execute_single_attempt(
     exec_cfg.capture_final_screenshot = output.capture_final_screenshot;
     exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
+    let trace = output
+        .evidence
+        .trace()
+        .map(|trace| trace.attempt(output.attempt));
+    exec_cfg.trace = trace
+        .clone()
+        .map(|sink| sink as Arc<dyn deja_flow::StepTraceSink>);
 
     let main_source = closure
         .files
@@ -972,6 +979,9 @@ pub async fn execute_single_attempt(
         };
         artifacts.extend(evidence.save(driver, &mut outcome, duration_ms).await);
     }
+    if let Some(trace) = trace {
+        trace.finish(&outcome, &runtime_secrets);
+    }
 
     ExecutedAttempt {
         started_at,
@@ -992,6 +1002,35 @@ pub async fn execute_single_attempt(
             .map(|taken| taken.map_err(|err| redaction.redact_str(&err))),
         checkpoint: outcome.checkpoint.clone(),
         audit,
+    }
+}
+
+/// Saves the trace of a run made with `--trace` and lists it in `report`, which must be complete
+/// otherwise. A failure here only warns: it must not change the result of the run.
+pub fn save_run_trace(
+    evidence: &RunEvidence,
+    report: &mut CliRunReport,
+    workspace_root: &Path,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) {
+    let Some(trace) = evidence.trace() else {
+        return;
+    };
+    match trace.save(report, workspace_root, redaction) {
+        Ok(path) => {
+            deps.output
+                .writeln_stderr(&redaction.redact_str(&format!("deja note: trace: {path}")));
+            report.core.artifacts.push(RunArtifact {
+                kind: ArtifactKind::Trace,
+                path,
+                sha256: None,
+                attempt: None,
+            });
+        }
+        Err(err) => deps.output.writeln_stderr(
+            &redaction.redact_str(&format!("deja warning: could not save the trace: {err}")),
+        ),
     }
 }
 

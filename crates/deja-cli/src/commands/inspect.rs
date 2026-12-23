@@ -74,7 +74,7 @@ fn resolve_target_path(cwd: &Path, target: &str) -> PathBuf {
     }
 }
 
-fn load_optional_static_config(
+pub(crate) fn load_optional_static_config(
     explicit_config: Option<&Path>,
     deps: &CliDeps,
 ) -> Result<Option<LoadedConfig>, String> {

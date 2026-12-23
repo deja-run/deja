@@ -425,6 +425,7 @@ fn plan(
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),
+        trace: args.trace.clone(),
         flow: None,
         device: None,
         store: None,

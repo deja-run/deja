@@ -22,3 +22,4 @@ pub mod runner;
 pub mod shots;
 pub mod stats;
 pub mod test_suite;
+pub mod trace;

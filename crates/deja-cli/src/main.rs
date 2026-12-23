@@ -110,6 +110,8 @@ mod tests {
             "stats",
             "shots",
             "inspect",
+            "trace build",
+            "trace inspect",
             "runner warmup",
             "daemon",
             "mcp",

@@ -997,6 +997,7 @@ async fn run_flow(
     let mut evidence = RunEvidence::new(
         &flow.config.workspace_root,
         &allocate_report_rel_path(RunCommand::Run),
+        None,
     );
     let attempt = execute_single_attempt(
         driver,
