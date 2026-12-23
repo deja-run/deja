@@ -1087,3 +1087,60 @@ env:
     assert_eq!(failed["command"], "toggleAirplaneMode", "{report:#}");
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_replays_and_breaks_the_network_without_a_server() {
+    let ws = TempDirGuard::new("net-ws");
+    let tmp = TempDirGuard::new("net-tmp");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    fs::write(
+        public.join("index.html"),
+        "<!doctype html><p id=out>loading</p><script src=app.js></script>",
+    )
+    .unwrap();
+    fs::write(
+        public.join("app.js"),
+        "const show = text => { document.getElementById('out').textContent = text }\nfetch('/api/order').then(async r => show(r.ok ? 'Order ' + (await r.json()).orderNumber : 'Failed ' + r.status))\n",
+    )
+    .unwrap();
+    let server = FixtureWebServer::start(public, "WC-1001");
+    let app = format!("http://127.0.0.1:{}/", server.port());
+    let config = serde_json::json!({
+        "workspaceRoot": ".",
+        "platform": "web",
+        "appId": app,
+        "adapter": "maestro-web/v1",
+        "browser": "chromium",
+        "device": "chromium",
+        "buildPath": "public"
+    });
+    fs::write(ws.path().join("deja.config.json"), config.to_string()).unwrap();
+    for (name, text) in [("ok", "Order WC-1001"), ("broken", "Failed 503")] {
+        fs::write(
+            ws.path().join(format!("{name}.yaml")),
+            format!("appId: {app}\n---\n- launchApp\n- assertVisible: {text}\n"),
+        )
+        .unwrap();
+    }
+    let test = |args: &[&str]| {
+        let out = run_deja(ws.path(), tmp.path(), &[&["test"], args].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{args:?} {stderr}");
+        stderr
+    };
+    test(&["ok.yaml", "--record-net", "shop.json"]);
+    drop(server);
+    let stderr = test(&["ok.yaml", "--replay-net", "shop.json"]);
+    assert!(stderr.contains("replayed="), "{stderr}");
+    let rule = "GET:/api/*=503";
+    let args = [
+        "broken.yaml",
+        "--replay-net",
+        "shop.json",
+        "--net-fault",
+        rule,
+    ];
+    assert!(test(&args).contains("faulted=1"));
+}

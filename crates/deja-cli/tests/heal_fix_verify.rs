@@ -140,6 +140,7 @@ impl Ws {
             doctor_probes: Arc::new(NoProbes),
             cancel: CancellationToken::new(),
             cancel_signal: Arc::new(AtomicU8::new(0)),
+            net: None,
         };
         let args = ["deja"].iter().chain(args).map(|arg| (*arg).to_string());
         let code = run_cli_from_args(args.collect::<Vec<_>>(), &deps).await;

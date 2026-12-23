@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::McpArgs;
+use crate::commands::exec_common::without_net_proxy;
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
@@ -42,7 +43,7 @@ impl CliMcpDriverFactory {
             headless: ctx.headless,
             screen_size: ctx.screen_size.clone(),
             timeout_ms: ctx.timeout_ms,
-            env: ctx.env.clone(),
+            env: without_net_proxy(ctx.env.clone()),
             staged_build: None,
             resolved_runtime: ctx.resolved_runtime.clone(),
         }

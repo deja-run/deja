@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
+use crate::net_proxy::NET_PROXY_ENV;
 
 const MAX_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
 static BUNDLE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -604,6 +605,7 @@ impl DriverFactory for RealDriverFactory {
                         .with_headless(ctx.headless.unwrap_or(true))
                         .with_screen_size(screen_size)
                         .with_disable_animations(ctx.disable_animations)
+                        .with_proxy_server(ctx.env.get(NET_PROXY_ENV).cloned())
                         .with_env(ctx.env.clone());
                     let timeout_cap = Duration::from_millis(ctx.timeout_ms.max(1_000));
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);

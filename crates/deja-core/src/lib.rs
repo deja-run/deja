@@ -12,6 +12,7 @@ pub mod flow_references;
 pub mod flow_scalars;
 pub mod heal;
 pub mod manifest;
+pub mod network;
 pub mod receipt;
 pub mod redaction;
 pub mod secret_scan;
@@ -76,6 +77,11 @@ pub use manifest::{
     TextSelectorViolation, WALK_MANIFEST_VERSION, WalkManifest, check_manifest_flow_path,
     check_owner_rules, empty_walk_manifest, find_disallowed_text_selectors, manifest_walk_key,
     parse_walk_manifest, serialize_walk_manifest,
+};
+pub use network::{
+    CASSETTE_SCHEMA_VERSION, CassetteEntry, CassetteHeader, CassetteRedactor, CassetteRequest,
+    Exchange, FaultAction, FaultRule, MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES,
+    NetworkCassette, NetworkError, match_cassette_entry, match_fault_rule,
 };
 pub use receipt::{
     RECEIPT_OUTCOME_PASSED, RECEIPT_SCHEMA_VERSION, ReceiptError, ReceiptGoalEntry, ReceiptSubject,

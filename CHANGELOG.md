@@ -16,10 +16,15 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja fix` explains the last failure: what kind it is, whether to change the flow or the app, a flow patch if one is safe, and what to search the code for.
 - `deja verify` runs required goals on the current build and writes a receipt with the build, flow and assertion hashes, as JSON and optional Markdown. `deja verify --check` checks a receipt offline.
 - MCP tools `deja_heal`, `deja_fix` and `deja_verify`.
+- `--record-net <cassette>`, `--replay-net <cassette>`, `--net-fault <rule>` and `--offline` for `deja test` and `deja run` record, replay or break an app's HTTP traffic with a built-in local proxy. Credentials are removed from cassettes. HTTPS tunnels cannot be recorded, and iOS and Android apps have to use the proxy themselves.
+- `deja net proxy` runs that proxy on its own, and `deja net inspect` shows what a cassette holds.
+- `deja checkpoints list` and `deja checkpoints prune`.
 
 ### Changed
 
 - Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
+- Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
+- Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed
