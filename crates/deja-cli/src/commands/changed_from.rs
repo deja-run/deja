@@ -7,7 +7,7 @@
 //! `--always-include` overrides.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -433,7 +433,10 @@ fn resolve_goal_closure_info(
         let entry = manifest_by_key?.get(&goal.key)?;
         let flow_abs = config.workspace_root.join(&entry.flow);
         let closure = collect_flow_closure(&config.workspace_root, &flow_abs).ok()?;
-        let closure_files: Vec<String> = closure.files.iter().map(|f| f.source.clone()).collect();
+        let closure_files = with_symlink_targets(
+            &config.workspace_root,
+            closure.files.iter().map(|f| f.source.clone()).collect(),
+        )?;
         let main_bytes = closure
             .files
             .iter()
@@ -513,10 +516,61 @@ fn resolve_goal_closure_info(
             }
         }
         Some(GoalClosureInfo {
-            closure_files: closure_files_set.into_iter().collect(),
+            closure_files: with_symlink_targets(&config.workspace_root, closure_files_set)?,
             header_tags,
         })
     }
+}
+
+/// Most links followed for one path, like the usual OS limit.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Adds what git would report for closure files reached through symlinks: every link on the way (a
+/// file or a directory, also in a chain) and the file it finally leads to. `None` (fail closed) when a
+/// path cannot be resolved inside the workspace.
+fn with_symlink_targets(workspace_root: &Path, files: BTreeSet<String>) -> Option<Vec<String>> {
+    let root = std::fs::canonicalize(workspace_root).ok()?;
+    let mut out = files.clone();
+    for file in &files {
+        let mut current = root.clone();
+        let mut hops = 0;
+        // Components still to walk, next one last.
+        let mut pending: Vec<PathBuf> = reversed_components(Path::new(file));
+        while let Some(part) = pending.pop() {
+            if part == Path::new("..") {
+                current.pop();
+                continue;
+            }
+            current.push(&part);
+            if !std::fs::symlink_metadata(&current).ok()?.is_symlink() {
+                continue;
+            }
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return None;
+            }
+            out.insert(root_relative(&root, &current)?);
+            let target = std::fs::read_link(&current).ok()?;
+            current.pop();
+            pending.extend(reversed_components(&target));
+        }
+        out.insert(root_relative(&root, &current)?);
+    }
+    Some(out.into_iter().collect())
+}
+
+/// The components of `path` in reverse, without `.`. A leading `/` stays its own component.
+fn reversed_components(path: &Path) -> Vec<PathBuf> {
+    path.components()
+        .rev()
+        .filter(|part| *part != Component::CurDir)
+        .map(|part| PathBuf::from(part.as_os_str()))
+        .collect()
+}
+
+fn root_relative(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?.to_str()?;
+    Some(rel.replace('\\', "/"))
 }
 
 /// Every run that `run` could replay for a walk. The runtime is not known yet at selection time, so
@@ -799,6 +853,8 @@ async fn collect_git_changes(
     // 3a. Committed changes: run at `repo_toplevel` with `-c diff.relative=false --no-relative`
     //     and `--raw --no-renames -z` so `diff.relative=true` never strips `repo_prefix` and
     //     submodule/gitlink mode `160000` changes always trigger fail-closed `fallback-all`.
+    //     Without a merge base there is no safe substitute: an endpoint diff (`base..HEAD`) hides
+    //     an edit that both sides made.
     let triple_dot = format!("{base_sha}...HEAD");
     let committed_out = match run_git_bytes(
         &repo_toplevel,
@@ -810,24 +866,9 @@ async fn collect_git_changes(
     {
         Ok(out) if out.status.success() => out,
         Ok(_) => {
-            let double_dot = format!("{base_sha}..HEAD");
-            match run_git_bytes(
-                &repo_toplevel,
-                &raw_diff_args(&["-z", &double_dot, "--"]),
-                env,
-                cancel,
-            )
-            .await
-            {
-                Ok(out) if out.status.success() => out,
-                Ok(_) => {
-                    return Ok(Err(format!(
-                        "git diff against base ref `{base_ref}` failed"
-                    )));
-                }
-                Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
-                Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
-            }
+            return Ok(Err(format!(
+                "git cannot diff HEAD from its merge base with `{base_ref}` (shallow checkout or unrelated histories?)"
+            )));
         }
         Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
         Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
@@ -1115,6 +1156,43 @@ mod tests {
         assert!(matches(None));
         assert!(matches(Some(vec!["payments".to_string()])));
         assert!(!matches(Some(vec!["smoke".to_string()])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_targets_cover_chains_and_directories_and_fail_closed() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("deja80-symlinks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("shared/v1")).unwrap();
+        std::fs::create_dir_all(ws.join("flows")).unwrap();
+        std::fs::write(ws.join("shared/v1/a.yaml"), "a").unwrap();
+        std::fs::write(base.join("outside.yaml"), "o").unwrap();
+        symlink("v1", ws.join("shared/current")).unwrap();
+        symlink("../shared/current/a.yaml", ws.join("flows/hop.yaml")).unwrap();
+        symlink("hop.yaml", ws.join("flows/link.yaml")).unwrap();
+        symlink("../../outside.yaml", ws.join("flows/escape.yaml")).unwrap();
+        symlink("loop.yaml", ws.join("flows/loop.yaml")).unwrap();
+
+        let resolve = |file: &str| with_symlink_targets(&ws, BTreeSet::from([file.to_string()]));
+        assert_eq!(
+            resolve("shared/v1/a.yaml").unwrap(),
+            vec!["shared/v1/a.yaml"]
+        );
+        assert_eq!(
+            resolve("flows/link.yaml").unwrap(),
+            vec![
+                "flows/hop.yaml",
+                "flows/link.yaml",
+                "shared/current",
+                "shared/v1/a.yaml"
+            ]
+        );
+        assert_eq!(resolve("flows/escape.yaml"), None);
+        assert_eq!(resolve("flows/loop.yaml"), None);
+        assert_eq!(resolve("flows/missing.yaml"), None);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

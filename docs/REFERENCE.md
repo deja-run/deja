@@ -61,14 +61,16 @@ deja run --goals goals.txt --changed-from origin/main --always-include login --f
 `--changed-from <git-ref>` needs `--all` or `--goals`. It collects the files that changed since the merge
 base with that ref, plus staged, unstaged and untracked files that are not ignored. A goal runs when:
 
-1. its flow, or a file the flow uses (subflow, script, media), changed. In the classic store this covers
+1. its flow, or a file the flow uses (subflow, script, media), changed. For a symlink, both the link
+   and the file it points to count. In the classic store this covers
    the recorded flow of every runtime;
 2. an `affectedSources` entry in the config links the goal to a changed file; or
 3. `--always-include` names it. The value is a goal name or a glob over flow paths, and is repeatable.
 
 The other goals are skipped, and no device is used when nothing is selected. That run passes (exit `0`).
 
-Déjà runs every goal instead of guessing when git or the ref fails, or when one of these changed: the
+Déjà runs every goal instead of guessing when git or the ref fails, when git finds no merge base (for
+example in a shallow CI checkout, so fetch enough history), or when one of these changed: the
 Déjà config, the manifest, `.maestro/config.yaml` (or `.yml`), a submodule or nested repository, or a file
 that matches `--fallback-all-on <glob>` (repeatable). A submodule with uncommitted or untracked files counts
 as changed. A goal whose flow files cannot be read is also selected.

@@ -12999,3 +12999,152 @@ async fn regression_deja80_r1_f5_literal_non_glob_goal_name_in_always_include_an
     assert_eq!(parsed_as["goals"][0]["selectionReason"], "changed-closure");
     assert_eq!(parsed_as["selection"]["skippedGoals"], json!(["settings"]));
 }
+
+/// Runs `deja run --all --changed-from <base> --json` in `dir` and returns the batch report.
+async fn deja80_run_all_changed_from(dir: &Path, base: &str) -> Value {
+    let (deps, cap) = make_deps(
+        dir,
+        Arc::new(BatchMockFactory::new(Some("ios-27.2"))),
+        default_probes(),
+        CancellationToken::new(),
+    );
+    run_cli_from_args(
+        ["deja", "run", "--all", "--changed-from", base, "--json"],
+        &deps,
+    )
+    .await;
+    let out = cap.lock().unwrap();
+    serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {} {}", out.stdout, out.stderr))
+}
+
+#[tokio::test]
+async fn regression_deja80_r2_f1_no_merge_base_falls_back_to_all_goals() {
+    let ws = TempWs::new("deja80-r2-f1-no-merge-base");
+    let origin = ws.path.join("origin");
+    fs::create_dir_all(origin.join("build")).unwrap();
+    fs::create_dir_all(origin.join("flows")).unwrap();
+    fs::write(origin.join("build/App.bin"), b"build-v1").unwrap();
+    let write_flow = |name: &str, text: &str| {
+        let yaml = format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: {text:?}\n- assertVisible: Done\n"
+        );
+        fs::write(origin.join("flows").join(name), yaml).unwrap();
+    };
+    write_flow("g1.yaml", "g1");
+    write_flow("g2.yaml", "g2");
+    seed_manifest_at_dir(&origin, &[("g1", "flows/g1.yaml"), ("g2", "flows/g2.yaml")]);
+    write_deja80_config(&origin, None);
+    let fork = init_git_repo_and_commit_all(&origin, "fork point");
+
+    // Both branches make the same edit, so `base..HEAD` is empty although this branch changed g1.
+    git_cmd_in(&origin, &["checkout", "-q", "-b", "base"]);
+    write_flow("g1.yaml", "edited");
+    commit_all(&origin, "edit on base");
+    git_cmd_in(&origin, &["checkout", "-q", "-b", "feature", &fork]);
+    write_flow("g1.yaml", "edited");
+    commit_all(&origin, "same edit on feature");
+    assert_eq!(git_cmd_in(&origin, &["diff", "base..feature"]), "");
+
+    // With full history the merge base shows the edit.
+    let full = deja80_run_all_changed_from(&origin, "base").await;
+    assert_eq!(full["selection"]["fallbackAll"], false, "{full}");
+    assert_eq!(full["goals"][0]["goal"], "g1");
+    assert_eq!(full["selection"]["skippedGoals"], json!(["g2"]));
+
+    let assert_fallback = |report: &Value, label: &str| {
+        let selection = &report["selection"];
+        assert_eq!(selection["fallbackAll"], true, "{label}: {report}");
+        let reason = selection["fallbackReason"].as_str().unwrap();
+        assert!(reason.contains("merge base"), "{label}: {reason}");
+        assert_eq!(selection["selectedCount"], 2, "{label}");
+        assert_eq!(selection["skippedCount"], 0, "{label}");
+        assert_eq!(report["goals"][0]["selectionReason"], "fallback-all");
+    };
+
+    // Shallow checkout: both tips exist, their common ancestor does not.
+    let url = format!("file://{}", origin.display());
+    git_cmd_in(
+        &ws.path,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            "--branch",
+            "feature",
+            &url,
+            "shallow",
+        ],
+    );
+    let shallow = ws.path.join("shallow");
+    let report = deja80_run_all_changed_from(&shallow, "origin/base").await;
+    assert_fallback(&report, "shallow");
+
+    // Unrelated histories with identical content.
+    git_cmd_in(&origin, &["checkout", "-q", "--orphan", "unrelated"]);
+    git_cmd_in(&origin, &["commit", "-q", "-m", "new root"]);
+    let report = deja80_run_all_changed_from(&origin, "base").await;
+    assert_fallback(&report, "unrelated");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_deja80_r2_f2_symlink_target_edits_select_the_goal() {
+    use std::os::unix::fs::symlink;
+    let ws = TempWs::new("deja80-r2-f2-symlink");
+    ws.write_build("build/App.bin", b"build-v1");
+    write_tagged_flow(&ws, "shared/v1/sub.yaml", "sub");
+    write_tagged_flow(&ws, "shared/v2/sub.yaml", "sub");
+    write_tagged_flow(&ws, "shared/main.yaml", "main");
+    write_tagged_flow(&ws, "flows/other.yaml", "other");
+    symlink("v1", ws.path.join("shared/current")).unwrap();
+    symlink("../shared/v1/sub.yaml", ws.path.join("flows/sub.yaml")).unwrap();
+    symlink("../shared/main.yaml", ws.path.join("flows/main.yaml")).unwrap();
+    for (name, sub) in [("file", "sub.yaml"), ("dir", "../shared/current/sub.yaml")] {
+        ws.write(
+            &format!("flows/{name}.yaml"),
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- launchApp\n- runFlow: {sub}\n- assertVisible: Done\n"
+            ),
+        );
+    }
+    seed_manifest_at_dir(
+        &ws.path,
+        &[
+            ("file link", "flows/file.yaml"),
+            ("dir link", "flows/dir.yaml"),
+            ("main link", "flows/main.yaml"),
+            ("other", "flows/other.yaml"),
+        ],
+    );
+    write_deja80_config(&ws.path, None);
+    let base = init_git_repo_and_commit_all(&ws.path, "base");
+
+    let assert_skipped = |report: &Value, skipped: Value| {
+        assert_eq!(report["selection"]["fallbackAll"], false, "{report}");
+        assert_eq!(report["selection"]["skippedGoals"], skipped, "{report}");
+        for goal in report["goals"].as_array().unwrap() {
+            assert_eq!(goal["selectionReason"], "changed-closure");
+        }
+    };
+
+    // The target of a `runFlow` link, reached through a file link and through a directory link.
+    write_tagged_flow(&ws, "shared/v1/sub.yaml", "sub edited");
+    let report = deja80_run_all_changed_from(&ws.path, &base).await;
+    assert_skipped(&report, json!(["main link", "other"]));
+
+    // The target of the main flow itself.
+    git_cmd_in(&ws.path, &["checkout", "-q", "--", "."]);
+    write_tagged_flow(&ws, "shared/main.yaml", "main edited");
+    let report = deja80_run_all_changed_from(&ws.path, &base).await;
+    assert_skipped(&report, json!(["file link", "dir link", "other"]));
+
+    // Repointing a directory link: git reports only `shared/current`.
+    git_cmd_in(&ws.path, &["checkout", "-q", "--", "."]);
+    fs::remove_file(ws.path.join("shared/current")).unwrap();
+    symlink("v2", ws.path.join("shared/current")).unwrap();
+    let report = deja80_run_all_changed_from(&ws.path, &base).await;
+    assert_skipped(&report, json!(["file link", "main link", "other"]));
+}
