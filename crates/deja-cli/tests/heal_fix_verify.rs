@@ -1,6 +1,5 @@
 //! `deja heal`, `deja fix`, `deja verify` and `deja test --heal` against a simulated app.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,14 +120,20 @@ impl Ws {
     }
 
     async fn deja(&self, app: &App, args: &[&str]) -> Ran {
+        self.deja_with(app, &[], args).await
+    }
+
+    async fn deja_with(&self, app: &App, env: &[(&str, &str)], args: &[&str]) -> Ran {
         let (output, captured) = OutputSink::captured();
+        // The screen of the simulated app never changes by itself.
+        let fail_fast = ("DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS", "0");
         let deps = CliDeps {
             cwd: self.0.clone(),
-            // The screen of the simulated app never changes by itself.
-            env: BTreeMap::from([(
-                "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
-                "0".to_string(),
-            )]),
+            env: env
+                .iter()
+                .chain([&fail_fast])
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
             home_dir: None,
             output,
             driver_factory: Arc::new(Factory(app.clone())),
@@ -505,6 +510,136 @@ async fn verify_without_a_manifest_uses_remembered_flows_and_marks_healed_ones()
         (ran.code, ran.json()["failedCount"].clone()),
         (10, json!(1))
     );
+}
+
+#[tokio::test]
+async fn verify_of_an_older_build_keeps_a_later_repair() {
+    let ws = Ws::new();
+    let remember = ["remember", "save a note", "--flow", "flows/save.yaml"];
+    assert_eq!(ws.deja(&working(), &remember).await.code, 0);
+    ws.write("app.bin", "build two");
+    let heal = ["heal", "save a note", "--apply", "--json"];
+    let healed = ws.deja(&App::renamed(), &heal).await;
+    assert_eq!(healed.code, 0, "{healed:?}");
+
+    let remembered = || async {
+        let ran = ws.deja(&working(), &["list", "--json"]).await;
+        let walk = ran.json()["walks"][0].clone();
+        assert!(walk["flowSha256"].is_string(), "{walk}");
+        let flow = walk["flowPath"].as_str().unwrap().to_string();
+        assert!(ws.read(&flow).contains("Save note"), "{walk}");
+        [
+            walk["flowPath"].clone(),
+            walk["flowSha256"].clone(),
+            walk["subflowFiles"].clone(),
+            walk["repairHistory"].clone(),
+        ]
+    };
+    let repaired = remembered().await;
+    // This build was validated with the flow from before the repair.
+    ws.write("app.bin", "build one");
+    ws.write("goals.txt", "save a note\n");
+    let verify = ["verify", "--goals", "goals.txt", "--json"];
+    for (app, passes) in [
+        (App::renamed(), true),
+        (working(), false),
+        (App::renamed(), true),
+    ] {
+        let ran = ws.deja(&app, &verify).await;
+        assert_eq!(ran.code == 0, passes, "{ran:?}");
+        assert_eq!(ran.json()["goals"][0]["healed"], true, "{ran:?}");
+        assert_eq!(remembered().await, repaired);
+    }
+    let check = ["verify", "--check", ".deja/receipts/latest.json"];
+    let checked = ws.deja(&working(), &check).await;
+    assert_eq!(checked.code, 0, "{checked:?}");
+}
+
+#[tokio::test]
+async fn verify_never_uses_checkpoints() {
+    let ws = Ws::new();
+    ws.write(
+        "flows/start.yaml",
+        "appId: com.example.notes\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n",
+    );
+    ws.write(
+        "flows/save.yaml",
+        &FLOW.replace("- launchApp", "- runFlow: start.yaml"),
+    );
+    ws.config(json!({"manifest": "deja.walks.json", "adapter": "ios-native"}));
+    ws.pin(&[("save a note", "flows/save.yaml")]);
+    ws.write("goals.txt", "save a note\n");
+    let home = ws.0.join("deja-home");
+    let env = [
+        ("DEJA_CHECKPOINTS", "1"),
+        ("DEJA_HOME", home.to_str().unwrap()),
+    ];
+
+    let app = working();
+    let verified = ws.deja_with(&app, &env, &["verify"]).await;
+    assert_eq!(verified.code, 0, "{verified:?}");
+    assert_eq!(app.count("checkpoint"), 0);
+    // The same flow and environment would use one anywhere else.
+    let run = ws
+        .deja_with(&app, &env, &["run", "--goals", "goals.txt"])
+        .await;
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(app.count("checkpoint") > 0, "{run:?}");
+}
+
+#[tokio::test]
+async fn heal_never_touches_screenshots_of_the_workspace() {
+    let ws = Ws::new();
+    ws.write(
+        "flows/save.yaml",
+        &FLOW.replace("- tapOn", "- takeScreenshot: before\n- tapOn"),
+    );
+    ws.write("before.png", "mine");
+    for args in [
+        &["heal", "flows/save.yaml", "--json"][..],
+        &["test", "flows", "--heal", "--json"],
+    ] {
+        let ran = ws.deja(&App::renamed(), args).await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert!(ran.out.contains("healed"), "{ran:?}");
+        assert_eq!(ws.read("before.png"), "mine", "{args:?}");
+        let left = fs::read_dir(ws.0.join(".deja/reports/heal-screenshots")).unwrap();
+        assert_eq!(left.count(), 0, "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn heal_refuses_only_the_fixture_values_that_a_candidate_adds() {
+    let ws = Ws::new();
+    ws.config(json!({"fixtureCredentials": [{"label": "old", "value": "first-value"}, {"label": "new", "value": "second-value"}]}));
+    let flow = |typed: &str, tap: &str| {
+        FLOW.replace("Save #", &format!("{tap} #"))
+            .replace("- launchApp", &format!("- launchApp\n- inputText: {typed}"))
+    };
+    let original = flow("first-value", "Save");
+    ws.write("flows/save.yaml", &original);
+    ws.write("good.yaml", &flow("first-value", "Save note"));
+    ws.write("bad.yaml", &flow("second-value", "Save note"));
+    let heal = |candidate: &'static str| {
+        let ws = &ws;
+        async move {
+            let args = [
+                "heal",
+                "flows/save.yaml",
+                "--json",
+                "--candidate",
+                candidate,
+            ];
+            let ran = ws.deja(&App::renamed(), &args).await;
+            assert!(!ran.out.contains("first-value"), "{ran:?}");
+            assert!(!ran.out.contains("second-value"), "{ran:?}");
+            ran.json()
+        }
+    };
+    let bad = heal("bad.yaml").await;
+    assert_eq!(bad["status"], "rejected", "{bad}");
+    assert!(bad["detail"].as_str().unwrap().contains("fixture"), "{bad}");
+    assert_eq!(heal("good.yaml").await["status"], "healed");
 }
 
 #[tokio::test]

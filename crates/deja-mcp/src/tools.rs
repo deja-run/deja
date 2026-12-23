@@ -911,9 +911,10 @@ async fn execute_single_closure_attempt(
     timeout_ms: u64,
     report_rel: &str,
     attempt: u32,
-    redaction: &RedactionContext,
     cancel: &CancellationToken,
 ) -> ExecutedAttempt {
+    // What the attempt saves and returns shows the screen, where a flow variable can have been typed.
+    let redaction = &agent::flow_redaction(config);
     let started_at = now_iso8601();
     let started_epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1313,6 +1314,10 @@ enum ExecMode {
         miss_reason: CacheMissReason,
     },
     ClassicHit,
+    /// `deja_verify` of the latest remembered flow, whatever this build was validated with before.
+    ClassicVerify {
+        walk: Box<StoredWalk>,
+    },
     ClassicStaleBuildReplay {
         stored_flow_path: String,
         stored_flow_sha256: String,
@@ -1688,7 +1693,6 @@ async fn handle_deja_run(
                 timeout_ms,
                 &immutable_report_rel,
                 1,
-                &ctx.redaction,
                 cancel,
             )
             .await
@@ -1725,7 +1729,6 @@ async fn handle_deja_run(
                         timeout_ms,
                         &immutable_report_rel,
                         retry as u32 + 2,
-                        &ctx.redaction,
                         cancel,
                     )
                     .await
@@ -1971,6 +1974,20 @@ async fn handle_deja_run(
             }
             ExecMode::ClassicHit => {
                 let _ = store.record_validation(&identity, &validation_input)?;
+                Ok(())
+            }
+            ExecMode::ClassicVerify { walk } => {
+                if final_passed {
+                    verify_unchanged_closure(
+                        &ctx.config.canonical_workspace_root,
+                        &exec_plan.flow_abs_path,
+                        &expected_closure_sha256,
+                        &expected_assertions_sha256,
+                    )
+                    .map_err(StoreError::ManifestChanged)?;
+                }
+                let input = UpsertWalkInput::revalidation(walk, &identity, validation_input);
+                let _ = store.upsert_walk(&input)?;
                 Ok(())
             }
             ExecMode::ClassicStaleBuildReplay {
@@ -3197,7 +3214,6 @@ async fn handle_deja_remember(
                 timeout_ms,
                 &immutable_report_rel,
                 attempts_raw.len() as u32 + 1,
-                &ctx.redaction,
                 cancel,
             )
             .await

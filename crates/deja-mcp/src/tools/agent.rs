@@ -9,8 +9,9 @@ use deja_core::{
 };
 use deja_explore::{
     ApplyContext, ApplyError, ElementChooser, FAILURES_DIR, FlowName, FlowOwner, HealLimits,
-    HealRequest, HealStatus, ModelChooser, apply_heal, diagnose_failure, heal_flow,
-    is_healed_closure, load_failure, manifest_sha256, resolve_flow, stored_closure, stored_walk,
+    HealRequest, HealStatus, ModelChooser, apply_heal, check_added_forbidden_values,
+    diagnose_failure, heal_flow, is_healed_closure, load_failure, manifest_sha256, resolve_flow,
+    stored_closure, stored_walk,
 };
 
 use super::*;
@@ -96,9 +97,9 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
-/// The server's redaction, which also hides secret flow variables, since these tools quote flows.
-fn flow_redaction(ctx: &ToolContext) -> RedactionContext {
-    let config = &ctx.config;
+/// The server's redaction, which also hides the secret flow variables of the configuration. For what
+/// quotes a flow or the screen, where such a value can have been typed.
+pub(super) fn flow_redaction(config: &McpServerConfig) -> RedactionContext {
     let mut hidden = config.forbidden_values.clone();
     hidden.extend(config.env.iter().filter_map(|(name, value)| {
         let is_secret = secret_floor(name).is_some_and(|floor| value.chars().count() >= floor);
@@ -167,6 +168,8 @@ pub(super) fn save_failure_evidence(
                 "errorMessage": step.map(|step| step.message.as_str()),
                 "visibleContext": visible_context,
                 "durationMs": duration_ms,
+                // Not next to this directory if the server uses a store of its own.
+                "reportPath": report_rel,
             }),
         ),
     ];
@@ -194,7 +197,7 @@ pub(super) fn save_failure_evidence(
 // ---------------------------------------------------------------------------
 
 pub(super) fn handle_fix(ctx: &ToolContext, raw_args: &Value) -> ToolDispatchResult {
-    let redaction = flow_redaction(ctx);
+    let redaction = flow_redaction(&ctx.config);
     respond(&redaction, fix(ctx, raw_args, &redaction).map(Some))
 }
 
@@ -280,7 +283,7 @@ pub(super) async fn handle_heal(
     raw_args: Value,
     cancel: &CancellationToken,
 ) -> ToolDispatchResult {
-    let redaction = flow_redaction(ctx);
+    let redaction = flow_redaction(&ctx.config);
     let args = match HealArgs::parse(&raw_args) {
         Ok(args) => args,
         Err(message) => return respond(&redaction, Err(invalid(message))),
@@ -310,7 +313,7 @@ fn check_policy(
     config: &McpServerConfig,
     closure: &FlowClosure,
     owner: &FlowOwner,
-    check_secrets: bool,
+    has_manifest: bool,
 ) -> Result<(), Stopped> {
     validate_closure_app_id_confinement(closure, &config.app_id, &config.env)
         .map_err(|message| ("APP_ID_CONFINEMENT", message))?;
@@ -322,7 +325,7 @@ fn check_policy(
         &config.canonical_workspace_root,
         &config.env,
     )?;
-    if check_secrets {
+    if has_manifest {
         check_closure_forbidden_values(closure, &config.forbidden_values)
             .map_err(|message| ("FORBIDDEN_SECRET", message))?;
     }
@@ -374,8 +377,6 @@ async fn heal(
     verify_closure_files_nofollow(root, &flow.closure)
         .map_err(|message| ("PATH_CONFINEMENT", message))?;
     check_policy(config, &flow.closure, &flow.owner, consumer.is_some())?;
-    // A plain flow may already hold a configured value, but a repair must not add one.
-    let was_clean = check_closure_forbidden_values(&flow.closure, &config.forbidden_values).is_ok();
     let chooser = match args.candidate_yaml {
         Some(_) => None,
         None => ModelChooser::from_env(&config.process_env)
@@ -417,7 +418,10 @@ async fn heal(
         closure_execution_config(config, closure, timeout_ms, screenshots, redaction)
     };
     let policy = |closure: &FlowClosure| {
-        check_policy(config, closure, &flow.owner, was_clean).map_err(|(_, message)| message)
+        // A plain flow may already hold a configured value. A repair must not add another one.
+        check_added_forbidden_values(&flow.closure, closure, &config.forbidden_values)?;
+        check_policy(config, closure, &flow.owner, consumer.is_some())
+            .map_err(|(_, message)| message)
     };
     let report = heal_flow(
         &HealRequest {
@@ -534,14 +538,16 @@ pub(super) fn plan_verification(
     };
     Ok(RunPlan::Execute(Box::new(ExecutionPlan {
         flow_abs_path: config.canonical_workspace_root.join(&walk.flow_path),
-        display_flow_path: walk.flow_path,
+        display_flow_path: walk.flow_path.clone(),
         closure,
         cache_status: CacheStatus::NotChecked,
         miss_reason: None,
         validation_origin: Some(WalkOrigin::Verify),
         closure_matches_manifest: false,
         new_build_replay: None,
-        mode: ExecMode::ClassicHit,
+        mode: ExecMode::ClassicVerify {
+            walk: Box::new(walk),
+        },
     })))
 }
 
@@ -550,7 +556,7 @@ pub(super) async fn handle_verify(
     raw_args: &Value,
     cancel: &CancellationToken,
 ) -> ToolDispatchResult {
-    let redaction = flow_redaction(ctx);
+    let redaction = flow_redaction(&ctx.config);
     respond(&redaction, verify(ctx, raw_args, &redaction, cancel).await)
 }
 

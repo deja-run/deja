@@ -1,7 +1,7 @@
 //! Assertion extraction, closure-level expansion with DEJA-38 memoization and line cap,
 //! and version-1 `assertionsSha256` hashing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use crate::canonical_json::canonical_json;
 use crate::contracts::trim_es_whitespace;
 use crate::error::CoreError;
 use crate::flow_closure::{ClosureFile, FlowClosure, MAX_DEPTH};
+use crate::flow_references::FlowReferenceKind;
 use crate::yaml::{YamlValue, parse_yaml_documents};
 
 /// Version of the assertion hash format (`deja-assertions-v1`).
@@ -499,6 +500,67 @@ pub fn closure_assertions(closure: &FlowClosure) -> Result<Vec<ClosureAssertion>
     let mut chain = Vec::new();
     walker.walk(main_key, &mut chain, true)?;
     Ok(walker.found)
+}
+
+/// Files that `file` runs with `runFlow` or `retry`, as it names them, and that hold an assertion, either
+/// themselves or in a flow that they run. A file that the closure does not hold counts too.
+///
+/// `file` is a [`ClosureFile::path`]. This says where a step may move, and is not part of
+/// `assertionsSha256`.
+pub fn asserting_flow_references(
+    closure: &FlowClosure,
+    file: &str,
+) -> Result<BTreeSet<String>, CoreError> {
+    struct Flow {
+        asserts: bool,
+        /// As written, and from the closure root.
+        calls: Vec<(String, String)>,
+    }
+    let mut flows: HashMap<&str, Flow> = HashMap::new();
+    for flow in &closure.files {
+        if flow.kind != FlowReferenceKind::Flow {
+            continue;
+        }
+        let found = find_flow_assertions(&String::from_utf8_lossy(&flow.bytes))?;
+        let asserts = found.iter().any(|assertion| {
+            assertion.command.starts_with("assert")
+                || matches!(assertion.command.as_str(), "extendedWaitUntil" | "<<")
+        });
+        let calls = found
+            .into_iter()
+            .filter_map(|assertion| assertion.call)
+            .filter(|call| call.kind == FlowAssertionCallKind::Flow)
+            .map(|call| {
+                let target = posix_resolve_relative(&flow.path, &call.path);
+                (call.path, target)
+            })
+            .collect();
+        flows.insert(flow.path.as_str(), Flow { asserts, calls });
+    }
+
+    let asserts = |target: &str| {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![target];
+        while let Some(path) = open.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            match flows.get(path) {
+                Some(flow) if !flow.asserts => {
+                    open.extend(flow.calls.iter().map(|(_, target)| target.as_str()));
+                }
+                _ => return true,
+            }
+        }
+        false
+    };
+    let calls = flows.get(file).map(|flow| flow.calls.as_slice());
+    Ok(calls
+        .unwrap_or_default()
+        .iter()
+        .filter(|(_, target)| asserts(target))
+        .map(|(written, _)| written.clone())
+        .collect())
 }
 
 /// Compute the version-1 `assertionsSha256` digest over a [`FlowClosure`].

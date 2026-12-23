@@ -13,8 +13,8 @@ use deja_core::{
 use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, ChooserFuture, CleanState, ElementChoice,
     ElementChooser, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
-    HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_receipt, heal_flow,
-    is_healed_closure, manifest_sha256, resolve_flow,
+    HealStatus, ReceiptCheckContext, ResolvedFlow, apply_heal, check_added_forbidden_values,
+    check_receipt, heal_flow, is_healed_closure, manifest_sha256, resolve_flow,
 };
 use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
 use deja_store::{
@@ -294,6 +294,73 @@ async fn checks_and_verifies_a_supplied_candidate() {
 }
 
 #[tokio::test]
+async fn a_candidate_must_not_move_a_step_across_a_flow_that_asserts() {
+    let main =
+        "appId: com.example.notes\n---\n- launchApp\n- tapOn: Save\n- runFlow: parts/check.yaml\n";
+    let ws = Workspace::with_flow("subflow-order", main);
+    ws.write("flows/parts/check.yaml", "- assertVisible: Saved\n");
+    let moved =
+        "appId: com.example.notes\n---\n- launchApp\n- runFlow: parts/check.yaml\n- tapOn: Save\n";
+    let options = Options {
+        candidate: Some(moved),
+        ..Options::default()
+    };
+    let report = heal(&ws, &App::renamed(), options).await;
+    assert_eq!((report.status, report.runs), (HealStatus::Rejected, 1));
+    assert!(report.detail.contains("other side"), "{}", report.detail);
+}
+
+#[tokio::test]
+async fn a_candidate_that_uses_other_files_is_rejected_before_it_runs() {
+    let media = |name: &str| {
+        FLOW.replace(
+            "- launchApp\n",
+            &format!("- launchApp\n- addMedia:\n    - {name}\n"),
+        )
+    };
+    let ws = Workspace::with_flow("candidate-files", &media("old.png"));
+    ws.write("flows/old.png", "old");
+    ws.write("flows/new.png", "new");
+    let renamed = |yaml: String| yaml.replace("\"Save\"", "\"Save note\"");
+    for candidate in [renamed(media("new.png")), HEALED.to_string()] {
+        let options = Options {
+            candidate: Some(&candidate),
+            ..Options::default()
+        };
+        let report = heal(&ws, &App::renamed(), options).await;
+        assert_eq!((report.status, report.runs), (HealStatus::Rejected, 1));
+        assert!(report.detail.contains("addMedia"), "{}", report.detail);
+    }
+    // The same files are fine, and then the repair can also be written.
+    let same = renamed(media("old.png"));
+    let options = Options {
+        candidate: Some(&same),
+        ..Options::default()
+    };
+    let report = heal(&ws, &App::renamed(), options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    let name = FlowName::File(Path::new("flows/save.yaml"));
+    let flow = resolve_flow(&ws.0, name, &identity("unused"), None, None).unwrap();
+    apply(&ws, &flow, &report, Some(&ws.store()), None).unwrap();
+    assert_eq!(ws.read("flows/save.yaml"), same);
+}
+
+#[test]
+fn only_forbidden_values_that_a_repair_adds_are_refused() {
+    let ws = Workspace::with_flow("added-values", &FLOW.replace("Saved", "first-value"));
+    let original = ws.closure("flows/save.yaml");
+    let values = ["first-value".to_string(), "second-value".to_string()];
+    let check = |save: &str| {
+        let yaml = FLOW.replace("Saved", "first-value").replace("Save", save);
+        ws.write("flows/save.yaml", &yaml);
+        check_added_forbidden_values(&original, &ws.closure("flows/save.yaml"), &values)
+    };
+    assert_eq!(check("Save note"), Ok(()));
+    let refused = check("second-value").unwrap_err();
+    assert!(refused.contains("flows/save.yaml") && !refused.contains("second-value"));
+}
+
+#[tokio::test]
 async fn heals_several_steps_and_subflows_within_the_budget() {
     let ws = Workspace::with_flow(
         "several",
@@ -537,6 +604,31 @@ fn manifest_for(ws: &Workspace) -> WalkManifest {
         profile: None,
     });
     manifest
+}
+
+#[test]
+fn a_manifest_flow_with_other_assertions_is_refused_by_goal_and_by_file() {
+    let ws = Workspace::with_flow("manifest-drift", FLOW);
+    let options = ConsumerFlowsOptions::new(&ws.0, "deja.walks.json");
+    let consumer = ConsumerFlows::new(options).unwrap();
+    consumer.write_manifest(&manifest_for(&ws)).unwrap();
+    let id = identity("unused");
+    let resolve = |name| resolve_flow(&ws.0, name, &id, None, Some(&consumer));
+    let names = [
+        FlowName::Goal("save a note"),
+        FlowName::File(Path::new("flows/save.yaml")),
+    ];
+
+    // The healer may start from other steps, but not from other assertions.
+    ws.write("flows/save.yaml", &FLOW.replace("# keep", "# kept"));
+    for name in names {
+        assert!(resolve(name).is_ok(), "{name:?}");
+    }
+    ws.write("flows/save.yaml", &FLOW.replace("Saved", ".*"));
+    for name in names {
+        let error = resolve(name).unwrap_err().to_string();
+        assert!(error.contains("no longer match"), "{name:?}: {error}");
+    }
 }
 
 #[tokio::test]

@@ -23,7 +23,8 @@ pub use chooser::{ChooserFuture, ElementChoice, ElementChooser, ModelChooser};
 pub use evidence::{EvidenceError, FAILURES_DIR, FailureBundle, diagnose_failure, load_failure};
 pub use heal::{
     CleanState, HEAL_REPORT_SCHEMA_VERSION, HealLimits, HealReport, HealRequest, HealSource,
-    HealStatus, HealVerification, PatchedFile, VerifiedPatch, heal_flow,
+    HealStatus, HealVerification, PatchedFile, VerifiedPatch, check_added_forbidden_values,
+    heal_flow,
 };
 pub use receipt_check::{ReceiptCheck, ReceiptCheckContext, check_receipt, manifest_sha256};
 pub use screen::{candidate_elements, landmarks};

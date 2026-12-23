@@ -32,6 +32,7 @@ impl App {
             caps: DriverCapabilities::with([
                 DriverCapability::AccessibilityTree,
                 DriverCapability::ClearState,
+                DriverCapability::ClearKeychain,
                 DriverCapability::AppCrashReports,
             ]),
             screens,
@@ -225,6 +226,14 @@ impl PlatformDriver for App {
     }
     fn back<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
         self.act("back")
+    }
+    /// Only asked by a run that may use checkpoints.
+    fn checkpoint_scope<'a>(
+        &'a self,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        self.calls.lock().unwrap().push("checkpoint");
+        Box::pin(async { Ok(None) })
     }
     fn take_screenshot<'a>(
         &'a self,

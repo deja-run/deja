@@ -1,7 +1,10 @@
 //! `deja heal <flow-or-goal>`: repairs a flow whose element moved, and shares its pieces with
 //! `deja test --heal`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::{FlowClosure, WalkIdentity};
 use deja_core::{
@@ -10,8 +13,8 @@ use deja_core::{
 };
 use deja_explore::{
     AppliedHeal, ApplyContext, CleanState, ElementChooser, FlowName, FlowOwner, HealLimits,
-    HealReport, HealRequest, HealStatus, ModelChooser, ResolvedFlow, apply_heal, heal_flow,
-    resolve_flow,
+    HealReport, HealRequest, HealStatus, ModelChooser, ResolvedFlow, apply_heal,
+    check_added_forbidden_values, heal_flow, resolve_flow,
 };
 use deja_flow::PlatformDriver;
 use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError};
@@ -51,15 +54,53 @@ pub(crate) struct HealOnDriver<'a> {
     pub(crate) cancel: &'a CancellationToken,
 }
 
+/// Screenshots of one heal, which nobody asked for. Each run has a directory of its own, so that it
+/// neither replaces files of the workspace nor meets the files of another run. All of them are removed
+/// when the heal ends.
+struct HealScreenshots {
+    dir: PathBuf,
+    runs: AtomicU32,
+}
+
+impl HealScreenshots {
+    fn new(workspace_root: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        // A screenshot cannot be written outside the workspace.
+        let dir = workspace_root.join(format!(
+            ".deja/reports/heal-screenshots/{millis}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        Self {
+            dir,
+            runs: AtomicU32::new(0),
+        }
+    }
+
+    fn next_run(&self) -> PathBuf {
+        let run = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
+        self.dir.join(format!("run-{run}"))
+    }
+}
+
+impl Drop for HealScreenshots {
+    fn drop(&mut self) {
+        // Does not exist if the flow takes no screenshot.
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Heals with the rules that every run of the CLI follows.
 pub(crate) async fn heal_on_driver(run: &HealOnDriver<'_>) -> HealReport {
     let config = run.config;
-    // A plain flow may already hold a configured value. A repair must not be what puts it there.
-    let was_clean = config.manifest.is_some()
-        || check_closure_forbidden_values(run.closure, &config.forbidden_values).is_ok();
     let policy = |closure: &FlowClosure| {
         validate_run_app_id_confinement(closure, config)?;
-        if was_clean {
+        // A plain flow may already hold a configured value. A repair must not add another one.
+        check_added_forbidden_values(run.closure, closure, &config.forbidden_values)?;
+        if config.manifest.is_some() {
             check_closure_forbidden_values(closure, &config.forbidden_values)?;
         }
         if let FlowOwner::Manifest(entry) = run.owner {
@@ -69,9 +110,12 @@ pub(crate) async fn heal_on_driver(run: &HealOnDriver<'_>) -> HealReport {
         }
         Ok(())
     };
+    let screenshots = HealScreenshots::new(&config.workspace_root);
     let execution = |closure: &FlowClosure| {
         let timeout_ms = config.verification_timeout_ms;
-        flow_execution_config(config, closure, timeout_ms, run.redaction)
+        let mut execution = flow_execution_config(config, closure, timeout_ms, run.redaction);
+        execution.screenshot_dir_override = Some(screenshots.next_run());
+        execution
     };
     heal_flow(
         &HealRequest {
@@ -569,4 +613,24 @@ fn print(command: &Command<'_>, healed: &Healed, json_mode: bool) -> u8 {
         None => {}
     }
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn every_run_of_every_heal_has_its_own_screenshot_directory() {
+        let root = Path::new("workspace");
+        let heals = [HealScreenshots::new(root), HealScreenshots::new(root)];
+        let dirs: BTreeSet<PathBuf> = heals
+            .iter()
+            .flat_map(|heal| [heal.next_run(), heal.next_run()])
+            .collect();
+        assert_eq!(dirs.len(), 4);
+        let reports = root.join(".deja/reports");
+        assert!(dirs.iter().all(|dir| dir.starts_with(&reports)));
+    }
 }

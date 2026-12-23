@@ -1215,8 +1215,8 @@ pub async fn run(
             }
             Ok(())
         }
-        // Only `deja test` plans these, and it runs them through the batch engine.
-        ExecMode::Suite => Ok(()),
+        // Only `deja test` and `deja verify` plan these, and they run them through the batch engine.
+        ExecMode::Suite | ExecMode::ClassicVerify { .. } => Ok(()),
         ExecMode::ClassicHit => {
             let _ = store.record_validation(&identity, &validation_input)?;
             Ok(())
@@ -1463,6 +1463,10 @@ pub(crate) enum ExecMode {
         miss_reason: CacheMissReason,
     },
     ClassicHit,
+    /// `deja verify` of the latest remembered flow, whatever this build was validated with before.
+    ClassicVerify {
+        walk: Box<deja_core::StoredWalk>,
+    },
     ClassicStaleBuildReplay {
         stored_flow_path: String,
         stored_flow_sha256: String,

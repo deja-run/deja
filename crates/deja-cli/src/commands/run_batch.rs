@@ -198,14 +198,16 @@ impl Verification {
         };
         Ok(RunPlan::Execute(Box::new(ExecutionPlan {
             flow_abs_path: config.workspace_root.join(&walk.flow_path),
-            display_flow_path: walk.flow_path,
+            display_flow_path: walk.flow_path.clone(),
             closure,
             cache_status: CacheStatus::NotChecked,
             miss_reason: None,
             validation_origin: Some(WalkOrigin::Verify),
             closure_matches_manifest: false,
             new_build_replay: None,
-            mode: ExecMode::ClassicHit,
+            mode: ExecMode::ClassicVerify {
+                walk: Box::new(walk),
+            },
         })))
     }
 }
@@ -1122,9 +1124,10 @@ async fn run_batch_inner(
         close_all_stores(&opened_stores);
     }
 
-    // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
+    // Verification replays always run cold so a checkpoint never stands in for a fresh pass, and so do
+    // the runs of `deja verify`, whatever the environment asks for: a receipt is about whole flows.
     let config = match checkpoint_settings_for(&config, deps, args.checkpoints, &build_fingerprint)
-        .filter(|_| !args.verify)
+        .filter(|_| !args.verify && verification.is_none())
     {
         Some(settings) => {
             let mut with_checkpoints = (*config).clone();
@@ -2682,6 +2685,28 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 .store
                 .record_validation(&identity, &validation_input)
                 .map(|_| ()),
+            ExecMode::ClassicVerify { walk } => {
+                let unchanged = if final_passed {
+                    verify_unchanged_closure(
+                        &ctx.config.workspace_root,
+                        &exec_plan.flow_abs_path,
+                        &expected_closure_sha256,
+                        &expected_assertions_sha256,
+                    )
+                } else {
+                    Ok(())
+                };
+                unchanged
+                    .map_err(StoreError::ManifestChanged)
+                    .and_then(|()| {
+                        shard.store.upsert_walk(&UpsertWalkInput::revalidation(
+                            walk,
+                            &identity,
+                            validation_input,
+                        ))
+                    })
+                    .map(|_| ())
+            }
             ExecMode::ClassicStaleBuildReplay {
                 stored_flow_path,
                 stored_flow_sha256,

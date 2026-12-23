@@ -48,6 +48,8 @@ impl McpDriverFactory for Factory {
 struct Ws {
     root: PathBuf,
     manifest: bool,
+    store: Option<&'static str>,
+    forbidden: &'static [&'static str],
 }
 
 impl Ws {
@@ -58,7 +60,12 @@ impl Ws {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
-        let ws = Self { root, manifest };
+        let ws = Self {
+            root,
+            manifest,
+            store: None,
+            forbidden: &[],
+        };
         ws.write("app.bin", "build one");
         ws.write("flows/save.yaml", FLOW);
         if manifest {
@@ -89,7 +96,7 @@ impl Ws {
             workspace_root: self.root.clone(),
             canonical_workspace_root: self.root.clone(),
             home_dir: None,
-            store_id: None,
+            store_id: self.store.map(str::to_string),
             platform: "ios".to_string(),
             app_id: APP.to_string(),
             adapter: Some("ios-native".to_string()),
@@ -108,7 +115,7 @@ impl Ws {
             stale_build: None,
             env: BTreeMap::from([("LOGIN_PASSWORD".to_string(), "hunter2hunter2".to_string())]),
             process_env: BTreeMap::new(),
-            forbidden_values: Vec::new(),
+            forbidden_values: self.forbidden.iter().map(|v| (*v).to_string()).collect(),
             mcp_explore: false,
             explore_backend_available: false,
             headless: None,
@@ -353,4 +360,111 @@ async fn verify_without_a_manifest_uses_remembered_flows() {
     assert_eq!(report["applied"]["recorded"], true, "{report}");
     let (result, _) = ws.call(&App::renamed(), "deja_verify", goals).await;
     assert_eq!(result["receipt"]["healedCount"], 1, "{result}");
+}
+
+#[tokio::test]
+async fn verify_of_an_older_build_keeps_a_later_repair() {
+    let ws = Ws::new(false);
+    let args = json!({"goal": "save a note", "flow": "flows/save.yaml"});
+    let (result, _) = ws.call(&working(), "deja_remember", args).await;
+    assert_eq!(result["passed"], true, "{result}");
+    ws.write("app.bin", "build two");
+    let heal = json!({"goal": "save a note", "apply": true});
+    let (report, _) = ws.call(&App::renamed(), "deja_heal", heal).await;
+    assert_eq!(report["applied"]["recorded"], true, "{report}");
+
+    let remembered = || async {
+        let (list, _) = ws.call(&working(), "deja_list", json!({})).await;
+        let walk = list["walks"][0].clone();
+        let flow = walk["flowPath"].as_str().unwrap().to_string();
+        assert!(ws.read(&flow).contains("Save note"), "{walk}");
+        [
+            walk["flowPath"].clone(),
+            walk["flowSha256"].clone(),
+            walk["repairHistory"].clone(),
+        ]
+    };
+    let repaired = remembered().await;
+    // This build was validated with the flow from before the repair.
+    ws.write("app.bin", "build one");
+    for (app, passes) in [
+        (App::renamed(), true),
+        (working(), false),
+        (App::renamed(), true),
+    ] {
+        let goals = json!({"goals": ["save a note"]});
+        let (result, _) = ws.call(&app, "deja_verify", goals).await;
+        assert_eq!(result["receipt"]["allPassed"], passes, "{result}");
+        assert_eq!(result["receipt"]["goals"][0]["healed"], true, "{result}");
+        assert_eq!(remembered().await, repaired);
+    }
+}
+
+#[tokio::test]
+async fn evidence_hides_secret_flow_variables_that_the_screen_shows() {
+    fn files(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                files(&entry.path(), found);
+            } else {
+                found.push(entry.path());
+            }
+        }
+    }
+    let ws = Ws::new(true);
+    let app = App::new(vec![vec![("typed", "hunter2hunter2")]], vec![]);
+    let run = json!({"goal": "save a note", "verify": true});
+    let (result, _) = ws.call(&app, "deja_run", run).await;
+    assert_eq!(result["passed"], false, "{result}");
+    let mut saved = Vec::new();
+    files(&ws.root.join(".deja/reports"), &mut saved);
+    let is_hierarchy = |path: &PathBuf| path.to_string_lossy().ends_with("-hierarchy.json");
+    assert!(saved.iter().any(is_hierarchy), "{saved:?}");
+    for path in saved {
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2"), "{}: {text}", path.display());
+    }
+}
+
+#[tokio::test]
+async fn fix_names_the_goal_of_a_flow_in_a_store_of_its_own() {
+    let mut ws = Ws::new(false);
+    ws.store = Some("ci");
+    let args = json!({"goal": "save a note", "flow": "flows/save.yaml"});
+    let (result, _) = ws.call(&working(), "deja_remember", args).await;
+    assert_eq!(result["passed"], true, "{result}");
+    let run = json!({"goal": "save a note"});
+    let (result, _) = ws.call(&App::renamed(), "deja_run", run).await;
+    assert_eq!(result["passed"], false, "{result}");
+    let report = result["reportPath"].as_str().unwrap();
+    assert!(report.starts_with(".deja/reports/stores/ci/"), "{report}");
+
+    let (fix, is_error) = ws.call(&working(), "deja_fix", json!({})).await;
+    assert!(!is_error, "{fix}");
+    assert_eq!(fix["packet"]["goal"], "save a note");
+    let next = fix["packet"]["recommendedCommand"].as_str().unwrap();
+    assert!(next.contains("save a note"), "{next}");
+    assert!(!next.contains(".deja/"), "{next}");
+}
+
+#[tokio::test]
+async fn heal_refuses_only_the_forbidden_values_that_a_candidate_adds() {
+    let mut ws = Ws::new(false);
+    ws.forbidden = &["first-value", "second-value"];
+    let flow = |typed: &str, tap: &str| {
+        FLOW.replace("Save #", &format!("{tap} #"))
+            .replace("- launchApp", &format!("- launchApp\n- inputText: {typed}"))
+    };
+    ws.write("flows/save.yaml", &flow("first-value", "Save"));
+    for (typed, status) in [("second-value", "rejected"), ("first-value", "healed")] {
+        let args = json!({
+            "flow": "flows/save.yaml", "candidateYaml": flow(typed, "Save note"),
+        });
+        let (report, is_error) = ws.call(&App::renamed(), "deja_heal", args).await;
+        assert!(!is_error, "{report}");
+        assert_eq!(report["status"], status, "{report}");
+        for value in ws.forbidden {
+            assert!(!report.to_string().contains(value), "{report}");
+        }
+    }
 }

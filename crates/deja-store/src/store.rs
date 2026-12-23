@@ -285,6 +285,34 @@ pub struct UpsertWalkInput {
     pub repair_history: Option<Vec<RepairProvenance>>,
 }
 
+impl UpsertWalkInput {
+    /// Records that `walk` itself, as it was read from the store, ran again, on the build in `identity`.
+    ///
+    /// [`SqliteWalkStore::record_validation`] goes back to the flow that this build was validated with
+    /// before. That is wrong if the flow that ran is a newer one, such as a repair made on another build.
+    #[must_use]
+    pub fn revalidation(
+        walk: &StoredWalk,
+        identity: &WalkIdentity,
+        validation: RecordValidationInput,
+    ) -> Self {
+        Self {
+            identity: WalkIdentity {
+                goal: walk.goal.clone(),
+                ..identity.clone()
+            },
+            flow_path: walk.flow_path.clone(),
+            flow_sha256: walk.flow_sha256.clone(),
+            subflow_files: walk.subflow_files.clone(),
+            legacy_closure: walk.legacy_closure == Some(true),
+            closure_sha256: walk.closure_sha256.clone(),
+            validation,
+            exploration: None,
+            repair_history: None,
+        }
+    }
+}
+
 /// Input for materializing a verified candidate closure under `.deja/flows/` and persisting its walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistVerifiedCandidateOptions {

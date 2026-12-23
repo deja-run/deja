@@ -3,14 +3,16 @@
 //! [`heal_flow`] runs a failing flow, looks for a small repair, and proves it with a second run from a
 //! clean state. It writes nothing; see [`crate::apply`].
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use deja_core::{CandidateElement, SelectorQuery};
 use deja_core::{
-    ChangedStep, FailureCategory, FlowClosure, FlowReferenceKind, HealGuardConfig, HealGuardError,
-    ScoredCandidate, SourceDiff, assertions_sha256, closure_sha256_of, is_masked,
-    propose_deterministic_selector_patch_with, rank_selector_candidates, redact_combined,
-    selector_of_step, step_index_at_line, validate_assertion_locked_patch,
+    ChangedStep, ClosureFile, FailureCategory, FlowClosure, FlowReferenceKind, HealGuardConfig,
+    HealGuardError, ScoredCandidate, SourceDiff, asserting_flow_references, assertions_sha256,
+    bytes_hold_forbidden_value, closure_sha256_of, find_flow_references, holds_forbidden_value,
+    is_masked, propose_deterministic_selector_patch_with, rank_selector_candidates,
+    redact_combined, selector_of_step, step_index_at_line, validate_assertion_locked_patch,
 };
 use deja_flow::{
     CancellationToken, ClassificationInput, DriverCapability, DriverError, FailureClassifier,
@@ -653,6 +655,48 @@ fn with_file(closure: &FlowClosure, file: usize, contents: &str) -> FlowClosure 
     closure
 }
 
+/// Refuses `candidate` if one of its files holds one of `values` that the same file of `original` does
+/// not. A flow that is not in a manifest may hold such a value already, but a repair must not add one.
+pub fn check_added_forbidden_values(
+    original: &FlowClosure,
+    candidate: &FlowClosure,
+    values: &[String],
+) -> Result<(), String> {
+    let holds = |file: &ClosureFile, value: &String| {
+        let value = std::slice::from_ref(value);
+        if file.kind == FlowReferenceKind::Media {
+            bytes_hold_forbidden_value(&file.bytes, value)
+        } else {
+            holds_forbidden_value(&String::from_utf8_lossy(&file.bytes), value)
+        }
+    };
+    for file in &candidate.files {
+        let before = original.files.iter().find(|f| f.source == file.source);
+        if before.is_some_and(|before| before.bytes == file.bytes) {
+            continue;
+        }
+        let is_new = |value: &&String| {
+            holds(file, value) && !before.is_some_and(|before| holds(before, value))
+        };
+        if values.iter().any(|value| is_new(&value)) {
+            return Err(format!(
+                "the repair adds a configured fixture credential or secret value to {}; pass credentials via env instead",
+                file.source
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every file that a flow names: flows, scripts and media.
+fn referenced_files(yaml: &str) -> Result<BTreeSet<(&'static str, String)>, String> {
+    let references = find_flow_references(yaml).map_err(|err| err.to_string())?;
+    Ok(references
+        .into_iter()
+        .map(|reference| (reference.kind.as_str(), reference.path))
+        .collect())
+}
+
 fn check_repair(
     original: &FlowClosure,
     candidate: &FlowClosure,
@@ -678,14 +722,25 @@ fn check_repair(
                 .map(str::to_string)
                 .map_err(|_| format!("{} is not UTF-8", before.source))
         };
+        let asserting_files =
+            asserting_flow_references(original, &before.path).map_err(|err| err.to_string())?;
         let guard = HealGuardConfig {
             max_changed_steps,
             flow_path: Some(before.source.clone()),
+            asserting_files: Some(asserting_files),
             ..HealGuardConfig::default()
         };
+        let (old, new) = (text(&before.bytes)?, text(&after.bytes)?);
         let audit =
-            validate_assertion_locked_patch(&text(&before.bytes)?, &text(&after.bytes)?, &guard)
-                .map_err(|err| err.to_string())?;
+            validate_assertion_locked_patch(&old, &new, &guard).map_err(|err| err.to_string())?;
+        // `candidate` holds the files of the original flow. With other ones, the flow that passes here
+        // would not be the flow that is written.
+        if referenced_files(&old)? != referenced_files(&new)? {
+            return Err(format!(
+                "the candidate changes which files {} uses (`runFlow`, `retry`, `runScript` or `addMedia`)",
+                before.source
+            ));
+        }
         repair.changed_steps.extend(audit.changed_steps);
         repair.diff.affected_files.extend(audit.diff.affected_files);
         repair.diff.contents.push_str(&audit.diff.contents);

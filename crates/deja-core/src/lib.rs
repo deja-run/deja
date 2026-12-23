@@ -50,8 +50,9 @@ pub use fix::{
 };
 pub use flow_assertions::{
     ASSERTION_HASH_VERSION, ClosureAssertion, FlowAssertion, FlowAssertionCall,
-    FlowAssertionCallKind, MAX_CLOSURE_ASSERTION_BYTES, MAX_CLOSURE_ASSERTIONS, assertions_sha256,
-    closure_assertions, find_flow_assertions, flow_assertions_sha256,
+    FlowAssertionCallKind, MAX_CLOSURE_ASSERTION_BYTES, MAX_CLOSURE_ASSERTIONS,
+    asserting_flow_references, assertions_sha256, closure_assertions, find_flow_assertions,
+    flow_assertions_sha256,
 };
 pub use flow_closure::{
     ClosureFile, FlowClosure, MAX_DEPTH, MAX_FILE_BYTES, MAX_FILES, MAX_MEDIA_BYTES,

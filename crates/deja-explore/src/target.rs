@@ -93,6 +93,33 @@ pub fn stored_closure(workspace_root: &Path, walk: &StoredWalk) -> Result<FlowCl
     }
 }
 
+/// The flow of a manifest entry, if its assertions are still the ones that were reviewed.
+fn manifest_flow(
+    consumer: &ConsumerFlows,
+    entry: ManifestWalk,
+) -> Result<ResolvedFlow, StoreError> {
+    match consumer.inspect_entry(&entry)? {
+        InspectedConsumerEntry::Missing { file } => {
+            Err(refuse(format!("consumer flow file is missing: {file}")))
+        }
+        InspectedConsumerEntry::Ok {
+            closure,
+            assertions_sha256,
+            ..
+        } if assertions_sha256 == entry.assertions_sha256 => Ok(ResolvedFlow {
+            goal: entry.goal.clone(),
+            flow_path: entry.flow.clone(),
+            owner: FlowOwner::Manifest(Box::new(entry)),
+            closure,
+        }),
+        InspectedConsumerEntry::Ok { .. } => Err(refuse(format!(
+            "the assertions of {} no longer match {}; review them before healing the flow",
+            entry.flow,
+            consumer.manifest_path()
+        ))),
+    }
+}
+
 /// Finds the flow that `name` means. `identity` gives the app and the target; its goal is not used.
 pub fn resolve_flow(
     workspace_root: &Path,
@@ -117,22 +144,18 @@ pub fn resolve_flow(
                     "{flow_path} is Déjà's own copy of a remembered flow; name its goal instead"
                 )));
             }
-            let entry = match consumer {
-                Some(consumer) => {
-                    let walks = consumer.load()?.walks;
-                    walks
-                        .into_iter()
-                        .find(|entry| is_target(&entry) && entry.flow == flow_path)
+            if let Some(consumer) = consumer {
+                let walks = consumer.load()?.walks;
+                let entry = walks
+                    .into_iter()
+                    .find(|entry| is_target(&entry) && entry.flow == flow_path);
+                if let Some(entry) = entry {
+                    return manifest_flow(consumer, entry);
                 }
-                None => None,
-            };
+            }
             return Ok(ResolvedFlow {
-                goal: entry
-                    .as_ref()
-                    .map_or_else(|| flow_path.clone(), |entry| entry.goal.clone()),
-                owner: entry.map_or(FlowOwner::File, |entry| {
-                    FlowOwner::Manifest(Box::new(entry))
-                }),
+                goal: flow_path.clone(),
+                owner: FlowOwner::File,
                 flow_path,
                 closure,
             });
@@ -158,26 +181,7 @@ pub fn resolve_flow(
                     consumer.manifest_path()
                 ))
             })?;
-        return match consumer.inspect_entry(&entry)? {
-            InspectedConsumerEntry::Missing { file } => {
-                Err(refuse(format!("consumer flow file is missing: {file}")))
-            }
-            InspectedConsumerEntry::Ok {
-                closure,
-                assertions_sha256,
-                ..
-            } if assertions_sha256 == entry.assertions_sha256 => Ok(ResolvedFlow {
-                goal: entry.goal.clone(),
-                flow_path: entry.flow.clone(),
-                owner: FlowOwner::Manifest(Box::new(entry)),
-                closure,
-            }),
-            InspectedConsumerEntry::Ok { .. } => Err(refuse(format!(
-                "the assertions of {} no longer match {}; review them before healing the flow",
-                entry.flow,
-                consumer.manifest_path()
-            ))),
-        };
+        return manifest_flow(consumer, entry);
     }
     let walk = match store {
         Some(store) => stored_walk(store, &identity)?,

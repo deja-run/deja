@@ -872,7 +872,7 @@ Checkpoints change speed, never outcomes:
   keeps its session in the keychain lands on a different screen and is never checkpointed.
 - A prefix whose relaunch lands on a different screen is remembered as not checkpointable and always
   replays cold.
-- `--verify` and `deja remember` always replay cold.
+- `--verify`, `deja verify`, `deja heal` and `deja remember` always replay cold.
 - A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
   checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change
   outside it, such as a sign-in backend that broke after the checkpoint was saved; replay cold
@@ -1118,8 +1118,10 @@ deja heal checkout --candidate new-checkout.yaml     # check your own version in
 4. It runs the repaired flow from a clean state. Only a full pass counts.
 
 **The assertion lock.** `assertionsSha256` of the flow must stay the same. A repair also must not move a step to the
-other side of an assertion, make a required step optional, change the flow header, add `evalScript` or `runScript`, or change
-more than `--max-changed-steps` steps (default 6). The app ID, `secrets` and owner rules of a normal run apply too.
+other side of an assertion or of a subflow that has one, make a required step optional, change the flow header, add
+`evalScript` or `runScript`, use other files (`runFlow`, `retry`, `runScript`, `addMedia`), or change more than
+`--max-changed-steps` steps (default 6). The app ID, `secrets` and owner rules of a normal run apply too. If the flow already
+holds a `secrets` value, a repair may keep it but not add another one.
 
 **Writing.** Without `--apply`, no flow file changes. With it, Déjà replaces the flow files atomically, saves the diff
 in `.deja/patches/`, and records the repair in the store and, for a manifest goal, in `deja.walks.json`. It refuses if a file has changed
@@ -1127,6 +1129,8 @@ since the check, if a path has a symbolic link, or if a path leaves the workspac
 
 - **App data:** `deja heal` clears the app's data before each run. It does not do this for an [installed app](#installed-and-system-apps-ios)
   that Déjà did not install: there it only restarts the app.
+- **Screenshots** that the flow takes during a heal are thrown away, so they do not replace yours.
+- If the assertions of a manifest flow no longer match the manifest, the flow is refused, by goal and by file.
 - For a goal without a manifest, `--apply` changes Déjà's own copy of the flow, not the file that you remembered it from.
 - For a flow file that is not in the manifest, `--apply` remembers the flow with its path as the goal.
 - With `-e`, or without a build, nothing is recorded, and only a plain flow file can be written.

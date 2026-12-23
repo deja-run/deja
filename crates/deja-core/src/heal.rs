@@ -3,13 +3,14 @@
 //! only the failing step.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::canonical_json::{canonical_json, js_number_to_string};
-use crate::contracts::SourceDiff;
+use crate::contracts::{SourceDiff, trim_es_whitespace};
 use crate::flow_assertions::flow_assertions_sha256;
 use crate::semantic::{canonical_goal_tokens, goals_are_contradictory};
 use crate::yaml::{YamlCursor, YamlValue, parse_yaml_documents, parse_yaml_documents_located};
@@ -23,6 +24,8 @@ pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.55;
 /// Largest region of differing steps or lines that is compared. More is over any edit budget.
 const MAX_DIFF_ITEMS: usize = 2_000;
 const MAX_SIMILARITY_CHARS: usize = 128;
+/// Longest `id` or text that the executor accepts in a selector.
+const MAX_SELECTOR_BYTES: usize = 4096;
 /// Every attempt parses the whole file again.
 const MAX_EDIT_ATTEMPTS: usize = 64;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -36,6 +39,12 @@ pub struct HealGuardConfig {
     pub min_confidence: f32,
     /// Workspace-relative path of the flow, for the diff.
     pub flow_path: Option<String>,
+    /// The files that this flow runs with `runFlow` or `retry`, as it names them, and that assert
+    /// something, themselves or in a flow they run. See [`asserting_flow_references`]. With `None`, every
+    /// file counts as one.
+    ///
+    /// [`asserting_flow_references`]: crate::flow_assertions::asserting_flow_references
+    pub asserting_files: Option<BTreeSet<String>>,
 }
 
 impl Default for HealGuardConfig {
@@ -44,6 +53,7 @@ impl Default for HealGuardConfig {
             max_changed_steps: DEFAULT_MAX_CHANGED_STEPS,
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             flow_path: None,
+            asserting_files: None,
         }
     }
 }
@@ -59,7 +69,9 @@ pub enum HealGuardError {
     )]
     AssertionMismatch { original: String, candidate: String },
 
-    #[error("the candidate moves `{step}` to the other side of an assertion")]
+    #[error(
+        "the candidate moves `{step}` to the other side of an assertion, or of a flow that has one"
+    )]
     MovedAcrossAssertion { step: String },
 
     #[error("the candidate makes a required `{command}` step optional")]
@@ -148,6 +160,27 @@ struct FlatStep {
 impl FlatStep {
     fn is_assertion(&self) -> bool {
         self.command.starts_with("assert") || self.command == "extendedWaitUntil"
+    }
+
+    /// Whether a step before this one proves something else after it: an assertion, or a call of a file
+    /// that has one.
+    fn is_boundary(&self, asserting_files: Option<&BTreeSet<String>>) -> bool {
+        self.is_assertion()
+            || self
+                .called_flow()
+                .is_some_and(|file| asserting_files.is_none_or(|files| files.contains(file)))
+    }
+
+    /// The flow file that this step runs, as it names it.
+    fn called_flow(&self) -> Option<&str> {
+        if !matches!(self.command.as_str(), "runFlow" | "retry") {
+            return None;
+        }
+        let parameters = self.parameters()?;
+        parameters
+            .as_str()
+            .or_else(|| parameters.get("file")?.as_str())
+            .map(trim_es_whitespace)
     }
 
     fn parameters(&self) -> Option<&YamlValue> {
@@ -359,7 +392,8 @@ pub fn step_strings(yaml: &str, index: usize) -> Vec<String> {
 ///
 /// Refuses a candidate that
 /// - does not have the exact same assertions in the same order (`assertionsSha256`), or moves a step
-///   from one side of an assertion to the other, which that hash cannot see;
+///   from one side of an assertion to the other, which that hash cannot see. A call of a flow with
+///   assertions counts as one ([`HealGuardConfig::asserting_files`]);
 /// - adds an `evalScript`, a `runScript`, or a `${...}` expression, which is also a script;
 /// - changes the header, such as `appId`, or makes a required step optional;
 /// - changes nothing, or more than [`HealGuardConfig::max_changed_steps`] steps.
@@ -393,7 +427,11 @@ pub fn validate_assertion_locked_patch(
     if let Some(key) = first_header_change(&original.header, &candidate.header) {
         return Err(HealGuardError::HeaderChanged { key });
     }
-    check_steps_stay_between_assertions(&original.steps, &candidate.steps)?;
+    check_steps_stay_between_assertions(
+        &original.steps,
+        &candidate.steps,
+        cfg.asserting_files.as_ref(),
+    )?;
 
     let before: Vec<&str> = original.steps.iter().map(|s| s.identity.as_str()).collect();
     let after: Vec<&str> = candidate
@@ -500,13 +538,17 @@ fn first_header_change(
 fn check_steps_stay_between_assertions(
     original: &[FlatStep],
     candidate: &[FlatStep],
+    asserting_files: Option<&BTreeSet<String>>,
 ) -> Result<(), HealGuardError> {
     // For each step, how many of it there are after each number of assertions.
-    fn by_segment(steps: &[FlatStep]) -> BTreeMap<&str, BTreeMap<usize, usize>> {
+    fn by_segment<'a>(
+        steps: &'a [FlatStep],
+        asserting_files: Option<&BTreeSet<String>>,
+    ) -> BTreeMap<&'a str, BTreeMap<usize, usize>> {
         let mut segment = 0;
         let mut found: BTreeMap<&str, BTreeMap<usize, usize>> = BTreeMap::new();
         for step in steps {
-            if step.is_assertion() {
+            if step.is_boundary(asserting_files) {
                 segment += 1;
             } else {
                 *found
@@ -518,8 +560,8 @@ fn check_steps_stay_between_assertions(
         }
         found
     }
-    let original = by_segment(original);
-    let candidate = by_segment(candidate);
+    let original = by_segment(original, asserting_files);
+    let candidate = by_segment(candidate, asserting_files);
     for (step, before) in &original {
         let Some(after) = candidate.get(step) else {
             continue;
@@ -791,7 +833,8 @@ pub struct ScoredCandidate {
     pub role: Option<String>,
     /// `0.0..=1.0`.
     pub score: f32,
-    /// Whether no other element has the same `id`, so that it selects this one.
+    /// Whether a step that selects this `id` can only find this element. Selectors are also patterns, so
+    /// this is about [`selector_for`] the `id`, and not about equal ones.
     pub unique_id: bool,
     pub unique_text: bool,
 }
@@ -872,8 +915,16 @@ pub fn rank_selector_candidates(
             };
             candidates.iter().enumerate().filter(not_this)
         };
-        let unique_id = !candidate.id.is_empty() && others().all(|(_, o)| o.id != candidate.id);
-        let unique_text = !text.is_empty() && others().all(|(_, o)| o.texts().all(|t| t != text));
+        let unique_id = !candidate.id.is_empty() && {
+            let selector = selector_for("id", &candidate.id);
+            let id = SelectorPattern::new(&selector);
+            others().all(|(_, other)| !id.matches(&other.id))
+        };
+        let unique_text = !text.is_empty() && {
+            let selector = selector_for("text", text);
+            let text = SelectorPattern::new(&selector);
+            others().all(|(_, other)| !other.texts().any(|other| text.matches(other)))
+        };
         ranked.push((
             i,
             ScoredCandidate {
@@ -1092,6 +1143,57 @@ fn edit_similarity(left: &str, right: &str) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Selector patterns
+// ---------------------------------------------------------------------------
+
+const REGEX_META: &[char] = &[
+    '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$',
+];
+
+/// Matches like the executor does: a selector finds the exact value, and as a regular expression every
+/// value that it matches as a whole.
+struct SelectorPattern<'a> {
+    raw: &'a str,
+    /// `None` if only the exact value matches.
+    regex: Option<Regex>,
+}
+
+impl<'a> SelectorPattern<'a> {
+    fn new(raw: &'a str) -> Self {
+        let regex = if raw.len() <= MAX_SELECTOR_BYTES && raw.contains(REGEX_META) {
+            Regex::new(&format!("^(?:{raw})$")).ok()
+        } else {
+            None
+        };
+        Self { raw, regex }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        if value.is_empty() && !self.raw.is_empty() {
+            return false;
+        }
+        value == self.raw || self.regex.as_ref().is_some_and(|re| re.is_match(value))
+    }
+}
+
+/// How a repair writes `value` as an `id` or text, so that it finds this value and no other. The dots of
+/// an `id` such as `com.example:id/save` stay as they are, like everyone writes them.
+fn selector_for(key: &str, value: &str) -> String {
+    let is_plain = |ch: char| !REGEX_META.contains(&ch) || key == "id" && ch == '.';
+    if value.chars().all(is_plain) {
+        return value.to_string();
+    }
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        if REGEX_META.contains(&ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+// ---------------------------------------------------------------------------
 // Selector patcher
 // ---------------------------------------------------------------------------
 
@@ -1201,18 +1303,24 @@ pub fn propose_deterministic_selector_patch_with(
         detail: detail.to_string(),
     };
 
-    let usable = |value: &Option<String>, unique: bool| {
+    let usable = |key: &'static str, value: &Option<String>, unique: bool| {
         value
-            .clone()
+            .as_ref()
             .filter(|value| unique && !value.contains("${") && !value.trim().is_empty())
+            .map(|value| (key, selector_for(key, value)))
+            .filter(|(_, selector)| selector.len() <= MAX_SELECTOR_BYTES)
     };
-    let new_id = usable(&replacement.id, replacement.unique_id).map(|value| ("id", value));
-    let new_text = usable(&replacement.text, replacement.unique_text).map(|value| ("text", value));
+    let new_id = usable("id", &replacement.id, replacement.unique_id);
+    let new_text = usable("text", &replacement.text, replacement.unique_text);
+    let finds = |selector: &str, value: &Option<String>| {
+        let pattern = SelectorPattern::new(selector);
+        value.as_ref().is_some_and(|value| pattern.matches(value))
+    };
     let (old_key, old_value, new) = match (&target.id, &target.text) {
         (Some(id), Some(text)) => {
             // Both have to match one element, so only one of them can have changed.
-            let id_holds = replacement.id.as_ref() == Some(id);
-            let text_holds = replacement.text.as_ref() == Some(text);
+            let id_holds = finds(id, &replacement.id);
+            let text_holds = finds(text, &replacement.text);
             match (id_holds, text_holds) {
                 (true, false) => ("text", text, new_text),
                 (false, true) => ("id", id, new_id),
@@ -1229,7 +1337,12 @@ pub fn propose_deterministic_selector_patch_with(
     };
     let (new_key, new_value) =
         new.ok_or_else(|| unsupported("no `id` or text selects only the replacement element"))?;
-    if old_key == new_key && *old_value == new_value {
+    let same_value = match new_key {
+        "id" => &replacement.id,
+        _ => &replacement.text,
+    };
+    // The step already names this value, escaped or not, so writing it again would repair nothing.
+    if old_key == new_key && (*old_value == new_value || same_value.as_ref() == Some(old_value)) {
         return Err(HealGuardError::NoChange);
     }
 
@@ -1412,6 +1525,9 @@ fn quote_double(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flow_assertions::{asserting_flow_references, assertions_sha256};
+    use crate::flow_closure::{ClosureFile, FlowClosure};
+    use crate::flow_references::FlowReferenceKind;
 
     const FLOW: &str = r#"# Saves a note.
 appId: com.example.notes
@@ -1785,5 +1901,147 @@ appId: com.example.notes
             patch(3, &script),
             Err(HealGuardError::UnsupportedStep { .. })
         ));
+    }
+
+    /// A closure whose first file is the main flow.
+    fn closure(files: &[(&str, &str)]) -> FlowClosure {
+        FlowClosure {
+            main: files[0].0.to_string(),
+            files: files
+                .iter()
+                .map(|(path, yaml)| ClosureFile {
+                    path: (*path).to_string(),
+                    sha256: String::new(),
+                    bytes: yaml.as_bytes().to_vec(),
+                    kind: FlowReferenceKind::Flow,
+                    source: (*path).to_string(),
+                })
+                .collect(),
+            sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_a_step_moved_across_a_flow_that_asserts() {
+        let calls = [
+            "runFlow: sub/check.yaml",
+            "runFlow:\n    file: sub/check.yaml",
+            "retry:\n    maxRetries: 2\n    file: sub/check.yaml",
+            // Asserts only in the flow that it runs.
+            "runFlow: sub/outer.yaml",
+        ];
+        for call in calls {
+            let original = format!("- launchApp\n- tapOn: Save\n- {call}\n- tapOn: Back\n");
+            let candidate = format!("- launchApp\n- {call}\n- tapOn: Save\n- tapOn: Back\n");
+            let with_main = |main: &str| {
+                closure(&[
+                    ("main.yaml", main),
+                    ("sub/check.yaml", "- assertVisible: Saved\n"),
+                    ("sub/outer.yaml", "- runFlow: ../sub/check.yaml\n"),
+                    ("sub/plain.yaml", "- tapOn: Menu\n"),
+                ])
+            };
+            // Neither hash sees the move.
+            assert_eq!(
+                assertions_sha256(&with_main(&original)).unwrap(),
+                assertions_sha256(&with_main(&candidate)).unwrap()
+            );
+            let known = asserting_flow_references(&with_main(&original), "main.yaml").unwrap();
+            assert_eq!(known.len(), 1, "{call}");
+            for asserting_files in [Some(known), None] {
+                let cfg = HealGuardConfig {
+                    asserting_files,
+                    ..HealGuardConfig::default()
+                };
+                let result = validate_assertion_locked_patch(&original, &candidate, &cfg);
+                assert!(
+                    matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+                    "{call}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_may_move_across_a_flow_without_assertions() {
+        let original = "- tapOn: Save\n- runFlow: plain.yaml\n- assertVisible: Saved\n";
+        let candidate = "- runFlow: plain.yaml\n- tapOn: Save\n- assertVisible: Saved\n";
+        let files = [("main.yaml", original), ("plain.yaml", "- tapOn: Menu\n")];
+        let known = asserting_flow_references(&closure(&files), "main.yaml").unwrap();
+        assert!(known.is_empty());
+        let cfg = HealGuardConfig {
+            asserting_files: Some(known),
+            ..HealGuardConfig::default()
+        };
+        assert!(validate_assertion_locked_patch(original, candidate, &cfg).is_ok());
+        // A file that is not there could assert anything.
+        let missing = asserting_flow_references(&closure(&files[..1]), "main.yaml").unwrap();
+        assert!(missing.contains("plain.yaml"));
+    }
+
+    #[test]
+    fn a_replacement_text_is_matched_literally() {
+        let screen = [
+            element("", "Room (new)", "Button"),
+            element("", "Room new", "Button"),
+        ];
+        let ranked = rank_selector_candidates(&by_text("Room (now)"), &screen);
+        let replacement = ranked
+            .iter()
+            .find(|c| c.text.as_deref() == Some("Room (new)"))
+            .unwrap();
+        assert!(replacement.unique_text, "{ranked:?}");
+        let flow = "- tapOn: Room (now)\n- assertVisible: Done\n";
+        let patched = propose_deterministic_selector_patch(flow, 0, replacement).unwrap();
+        // As a pattern, `Room (new)` would also find `Room new`.
+        let (_, query) = selector_of_step(&patched, 0).unwrap();
+        let text = query.unwrap().text.unwrap();
+        assert_eq!(text, r"Room \(new\)");
+        let pattern = SelectorPattern::new(&text);
+        assert!(pattern.matches("Room (new)") && !pattern.matches("Room new"));
+        assert!(SelectorPattern::new("Room (new)").matches("Room new"));
+
+        // The step already names this text, only unescaped.
+        assert_eq!(
+            propose_deterministic_selector_patch("- tapOn: Room (new)\n", 0, replacement),
+            Err(HealGuardError::NoChange)
+        );
+    }
+
+    #[test]
+    fn an_id_is_unique_only_if_its_pattern_is() {
+        let id = "com.example:id/save";
+        let unique = |other: &str| {
+            let screen = [element(id, "Save", "Button"), element(other, "", "Button")];
+            let ranked = rank_selector_candidates(&by_id("save"), &screen);
+            let found = ranked.iter().find(|c| c.id.as_deref() == Some(id));
+            found.unwrap().unique_id
+        };
+        assert!(unique("com.example:id/cancel"));
+        assert!(!unique("com_example:id/save"));
+
+        let flow = "- tapOn:\n    id: old\n";
+        let patched_id = |id| {
+            let new = replacement(Some(id), None);
+            let patched = propose_deterministic_selector_patch(flow, 0, &new).unwrap();
+            selector_of_step(&patched, 0)
+                .unwrap()
+                .1
+                .unwrap()
+                .id
+                .unwrap()
+        };
+        assert_eq!(patched_id(id), id);
+        assert_eq!(patched_id("row[1]"), r"row\[1\]");
+    }
+
+    #[test]
+    fn a_pattern_that_still_matches_holds() {
+        let flow = "- tapOn:\n    id: 'row_.*'\n    text: Old\n";
+        let new = replacement(Some("row_7"), Some("New"));
+        assert_eq!(
+            propose_deterministic_selector_patch(flow, 0, &new).unwrap(),
+            flow.replace("Old", "New")
+        );
     }
 }

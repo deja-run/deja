@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use deja_core::{FailureCategory, FixInput, FixPacket, build_fix_packet};
@@ -16,6 +16,7 @@ use crate::screen::{candidate_elements, landmarks};
 /// Where runs save their evidence.
 pub const FAILURES_DIR: &str = ".deja/reports/failures";
 
+const REPORTS_DIR: &str = ".deja/reports";
 const TRACE_SUFFIX: &str = "-trace.json";
 const MAX_EVIDENCE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FLOW_BYTES: u64 = 1024 * 1024;
@@ -42,6 +43,7 @@ struct Trace {
     error_code: Option<String>,
     error_message: Option<String>,
     visible_context: Option<VisibleContext>,
+    report_path: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,6 +115,26 @@ fn latest_trace(workspace_root: &Path) -> Option<PathBuf> {
         .map(|(_, _, path)| path)
 }
 
+/// The report that a trace names. The trace is only data, so this has to be the report of the same run,
+/// inside the directory for reports.
+fn recorded_report(root: &Path, trace_path: &Path, recorded: &str) -> Option<PathBuf> {
+    let run = trace_path.parent()?.file_name()?.to_str()?;
+    let relative = Path::new(recorded);
+    let is_plain = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if !is_plain
+        || !relative.starts_with(REPORTS_DIR)
+        || relative.extension()? != "json"
+        || relative.file_stem()? != run
+    {
+        return None;
+    }
+    let path = root.join(relative);
+    let dir = fs::canonicalize(path.parent()?).ok()?;
+    dir.starts_with(root.join(REPORTS_DIR)).then_some(path)
+}
+
 /// Loads the last failed attempt of a run directory, one given trace, or, with `None`, the latest
 /// failure in the workspace.
 pub fn load_failure(
@@ -179,10 +201,13 @@ pub fn load_failure(
         .and_then(|mut value| serde_json::from_value(value["hierarchy"].take()).ok());
     let crash = sibling("-crash.ips").and_then(|text| CrashReport::parse(&text));
 
-    // `.deja/reports/failures/<run>/` belongs to `.deja/reports/<run>.json`.
-    let report: Option<Value> = trace_path
-        .parent()
-        .and_then(|run| {
+    // `.deja/reports/failures/<run>/` belongs to `.deja/reports/<run>.json`, unless the trace names the
+    // report of a store of its own.
+    let recorded = trace.report_path.as_deref();
+    let report: Option<Value> = recorded
+        .and_then(|recorded| recorded_report(&root, &trace_path, recorded))
+        .or_else(|| {
+            let run = trace_path.parent()?;
             let name = run.file_name()?.to_str()?;
             Some(run.parent()?.parent()?.join(format!("{name}.json")))
         })
@@ -484,6 +509,48 @@ mod tests {
         let json = serde_json::to_string(&packet).unwrap();
         assert!(!json.contains("hunter2-horse"), "{json}");
         assert!(!format_fix_markdown(&packet).contains("hunter2-horse"));
+    }
+
+    #[test]
+    fn a_trace_names_the_report_of_its_store() {
+        let ws = Workspace::new("store-report");
+        let stored = ".deja/flows/save-1234.yaml";
+        let report = |goal: &str| json!({"identity": {"goal": goal}, "yamlPath": stored});
+        let trace = |report_path: &str| {
+            let mut step = step("tapOn", 1, 4);
+            step["flowFile"] = json!(stored);
+            let trace = json!({
+                "schemaVersion": 1, "attempt": 1, "failedStep": step, "command": "tapOn",
+                "failureCategory": "selector", "errorCode": "selector_not_found",
+                "errorMessage": "gone", "reportPath": report_path,
+            });
+            let path = format!("{FAILURES_DIR}/run-1/failure-attempt-1-trace.json");
+            ws.write(&path, &trace.to_string());
+            ws.diagnose(None, &[])
+        };
+        ws.write(
+            ".deja/reports/stores/ci/run-1.json",
+            &report("save a note").to_string(),
+        );
+        let packet = trace(".deja/reports/stores/ci/run-1.json");
+        assert_eq!(packet.goal.as_deref(), Some("save a note"));
+        assert!(packet.recommended_command.contains("save a note"));
+        assert!(!packet.recommended_command.contains(".deja/"));
+
+        // Only the report of this run, and only where reports are.
+        let other = report("somebody else's goal").to_string();
+        for path in [
+            ".deja/reports/stores/ci/run-2.json",
+            ".deja/run-1.json",
+            "run-1.json",
+        ] {
+            ws.write(path, &other);
+            assert_eq!(trace(path).goal, None, "{path}");
+        }
+        let outside = ".deja/reports/../run-1.json";
+        assert_eq!(trace(outside).goal, None);
+        let absolute = ws.0.join(".deja/run-1.json");
+        assert_eq!(trace(&absolute.to_string_lossy()).goal, None);
     }
 
     #[test]
