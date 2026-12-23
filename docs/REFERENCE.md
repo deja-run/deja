@@ -36,6 +36,8 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
+| `net proxy`, `net inspect <cassette>` | Record, replay or break HTTP traffic with a local proxy, or show what a cassette holds. See [Network record, replay and faults](#network-record-replay-and-faults). |
+| `checkpoints list`, `checkpoints prune` | List or remove saved app states. See [Checkpoint storage](#checkpoint-storage). |
 | `mcp [--device <id>] [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
 | `completions <shell>` | Print a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell` to stdout, for example `deja completions fish > ~/.config/fish/completions/deja.fish`. |
 
@@ -124,6 +126,7 @@ path. No walk is stored, so `deja test` never satisfies `deja gate`.
 | `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
+| `--record-net`, `--replay-net`, `--net-fault`, `--offline` | See [Network record, replay and faults](#network-record-replay-and-faults). Also for `deja run`. |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
@@ -807,8 +810,13 @@ prefix, and continue only when the screen matches again.
 Checkpoints change speed, never outcomes:
 
 - The key covers the engine version, platform, app id, build fingerprint, simulator and runtime, the
-  prefix steps, every file the prefix subflow references, and the run's environment. Any change
-  replays cold. Environment values are hashed, never stored.
+  prefix steps with their launch permissions, every file the prefix subflow references, the run's
+  environment, and settings that change what the app shows: `disableAnimations`, `headless`, screen
+  size, language and time zone (`LANG`, `LC_*`, `TZ`), `SIMCTL_CHILD_*` variables, and the network
+  cassette and fault rules. Any change replays cold. Environment values are hashed, never stored.
+- With `--record-net`, checkpoints are off, because the cassette would miss the skipped requests. With
+  `--replay-net`, they are off when the cassette has different answers to the same request, because
+  skipped requests would shift them.
 - A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
   checkpoint and replays the whole flow cold; that replay decides the result.
 - Snapshots never include the keychain. Every relaunch on saved state (when creating and when
@@ -830,6 +838,8 @@ Checkpoints change speed, never outcomes:
   (types, identifiers, labels, titles, values, placeholders, states, rounded frames, and nesting),
   ignoring only subtrees with no such text, and waits
   up to 10 s for splash or loading screens to pass. Truncated or unreadable screens replay cold.
+  On a screen with fewer than five labelled elements, visible elements without text count too: their
+  type, state, index among siblings of the same type, and position in steps of 8 points.
 
 A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
 app more than once, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
@@ -838,6 +848,98 @@ device command, since a hit could not reproduce those.
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their own or the workspace's), and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
 are unchanged.
+
+#### Checkpoint storage
+
+Saving a checkpoint also cleans up `$DEJA_HOME/checkpoints`. Déjà removes checkpoints that were not used
+for 7 days, then the least recently used ones until the rest fits into 512 MiB, and leftovers of
+interrupted runs that are older than an hour. The checkpoint that was just saved always stays.
+
+| Variable | Meaning |
+| --- | --- |
+| `DEJA_CHECKPOINTS_TTL_DAYS` | Days without use after which a checkpoint is removed. Default `7`. |
+| `DEJA_CHECKPOINTS_MAX_BYTES` | Size limit for all checkpoints together, in bytes. Default `536870912`. |
+
+```sh
+deja checkpoints list                      # key, state, size, last use and app
+deja checkpoints prune                     # apply the limits now
+deja checkpoints prune --max-age-days 1    # with another age
+deja checkpoints prune --all               # remove everything
+```
+
+All of them take `--json`. They only touch entries that Déjà made in that directory and never follow
+symbolic links. A run that loses its checkpoint to `prune --all` replays the flow in full.
+
+### Network record, replay and faults
+
+Déjà has a small HTTP proxy for tests that must not depend on a backend. It runs inside `deja test` and
+`deja run`, or on its own, and only listens on `127.0.0.1`.
+
+```sh
+deja test .maestro --record-net net/shop.json              # record while the flows run
+deja test .maestro --replay-net net/shop.json              # replay: no server, no waiting
+deja test .maestro --net-fault 'POST:/api/checkout=503'    # break one endpoint
+deja run checkout --replay-net net/shop.json --net-fault 'GET:/api/*=delay:400'
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--record-net <cassette>` | Pass requests on and save them with their answers. The file must end in `.json` and be inside the workspace. It is written once, when the run ends, and only replaces another cassette. |
+| `--replay-net <cassette>` | Answer from the cassette and never contact a server. Cannot be combined with `--record-net`. |
+| `--net-fault <rule>` | Break matching requests. Repeatable; the first matching rule wins. |
+| `--offline` | Fail every request with `503`. Wins over all rules. |
+
+**Which traffic goes through the proxy**
+
+- **Web:** everything the app requests, also the page itself, but almost none of Chrome's own background
+  requests, which are blocked. A few can still show up as tunnels to `www.google.com`. So `--offline` blocks the page too; use
+  `--net-fault` to break only its API. These runs start their own browser instead of using the daemon's.
+- **iOS and Android:** only what the app sends there. Déjà cannot redirect an app's traffic. Flows get the
+  address as `${DEJA_NET_PROXY}`, and iOS apps also as the launch environment variables `DEJA_NET_PROXY`,
+  `HTTP_PROXY` and `HTTPS_PROXY`. `URLSession` ignores these, so a debug build has to set the proxy in its
+  `connectionProxyDictionary`. For Android, pass the address as a launch argument; an emulator reaches the
+  host's `127.0.0.1` as `10.0.2.2`.
+- **Scripts:** `http.*` calls in flows.
+
+At the end, stderr shows how many requests were recorded, replayed, faulted and missed, and warns when no
+request reached the proxy.
+
+**HTTPS** goes through the proxy as an encrypted tunnel that it cannot read. A recording passes tunnels on
+and warns that they are not in the cassette. A replay refuses them. Rules with a path do not apply to them;
+`*=offline`, `*=503` and `*=delay:<ms>` do. To record such an API, let the test build use `http`, or
+send `https` URLs in absolute form to the proxy.
+
+**Rules** have the form `METHOD:PATH_GLOB=ACTION`:
+
+- The method is a name or `*`.
+- `*` in the path matches any characters, also `/`. The query only counts if the rule has a `?`.
+- The action is a status from `200` to `599`, `delay:<ms>` (up to 120000), or `offline`.
+- `*=offline` is short for `*:*=offline`.
+
+**Matching** in a replay is strict: method, URL and request body must all be equal. Values that were
+redacted count as equal, so another token still matches. If the same request was recorded more than once,
+the answers come in the recorded order, and then the last one repeats. Anything else gets a `502` with the
+header `X-Deja-Net: cassette-miss`. With several `--devices`, that order depends on which flow runs first.
+
+**What a cassette holds** (`schemaVersion` 1): method, URL, headers, the SHA-256 of the request body, and the
+status, headers, body and duration of the answer. Before anything is stored, Déjà removes the values of
+`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization` and other headers with a
+secret-like name, credentials and secret-like parameters in URLs, and every value that reports redact, also
+in text bodies. It cannot know other private data in a body, such as a new session token, so read a
+cassette before you commit it. The file is readable only by you (`0600`). A replay leaves out redacted
+headers, so the app gets no cookies.
+
+Limits: 2 MiB per answer, 64 MiB and 10000 requests per cassette, 32 MiB per request body, and 30 s for a
+server to answer. Larger answers and event streams still reach the app, but are not recorded. The proxy
+refuses link-local addresses, where cloud machines keep credentials.
+
+A run with a network flag is ad hoc, like one with `-e`: it is not recorded as a validation and cannot open
+or close `deja gate`.
+
+`deja net proxy` runs the proxy without a test, for example for a local app or script. It takes `--record <file>`,
+`--replay <file>`, `--fault <rule>`, `--offline` and `--port <port>`, and prints its address. Stop it with
+Ctrl-C or `SIGTERM`; it then writes the cassette, which must be inside the current directory. `deja net inspect
+<cassette>` lists the requests. Both take `--json`.
 
 ### JUnit and summary output for CI hosts
 

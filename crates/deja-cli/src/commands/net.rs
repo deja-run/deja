@@ -1,0 +1,450 @@
+//! `deja net proxy` and `deja net inspect`, and the network flags of `deja run` and `deja test`.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use deja_core::{FaultRule, NetworkCassette};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::CliDeps;
+use crate::cli::{NetArgs, NetCommand, NetFlags, NetInspectArgs, NetProxyArgs};
+use crate::commands::exec_common::{emit_early_exec_error, validate_explicit_output_path};
+use crate::config::{CommandCapability, LoadConfigOptions, load_config};
+use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
+use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
+use crate::net_proxy::{
+    NetMode, NetOutcome, NetProxy, NetProxyOptions, load_cassette, save_cassette,
+};
+use crate::output::RedactionContext;
+
+/// The network of one `deja run` or `deja test`, as the rest of the run sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetSession {
+    pub proxy_url: String,
+    /// Describes what the app gets from the network. Part of every checkpoint key.
+    pub signature: String,
+    /// Whether restoring a checkpoint, which skips requests, leaves later answers as they are.
+    pub allows_checkpoints: bool,
+}
+
+/// How the proxy was asked to work, after all checks.
+struct Plan {
+    mode: NetMode,
+    faults: Vec<FaultRule>,
+    record_to: Option<PathBuf>,
+    signature: String,
+    allows_checkpoints: bool,
+}
+
+/// Reads the flags. `check_record_path` returns the path to write to.
+fn plan(
+    flags: &NetFlags,
+    cwd: &Path,
+    check_record_path: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<Plan, String> {
+    // `--offline` comes first, so that no other rule can make an exception.
+    let mut faults = Vec::new();
+    if flags.offline {
+        faults.push(FaultRule::offline());
+    }
+    for raw in &flags.net_fault {
+        faults.push(FaultRule::parse(raw).map_err(|err| err.to_string())?);
+    }
+    let absolute = |path: &Path| lexical_normalize(&cwd.join(path));
+    let mut record_to = None;
+    let (mode, mut signature, allows_checkpoints) = if let Some(path) = &flags.replay_net {
+        let (cassette, text) = load_cassette(&absolute(path))?;
+        let signature = format!("replay:{}", hex::encode(Sha256::digest(text)));
+        let allows_checkpoints = !cassette.is_order_dependent();
+        (NetMode::Replay(cassette), signature, allows_checkpoints)
+    } else if let Some(path) = &flags.record_net {
+        record_to = Some(check_record_path(&absolute(path))?);
+        // A restored checkpoint would leave the requests of the skipped steps out of the cassette.
+        (NetMode::Record, "live".to_string(), false)
+    } else {
+        (NetMode::Passthrough, "live".to_string(), true)
+    };
+    for rule in &faults {
+        let _ = write!(signature, "\n{rule}");
+    }
+    Ok(Plan {
+        mode,
+        faults,
+        record_to,
+        signature,
+        allows_checkpoints,
+    })
+}
+
+/// Refuses to record over anything that is not a cassette, and anywhere outside `root`.
+fn check_record_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let shown = path.display();
+    if path.extension().is_none_or(|extension| extension != "json") {
+        return Err(format!("the cassette path must end in `.json`: {shown}"));
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("refusing to replace a link or directory: {shown}"));
+        }
+        Ok(_) => {
+            load_cassette(path).map_err(|err| {
+                format!("refusing to replace a file that is not a cassette: {err}")
+            })?;
+        }
+        Err(_) => {}
+    }
+    let resolved = resolve_with_nearest_ancestor(path)
+        .map_err(|err| format!("cannot resolve cassette path {shown}: {err}"))?;
+    if !path_inside(root, &resolved) {
+        return Err(format!(
+            "the cassette must be inside {}: {shown}",
+            root.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// What [`begin`] needs to know about the command it works for.
+pub struct NetRequest<'a> {
+    pub command: &'static str,
+    pub flags: &'a NetFlags,
+    pub explicit_config: Option<&'a Path>,
+    pub capability: CommandCapability,
+    pub device: Option<&'a str>,
+    /// Other files that the command writes.
+    pub outputs: Vec<Option<&'a Path>>,
+    pub json_mode: bool,
+    pub summary: bool,
+}
+
+/// A run whose network goes through the proxy.
+pub struct ActiveNet {
+    proxy: NetProxy,
+    record: Option<(PathBuf, PathBuf)>,
+    redaction: RedactionContext,
+    deps: CliDeps,
+}
+
+/// Starts the proxy when a network flag was given. `Err` is an exit code, and the error is printed.
+pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<ActiveNet>, u8> {
+    let NetRequest {
+        command,
+        flags,
+        explicit_config,
+        capability,
+        device,
+        outputs,
+        json_mode,
+        summary,
+    } = request;
+    if !flags.is_active() {
+        return Ok(None);
+    }
+    let early_redaction =
+        RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
+    let refuse = |redaction: &RedactionContext, code: &str, message: &str| {
+        emit_early_exec_error(
+            deps,
+            command,
+            command,
+            None,
+            json_mode,
+            summary,
+            redaction,
+            code,
+            message,
+            EXIT_USAGE_OR_CONFIG,
+        )
+    };
+    let config = load_config(&LoadConfigOptions {
+        cwd: &deps.cwd,
+        explicit_config,
+        capability,
+        device_override: device.map(str::trim),
+        build_override: None,
+        env: &deps.env,
+    })
+    .map_err(|err| refuse(&early_redaction, "CONFIG_ERROR", &err.to_string()))?;
+    let redaction = RedactionContext::with_flow_env(
+        &config.workspace_root,
+        deps.home_dir.as_deref(),
+        &config.forbidden_values,
+        &deps.env,
+        &config.env,
+    );
+
+    let root = config.workspace_root.clone();
+    let plan = plan(flags, &deps.cwd, |path| {
+        let path = check_record_path(&root, path)?;
+        validate_explicit_output_path(&path, "--record-net", &config, None, &[])?;
+        let is_taken = outputs.into_iter().flatten().any(|output| {
+            let output = lexical_normalize(&deps.cwd.join(output));
+            resolve_with_nearest_ancestor(&output).unwrap_or(output) == path
+        });
+        if is_taken {
+            return Err("`--record-net` and another output have the same path".to_string());
+        }
+        Ok(path)
+    })
+    .map_err(|err| refuse(&redaction, "NET_ERROR", &err))?;
+
+    let proxy = NetProxy::start(NetProxyOptions {
+        mode: plan.mode,
+        faults: plan.faults,
+        port: 0,
+        redaction: redaction.clone(),
+    })
+    .await
+    .map_err(|err| {
+        let message = format!("cannot start the network proxy: {err}");
+        refuse(&redaction, "NET_ERROR", &message)
+    })?;
+
+    if config.platform != "web" {
+        deps.output.writeln_stderr(&format!(
+            "deja note: on {}, only requests that the app itself sends through DEJA_NET_PROXY are recorded, replayed or faulted",
+            config.platform
+        ));
+    }
+    let mut run_deps = deps.clone();
+    run_deps.net = Some(Arc::new(NetSession {
+        proxy_url: proxy.url(),
+        signature: plan.signature,
+        allows_checkpoints: plan.allows_checkpoints,
+    }));
+    if config.platform == "web" {
+        // The address of the proxy is a launch argument of the browser, so a warm one is of no use.
+        run_deps.driver_factory = Arc::clone(&deps.driver_factory).without_daemon();
+    }
+    Ok(Some(ActiveNet {
+        proxy,
+        record: plan.record_to.map(|path| (root, path)),
+        redaction,
+        deps: run_deps,
+    }))
+}
+
+impl ActiveNet {
+    /// The dependencies to run the command with.
+    #[must_use]
+    pub fn deps(&self) -> &CliDeps {
+        &self.deps
+    }
+
+    /// Stops the proxy, writes the cassette, and returns the exit code of the whole command.
+    pub async fn finish(self, exit_code: u8) -> u8 {
+        let outcome = self.proxy.stop().await;
+        let record = self
+            .record
+            .as_ref()
+            .map(|(root, path)| (root.as_path(), path.as_path()));
+        let saved = report(&outcome, record, &self.redaction, &self.deps);
+        if outcome.stats.requests == 0 {
+            self.deps
+                .output
+                .writeln_stderr("deja warning: no request reached the network proxy");
+        }
+        if exit_code == EXIT_OK && !saved {
+            EXIT_FAILURE
+        } else {
+            exit_code
+        }
+    }
+}
+
+/// Writes the recording and prints what happened. Returns `false` when a recording could not be saved.
+fn report(
+    outcome: &NetOutcome,
+    record: Option<(&Path, &Path)>,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) -> bool {
+    let say = |line: &str| deps.output.writeln_stderr(&redaction.redact_str(line));
+    let stats = &outcome.stats;
+    say(&format!(
+        "deja net: requests={} recorded={} replayed={} faulted={} missed={}",
+        stats.requests, stats.recorded, stats.replayed, stats.faulted, stats.missed
+    ));
+    for miss in &outcome.misses {
+        say(&format!(
+            "deja net: not in the cassette: {}",
+            miss.escape_debug()
+        ));
+    }
+    if stats.tunnelled > 0 {
+        say(&format!(
+            "deja warning: {} encrypted connection(s) went to the network without being recorded or faulted",
+            stats.tunnelled
+        ));
+    }
+    if stats.unrecorded > 0 {
+        say(&format!(
+            "deja warning: {} answer(s) were too large or endless and are not in the cassette",
+            stats.unrecorded
+        ));
+    }
+    if stats.upstream_errors > 0 {
+        say(&format!(
+            "deja warning: {} request(s) got no answer from their server",
+            stats.upstream_errors
+        ));
+    }
+    let (Some((root, path)), Some(cassette)) = (record, &outcome.cassette) else {
+        return true;
+    };
+    if cassette.entries.is_empty() {
+        say("deja warning: nothing was recorded, so no cassette was written");
+        return true;
+    }
+    match save_cassette(root, path, cassette) {
+        Ok(()) => {
+            say(&format!("deja net: wrote {}", path.display()));
+            true
+        }
+        Err(err) => {
+            say(&format!(
+                "deja net error: cannot write {}: {err}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
+pub async fn run(args: &NetArgs, json_mode: bool, deps: &CliDeps) -> u8 {
+    let redaction = RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
+    let result = match &args.command {
+        NetCommand::Proxy(args) => proxy(args, json_mode, &redaction, deps).await,
+        NetCommand::Inspect(args) => inspect(args, json_mode, &redaction, deps),
+    };
+    result.unwrap_or_else(|message| {
+        emit_early_exec_error(
+            deps,
+            "net",
+            "net",
+            None,
+            json_mode,
+            false,
+            &redaction,
+            "NET_ERROR",
+            &message,
+            EXIT_USAGE_OR_CONFIG,
+        )
+    })
+}
+
+/// Runs a proxy until the process is told to stop.
+async fn proxy(
+    args: &NetProxyArgs,
+    json_mode: bool,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) -> Result<u8, String> {
+    let flags = NetFlags {
+        record_net: args.record.clone(),
+        replay_net: args.replay.clone(),
+        net_fault: args.fault.clone(),
+        offline: args.offline,
+    };
+    let root = deps
+        .cwd
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve the current directory: {err}"))?;
+    let plan = plan(&flags, &deps.cwd, |path| check_record_path(&root, path))?;
+    let mode = match plan.mode {
+        NetMode::Passthrough => "passthrough",
+        NetMode::Record => "record",
+        NetMode::Replay(_) => "replay",
+    };
+    let proxy = NetProxy::start(NetProxyOptions {
+        mode: plan.mode,
+        faults: plan.faults,
+        port: args.port,
+        redaction: redaction.clone(),
+    })
+    .await
+    .map_err(|err| format!("cannot listen on 127.0.0.1:{}: {err}", args.port))?;
+    let url = proxy.url();
+    deps.output.writeln_stdout(&if json_mode {
+        json!({ "event": "listening", "proxyUrl": url, "mode": mode }).to_string()
+    } else {
+        format!("deja net {mode} proxy on {url} (stop with Ctrl-C)")
+    });
+
+    deps.cancel.cancelled().await;
+    let outcome = proxy.stop().await;
+    let record = plan.record_to.as_deref().map(|path| (root.as_path(), path));
+    let saved = report(&outcome, record, redaction, deps);
+    if json_mode {
+        deps.output.writeln_stdout(
+            &json!({ "event": "stopped", "stats": outcome.stats, "saved": saved }).to_string(),
+        );
+    }
+    Ok(if saved { EXIT_OK } else { EXIT_FAILURE })
+}
+
+/// Shows what a cassette holds, without the bodies.
+fn inspect(
+    args: &NetInspectArgs,
+    json_mode: bool,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) -> Result<u8, String> {
+    let path = lexical_normalize(&deps.cwd.join(&args.cassette));
+    let (cassette, _) = load_cassette(&path)?;
+    let text = if json_mode {
+        let value = redaction.redact_json(&inspect_json(&cassette)?);
+        serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?
+    } else {
+        redaction.redact_str(&inspect_text(&cassette)?)
+    };
+    deps.output.writeln_stdout(&text);
+    Ok(EXIT_OK)
+}
+
+fn inspect_json(cassette: &NetworkCassette) -> Result<serde_json::Value, String> {
+    let mut entries = Vec::with_capacity(cassette.entries.len());
+    for entry in &cassette.entries {
+        let body = entry.response_body().map_err(|err| err.to_string())?;
+        entries.push(json!({
+            "method": entry.method,
+            "url": entry.url,
+            "requestHeaders": entry.request_headers,
+            "requestBodySha256": entry.request_body_sha256,
+            "status": entry.status,
+            "responseHeaders": entry.response_headers,
+            "responseBytes": body.len(),
+            "durationMs": entry.duration_ms,
+        }));
+    }
+    Ok(json!({
+        "schemaVersion": cassette.schema_version,
+        "recordedAt": cassette.recorded_at,
+        "orderDependent": cassette.is_order_dependent(),
+        "entries": entries,
+    }))
+}
+
+fn inspect_text(cassette: &NetworkCassette) -> Result<String, String> {
+    let mut out = format!(
+        "{} request(s), recorded {}",
+        cassette.entries.len(),
+        cassette.recorded_at.escape_debug()
+    );
+    for entry in &cassette.entries {
+        let body = entry.response_body().map_err(|err| err.to_string())?;
+        // A cassette can come from anyone, so nothing in it may control the terminal.
+        let _ = write!(
+            out,
+            "\n{} {:<7} {} ({} bytes, {} ms)",
+            entry.status,
+            entry.method,
+            entry.url.escape_debug(),
+            body.len(),
+            entry.duration_ms
+        );
+    }
+    Ok(out)
+}

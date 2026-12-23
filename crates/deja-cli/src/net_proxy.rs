@@ -1,0 +1,1011 @@
+//! Loopback HTTP proxy that records, replays, and breaks an app's network traffic.
+//!
+//! It only listens on `127.0.0.1`. Plain HTTP requests, and `https` URLs that a client sends in
+//! absolute form, can be recorded, replayed and faulted. A `CONNECT` tunnel carries encrypted traffic
+//! that the proxy cannot read, so a recording passes it on without storing it, and a replay refuses it.
+//!
+//! A replay never opens a connection to a server: what is not in the cassette gets a `502`.
+
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use deja_core::network::{is_token, path_and_query};
+use deja_core::{
+    CassetteEntry, CassetteRedactor, CassetteRequest, Exchange, FaultAction, FaultRule,
+    MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES, NetworkCassette, match_cassette_entry,
+    match_fault_rule,
+};
+use deja_store::now_iso8601;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{Client, Method, StatusCode, Url};
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::fs_safe::{
+    ensure_confined_parent_dir, read_to_string_nofollow_bounded,
+    write_atomic_nofollow_excl_with_mode,
+};
+use crate::output::RedactionContext;
+
+/// Tells flows and apps the address of the proxy.
+pub const NET_PROXY_ENV: &str = "DEJA_NET_PROXY";
+/// Response header that says what the proxy did when an answer is not simply the server's.
+pub const DIAGNOSTIC_HEADER: &str = "X-Deja-Net";
+
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// All response bodies of one recording together.
+const MAX_RECORDED_BYTES: usize = 64 * 1024 * 1024;
+/// Base64 of [`MAX_RECORDED_BYTES`], with room for the headers.
+const MAX_CASSETTE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 512;
+/// How many missed requests are remembered for the report.
+const MAX_LISTED_MISSES: usize = 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long open requests may take to finish when the proxy stops.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Headers that belong to one connection and are never passed on.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Where answers come from when no fault rule gives one.
+#[derive(Debug, Clone)]
+pub enum NetMode {
+    /// The server.
+    Passthrough,
+    /// The server, and the exchange is recorded.
+    Record,
+    /// Only the cassette.
+    Replay(NetworkCassette),
+}
+
+#[derive(Debug, Clone)]
+pub struct NetProxyOptions {
+    pub mode: NetMode,
+    pub faults: Vec<FaultRule>,
+    /// `0` picks a free port.
+    pub port: u16,
+    pub redaction: RedactionContext,
+}
+
+/// What the proxy did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetStats {
+    /// All requests, including tunnels.
+    pub requests: u64,
+    pub recorded: u64,
+    pub replayed: u64,
+    /// Requests that a fault rule answered or delayed.
+    pub faulted: u64,
+    /// Requests that are not in the cassette.
+    pub missed: u64,
+    /// Encrypted connections that were passed on unread.
+    pub tunnelled: u64,
+    /// Answers that were passed on but are too large, or endless, to record.
+    pub unrecorded: u64,
+    /// Requests that the server did not answer.
+    pub upstream_errors: u64,
+}
+
+/// Everything a stopped proxy leaves behind.
+#[derive(Debug)]
+pub struct NetOutcome {
+    pub stats: NetStats,
+    /// The first requests that were not in the cassette, redacted.
+    pub misses: Vec<String>,
+    /// The recording, in [`NetMode::Record`].
+    pub cassette: Option<NetworkCassette>,
+}
+
+/// A running proxy.
+#[derive(Debug)]
+pub struct NetProxy {
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+    accepting: JoinHandle<()>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    mode: NetMode,
+    faults: Vec<FaultRule>,
+    port: u16,
+    redaction: RedactionContext,
+    client: Client,
+    state: Mutex<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    stats: NetStats,
+    misses: Vec<String>,
+    /// Recorded entries with the position in which their request arrived.
+    recorded: Vec<(u64, CassetteEntry)>,
+    recorded_bytes: usize,
+    /// Cassette entries that were already replayed.
+    used: BTreeSet<usize>,
+}
+
+impl NetProxy {
+    pub async fn start(options: NetProxyOptions) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).await?;
+        let addr = listener.local_addr()?;
+        let client = Client::builder()
+            // This is the proxy. One from the environment could even be this one.
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .dns_resolver(Arc::new(SafeResolver))
+            .build()
+            .map_err(|_| io::Error::other("could not start the HTTP client"))?;
+        let shared = Arc::new(Shared {
+            mode: options.mode,
+            faults: options.faults,
+            port: addr.port(),
+            redaction: options.redaction,
+            client,
+            state: Mutex::default(),
+        });
+        let stop = CancellationToken::new();
+        let accepting = tokio::spawn(accept(listener, Arc::clone(&shared), stop.clone()));
+        Ok(Self {
+            addr,
+            shared,
+            stop,
+            accepting,
+        })
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Finishes open requests, for a short time, and returns what happened.
+    pub async fn stop(self) -> NetOutcome {
+        self.stop.cancel();
+        let _ = self.accepting.await;
+        let mut state = self.shared.state();
+        let mut recorded = std::mem::take(&mut state.recorded);
+        recorded.sort_by_key(|(position, _)| *position);
+        let entries = recorded.into_iter().map(|(_, entry)| entry).collect();
+        NetOutcome {
+            stats: state.stats,
+            misses: std::mem::take(&mut state.misses),
+            cassette: matches!(self.shared.mode, NetMode::Record)
+                .then(|| NetworkCassette::new(now_iso8601(), entries)),
+        }
+    }
+}
+
+/// Reads a cassette file, and also returns its text.
+pub fn load_cassette(path: &Path) -> Result<(NetworkCassette, String), String> {
+    let text = read_to_string_nofollow_bounded(path, MAX_CASSETTE_FILE_BYTES)
+        .map_err(|err| format!("cannot read cassette {}: {err}", path.display()))?;
+    let cassette = NetworkCassette::parse(&text)
+        .map_err(|err| format!("cannot use cassette {}: {err}", path.display()))?;
+    Ok((cassette, text))
+}
+
+/// Atomically writes a cassette inside `root`, readable only by the current user: response bodies can
+/// hold data that no redactor knows about.
+pub fn save_cassette(root: &Path, path: &Path, cassette: &NetworkCassette) -> io::Result<()> {
+    let parent = ensure_confined_parent_dir(root, path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
+    let json = cassette.to_json().map_err(io::Error::other)?;
+    write_atomic_nofollow_excl_with_mode(&parent.join(name), json.as_bytes(), Some(0o600))
+}
+
+async fn accept(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            Some(_) = connections.join_next() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) if connections.len() < MAX_CONNECTIONS => {
+                    connections.spawn(serve(stream, Arc::clone(&shared), stop.clone()));
+                }
+                Ok(_) => {}
+                // For example, too many open files. Do not spin until some are closed.
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+    drop(listener);
+    let finish = async { while connections.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, finish).await;
+    connections.shutdown().await;
+}
+
+type Connection = BufReader<TcpStream>;
+
+/// Whether the connection can take another request.
+type KeepAlive = bool;
+
+async fn serve(stream: TcpStream, shared: Arc<Shared>, stop: CancellationToken) {
+    let _ = stream.set_nodelay(true);
+    let mut connection = BufReader::new(stream);
+    loop {
+        let request = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            request = read_request(&mut connection) => request,
+        };
+        let request = match request {
+            Ok(Some(request)) => request,
+            Ok(None) | Err(RequestError::Io) => return,
+            Err(RequestError::Refused(status, reason)) => {
+                let _ = Answer::diagnostic(status, "bad-request", reason)
+                    .send(&mut connection, false, false)
+                    .await;
+                // Unread data would make the system reset the connection and drop the answer.
+                let _ = connection.get_mut().shutdown().await;
+                let mut sink = tokio::io::sink();
+                let drain = tokio::io::copy(&mut connection, &mut sink);
+                let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
+                return;
+            }
+        };
+        match shared.handle(&mut connection, &request).await {
+            Ok(true) if request.keep_alive => {}
+            _ => return,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+#[derive(Debug)]
+enum RequestError {
+    Io,
+    Refused(StatusCode, &'static str),
+}
+
+impl From<io::Error> for RequestError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
+}
+
+const fn bad(reason: &'static str) -> RequestError {
+    RequestError::Refused(StatusCode::BAD_REQUEST, reason)
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// One line without its line break. `budget` limits all lines that share it.
+async fn read_line(
+    connection: &mut Connection,
+    budget: &mut usize,
+) -> Result<Option<String>, RequestError> {
+    let mut line = Vec::new();
+    let read = (&mut *connection)
+        .take(*budget as u64)
+        .read_until(b'\n', &mut line)
+        .await?;
+    *budget -= read;
+    if read == 0 && *budget > 0 {
+        return Ok(None);
+    }
+    if line.pop() != Some(b'\n') {
+        return Err(if *budget == 0 {
+            RequestError::Refused(
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                "the request header is too large",
+            )
+        } else {
+            RequestError::Io
+        });
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.iter().any(|b| matches!(b, b'\r' | 0)) {
+        return Err(bad("the request header is malformed"));
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+/// Reads one request. `None` means that the client closed the connection.
+async fn read_request(connection: &mut Connection) -> Result<Option<Request>, RequestError> {
+    let mut budget = MAX_HEAD_BYTES;
+    let start = loop {
+        match read_line(connection, &mut budget).await? {
+            None => return Ok(None),
+            Some(line) if line.is_empty() => {}
+            Some(line) => break line,
+        }
+    };
+    let mut parts = start.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad("the request line is malformed"));
+    };
+    if !is_token(method) || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(bad("the request line is malformed"));
+    }
+
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(connection, &mut budget)
+            .await?
+            .ok_or(RequestError::Io)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .filter(|(name, _)| is_token(name))
+            .ok_or_else(|| bad("a header is malformed"))?;
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+
+    let connection_options = header(&headers, "connection")
+        .or_else(|| header(&headers, "proxy-connection"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let keep_alive = version == "HTTP/1.1" && !connection_options.contains("close");
+    let mut request = Request {
+        method: method.to_string(),
+        target: target.to_string(),
+        headers,
+        body: Vec::new(),
+        keep_alive,
+    };
+    if request.method != "CONNECT" {
+        request.body = read_body(connection, &request.headers).await?;
+    }
+    Ok(Some(request))
+}
+
+async fn read_body(
+    connection: &mut Connection,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, RequestError> {
+    let values = |name: &str| -> Vec<&str> {
+        headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    let too_large = || {
+        RequestError::Refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the request body is too large",
+        )
+    };
+    let lengths = values("content-length");
+    let encodings = values("transfer-encoding");
+    // Two ways to read the length would mean that two programs can disagree where the request ends.
+    if lengths.len() + encodings.len() > 1 {
+        return Err(bad("the length of the request body is ambiguous"));
+    }
+    let length = match (lengths.first(), encodings.first()) {
+        (None, None) => return Ok(Vec::new()),
+        (Some(length), _) => {
+            if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("`Content-Length` is malformed"));
+            }
+            let length: usize = length.parse().map_err(|_| too_large())?;
+            if length > MAX_REQUEST_BODY_BYTES {
+                return Err(too_large());
+            }
+            Some(length)
+        }
+        (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => None,
+        _ => return Err(bad("this `Transfer-Encoding` is not supported")),
+    };
+    if header(headers, "expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+        connection
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await?;
+    }
+    let mut body = Vec::new();
+    if let Some(length) = length {
+        read_exactly(connection, length, &mut body).await?;
+        return Ok(body);
+    }
+    loop {
+        let mut budget = 1024;
+        let line = read_line(connection, &mut budget)
+            .await?
+            .ok_or(RequestError::Io)?;
+        let digits = line.split(';').next().unwrap_or_default().trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("a chunk is malformed"));
+        }
+        let size = usize::from_str_radix(digits, 16).map_err(|_| too_large())?;
+        if size > MAX_REQUEST_BODY_BYTES - body.len() {
+            return Err(too_large());
+        }
+        if size == 0 {
+            break;
+        }
+        read_exactly(connection, size, &mut body).await?;
+        let end = read_line(connection, &mut budget).await?;
+        if end.is_none_or(|end| !end.is_empty()) {
+            return Err(bad("a chunk is malformed"));
+        }
+    }
+    let mut budget = MAX_HEAD_BYTES;
+    while !read_line(connection, &mut budget)
+        .await?
+        .ok_or(RequestError::Io)?
+        .is_empty()
+    {}
+    Ok(body)
+}
+
+async fn read_exactly(
+    connection: &mut Connection,
+    length: usize,
+    body: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let read = connection.take(length as u64).read_to_end(body).await?;
+    if read == length {
+        Ok(())
+    } else {
+        Err(RequestError::Io)
+    }
+}
+
+/// A complete answer to a client.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn diagnostic(status: StatusCode, diagnostic: &str, message: &str) -> Self {
+        Self {
+            status: status.as_u16(),
+            headers: vec![
+                (DIAGNOSTIC_HEADER.to_string(), diagnostic.to_string()),
+                (
+                    "Content-Type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+            ],
+            body: format!("deja net: {message}\n").into_bytes(),
+        }
+    }
+
+    /// Lets scripts of web pages see an answer that did not come from the server. Without this, a
+    /// browser reports a made-up `503` for another origin as a failed connection.
+    fn readable_by(mut self, request: &Request) -> Self {
+        if let Some(origin) = header(&request.headers, "origin") {
+            self.headers.extend([
+                (
+                    "Access-Control-Allow-Origin".to_string(),
+                    origin.to_string(),
+                ),
+                (
+                    "Access-Control-Allow-Credentials".to_string(),
+                    "true".to_string(),
+                ),
+            ]);
+        }
+        self
+    }
+
+    async fn send(
+        &self,
+        connection: &mut Connection,
+        is_head: bool,
+        keep_alive: bool,
+    ) -> io::Result<KeepAlive> {
+        // An answer to HEAD keeps the length that the server gave.
+        let length = (!is_head && !matches!(self.status, 204 | 304)).then_some(self.body.len());
+        let mut out = head(self.status, &self.headers, length, keep_alive);
+        if length.is_some() {
+            out.extend_from_slice(&self.body);
+        }
+        connection.write_all(&out).await?;
+        connection.flush().await?;
+        Ok(keep_alive)
+    }
+}
+
+fn head(
+    status: u16,
+    headers: &[(String, String)],
+    length: Option<usize>,
+    keep_alive: bool,
+) -> Vec<u8> {
+    let reason = StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("Unknown");
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(length) = length {
+        out.push_str(&format!("Content-Length: {length}\r\n"));
+    }
+    if !keep_alive {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// The headers that may be passed on.
+fn end_to_end_headers(headers: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
+    // `Connection` can name more headers that belong only to this connection.
+    let named: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    headers.iter().filter(move |(name, _)| {
+        let name = name.to_ascii_lowercase();
+        !HOP_BY_HOP.contains(&name.as_str()) && !named.contains(&name)
+    })
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn redactor(&self) -> CassetteRedactor<'_> {
+        CassetteRedactor {
+            redactor: &self.redaction.redactor,
+            provider: &self.redaction.provider,
+        }
+    }
+
+    async fn handle(
+        &self,
+        connection: &mut Connection,
+        request: &Request,
+    ) -> io::Result<KeepAlive> {
+        let position = {
+            let mut state = self.state();
+            state.stats.requests += 1;
+            state.stats.requests
+        };
+        if request.method == "CONNECT" {
+            return self.tunnel(connection, request).await;
+        }
+        let is_head = request.method == "HEAD";
+        let url = match self.target_url(request) {
+            Ok(url) => url,
+            Err(reason) => {
+                return Answer::diagnostic(StatusCode::BAD_REQUEST, "bad-request", reason)
+                    .send(connection, is_head, request.keep_alive)
+                    .await;
+            }
+        };
+        let path = url
+            .as_ref()
+            .map_or(request.target.as_str(), |url| path_and_query(url.as_str()));
+
+        let rule = match_fault_rule(&self.faults, &request.method, path);
+        if let Some(answer) = self.fault(rule).await {
+            let keep_alive = request.keep_alive && !is_offline(rule);
+            return answer
+                .readable_by(request)
+                .send(connection, is_head, keep_alive)
+                .await;
+        }
+
+        if let NetMode::Replay(cassette) = &self.mode {
+            return self
+                .replay(cassette, request, url.as_ref(), path)
+                .send(connection, is_head, request.keep_alive)
+                .await;
+        }
+        let Some(url) = url else {
+            return Answer::diagnostic(
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                "this is an HTTP proxy; the request names no server",
+            )
+            .send(connection, is_head, request.keep_alive)
+            .await;
+        };
+        self.forward(connection, request, url, position).await
+    }
+
+    /// The absolute URL that a request asks for, or `None` when it was sent to the proxy itself.
+    fn target_url(&self, request: &Request) -> Result<Option<Url>, &'static str> {
+        if request.target.starts_with('/') {
+            // Any other name could be a web page that points its own domain at this address.
+            let host = header(&request.headers, "host").unwrap_or_default();
+            let own = ["127.0.0.1", "localhost"].map(|name| format!("{name}:{}", self.port));
+            return if own.iter().any(|own| own.eq_ignore_ascii_case(host)) {
+                Ok(None)
+            } else {
+                Err("this is an HTTP proxy; send the absolute URL")
+            };
+        }
+        let mut url = Url::parse(&request.target).map_err(|_| "the URL is invalid")?;
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err("only http:// and https:// URLs are supported");
+        }
+        url.set_fragment(None);
+        Ok(Some(url))
+    }
+
+    /// Applies a fault rule. `None` means to go on as usual, maybe after a delay.
+    async fn fault(&self, rule: Option<&FaultRule>) -> Option<Answer> {
+        let rule = rule?;
+        self.state().stats.faulted += 1;
+        match rule.action() {
+            FaultAction::Delay(ms) => {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                None
+            }
+            FaultAction::Status(status) => Some(Answer {
+                status,
+                headers: vec![(DIAGNOSTIC_HEADER.to_string(), "fault".to_string())],
+                body: Vec::new(),
+            }),
+            FaultAction::Offline => Some(Answer::diagnostic(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "offline",
+                "the network is offline",
+            )),
+        }
+    }
+
+    fn replay(
+        &self,
+        cassette: &NetworkCassette,
+        request: &Request,
+        url: Option<&Url>,
+        path: &str,
+    ) -> Answer {
+        let redactor = self.redactor();
+        let url = url.map(|url| redactor.url(url.as_str()));
+        let path = redactor.url(path);
+        let body_sha256 = redactor.request_body_sha256(&request.body);
+        let mut state = self.state();
+        let found = match_cassette_entry(
+            &cassette.entries,
+            &mut state.used,
+            &CassetteRequest {
+                method: &request.method,
+                url: url.as_deref(),
+                path_and_query: &path,
+                body_sha256: &body_sha256,
+            },
+        );
+        let recorded = found.and_then(|index| {
+            let entry = &cassette.entries[index];
+            entry.response_body().ok().map(|body| (entry, body))
+        });
+        let Some((entry, body)) = recorded else {
+            let target = url.as_deref().unwrap_or(&path);
+            state.miss(format!("{} {target}", request.method));
+            return Self::miss_answer().readable_by(request);
+        };
+        state.stats.replayed += 1;
+        let headers = entry
+            .response_headers
+            .iter()
+            .filter(|header| !header.is_redacted())
+            .map(|header| (header.name.clone(), header.value.clone()))
+            .collect::<Vec<_>>();
+        let is_head = request.method == "HEAD";
+        let mut headers: Vec<_> = end_to_end_headers(&headers)
+            .filter(|(name, _)| is_head || !name.eq_ignore_ascii_case("content-length"))
+            .cloned()
+            .collect();
+        headers.push((DIAGNOSTIC_HEADER.to_string(), "replay".to_string()));
+        Answer {
+            status: entry.status,
+            headers,
+            body,
+        }
+    }
+
+    fn miss_answer() -> Answer {
+        Answer::diagnostic(
+            StatusCode::BAD_GATEWAY,
+            "cassette-miss",
+            "this request is not in the cassette",
+        )
+    }
+
+    async fn upstream_failed(
+        &self,
+        connection: &mut Connection,
+        request: &Request,
+        reason: &str,
+    ) -> io::Result<KeepAlive> {
+        self.state().stats.upstream_errors += 1;
+        Answer::diagnostic(StatusCode::BAD_GATEWAY, "upstream-error", reason)
+            .send(connection, request.method == "HEAD", request.keep_alive)
+            .await
+    }
+
+    async fn forward(
+        &self,
+        connection: &mut Connection,
+        request: &Request,
+        url: Url,
+        position: u64,
+    ) -> io::Result<KeepAlive> {
+        let started = Instant::now();
+        let is_recording = matches!(self.mode, NetMode::Record);
+        // The resolver is not asked about addresses.
+        let address = url
+            .host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok());
+        if address.is_some_and(is_blocked) {
+            return self
+                .upstream_failed(connection, request, "this address is not allowed")
+                .await;
+        }
+        let Ok(method) = Method::from_bytes(request.method.as_bytes()) else {
+            return self
+                .upstream_failed(connection, request, "the method is invalid")
+                .await;
+        };
+        let mut upstream = self.client.request(method, url.clone());
+        for (name, value) in end_to_end_headers(&request.headers) {
+            let name = name.to_ascii_lowercase();
+            let is_replaced = matches!(name.as_str(), "host" | "content-length" | "expect")
+                || is_recording && name == "accept-encoding";
+            if !is_replaced {
+                upstream = upstream.header(name, value);
+            }
+        }
+        if is_recording {
+            // Secrets cannot be found in a compressed body.
+            upstream = upstream.header("accept-encoding", "identity");
+        }
+        if !request.body.is_empty() || header(&request.headers, "content-length").is_some() {
+            upstream = upstream.body(request.body.clone());
+        }
+        let mut response = match tokio::time::timeout(UPSTREAM_TIMEOUT, upstream.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                return self
+                    .upstream_failed(connection, request, "the server could not be reached")
+                    .await;
+            }
+            Err(_) => {
+                return self
+                    .upstream_failed(connection, request, "the server did not answer in time")
+                    .await;
+            }
+        };
+
+        let status = response.status().as_u16();
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                (name.to_string(), value)
+            })
+            .collect();
+        let headers: Vec<_> = end_to_end_headers(&headers).cloned().collect();
+        let is_head = request.method == "HEAD";
+        let is_endless = header(&headers, "content-type")
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
+        let too_large = !is_head
+            && response
+                .content_length()
+                .is_some_and(|length| length > MAX_CASSETTE_BODY_BYTES as u64);
+
+        let mut body = Vec::new();
+        let mut is_complete = false;
+        if is_recording && !is_endless && !too_large {
+            while body.len() <= MAX_CASSETTE_BODY_BYTES {
+                match tokio::time::timeout(UPSTREAM_TIMEOUT, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
+                    Ok(Ok(None)) => {
+                        is_complete = body.len() <= MAX_CASSETTE_BODY_BYTES;
+                        break;
+                    }
+                    _ => {
+                        return self
+                            .upstream_failed(connection, request, "the server broke off its answer")
+                            .await;
+                    }
+                }
+            }
+        }
+        if is_complete {
+            let headers: Vec<_> = headers
+                .into_iter()
+                .filter(|(name, _)| is_head || !name.eq_ignore_ascii_case("content-length"))
+                .collect();
+            let duration = started.elapsed();
+            self.record(position, request, &url, status, &headers, &body, duration);
+            return Answer {
+                status,
+                headers,
+                body,
+            }
+            .send(connection, is_head, request.keep_alive)
+            .await;
+        }
+
+        if is_recording {
+            self.state().stats.unrecorded += 1;
+        }
+        // Without a length, only the end of the connection tells the client that the body is complete.
+        let has_length =
+            is_head || matches!(status, 204 | 304) || header(&headers, "content-length").is_some();
+        let keep_alive = request.keep_alive && has_length;
+        connection
+            .write_all(&head(status, &headers, None, keep_alive))
+            .await?;
+        connection.write_all(&body).await?;
+        connection.flush().await?;
+        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+            connection.write_all(&chunk).await?;
+            connection.flush().await?;
+        }
+        Ok(keep_alive)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self,
+        position: u64,
+        request: &Request,
+        url: &Url,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        duration: Duration,
+    ) {
+        fn borrowed<'a>(
+            headers: impl Iterator<Item = &'a (String, String)>,
+        ) -> Vec<(&'a str, &'a str)> {
+            headers.map(|(n, v)| (n.as_str(), v.as_str())).collect()
+        }
+        let entry = self.redactor().entry(&Exchange {
+            method: &request.method,
+            url: url.as_str(),
+            request_headers: &borrowed(end_to_end_headers(&request.headers)),
+            request_body: &request.body,
+            status,
+            response_headers: &borrowed(headers.iter()),
+            response_body: body,
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        });
+        let mut state = self.state();
+        // A placeholder can be longer than what it hides, so ask the entry itself.
+        let fits = entry.response_body().is_ok()
+            && state.recorded.len() < MAX_CASSETTE_ENTRIES
+            && state.recorded_bytes + body.len() <= MAX_RECORDED_BYTES;
+        if fits {
+            state.stats.recorded += 1;
+            state.recorded_bytes += body.len();
+            state.recorded.push((position, entry));
+        } else {
+            state.stats.unrecorded += 1;
+        }
+    }
+
+    /// Handles `CONNECT`. The proxy cannot see which paths are requested inside, so only fault rules
+    /// for all requests apply.
+    async fn tunnel(
+        &self,
+        connection: &mut Connection,
+        request: &Request,
+    ) -> io::Result<KeepAlive> {
+        let rule = self.faults.iter().find(|rule| rule.matches_everything());
+        if let Some(answer) = self.fault(rule).await {
+            return answer.send(connection, false, false).await;
+        }
+        if matches!(self.mode, NetMode::Replay(_)) {
+            let target = self.redactor().url(&request.target);
+            self.state().miss(format!("CONNECT {target}"));
+            return Self::miss_answer().send(connection, false, false).await;
+        }
+        let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&request.target)
+                .await?
+                .filter(|addr| !is_blocked(addr.ip()))
+                .collect();
+            TcpStream::connect(addrs.as_slice()).await
+        });
+        let Ok(Ok(mut upstream)) = opened.await else {
+            return self
+                .upstream_failed(connection, request, "the server could not be reached")
+                .await
+                .map(|_| false);
+        };
+        self.state().stats.tunnelled += 1;
+        connection
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        connection.flush().await?;
+        tokio::io::copy_bidirectional(connection, &mut upstream).await?;
+        Ok(false)
+    }
+}
+
+impl State {
+    fn miss(&mut self, request: String) {
+        self.stats.missed += 1;
+        if self.misses.len() < MAX_LISTED_MISSES && !self.misses.contains(&request) {
+            self.misses.push(request);
+        }
+    }
+}
+
+fn is_offline(rule: Option<&FaultRule>) -> bool {
+    rule.is_some_and(|rule| rule.action() == FaultAction::Offline)
+}
+
+/// Whether the proxy must not connect to `ip`. Cloud machines, such as CI runners, hand out credentials
+/// at link-local addresses, and a recording would store them.
+fn is_blocked(ip: IpAddr) -> bool {
+    const ALIBABA_METADATA: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+    const AWS_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_link_local() || ip == ALIBABA_METADATA,
+        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip == AWS_METADATA,
+    }
+}
+
+/// Resolves names like the system does, without the addresses that [`is_blocked`] refuses. Checking the
+/// very addresses that are then used leaves no gap for a name that changes in between.
+struct SafeResolver;
+
+impl Resolve for SafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| !is_blocked(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err("the name has no allowed address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}

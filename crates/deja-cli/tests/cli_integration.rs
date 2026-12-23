@@ -563,6 +563,7 @@ fn make_deps(
         doctor_probes: probes,
         cancel,
         cancel_signal: Arc::new(AtomicU8::new(0)),
+        net: None,
     };
     (deps, captured)
 }
@@ -13450,4 +13451,149 @@ async fn regression_deja80_r2_f2_symlink_target_edits_select_the_goal() {
     symlink("v2", ws.path.join("shared/current")).unwrap();
     let report = deja80_run_all_changed_from(&ws.path, &base).await;
     assert_skipped(&report, json!(["file link", "main link", "other"]));
+}
+
+// ===========================================================================
+// DEJA-116: network record, replay and faults in `deja test` and `deja run`
+// ===========================================================================
+
+/// Answers `count` requests with `{"order":"A-1"}`, and then stops listening.
+fn serve_orders(count: usize) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = r#"{"order":"A-1"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (origin, server)
+}
+
+#[tokio::test]
+async fn deja116_flows_record_and_then_replay_without_a_server() {
+    let ws = TempWs::new("net-record-replay");
+    write_suite_config(&ws, json!({}));
+    let (origin, server) = serve_orders(1);
+    ws.write(
+        "net/order.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- evalScript: ${{output.res = http.get('{origin}/order')}}\n- assertTrue: ${{output.res.status == 200 && json(output.res.body).order == 'A-1'}}\n- assertTrue: ${{DEJA_NET_PROXY.startsWith('http://127.0.0.1:')}}\n- assertVisible: Done\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let test = |flags: &'static [&'static str]| {
+        let argv = [&["deja", "test", "net", "--json"], flags].concat();
+        let (ws, factory) = (&ws, &factory);
+        async move { run_deja(ws, factory, &argv).await }
+    };
+
+    let (code, out) = test(&["--record-net", "cassettes/order.json"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("recorded=1"), "{}", out.stderr);
+    assert!(out.stderr.contains("DEJA_NET_PROXY"), "{}", out.stderr);
+    server.join().unwrap();
+    let proxied = |factory: &BatchMockFactory| {
+        let ctx = factory.created_with.lock().unwrap().pop().unwrap();
+        ctx.env.get("DEJA_NET_PROXY").cloned()
+    };
+    assert!(proxied(&factory).unwrap().starts_with("http://127.0.0.1:"));
+
+    // The server is gone, so only the cassette can answer.
+    let (code, out) = test(&["--replay-net", "cassettes/order.json"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("replayed=1"), "{}", out.stderr);
+    let (code, _) = test(&[]).await;
+    assert_eq!(code, 1, "without the cassette there is no answer");
+    assert_eq!(proxied(&factory), None);
+
+    for (flags, counted) in [
+        (
+            &[
+                "--replay-net",
+                "cassettes/order.json",
+                "--net-fault",
+                "GET:/order=503",
+            ][..],
+            "faulted=1",
+        ),
+        (
+            &["--replay-net", "cassettes/order.json", "--offline"],
+            "faulted=1",
+        ),
+    ] {
+        let (code, out) = test(flags).await;
+        assert_eq!(code, 1, "{flags:?} {}", out.stderr);
+        assert!(out.stderr.contains(counted), "{}", out.stderr);
+    }
+
+    // Refused before any device work.
+    factory.created_with.lock().unwrap().clear();
+    for (flags, reason) in [
+        (&["--record-net", "../out.json"][..], "must be inside"),
+        (&["--record-net", "deja.config.json"], "not a cassette"),
+        (
+            &["--record-net", "r.json", "--report", "r.json"],
+            "same path",
+        ),
+        (&["--replay-net", "gone.json"], "cannot read cassette"),
+        (&["--net-fault", "GET=1"], "invalid fault rule"),
+    ] {
+        let (code, out) = test(flags).await;
+        assert_eq!(code, 2, "{flags:?} {}", out.stderr);
+        assert!(out.stdout.contains(reason), "{flags:?} {}", out.stdout);
+    }
+    assert!(factory.created_with.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deja116_a_run_with_a_network_flag_never_counts_for_the_gate() {
+    let ws = TempWs::new("net-gate");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let entry = (
+        "goal a",
+        TEST_APP_ID,
+        "ios",
+        "maestro-ios/v1",
+        "flows/a.yaml",
+    );
+    seed_manifest_walk(&ws, &[entry]);
+    ws.write("goals.txt", "goal a\n");
+    // The flow changed since it was recorded, so a plain `--verify` updates the manifest.
+    write_suite_flow(&ws, "flows/a.yaml", "", "a  b");
+    let manifest = || fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let before = manifest();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let gate = ["deja", "gate", "--goals", "goals.txt"];
+    for base in [&["deja", "run", "goal a"][..], &["deja", "run", "--all"]] {
+        let argv = [base, &["--verify", "--net-fault", "*:/api/*=503"]].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        for note in [
+            "does not count for `deja gate`",
+            "no request reached the network proxy",
+        ] {
+            assert!(out.stderr.contains(note), "{}", out.stderr);
+        }
+        assert_eq!(manifest(), before, "{argv:?}");
+        assert_eq!(run_deja(&ws, &factory, &gate).await.0, 10, "{argv:?}");
+    }
+    let argv = ["deja", "run", "goal a", "--verify"];
+    assert_eq!(run_deja(&ws, &factory, &argv).await.0, 0);
+    assert_ne!(manifest(), before);
+    assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0);
 }

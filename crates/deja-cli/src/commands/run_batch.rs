@@ -404,6 +404,7 @@ async fn run_batch_inner(
                 }
                 // `run` already refused values that do not parse.
                 cfg.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+                cfg.attach_net(deps.net.clone());
                 note_ad_hoc_run(&cfg, deps);
                 Arc::new(cfg)
             }
@@ -3348,6 +3349,7 @@ mod tests {
             doctor_probes: Arc::new(NoopProbes),
             cancel: cancel.clone(),
             cancel_signal: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            net: None,
         };
         let args = RunArgs {
             goal: Vec::new(),
@@ -3359,6 +3361,7 @@ mod tests {
             fallback_all_on: Vec::new(),
             verify: true,
             checkpoints: false,
+            net: crate::cli::NetFlags::default(),
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
             env: Vec::new(),
