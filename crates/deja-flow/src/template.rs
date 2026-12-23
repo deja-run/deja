@@ -97,6 +97,8 @@ const MAX_FAILED_SCANS: usize = 4;
 struct Expressions<'a> {
     input: &'a str,
     last_brace: Option<usize>,
+    /// Known in advance, so that many expressions or `//` do not each search the rest of the text.
+    last_line_break: Option<usize>,
     failed_scans: usize,
     /// For every `{`, the index of its `}` when only the braces count. Empty until it is needed.
     braces: Vec<Option<usize>>,
@@ -107,6 +109,7 @@ impl<'a> Expressions<'a> {
         Self {
             input,
             last_brace: input.rfind('}'),
+            last_line_break: input.rfind('\n'),
             failed_scans: 0,
             braces: Vec::new(),
         }
@@ -118,7 +121,8 @@ impl<'a> Expressions<'a> {
             return None;
         }
         if self.failed_scans < MAX_FAILED_SCANS {
-            if let Some(end) = expression_end(self.input.as_bytes(), open + 1) {
+            if let Some(end) = expression_end(self.input.as_bytes(), open + 1, self.last_line_break)
+            {
                 return Some(end);
             }
             self.failed_scans += 1;
@@ -149,8 +153,8 @@ fn matching_braces(bytes: &[u8]) -> Vec<Option<usize>> {
 }
 
 /// The index of the `}` that closes the JavaScript starting at `start`, past the braces in strings,
-/// templates, comments, and regular expressions.
-fn expression_end(bytes: &[u8], start: usize) -> Option<usize> {
+/// templates, comments, and regular expressions. `last_line_break` is the last one in all of `bytes`.
+fn expression_end(bytes: &[u8], start: usize, last_line_break: Option<usize>) -> Option<usize> {
     #[derive(PartialEq)]
     enum Scope {
         Braces,
@@ -160,8 +164,6 @@ fn expression_end(bytes: &[u8], start: usize) -> Option<usize> {
     // Whether a `/` would start a regular expression here instead of dividing the value before it.
     let mut regex_allowed = true;
     let mut after_dot = false;
-    // Known in advance, so that many `//` do not each search the rest of the text.
-    let last_line_break = bytes.iter().rposition(|b| *b == b'\n');
     let mut i = start;
     while i < bytes.len() {
         let byte = bytes[i];
@@ -391,6 +393,8 @@ mod tests {
         for (part, end, found) in [
             ("${", "", 0),
             ("${", "}", 1),
+            ("${a}", "", COUNT),
+            ("${a / 1}", "\n", COUNT),
             ("${'", "}", 1),
             ("${/*", "}", 1),
             ("${/[", "}", 1),
