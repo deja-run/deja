@@ -40,7 +40,7 @@ use crate::commands::exec_common::{
     checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
     execute_single_attempt, failure_run_outcome, make_walk_identity, note_ad_hoc_run,
     parse_env_args, parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
-    to_execution_result, validate_explicit_output_path_with_precomputed_manifest,
+    save_run_trace, to_execution_result, validate_explicit_output_path_with_precomputed_manifest,
     validate_no_implicit_report_collision, validate_non_overlapping_outputs,
     validate_run_app_id_confinement, write_internal_batch_reports, write_internal_reports,
 };
@@ -65,6 +65,7 @@ use crate::output::{
     format_cli_summary_line, outcome_wire_name, prepare_safe_junit, print_human_batch_report,
     workspace_relative_display, write_batch_junit,
 };
+use crate::trace::resolve_trace_root;
 
 #[derive(Debug, Clone)]
 struct ShardSpec {
@@ -598,6 +599,25 @@ async fn run_batch_inner(
             EXIT_USAGE_OR_CONFIG,
         );
     }
+
+    let trace_root =
+        match resolve_trace_root(args.trace.as_ref(), &deps.cwd, &config.workspace_root) {
+            Ok(root) => root,
+            Err(msg) => {
+                return emit_early_exec_error(
+                    deps,
+                    command_name,
+                    "batch",
+                    effective_junit.as_deref(),
+                    json_mode,
+                    args.summary,
+                    &redaction,
+                    "TRACE_PATH_REFUSED",
+                    &msg,
+                    EXIT_USAGE_OR_CONFIG,
+                );
+            }
+        };
 
     if args.verify && config.manifest.is_none() {
         return emit_early_exec_error(
@@ -1176,6 +1196,7 @@ async fn run_batch_inner(
                 manifest_protected: Arc::clone(&manifest_protected),
                 extra_protected: Arc::clone(&extra_protected_arc),
                 batch_screenshot_root: Arc::clone(&batch_screenshot_root),
+                trace_root: trace_root.clone(),
                 queue_state: Arc::clone(&queue_state),
                 queue_version_tx: Arc::clone(&queue_version_tx),
                 shared_staged: Arc::clone(&shared_staged),
@@ -1636,6 +1657,8 @@ struct WorkerSharedContext {
     manifest_protected: Arc<BTreeSet<PathBuf>>,
     extra_protected: Arc<Vec<PathBuf>>,
     batch_screenshot_root: Arc<PathBuf>,
+    /// Parent of the trace bundles, with `--trace`.
+    trace_root: Option<PathBuf>,
     queue_state: Arc<AsyncMutex<SharedQueueState>>,
     queue_version_tx: Arc<watch::Sender<u64>>,
     shared_staged: Arc<OnceCell<Option<SharedStagedBuild>>>,
@@ -2144,7 +2167,11 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
         let mut mid_retry_drift: Option<String> = None;
 
-        let mut evidence = RunEvidence::new(&ctx.config.workspace_root, &immutable_report_rel);
+        let mut evidence = RunEvidence::new(
+            &ctx.config.workspace_root,
+            &immutable_report_rel,
+            ctx.trace_root.as_deref(),
+        );
         let first_shot_dir = ctx
             .batch_screenshot_root
             .join(format!("goal-{}-attempt-1", bg.index));
@@ -2283,6 +2310,13 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 ..RunTimingBreakdown::default()
             });
             report.selection_reason = bg.selection_reason;
+            save_run_trace(
+                &evidence,
+                &mut report,
+                &ctx.config.workspace_root,
+                &ctx.redaction,
+                &ctx.deps,
+            );
             persist_per_goal_internal_report(
                 &ctx.config.workspace_root,
                 shard.store_id.as_deref(),
@@ -2571,6 +2605,13 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             report.core.artifacts = run_artifacts(&attempts_raw);
             report.timing = Some(timing);
             report.selection_reason = bg.selection_reason;
+            save_run_trace(
+                &evidence,
+                &mut report,
+                &ctx.config.workspace_root,
+                &ctx.redaction,
+                &ctx.deps,
+            );
             persist_per_goal_internal_report(
                 &ctx.config.workspace_root,
                 shard.store_id.as_deref(),
@@ -2671,6 +2712,13 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
             first.failed_step.clone()
         };
 
+        save_run_trace(
+            &evidence,
+            &mut report,
+            &ctx.config.workspace_root,
+            &ctx.redaction,
+            &ctx.deps,
+        );
         persist_per_goal_internal_report(
             &ctx.config.workspace_root,
             shard.store_id.as_deref(),
@@ -3362,6 +3410,7 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
             env: Vec::new(),
+            trace: None,
             flow: None,
             device: None,
             store: None,

@@ -1,0 +1,310 @@
+//! Renders a trace as one HTML file that needs no network and no other file.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use deja_core::{RunTraceDocument, StepTraceStatus};
+use serde::Serialize;
+
+use crate::fs_safe::{is_symlink_or_escapes, open_read_nofollow};
+
+const TEMPLATE: &str = include_str!("viewer.html");
+const DATA_SLOT: &str = "__DEJA_TRACE_DATA__";
+const IMAGES_SLOT: &str = "__DEJA_TRACE_IMAGES__";
+
+/// Limit for all embedded screenshots together, as base64 text.
+const MAX_EMBEDDED_BYTES: usize = 32 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_DATA_URI: &str = "data:image/png;base64,";
+
+#[must_use]
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_MAGIC)
+}
+
+/// The screenshots of a trace, by the path its steps use.
+#[derive(Debug, Default)]
+pub struct TraceImages {
+    /// `data:` URI, or a URL relative to the HTML file.
+    sources: BTreeMap<String, String>,
+    pub embedded: usize,
+    /// Too large to embed, so the HTML file only links to them.
+    pub linked: usize,
+}
+
+/// Reads the screenshots of `doc` from `bundle_dir` for an HTML file in `html_dir`. Both are canonical.
+/// Files that are missing, unsafe or no PNG are left out.
+#[must_use]
+pub fn load_images(doc: &RunTraceDocument, bundle_dir: &Path, html_dir: &Path) -> TraceImages {
+    load_images_within(doc, bundle_dir, html_dir, MAX_EMBEDDED_BYTES)
+}
+
+fn load_images_within(
+    doc: &RunTraceDocument,
+    bundle_dir: &Path,
+    html_dir: &Path,
+    max_bytes: usize,
+) -> TraceImages {
+    let mut images = TraceImages::default();
+    let mut left = max_bytes;
+    // If not everything fits, the failed steps matter most.
+    let (failed, others): (Vec<_>, Vec<_>) = doc
+        .steps
+        .iter()
+        .partition(|step| step.status == StepTraceStatus::Failed);
+    for name in failed
+        .into_iter()
+        .chain(others)
+        .filter_map(|step| step.screenshot.as_deref())
+    {
+        if images.sources.contains_key(name) || !is_safe_screenshot_path(name) {
+            continue;
+        }
+        let path = bundle_dir.join(name);
+        if is_symlink_or_escapes(bundle_dir, &path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(mut file) = open_read_nofollow(&path) else {
+            continue;
+        };
+        let size = file.metadata().map_or(u64::MAX, |meta| meta.len());
+        let fits = size
+            .div_ceil(3)
+            .checked_mul(4)
+            .and_then(|size| usize::try_from(size).ok())
+            .is_some_and(|size| size + PNG_DATA_URI.len() <= left);
+        // Never more than what `fits` was decided on, even if the file grows meanwhile.
+        let limit = if fits { size } else { PNG_MAGIC.len() as u64 };
+        let mut bytes = Vec::new();
+        if file.by_ref().take(limit).read_to_end(&mut bytes).is_err() || !is_png(&bytes) {
+            continue;
+        }
+        let source = if fits {
+            let uri = format!("{PNG_DATA_URI}{}", base64(&bytes));
+            left -= uri.len();
+            images.embedded += 1;
+            uri
+        } else {
+            images.linked += 1;
+            relative_url(html_dir, &path)
+        };
+        images.sources.insert(name.to_string(), source);
+    }
+    images
+}
+
+/// Whether a `screenshot` from a `trace.json` is a plain relative path to a PNG.
+#[must_use]
+pub fn is_safe_screenshot_path(path: &str) -> bool {
+    !path.contains('\\')
+        && Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// URL of `file` for a page in `from`. Both are absolute and normalized.
+fn relative_url(from: &Path, file: &Path) -> String {
+    let shared = from
+        .components()
+        .zip(file.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let ups = from.components().skip(shared).map(|_| Component::ParentDir);
+    let path: PathBuf = ups.chain(file.components().skip(shared)).collect();
+    let mut url = String::from("./");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || b"/.-_~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = [0; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                let sextet = (bits >> (18 - 6 * i)) & 63;
+                out.push(char::from(ALPHABET[sextet as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// JSON that is safe inside a `<script>` element. In JSON these characters occur only in strings, so
+/// escaping them does not change the value.
+fn script_json(value: &impl Serialize) -> String {
+    let json = serde_json::to_string(value).expect("trace data serializes");
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `doc` must be redacted.
+#[must_use]
+pub fn render_html(doc: &RunTraceDocument, images: &TraceImages) -> String {
+    // Only the template is searched for slots, never the data.
+    let (head, rest) = TEMPLATE.split_once(DATA_SLOT).expect("data slot");
+    let (middle, tail) = rest.split_once(IMAGES_SLOT).expect("images slot");
+    let (data, images) = (script_json(doc), script_json(&images.sources));
+    [head, &data, middle, &images, tail].concat()
+}
+
+/// Canonical directory that `file` is in.
+pub(crate) fn canonical_parent(file: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(file.parent().unwrap_or(Path::new("/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::super::test_support::{TempDir, document};
+    use super::*;
+
+    fn png(len: usize) -> Vec<u8> {
+        let mut bytes = PNG_MAGIC.to_vec();
+        bytes.resize(len, 7);
+        bytes
+    }
+
+    /// The JSON in the script element `id`.
+    fn embedded(html: &str, id: &str) -> serde_json::Value {
+        let start = format!("<script id=\"{id}\" type=\"application/json\">");
+        let (_, rest) = html.split_once(&start).expect("script element");
+        serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap()
+    }
+
+    #[test]
+    fn hostile_text_cannot_leave_the_data_element() {
+        let hostile =
+            "</script><img src=x onerror=alert(1)>&\u{2028}\u{2029}<!--__DEJA_TRACE_IMAGES__";
+        let mut doc = document(2);
+        doc.map_text(|_| hostile.to_string());
+        let empty = render_html(&document(0), &TraceImages::default());
+        let html = render_html(&doc, &TraceImages::default());
+        for text in ["<img src=x", "\u{2028}", "\u{2029}", "alert(1)>"] {
+            assert!(!html.contains(text), "{text:?}");
+        }
+        for text in ["<img", "<script", "</script", "<!--"] {
+            assert_eq!(html.matches(text).count(), empty.matches(text).count());
+        }
+        let data = embedded(&html, "deja-trace-data");
+        assert_eq!(data["goal"], hostile);
+        assert_eq!(data, serde_json::to_value(&doc).unwrap());
+        assert_eq!(embedded(&html, "deja-trace-images"), serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_viewer_is_self_contained_and_never_parses_markup() {
+        for text in [
+            "http:",
+            "https:",
+            "//cdn",
+            "src=\"",
+            "href=\"",
+            "@import",
+            "url(",
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "fetch(",
+        ] {
+            assert!(!TEMPLATE.contains(text), "{text}");
+        }
+        assert!(TEMPLATE.contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (raw, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(raw.as_bytes()), encoded);
+        }
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn screenshots_over_the_limit_are_linked_and_failed_steps_go_first() {
+        let dir = TempDir::new();
+        for index in 1..=3 {
+            fs::write(dir.0.join(format!("{index}.png")), png(300)).unwrap();
+        }
+        let doc = document(3);
+        let all = load_images(&doc, &dir.0, &dir.0);
+        assert_eq!((all.embedded, all.linked), (3, 0));
+
+        // Room for two of them.
+        let html_dir = dir.0.join("a b");
+        let images = load_images_within(&doc, &dir.0, &html_dir, 900);
+        assert_eq!((images.embedded, images.linked), (2, 1));
+        assert!(images.sources["3.png"].starts_with(PNG_DATA_URI));
+        assert_eq!(images.sources["2.png"], "./../2.png");
+        assert!(images.sources.values().map(String::len).sum::<usize>() < 920);
+    }
+
+    #[test]
+    fn unsafe_screenshots_are_left_out() {
+        let (dir, outside) = (TempDir::new(), TempDir::new());
+        fs::write(outside.0.join("x.png"), png(20)).unwrap();
+        fs::write(dir.0.join("text.png"), "not a picture").unwrap();
+        let absolute = outside.0.join("x.png").to_string_lossy().into_owned();
+        let mut names = vec![
+            "text.png".to_string(),
+            "missing.png".to_string(),
+            "https://example.com/x.png".to_string(),
+            format!("../{}/x.png", outside.0.file_name().unwrap().display()),
+            absolute,
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.0.join("x.png"), dir.0.join("link.png")).unwrap();
+            std::os::unix::fs::symlink(&outside.0, dir.0.join("linked")).unwrap();
+            names.extend(["link.png".to_string(), "linked/x.png".to_string()]);
+        }
+        let mut doc = document(names.len() as u32);
+        for (step, name) in doc.steps.iter_mut().zip(names) {
+            step.screenshot = Some(name);
+        }
+        let images = load_images(&doc, &dir.0, &dir.0);
+        assert!(images.sources.is_empty(), "{images:?}");
+    }
+
+    #[test]
+    fn relative_urls_are_encoded() {
+        let url = relative_url(Path::new("/w/out"), Path::new("/w/a b/#1?.png"));
+        assert_eq!(url, "./../a%20b/%231%3F.png");
+    }
+}

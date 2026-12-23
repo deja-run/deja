@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Déjà trace</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f5f6f8; --panel: #ffffff; --line: #d9dde3; --text: #1b1f26; --dim: #5b6472;
+  --accent: #2459d6; --select: #e4ebfd; --stage: #e9ecf1; --bar: #aeb8c8;
+  --pass: #17723c; --fail: #bd2130; --skip: #6d6250; --hit: #d6007a;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14171c; --panel: #1c2027; --line: #333a45; --text: #e7eaef; --dim: #a0a9b8;
+  --accent: #8fb0ff; --select: #28344f; --stage: #0f1115; --bar: #56617a;
+  --pass: #5fd08a; --fail: #ff8087; --skip: #c7b48f; --hit: #ff5db1;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+button, input { font: inherit; color: inherit; }
+button {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px;
+  cursor: pointer;
+}
+button[aria-pressed="true"], button[aria-selected="true"] {
+  background: var(--select); border-color: var(--accent); color: var(--accent);
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 10px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+h1 { font-size: 16px; margin: 0; overflow-wrap: anywhere; }
+.badge { border: 1px solid; border-radius: 99px; padding: 1px 10px; font-weight: 600; }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; flex: 1; }
+.meta div { display: flex; gap: 5px; }
+.meta dt { color: var(--dim); }
+.meta dd { margin: 0; overflow-wrap: anywhere; }
+.passed { color: var(--pass); } .failed { color: var(--fail); } .skipped { color: var(--skip); }
+main { display: grid; grid-template-columns: 330px minmax(0, 1fr) 390px; min-height: 0; }
+section { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#timeline, #stage-pane { border-right: 1px solid var(--line); }
+#timeline, #details { background: var(--panel); }
+.toolbar {
+  display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line);
+}
+#steps { flex: 1; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.step {
+  position: relative; display: grid; grid-template-columns: 34px 18px minmax(0, 1fr) auto; gap: 6px;
+  padding: 7px 12px 11px; cursor: pointer; border-bottom: 1px solid var(--line);
+}
+.step[aria-selected="true"] { background: var(--select); }
+.step .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.number, .time { color: var(--dim); font-variant-numeric: tabular-nums; }
+.bar { position: absolute; left: 12px; bottom: 4px; height: 3px; min-width: 2px; border-radius: 2px; background: var(--bar); }
+.step .bar.failed { background: var(--fail); }
+.attempt { padding: 5px 12px; color: var(--dim); background: var(--bg); border-bottom: 1px solid var(--line); }
+#stage { flex: 1; min-height: 0; overflow: hidden; display: grid; place-items: center; background: var(--stage); }
+#screen { position: relative; background: var(--panel); box-shadow: 0 1px 8px rgb(0 0 0 / 25%); }
+#shot { display: block; width: 100%; height: 100%; }
+.box { position: absolute; border: 1px solid var(--bar); overflow: hidden; font-size: 10px; color: var(--dim); }
+.box.lit { border: 2px solid var(--accent); }
+#target { position: absolute; width: 0; height: 0; pointer-events: none; }
+#target::before, #target::after { content: ""; position: absolute; background: var(--hit); box-shadow: 0 0 0 1px #fff; }
+#target::before { left: -22px; top: -1px; width: 44px; height: 2px; }
+#target::after { left: -1px; top: -22px; width: 2px; height: 44px; }
+#ring { position: absolute; left: -14px; top: -14px; width: 28px; height: 28px; border: 3px solid var(--hit); border-radius: 50%; box-shadow: 0 0 0 1px #fff; }
+.caption { padding: 6px 12px; color: var(--dim); border-top: 1px solid var(--line); min-height: 34px; }
+.controls { border-top: 1px solid var(--line); border-bottom: 0; background: var(--panel); }
+#scrub { flex: 1; accent-color: var(--accent); }
+.panel { flex: 1; overflow: auto; padding: 12px; }
+.panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.panel dt { color: var(--dim); }
+.panel dd { margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 13px; margin: 16px 0 6px; }
+pre {
+  margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+#search { width: 100%; padding: 5px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+#tree { margin-top: 8px; font: 12px/1.5 ui-monospace, Menlo, monospace; }
+.node { padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+.node:hover { background: var(--select); }
+.node .id { color: var(--accent); }
+.dim { color: var(--dim); }
+@media (max-width: 1050px) {
+  body { height: auto; }
+  main { grid-template-columns: minmax(0, 1fr); }
+  #timeline { max-height: 40vh; } #stage { height: 60vh; flex: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="goal"></h1>
+  <span id="outcome" class="badge"></span>
+  <dl id="meta" class="meta"></dl>
+  <button id="theme" type="button">Dark theme</button>
+</header>
+<main>
+  <section id="timeline" aria-label="Steps">
+    <div id="filters" class="toolbar" role="group" aria-label="Filter steps"></div>
+    <ol id="steps" role="listbox" tabindex="0" aria-label="Steps"></ol>
+  </section>
+  <section id="stage-pane" aria-label="Screen">
+    <div id="stage">
+      <div id="screen">
+        <img id="shot" alt="">
+        <div id="boxes"></div>
+        <div id="target"><div id="ring"></div></div>
+      </div>
+      <p id="empty" class="dim">Nothing was captured for this step.</p>
+    </div>
+    <div id="caption" class="caption"></div>
+    <div class="toolbar controls">
+      <button id="previous" type="button" aria-label="Previous step">◀</button>
+      <button id="play" type="button">Play</button>
+      <button id="next" type="button" aria-label="Next step">▶</button>
+      <input id="scrub" type="range" min="0" step="1" aria-label="Step">
+      <span id="position" class="time"></span>
+    </div>
+  </section>
+  <section id="details" aria-label="Details">
+    <div class="toolbar" role="tablist">
+      <button id="tab-info" type="button" role="tab" aria-controls="panel-info">Step</button>
+      <button id="tab-tree" type="button" role="tab" aria-controls="panel-tree">Hierarchy</button>
+      <button id="tab-crash" type="button" role="tab" aria-controls="panel-crash">Crash report</button>
+    </div>
+    <div id="panel-info" class="panel" role="tabpanel" aria-labelledby="tab-info"></div>
+    <div id="panel-tree" class="panel" role="tabpanel" aria-labelledby="tab-tree">
+      <input id="search" type="search" placeholder="Search type, id, label or value" aria-label="Search hierarchy">
+      <div id="tree"></div>
+    </div>
+    <div id="panel-crash" class="panel" role="tabpanel" aria-labelledby="tab-crash"><pre id="crash"></pre></div>
+  </section>
+</main>
+<script id="deja-trace-data" type="application/json">__DEJA_TRACE_DATA__</script>
+<script id="deja-trace-images" type="application/json">__DEJA_TRACE_IMAGES__</script>
+<script>
+"use strict";
+(() => {
+  const byId = (id) => document.getElementById(id);
+  const read = (id) => JSON.parse(byId(id).textContent);
+  const trace = read("deja-trace-data");
+  const images = new Map(Object.entries(read("deja-trace-images")));
+  const steps = trace.steps;
+  const GLYPHS = { passed: "✓", failed: "✕", skipped: "–" };
+  const PLAY_INTERVAL_MS = 1000;
+
+  // Everything in the trace is untrusted, so it only ever becomes text.
+  const make = (tag, className, text) => {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined && text !== null) element.textContent = String(text);
+    return element;
+  };
+  const duration = (ms) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
+  const addPair = (list, name, value, className) => {
+    if (value === undefined || value === null || value === "") return;
+    const row = list.id === "meta" ? list.appendChild(make("div")) : list;
+    row.append(make("dt", "", name), make("dd", className, value));
+  };
+
+  let filter = "all";
+  let visible = [];
+  let current = -1;
+  let timer = null;
+  let rows = new Map();
+
+  // Header
+  document.title = `${trace.goal} · Déjà trace`;
+  byId("goal").textContent = trace.goal;
+  byId("outcome").textContent = trace.outcome;
+  byId("outcome").classList.add(trace.passed ? "passed" : "failed");
+  const count = (status) => steps.filter((step) => step.status === status).length;
+  const totals = { all: steps.length, failed: count("failed"), passed: count("passed") };
+  const meta = byId("meta");
+  addPair(meta, "Platform", [trace.platform, trace.runtime].filter(Boolean).join(" · "));
+  addPair(meta, "App", trace.appId);
+  addPair(meta, "Duration", duration(trace.durationMs));
+  addPair(meta, "Build", trace.buildFingerprint && trace.buildFingerprint.slice(0, 12));
+  addPair(meta, "Started", trace.startedAt);
+  addPair(meta, "Steps", [
+    `${totals.all} total`, `${totals.passed} passed`, `${totals.failed} failed`,
+    count("skipped") ? `${count("skipped")} skipped` : "",
+    trace.droppedSteps ? `${trace.droppedSteps} not recorded` : "",
+  ].filter(Boolean).join(", "));
+
+  // Theme
+  const root = document.documentElement;
+  const setTheme = (theme) => {
+    root.dataset.theme = theme;
+    byId("theme").textContent = theme === "dark" ? "Light theme" : "Dark theme";
+  };
+  let stored = null;
+  try { stored = localStorage.getItem("deja-trace-theme"); } catch { /* not available for files */ }
+  setTheme(stored || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  byId("theme").addEventListener("click", () => {
+    setTheme(root.dataset.theme === "dark" ? "light" : "dark");
+    try { localStorage.setItem("deja-trace-theme", root.dataset.theme); } catch { /* same */ }
+  });
+
+  // Steps
+  const longest = Math.max(1, ...steps.map((step) => step.durationMs));
+  const hasAttempts = steps.some((step) => step.attempt > 1);
+  const renderSteps = () => {
+    const list = byId("steps");
+    list.replaceChildren();
+    rows = new Map();
+    visible = steps.map((_, at) => at).filter((at) => filter === "all" || steps[at].status === filter);
+    let attempt = 0;
+    for (const at of visible) {
+      const step = steps[at];
+      if (hasAttempts && step.attempt !== attempt) {
+        attempt = step.attempt;
+        const heading = list.appendChild(make("li", "attempt", `Attempt ${attempt}`));
+        heading.setAttribute("role", "presentation");
+      }
+      const row = list.appendChild(make("li", "step"));
+      row.id = `step-${at}`;
+      row.setAttribute("role", "option");
+      row.title = step.command;
+      const glyph = make("span", step.status, GLYPHS[step.status]);
+      glyph.setAttribute("aria-label", step.status);
+      const bar = make("span", `bar ${step.status}`);
+      bar.style.width = `calc((100% - 24px) * ${step.durationMs / longest})`;
+      row.append(
+        make("span", "number", step.index), glyph, make("span", "name", step.command),
+        make("span", "time", duration(step.durationMs)), bar,
+      );
+      row.addEventListener("click", () => { pause(); select(at); });
+      rows.set(at, row);
+    }
+    if (!visible.length) list.append(make("li", "attempt", "No steps."));
+    byId("scrub").max = String(Math.max(0, visible.length - 1));
+    byId("scrub").disabled = visible.length < 2;
+  };
+  for (const [name, label] of [["all", "All"], ["failed", "Failed"], ["passed", "Passed"]]) {
+    const button = byId("filters").appendChild(make("button", "", `${label} ${totals[name]}`));
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(name === filter));
+    button.addEventListener("click", () => {
+      pause();
+      filter = name;
+      for (const other of byId("filters").children) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+      renderSteps();
+      select(visible.includes(current) ? current : visible[0] ?? -1);
+    });
+  }
+
+  // Screen
+  const shot = byId("shot");
+  const place = (element, frame, tree) => {
+    element.style.left = `${(frame.x / tree.viewportWidth) * 100}%`;
+    element.style.top = `${(frame.y / tree.viewportHeight) * 100}%`;
+    element.style.width = `${(frame.width / tree.viewportWidth) * 100}%`;
+    element.style.height = `${(frame.height / tree.viewportHeight) * 100}%`;
+  };
+  const renderScreen = () => {
+    const step = steps[current];
+    const tree = step?.hierarchy;
+    const tap = step?.tapPoint;
+    const hasShot = !shot.hidden && shot.naturalWidth > 0;
+    const size = hasShot ? [shot.naturalWidth, shot.naturalHeight]
+      : tree ? [tree.viewportWidth, tree.viewportHeight] : null;
+    byId("screen").hidden = !size;
+    byId("empty").hidden = Boolean(size);
+    if (!size) return;
+    const stage = byId("stage");
+    const scale = Math.min((stage.clientWidth - 32) / size[0], (stage.clientHeight - 32) / size[1]);
+    byId("screen").style.width = `${size[0] * scale}px`;
+    byId("screen").style.height = `${size[1] * scale}px`;
+    byId("target").hidden = !tap;
+    if (tap) {
+      byId("target").style.left = `${(tap.x / tap.viewportWidth) * 100}%`;
+      byId("target").style.top = `${(tap.y / tap.viewportHeight) * 100}%`;
+    }
+    // Without a picture, the element frames at least show the layout.
+    const boxes = byId("boxes");
+    boxes.replaceChildren();
+    if (!hasShot && tree) {
+      for (const node of tree.nodes) {
+        if (!node.frame) continue;
+        place(boxes.appendChild(make("div", "box", node.label || node.id || "")), node.frame, tree);
+      }
+    }
+  };
+  const showScreen = () => {
+    const source = images.get(steps[current]?.screenshot);
+    shot.hidden = !source;
+    if (source) shot.src = source; else shot.removeAttribute("src");
+    renderScreen();
+    byId("caption").textContent = describeScreen();
+  };
+  const describeScreen = () => {
+    const step = steps[current];
+    if (!step) return "";
+    if (step.tapPoint) {
+      const { x, y } = step.tapPoint;
+      return `Screen right before the gesture at ${Math.round(x)}, ${Math.round(y)}`;
+    }
+    if (!images.has(step.screenshot)) return step.hierarchy ? "No screenshot; layout from the hierarchy" : "";
+    return "Screen after the step";
+  };
+  shot.addEventListener("load", renderScreen);
+  shot.addEventListener("error", () => { shot.hidden = true; renderScreen(); });
+  new ResizeObserver(renderScreen).observe(byId("stage"));
+
+  // Details
+  const block = (parent, title, text) => {
+    parent.append(make("h2", "", title), make("pre", "", text));
+  };
+  const renderInfo = () => {
+    const panel = byId("panel-info");
+    panel.replaceChildren();
+    const step = steps[current];
+    if (step) {
+      const list = panel.appendChild(make("dl"));
+      addPair(list, "Step", step.index + (step.index === trace.failingStep ? " (made the run fail)" : ""));
+      addPair(list, "Label", step.command);
+      addPair(list, "Command", step.action);
+      addPair(list, "Status", step.status, step.status);
+      if (hasAttempts) addPair(list, "Attempt", step.attempt);
+      addPair(list, "Source", step.flowFile && step.flowFile + (step.flowLine ? `:${step.flowLine}` : ""));
+      addPair(list, "Start", duration(step.startedAtMs));
+      addPair(list, "Duration", duration(step.durationMs));
+      if (step.tapPoint) {
+        const tap = step.tapPoint;
+        addPair(list, "Point", `${tap.x}, ${tap.y} of ${tap.viewportWidth} × ${tap.viewportHeight}`);
+      }
+      if (step.error) {
+        addPair(list, "Failure class", step.error.category);
+        block(panel, "Error", step.error.message);
+      }
+    }
+    if (trace.errors?.length) block(panel, "Run errors", trace.errors.join("\n"));
+    if (trace.logs?.length) block(panel, "Script log", trace.logs.join("\n"));
+  };
+  const renderTree = () => {
+    const panel = byId("tree");
+    panel.replaceChildren();
+    const tree = steps[current]?.hierarchy;
+    if (!tree) {
+      panel.append(make("p", "dim", "No hierarchy for this step."));
+      return;
+    }
+    const query = byId("search").value.trim().toLowerCase();
+    let shown = 0;
+    for (const node of tree.nodes) {
+      const text = [node.type, node.id, node.label, node.value].filter(Boolean).join("\n").toLowerCase();
+      if (query && !text.includes(query)) continue;
+      shown += 1;
+      const row = panel.appendChild(make("div", "node"));
+      row.style.marginLeft = `${query ? 0 : Math.min(node.depth, 24) * 10}px`;
+      row.append(make("span", "dim", node.type || "Element"));
+      if (node.id) row.append(" ", make("span", "id", `#${node.id}`));
+      if (node.label) row.append(" ", make("span", "", `"${node.label}"`));
+      if (node.value) row.append(" ", make("span", "dim", `= ${node.value}`));
+      const flags = ["disabled", "focused", "selected"].filter((flag) => node[flag]);
+      if (flags.length) row.append(" ", make("span", "dim", `[${flags.join(", ")}]`));
+      if (node.frame) {
+        let box = null;
+        row.addEventListener("mouseenter", () => {
+          box = byId("screen").appendChild(make("div", "box lit"));
+          place(box, node.frame, tree);
+        });
+        row.addEventListener("mouseleave", () => box?.remove());
+      }
+    }
+    const total = `${shown} of ${tree.totalNodes} elements`;
+    panel.append(make("p", "dim", tree.truncated ? `${total} (the tree was cut short)` : total));
+  };
+  byId("search").addEventListener("input", renderTree);
+  const showTab = (name) => {
+    for (const tab of ["info", "tree", "crash"]) {
+      byId(`tab-${tab}`).setAttribute("aria-selected", String(tab === name));
+      byId(`panel-${tab}`).hidden = tab !== name;
+    }
+  };
+  for (const tab of ["info", "tree", "crash"]) {
+    byId(`tab-${tab}`).addEventListener("click", () => showTab(tab));
+  }
+  byId("tab-crash").hidden = !trace.crashReport;
+  byId("crash").textContent = trace.crashReport || "";
+
+  // Moving through the steps
+  const select = (at) => {
+    rows.get(current)?.setAttribute("aria-selected", "false");
+    for (const box of document.querySelectorAll(".box.lit")) box.remove();
+    current = at;
+    const row = rows.get(at);
+    row?.setAttribute("aria-selected", "true");
+    row?.scrollIntoView({ block: "nearest" });
+    if (row) byId("steps").setAttribute("aria-activedescendant", row.id);
+    else byId("steps").removeAttribute("aria-activedescendant");
+    const position = visible.indexOf(at);
+    byId("scrub").value = String(Math.max(0, position));
+    byId("position").textContent = `${position + 1} / ${visible.length}`;
+    byId("previous").disabled = position <= 0;
+    byId("next").disabled = position >= visible.length - 1;
+    byId("play").disabled = visible.length < 2;
+    showScreen();
+    renderInfo();
+    renderTree();
+  };
+  const move = (by) => {
+    const next = visible[visible.indexOf(current) + by];
+    if (next === undefined) return false;
+    select(next);
+    return true;
+  };
+  function pause() {
+    clearInterval(timer);
+    timer = null;
+    byId("play").textContent = "Play";
+  }
+  const togglePlay = () => {
+    if (timer !== null) { pause(); return; }
+    if (visible.indexOf(current) >= visible.length - 1) select(visible[0]);
+    timer = setInterval(() => { if (!move(1)) pause(); }, PLAY_INTERVAL_MS);
+    byId("play").textContent = "Pause";
+  };
+  byId("previous").addEventListener("click", () => { pause(); move(-1); });
+  byId("next").addEventListener("click", () => { pause(); move(1); });
+  byId("play").addEventListener("click", togglePlay);
+  byId("scrub").addEventListener("input", (event) => { pause(); select(visible[Number(event.target.value)]); });
+  document.addEventListener("keydown", (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.target === byId("search")) return;
+    const by = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    pause();
+    move(by);
+  });
+
+  renderSteps();
+  showTab("info");
+  const failing = steps.findIndex((step) => step.index === trace.failingStep);
+  select(failing >= 0 ? failing : steps.length ? 0 : -1);
+})();
+</script>
+</body>
+</html>
