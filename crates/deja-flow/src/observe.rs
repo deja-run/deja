@@ -286,15 +286,44 @@ fn is_control(element_type: &str) -> bool {
     const ALSO: &[&str] = &[
         "ComboBox",
         "DatePicker",
-        "EditText",
         "ImageButton",
         "Option",
         "Picker",
         "Stepper",
-        "TextArea",
     ];
     let leaf = element_type_leaf(element_type);
-    is_interactive_type(element_type) || ALSO.iter().any(|kind| leaf.eq_ignore_ascii_case(kind))
+    is_interactive_type(element_type)
+        || is_text_input(element_type)
+        || ALSO.iter().any(|kind| leaf.eq_ignore_ascii_case(kind))
+}
+
+/// Whether a user types into an element of this type. Also matches subclasses that name themselves
+/// after their base, such as `TextInputEditText`. Not `TextView`, which is plain text on Android, and
+/// which on iOS has what was typed only in its value.
+fn is_text_input(element_type: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "textfield",
+        "searchfield",
+        "textarea",
+        "edittext",
+        "autocompletetextview",
+        "searchautocomplete",
+    ];
+    let leaf = element_type_leaf(element_type).to_ascii_lowercase();
+    KINDS.iter().any(|kind| leaf.ends_with(kind))
+}
+
+/// The nodes that make up a screen: [`app_nodes`] without the content of text fields, which is what
+/// the user typed, or comes and goes with it like a clear button.
+fn screen_nodes(hierarchy: &UiHierarchy) -> Vec<&UiNode> {
+    let fields = subtree_node_ids(&hierarchy.nodes, |node| is_text_input(&node.element_type));
+    let mut nodes = app_nodes(&hierarchy.nodes);
+    nodes.retain(|node| {
+        !node
+            .parent_index
+            .is_some_and(|parent| fields.contains(&parent))
+    });
+    nodes
 }
 
 fn is_static_text(node: &UiNode) -> bool {
@@ -304,8 +333,15 @@ fn is_static_text(node: &UiNode) -> bool {
         .any(|kind| leaf.eq_ignore_ascii_case(kind))
 }
 
-/// The name of an element. Never its value, which can be something the user typed.
+/// The name of an element. Never something the user typed.
+///
+/// The value can be that. For text fields, so can the label (Android puts the content there) and the
+/// title (Web, for editable elements). The Android title also only shows up once the field has content.
+/// That leaves the placeholder.
 fn node_label(node: &UiNode) -> &str {
+    if is_text_input(&node.element_type) {
+        return node.placeholder_value.as_deref().unwrap_or_default();
+    }
     [
         node.label.as_str(),
         node.title.as_str(),
@@ -350,7 +386,7 @@ fn bucket(node: &UiNode, viewport: UiSize) -> [u16; 4] {
 /// System chrome, the keyboard, and everything off-screen are left out.
 #[must_use]
 pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> ObservedScreen {
-    let visible = app_nodes(&hierarchy.nodes);
+    let visible = screen_nodes(hierarchy);
     let shared = shared_ids(&visible);
     let viewport = hierarchy.effective_viewport();
     let element = |node: &UiNode| observed_element(node, &shared, viewport, redact);
@@ -432,31 +468,28 @@ fn observed_element(
 }
 
 /// The element of the screen that `target` belongs to: itself, or the control around a text or icon.
+/// Everything in a text field belongs to the field.
 fn target_element(
     hierarchy: &UiHierarchy,
     target: &UiNode,
     redact: RedactText<'_>,
 ) -> ObservedElement {
-    let visible = app_nodes(&hierarchy.nodes);
-    let mut control = target;
+    let visible = screen_nodes(hierarchy);
+    let ancestors = std::iter::successors(Some(target), |node| {
+        let parent = node.parent_index?;
+        hierarchy.nodes.iter().find(|node| node.index == parent)
+    });
+    let mut control = None;
     // `take` ends malformed trees that loop.
-    for _ in 0..hierarchy.nodes.len() {
-        if is_control(&control.element_type) {
-            break;
-        }
-        match control
-            .parent_index
-            .and_then(|parent| hierarchy.nodes.iter().find(|node| node.index == parent))
+    for node in ancestors.take(hierarchy.nodes.len() + 1) {
+        if is_text_input(&node.element_type)
+            || (control.is_none() && is_control(&node.element_type))
         {
-            Some(parent) => control = parent,
-            None => break,
+            control = Some(node);
         }
-    }
-    if !is_control(&control.element_type) {
-        control = target;
     }
     observed_element(
-        control,
+        control.unwrap_or(target),
         &shared_ids(&visible),
         hierarchy.effective_viewport(),
         redact,
@@ -474,7 +507,7 @@ pub fn live_controls<'a>(
     redact: RedactText<'_>,
 ) -> Vec<(ObservedElement, &'a UiNode)> {
     let name = |node: &'a UiNode| (node.identifier.trim(), node_label(node));
-    let visible = app_nodes(&hierarchy.nodes);
+    let visible = screen_nodes(hierarchy);
     let shared = shared_ids(&visible);
     let viewport = hierarchy.effective_viewport();
     let mut named = HashSet::new();
@@ -521,7 +554,7 @@ pub fn find_element<'a>(
     if let Some((_, node)) = control {
         return Some(node);
     }
-    let visible = app_nodes(&hierarchy.nodes);
+    let visible = screen_nodes(hierarchy);
     let shared = shared_ids(&visible);
     let viewport = hierarchy.effective_viewport();
     let mut found = visible
@@ -534,7 +567,8 @@ pub fn find_element<'a>(
     (!is_control(&first.element_type) && found.all(is_same)).then_some(first)
 }
 
-/// The name that a `text` selector can match, unredacted: label, title, or placeholder.
+/// The name that a `text` selector can match, unredacted: label, title, or placeholder. Only the
+/// placeholder for text fields, whose other texts can be what the user typed.
 #[must_use]
 pub fn element_text(node: &UiNode) -> &str {
     node_label(node)
@@ -548,7 +582,7 @@ pub fn find_text<'a>(
     text: &str,
     redact: RedactText<'_>,
 ) -> Option<&'a str> {
-    app_nodes(&hierarchy.nodes)
+    screen_nodes(hierarchy)
         .into_iter()
         .map(node_label)
         .find(|raw| !raw.trim().is_empty() && clean(raw, redact) == text)

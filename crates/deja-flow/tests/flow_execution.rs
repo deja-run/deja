@@ -6121,6 +6121,88 @@ fn a_screen_is_its_structure_without_keyboard_chrome_or_typed_text() {
 }
 
 #[test]
+fn text_typed_into_a_field_is_neither_observed_nor_a_new_screen() {
+    use deja_core::GraphActionKind;
+    const TYPED: &str = "my-private-typed-text";
+    let redact = |text: &str| text.to_string();
+    let frame = UiRect::new(20.0, 200.0, 200.0, 40.0);
+    for (kind, id, hint) in [
+        ("EditText", "", Some("Street")),
+        ("EditText", "street", None),
+        ("android.widget.EditText", "", None),
+        ("TextInputEditText", "street", Some("Street")),
+        ("AutoCompleteTextView", "", Some("Street")),
+        ("TextField", "street", Some("Street")),
+        ("SecureTextField", "", Some("Street")),
+        ("SearchField", "", Some("Street")),
+        ("TextArea", "", Some("Street")),
+        ("XCUIElementTypeTextField", "", Some("Street")),
+    ] {
+        // No heading, so the topmost text names the screen.
+        let mut empty = graph_screen("", &[(id, ""), ("go", "Continue")]);
+        empty.nodes.remove(0);
+        let field = empty.nodes[0].index;
+        empty.nodes[0].element_type = kind.to_string();
+        empty.nodes[0].placeholder_value = hint.map(str::to_string);
+        // Android reports the hint as text, or else the description.
+        empty.nodes[0].label = hint.unwrap_or("Where you live").to_string();
+
+        let mut filled = empty.clone();
+        filled.nodes[0].label = TYPED.to_string();
+        filled.nodes[0].title = "Where you live".to_string();
+        filled.nodes[0].value = Some(TYPED.to_string());
+        filled.nodes[0].has_focus = true;
+        for (index, kind, id, label) in [
+            (20, "StaticText", "", TYPED),
+            (21, "StaticText", "line", TYPED),
+            (22, "Button", "", "Clear text"),
+            (23, "Link", "", TYPED),
+        ] {
+            let mut inside = node(index, Some(field), id, label, frame);
+            inside.element_type = kind.to_string();
+            filled.nodes.push(inside);
+        }
+
+        let before = deja_flow::observe_screen(&empty, &redact);
+        let after = deja_flow::observe_screen(&filled, &redact);
+        assert_eq!(before, after, "{kind}");
+        assert_eq!(after.elements[0].label, hint.unwrap_or_default());
+        let controls: Vec<_> = deja_flow::live_controls(&filled, &redact)
+            .into_iter()
+            .map(|(element, _)| element)
+            .collect();
+        assert!(!format!("{controls:?}").contains(TYPED), "{kind}");
+        assert_eq!(deja_flow::find_text(&filled, TYPED, &redact), None);
+        assert!(deja_flow::static_texts(&filled, &redact).is_empty());
+
+        // Neither do the actions on the field, or on something in it.
+        let (empty, filled) = (Arc::new(empty), Arc::new(filled));
+        let step = |action_kind, before: &Arc<UiHierarchy>, target| deja_flow::StepObservation {
+            app_id: "dev.deja.checkout".to_string(),
+            before: Some(Arc::clone(before)),
+            action_kind,
+            selector: None,
+            target,
+            after: Some(Arc::clone(&filled)),
+            succeeded: true,
+            duration_ms: 1,
+        };
+        let steps = [
+            step(GraphActionKind::Input, &empty, Some(empty.nodes[0].clone())),
+            step(GraphActionKind::Input, &filled, None),
+            step(GraphActionKind::Tap, &filled, Some(filled.nodes[2].clone())),
+            step(GraphActionKind::Tap, &filled, Some(filled.nodes[5].clone())),
+        ];
+        let graph = to_graph(&steps);
+        assert_eq!(graph.screens.len(), 1, "{kind}");
+        assert_eq!(graph.edges.len(), 4);
+        assert!(!format!("{graph:?}").contains(TYPED), "{kind}: {graph:#?}");
+        let key = &before.elements[0].element_key;
+        assert!(graph.edges.iter().all(|seen| seen.edge.selector == *key));
+    }
+}
+
+#[test]
 fn elements_that_share_an_id_have_different_keys() {
     let rows = graph_screen("List", &[("row", "Privacy"), ("row", "About")]);
     let screen = deja_flow::observe_screen(&rows, &|text| text.to_string());

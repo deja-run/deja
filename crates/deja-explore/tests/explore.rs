@@ -47,6 +47,10 @@ fn row(kind: &'static str, id: &'static str, label: &str) -> Row {
     (kind, id, label.to_string())
 }
 
+fn is_field(kind: &str) -> bool {
+    matches!(kind, "TextField" | "EditText")
+}
+
 fn shop() -> App {
     App {
         screens: vec![
@@ -165,8 +169,13 @@ impl PlatformDriver for App {
                 index,
                 element_type: (*kind).to_string(),
                 identifier: (*id).to_string(),
-                label: label.clone(),
-                value: state.typed.get(*id).cloned(),
+                // The Android driver reports the text of a field here, or else its hint.
+                label: match state.typed.get(*id) {
+                    Some(typed) if is_field(kind) => typed.clone(),
+                    _ => label.clone(),
+                },
+                placeholder_value: is_field(kind).then(|| label.clone()),
+                value: state.typed.get(*id).filter(|_| !is_field(kind)).cloned(),
                 has_focus: state.focus.as_deref() == Some(*id),
                 hittable: true,
                 frame: Self::frame(index),
@@ -201,7 +210,7 @@ impl PlatformDriver for App {
             .1;
         state.log.push(format!("tap {label}"));
         let broken = self.works_once == Some(label.as_str()) && state.launches > 1;
-        if *kind == "TextField" {
+        if is_field(kind) {
             state.focus = Some((*id).to_string());
         } else if *kind == "Switch" {
             state.typed.insert((*id).to_string(), "1".into());
@@ -562,6 +571,66 @@ async fn fills_forms_with_variables_and_never_shows_their_values() {
     let seen = model.seen.lock().unwrap().join("\n");
     assert!(seen.contains("TEST_PASSWORD"));
     assert!(!seen.contains("hunter22") && !seen.contains("user@example.com"));
+}
+
+#[tokio::test]
+async fn text_typed_into_an_android_field_stays_out_of_the_graph() {
+    const TYPED: &str = "my-private-typed-text";
+    let root = std::env::temp_dir().join(format!("deja-explore-typed-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&root)).unwrap();
+    let mut app = shop();
+    app.screens[0].1 = vec![
+        row("Heading", "", "Profile"),
+        // Without an id, so its name is all that tells it apart.
+        row("EditText", "", "About you"),
+        row("Button", "menu_btn", "Menu"),
+    ];
+    let model = Scripted::new([
+        ExploreAction::InputText {
+            element: Some("text=about you".into()),
+            text: TYPED.into(),
+        },
+        // It is still the same field on the same screen.
+        tap("text=about you"),
+        assert_text(TYPED),
+        tap("id=menu_btn"),
+    ]);
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let report = explore_goal(
+        &app,
+        &model,
+        &mut graph,
+        Some(&store),
+        &options("Fill in the profile"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(app.log().contains(&format!("type {TYPED}")));
+    let ok: Vec<bool> = report.steps.iter().map(|step| step.ok).collect();
+    assert_eq!(ok, [true, true, false, true], "{report:#?}");
+    let profile = &report.steps[0].screen_fingerprint;
+    assert!(
+        report
+            .steps
+            .iter()
+            .all(|step| step.screen_fingerprint == *profile)
+    );
+
+    let stored = store.load_graph(APP, "android", None).unwrap();
+    assert_eq!(stored.nodes.len(), 2, "profile and menu: {stored:#?}");
+    assert!(!format!("{graph:?} {stored:?}").contains(TYPED));
+    store.close();
+    for file in std::fs::read_dir(root.join(".deja/memory")).unwrap() {
+        let path = file.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let leaked = bytes
+            .windows(TYPED.len())
+            .any(|part| part == TYPED.as_bytes());
+        assert!(!leaked, "{}", path.display());
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[tokio::test]
