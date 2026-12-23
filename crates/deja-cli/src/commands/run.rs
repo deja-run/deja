@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use deja_core::{
-    ArtifactKind, CacheMissReason, CacheStatus, CoreError, FailureCategory, FlowClosure,
-    LookupResult, NewBuildReplayReport, RunArtifact, RunAttempt, RunCommand, RunOutcome,
-    StaleBuildPolicy, StoredWalk, WalkOrigin, assertions_sha256, check_owner_rules,
-    closure_assertions, collect_flow_closure,
+    ArtifactKind, CacheMissReason, CacheStatus, CoreError, FlowClosure, LookupResult,
+    NewBuildReplayReport, RunArtifact, RunAttempt, RunCommand, RunOutcome, StaleBuildPolicy,
+    StoredWalk, WalkOrigin, assertions_sha256, check_owner_rules, closure_assertions,
+    collect_flow_closure, failure_signature,
 };
 use deja_flow::{RunTimingBreakdown, count_assertions_in_closure};
 use deja_store::{
@@ -1674,15 +1674,6 @@ fn collect_and_verify_classic_closure(
         }
     }
     Ok(closure)
-}
-
-pub(crate) fn failure_signature(
-    failure: Option<&deja_core::WalkFailure>,
-) -> (Option<FailureCategory>, Option<String>) {
-    match failure {
-        Some(f) => (Some(f.category), f.failing_step.clone()),
-        None => (None, None),
-    }
 }
 
 pub(crate) fn verify_unchanged_closure(

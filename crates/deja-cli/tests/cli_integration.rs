@@ -1,6 +1,6 @@
 //! Comprehensive deterministic CLI integration tests (subprocess + mock-driver in-process).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10915,4 +10915,97 @@ async fn test_does_not_open_directories_no_pattern_matches() {
     fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(typed(&factory), ["a"]);
+}
+
+#[tokio::test]
+async fn deja112_repeated_timeouts_are_failed_not_flaky() {
+    let ws = TempWs::new("deja112");
+    write_diagnostics_ws(
+        &ws,
+        "appId: dev.deja.test.app\n---\n- launchApp\n- extendedWaitUntil:\n    visible:\n      id: first\n    timeout: 40\n- tapOn:\n    id: buy_btn\n- extendedWaitUntil:\n    visible:\n      id: last\n    timeout: 40\n",
+    );
+    ws.write("goals.txt", "checkout\n");
+
+    let tree = |ids: &[&str]| {
+        let nodes = ids.iter().map(|id| node_with_label(id, id)).collect();
+        hierarchy_with_nodes(TEST_APP_ID, nodes)
+    };
+    let pass = tree(&["first", "buy_btn", "last"]);
+    let first_timeout = tree(&["other"]);
+    let last_timeout = tree(&["first", "buy_btn"]);
+    let selector_miss = tree(&["first"]);
+
+    // One tree per launch; the last one stays.
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mut driver = MockDriver::new(vec![pass.clone()]);
+    let (script, launches) = (driver.hierarchies.clone(), queue.clone());
+    driver = driver.with_on_launch(Arc::new(move |_| {
+        if let Some(tree) = launches.lock().unwrap().pop_front() {
+            *script.lock().unwrap() = vec![tree];
+        }
+    }));
+
+    let remember = [
+        "deja",
+        "remember",
+        "checkout",
+        "--flow",
+        "flows/checkout.yaml",
+        "--json",
+    ];
+    let single = ["deja", "run", "checkout", "--rerun-failed", "--json"];
+    let batch = [
+        "deja",
+        "run",
+        "--goals",
+        "goals.txt",
+        "--rerun-failed",
+        "--json",
+    ];
+    for (attempts, categories, outcome, exit) in [
+        (
+            [&first_timeout, &last_timeout],
+            ["timeout", "timeout"],
+            "failed",
+            1,
+        ),
+        (
+            [&last_timeout, &first_timeout],
+            ["timeout", "timeout"],
+            "failed",
+            1,
+        ),
+        (
+            [&first_timeout, &selector_miss],
+            ["timeout", "selector"],
+            "flaky",
+            7,
+        ),
+        ([&first_timeout, &pass], ["timeout", ""], "flaky", 7),
+        ([&selector_miss, &pass], ["selector", ""], "flaky", 7),
+    ] {
+        for args in [&single[..], &batch[..]] {
+            // A failed run is not replayed again, so each case starts from a fresh pass.
+            *queue.lock().unwrap() = VecDeque::from([pass.clone()]);
+            let (code, out) = run_with(&ws, &driver, &remember).await;
+            assert_eq!(code, 0, "{out:?}");
+            *queue.lock().unwrap() = attempts.into_iter().cloned().collect();
+            let (code, out) = run_with(&ws, &driver, args).await;
+            assert_eq!(code, exit, "{categories:?} {out:?}");
+            let json: Value = serde_json::from_str(&out.stdout).unwrap();
+            let report = if args == batch {
+                &json["goals"][0]["report"]
+            } else {
+                &json
+            };
+            assert_eq!(report["outcome"], outcome, "{categories:?} {json}");
+            let seen: Vec<&str> = report["attempts"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no attempts: {json}"))
+                .iter()
+                .map(|a| a["failure"]["category"].as_str().unwrap_or(""))
+                .collect();
+            assert_eq!(seen, categories, "{json}");
+        }
+    }
 }

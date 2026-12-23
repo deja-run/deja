@@ -472,7 +472,22 @@ fn replace_secrets(text: &str, fixtures: &[Literal], secrets: &[Literal]) -> Opt
     replace_spans(text, sources)
 }
 
+/// Whether `path` is absolute and names something below the root. Replacing a relative path such as
+/// `.`, or a bare root such as `/` or `C:\`, would hit unrelated text everywhere.
+fn is_specific_absolute_path(path: &str) -> bool {
+    let below_root = match path.as_bytes() {
+        [b'/', ..] | [b'\\', b'\\', ..] => &path[1..],
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+        _ => return false,
+    };
+    below_root
+        .split(['/', '\\'])
+        .any(|part| !matches!(part, "" | "." | ".."))
+}
+
 /// Build a [`Redactor`] replacing `workspace_root`, optional `home_dir`, and non-empty `fixture_values`.
+///
+/// A `workspace_root` or `home_dir` that is relative or a bare root (`.`, `..`, `/`) is not replaced.
 ///
 /// The order of `fixture_values` does not matter: values that overlap in a text are hidden together.
 #[must_use]
@@ -482,11 +497,11 @@ pub fn create_redactor(
     fixture_values: &[String],
 ) -> Redactor {
     let mut paths: Vec<(String, &'static str)> = Vec::new();
-    if !workspace_root.is_empty() {
+    if is_specific_absolute_path(workspace_root) {
         paths.push((workspace_root.to_string(), "<workspace>"));
     }
     if let Some(home) = home_dir
-        && !home.is_empty()
+        && is_specific_absolute_path(home)
     {
         paths.push((home.to_string(), "<home>"));
     }

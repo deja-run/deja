@@ -16,7 +16,8 @@ use deja_core::{
     RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, StaleBuildPolicy, StoredWalk,
     WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity, WalkOrigin, assertions_sha256,
     bytes_hold_forbidden_value, check_manifest_flow_path, check_owner_rules, closure_assertions,
-    collect_flow_closure, holds_forbidden_value, manifest_walk_key, normalize_goal,
+    collect_flow_closure, failure_signature, holds_forbidden_value, manifest_walk_key,
+    normalize_goal,
 };
 use deja_flow::{
     ClassificationInput, DriverCapability, DriverError, EnvStack, FailedStepReport,
@@ -693,13 +694,6 @@ fn failure_run_outcome(failure: Option<&WalkFailure>) -> RunOutcome {
     match failure.map(|f| f.category) {
         Some(FailureCategory::ProductAssertion) => RunOutcome::ProductRegression,
         _ => RunOutcome::Failed,
-    }
-}
-
-fn failure_signature(failure: Option<&WalkFailure>) -> (Option<FailureCategory>, Option<String>) {
-    match failure {
-        Some(f) => (Some(f.category), f.failing_step.clone()),
-        None => (None, None),
     }
 }
 

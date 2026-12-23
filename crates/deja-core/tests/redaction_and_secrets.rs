@@ -92,6 +92,41 @@ fn secret_scan_enforces_min_length_and_detects_all_encoded_spellings() {
 // create_redactor & redact_json
 
 #[test]
+fn redactor_ignores_relative_and_bare_root_paths() {
+    let text = r"configuration file not found: ./deja.config.json (see ../docs, /etc/hosts, C:\x)";
+    for root in [
+        "", ".", "..", "./", "../app", "app", "/", "//", "/.", "/..", r"C:\", "C:/", "C:",
+    ] {
+        assert_eq!(
+            create_redactor(root, None, &[]).redact(text),
+            text,
+            "{root:?}"
+        );
+        assert_eq!(
+            create_redactor("", Some(root), &[]).redact(text),
+            text,
+            "home {root:?}"
+        );
+    }
+
+    for root in [
+        "/Users/example/app",
+        "/app",
+        r"C:\work\app",
+        r"\\server\share",
+    ] {
+        assert_eq!(
+            create_redactor(root, None, &[]).redact(&format!("open {root}/deja.config.json")),
+            "open <workspace>/deja.config.json"
+        );
+        assert_eq!(
+            create_redactor(".", Some(root), &[]).redact(&format!("in {root}.")),
+            "in <home>."
+        );
+    }
+}
+
+#[test]
 fn redactor_and_redact_json_hide_paths_fixtures_and_secret_keys() {
     let redactor = create_redactor(
         "/work/repo",
