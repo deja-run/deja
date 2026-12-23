@@ -489,7 +489,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deja-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "deja-core",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "deja-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "regex",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "deja-driver-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "deja-flow",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "deja-driver-ios"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "deja-flow",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "deja-driver-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "deja-flow",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "deja-explore"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "deja-flow",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "deja-flow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "boa_engine",
  "deja-core",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "deja-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "deja-explore",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "deja-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deja-core",
  "hex",
