@@ -110,6 +110,7 @@ mod tests {
             "list",
             "stats",
             "graph",
+            "serve",
             "explore",
             "shots",
             "inspect",

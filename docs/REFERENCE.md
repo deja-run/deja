@@ -42,6 +42,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...] [--budget-ms <n>] [--budget-regression-pct <n>]` | Read-only pass and flake rates, durations and the steps that fail most. Can fail on slow goals. See [Run statistics](#run-statistics). |
+| `serve [--bind <ip:port>] [--open] [--token <secret>]` | Read-only web dashboard of runs, the UI graph, traces and screenshots. See [Dashboard](#dashboard-deja-serve). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `net proxy`, `net inspect <cassette>` | Record, replay or break HTTP traffic with a local proxy, or show what a cassette holds. See [Network record, replay and faults](#network-record-replay-and-faults). |
 | `checkpoints list`, `checkpoints prune` | List or remove saved app states. See [Checkpoint storage](#checkpoint-storage). |
@@ -1011,6 +1012,56 @@ deja graph clear                                      # forget the graph; walks 
   before they are written, and again with the current config before they are shown or sent to a model. The values
   of secret-like `env` variables are hidden as well. The store keeps at most 2,000
   screens and 10,000 actions per app and platform.
+
+### Dashboard: `deja serve`
+
+```sh
+deja serve --open                                            # http://127.0.0.1:7788/
+DEJA_SERVE_TOKEN="$(openssl rand -hex 24)" deja serve --bind 0.0.0.0:7788
+```
+
+One web page over the local store and `.deja/`. It never touches a device, writes nothing and loads
+nothing from elsewhere. It runs until Ctrl-C or `SIGTERM`.
+
+- **Overview:** pass and flake rate, P50 and P95 duration, flaky goals, recent failures and runs, counted as in
+  [`deja stats`](#run-statistics).
+- **UI graph:** every known screen, the actions that lead on, how often they work, and the elements no run has used yet.
+- **Traces & fixes:** the steps of each trace or failed run with screenshot, tap point and hierarchy, and what
+  [`deja fix`](#explain-a-failure-deja-fix) says about the failure.
+- **Screenshots:** two sets side by side, or their difference. Sets come from `deja shots`, in `.deja/shots`,
+  `.deja/reports/shots` or a directory directly below one of them. Traces can be compared too.
+
+It shows the configured app and platform, and the default store, not those of `--store`. Restart it after you change the
+config.
+
+| Option | Meaning |
+| --- | --- |
+| `--bind <ip:port>` | Where to listen (default `127.0.0.1:7788`). Port `0` picks a free one. Any address but loopback is refused without a token. |
+| `--token <secret>` | Require `Authorization: Bearer <secret>` for everything but the empty page, which asks for it. Other users of the computer can see arguments, so prefer `DEJA_SERVE_TOKEN`. |
+| `--open` | Open the page in the default browser. |
+
+With `--json`, the first line on stdout is `{"event":"listening","url":...,"authRequired":...}`. The page uses this
+API, which is open to your own scripts. It only answers `GET` and `HEAD`:
+
+| Path | Answer |
+| --- | --- |
+| `/api/overview?days=30` | Rates, durations per day, flaky goals, recent failures, size of the UI graph |
+| `/api/runs?days=30&status=failed&limit=50&offset=0` | Runs, newest first. A passed run has its change in duration since the pass before. |
+| `/api/graph` | The graph as in `deja graph show`, as JSON and Mermaid, and the unused elements of each screen |
+| `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
+| `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
+| `/api/shots` | Screenshot sets |
+| `/api/artifacts/<path>` | A PNG file; the path is relative to `.deja/` |
+
+- **Text is redacted** with the current config before it is sent. **Screenshots are not.** Runs whose directory name
+  holds a secret are left out.
+- Files are only read below `.deja/`, never through a symbolic link, and only PNG files are sent as they are. The one
+  exception is the flow that failed, which `deja fix` quotes.
+- Without a token, requests must name a loopback host, so a website cannot reach the server through its own domain.
+  Every other user of the computer still can; set a token if that matters.
+- HTTP is not encrypted. For access from other computers, put a TLS proxy in front.
+
+Exit codes: `2` for a refused address, an unusable token or config, or a port in use; after a signal `130` or `143`.
 
 ### Explore: `deja explore`
 
