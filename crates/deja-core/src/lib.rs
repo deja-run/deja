@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod redaction;
 pub mod secret_scan;
 pub mod semantic;
+pub mod trace;
 pub mod yaml;
 
 /// Canonical crate identifier used by workspace smoke checks.
@@ -81,6 +82,10 @@ pub use semantic::{
     LOCAL_LEXICAL_EMBEDDING_DIMENSIONS, LOCAL_LEXICAL_EMBEDDING_PROVIDER,
     LocalLexicalEmbeddingProvider, canonical_goal_tokens, cosine_similarity,
     goals_are_contradictory, has_adversarial_goal_marker,
+};
+pub use trace::{
+    RUN_TRACE_KIND, RUN_TRACE_SCHEMA_VERSION, RunTraceDocument, StepTraceCounts, StepTraceError,
+    StepTraceRecord, StepTraceStatus, TraceHierarchy, TraceNode, TraceRect, TraceTapPoint,
 };
 pub use yaml::{
     LocatedDocument, MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlCursor, YamlValue,

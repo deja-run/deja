@@ -111,6 +111,8 @@ mod tests {
             "graph",
             "explore",
             "inspect",
+            "trace build",
+            "trace inspect",
             "runner warmup",
             "daemon",
             "mcp",

@@ -3,16 +3,14 @@
 //!
 //! Saving is best effort. Nothing here changes how the attempt failed or how it is classified.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
-use std::{fs, io};
+use std::path::Path;
+use std::sync::Arc;
 
 use deja_core::{ArtifactKind, FailureCategory, RunArtifact, is_json_secret_key};
 use deja_driver_ios::default_crash_report_dir;
 use deja_flow::{
     FailedStepReport, FlowExecutionOutcome, PlatformDriver, StepFailureKind, UiHierarchy,
-    VisibleContext,
+    VisibleContext, capture,
 };
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
@@ -21,49 +19,49 @@ use tracing::{debug, warn};
 
 use crate::commands::exec_common::ExecutedAttempt;
 use crate::config::LoadedConfig;
-use crate::fs_safe::{
-    FileIdentity, create_private_dir_confined, read_to_string_nofollow_bounded,
-    remove_created_file, write_atomic_nofollow_excl_with_mode,
-};
+use crate::fs_safe::read_to_string_nofollow_bounded;
 use crate::output::{RedactionContext, workspace_relative_display};
+use crate::private_files::PrivateFiles;
+use crate::trace::RunTrace;
 
-/// Limit for each device call made to collect evidence.
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Same limit as the `.ips` scanner that found the report.
 const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const EVIDENCE_SCHEMA_VERSION: u32 = 1;
 
 const EVIDENCE_ROOT: &str = ".deja/reports/failures";
 
-/// The evidence files of one run, over all its attempts.
+/// The evidence files of one run, over all its attempts, and its trace if there is one.
 ///
 /// Dropping this deletes them, so a run that is cancelled or never reports them leaves nothing
-/// behind. [`Self::settle`] keeps them.
+/// behind. [`Self::settle`] keeps the evidence, and [`RunTrace::save`] the trace.
 pub struct RunEvidence {
-    workspace_root: PathBuf,
-    dir: PathBuf,
-    created: Mutex<Vec<(PathBuf, FileIdentity)>>,
-    keep: bool,
+    files: PrivateFiles,
+    trace: Option<Arc<RunTrace>>,
 }
 
 impl RunEvidence {
-    /// For the run whose report is saved at `report_rel_path`.
+    /// For the run whose report is saved at `report_rel_path`. With a `trace_root`, every step is
+    /// recorded for a trace in there.
     #[must_use]
-    pub fn new(workspace_root: &Path, report_rel_path: &str) -> Self {
+    pub fn new(workspace_root: &Path, report_rel_path: &str, trace_root: Option<&Path>) -> Self {
         let run = Path::new(report_rel_path).file_stem().unwrap_or_default();
         Self {
-            workspace_root: workspace_root.to_path_buf(),
-            dir: workspace_root.join(EVIDENCE_ROOT).join(run),
-            created: Mutex::default(),
-            keep: false,
+            files: PrivateFiles::new(workspace_root, workspace_root.join(EVIDENCE_ROOT), run),
+            trace: trace_root
+                .map(|root| Arc::new(RunTrace::new(workspace_root, root, report_rel_path))),
         }
+    }
+
+    #[must_use]
+    pub fn trace(&self) -> Option<&Arc<RunTrace>> {
+        self.trace.as_ref()
     }
 
     /// Call once, right before `attempts` go into a report that lists their artifacts. Keeps the
     /// files, or if the run was cancelled, deletes them and removes them from `attempts`.
     pub fn settle(&mut self, attempts: &mut [ExecutedAttempt], cancel: &CancellationToken) {
         if !cancel.is_cancelled() {
-            self.keep = true;
+            self.files.keep();
             return;
         }
         for attempt in attempts {
@@ -79,49 +77,8 @@ impl RunEvidence {
                 .artifacts
                 .retain(|artifact| artifact.attempt.is_none());
         }
-        self.discard();
-    }
-
-    /// Writes a new file into this run's directory, readable only by the current user, and records it
-    /// for deletion.
-    fn create(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let root = &self.workspace_root;
-        create_private_dir_confined(root, &root.join(EVIDENCE_ROOT))?;
-        let path = create_private_dir_confined(root, &self.dir)?.join(name);
-        if fs::symlink_metadata(&path).is_ok() {
-            // Not ours, so neither replace it now nor delete it later.
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        write_atomic_nofollow_excl_with_mode(&path, bytes, Some(0o600))?;
-        let file = FileIdentity::from_metadata(&fs::symlink_metadata(&path)?);
-        self.lock_created().push((path, file));
-        Ok(())
-    }
-
-    fn lock_created(&self) -> MutexGuard<'_, Vec<(PathBuf, FileIdentity)>> {
-        self.created.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Deletes exactly the files this run created, and its directory if nothing else is in there.
-    fn discard(&self) {
-        let created = std::mem::take(&mut *self.lock_created());
-        for (path, file) in &created {
-            if let Err(err) = remove_created_file(&self.workspace_root, path, *file) {
-                warn!(error = %err, "could not delete the failure evidence of a cancelled run");
-            }
-        }
-        if let Some(dir) = created.first().and_then(|(path, _)| path.parent()) {
-            // Fails if the directory is not empty.
-            let _ = fs::remove_dir(dir);
-        }
-    }
-}
-
-impl Drop for RunEvidence {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.discard();
-        }
+        self.files.discard();
+        self.trace = None;
     }
 }
 
@@ -296,7 +253,7 @@ impl FailureEvidence<'_> {
             return None;
         }
         let name = format!("failure-attempt-{}{suffix}", self.attempt);
-        if let Err(err) = self.run.create(&name, bytes) {
+        if let Err(err) = self.run.files.create(&name, bytes) {
             debug!(error = %err, ?kind, "could not write failure evidence");
             return None;
         }
@@ -304,7 +261,7 @@ impl FailureEvidence<'_> {
             kind,
             path: workspace_relative_display(
                 &self.config.workspace_root,
-                &self.run.dir.join(&name),
+                &self.run.files.dir().join(&name),
             ),
             sha256: None,
             attempt: Some(self.attempt),
@@ -374,35 +331,6 @@ fn number_may_hold_secret(number: &Number, redaction: &RedactionContext) -> bool
             && number
                 .as_f64()
                 .is_none_or(|value| value.abs() >= FIRST_INEXACT))
-}
-
-/// Runs one device call within [`CAPTURE_TIMEOUT`], telling the driver to stop when time is up or
-/// `cancel` fires.
-async fn capture<T, F>(
-    cancel: &CancellationToken,
-    call: impl FnOnce(CancellationToken) -> F,
-) -> Option<T>
-where
-    F: Future<Output = Result<T, deja_flow::DriverError>>,
-{
-    let call_cancel = cancel.child_token();
-    let _stop = call_cancel.clone().drop_guard();
-    let result = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return None,
-        result = tokio::time::timeout(CAPTURE_TIMEOUT, call(call_cancel)) => result,
-    };
-    match result {
-        Ok(Ok(value)) => Some(value),
-        Ok(Err(err)) => {
-            debug!(error = %err, "could not capture failure evidence");
-            None
-        }
-        Err(_) => {
-            debug!("timed out capturing failure evidence");
-            None
-        }
-    }
 }
 
 #[cfg(test)]

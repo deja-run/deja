@@ -13902,3 +13902,302 @@ async fn explore_never_replaces_a_file_that_appears_while_it_runs() {
     let (code, ..) = deja_with(&ws, little_app(""), &["run", "open settings"]).await;
     assert_eq!(code, 3, "nothing was remembered");
 }
+
+// ===========================================================================
+// DEJA-114: `--trace` and `deja trace`
+// ===========================================================================
+
+/// The bundle directory and `trace.json` of the only trace artifact in `report`.
+fn read_trace(ws: &TempWs, report: &Value) -> (PathBuf, Value) {
+    let paths: Vec<_> = report["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|artifact| artifact["kind"] == "trace")
+        .map(|artifact| artifact["path"].as_str().unwrap())
+        .collect();
+    let [path] = paths[..] else {
+        panic!("expected one trace in {report}");
+    };
+    assert!(path.ends_with("/trace.html"), "{path}");
+    let dir = ws.path.join(path).parent().unwrap().to_path_buf();
+    let text = fs::read_to_string(dir.join("trace.json")).unwrap();
+    (dir, serde_json::from_str(&text).unwrap())
+}
+
+/// Checks the modes of a bundle, and that no file in it holds the secret of [`write_evidence_ws`].
+fn check_private_and_redacted(dir: &Path, ws: &TempWs) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+        for secret in ["hunter2", ws.path.to_str().unwrap()] {
+            assert!(!text.contains(secret), "{secret} in {}", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+            assert_eq!(mode(dir), 0o700);
+        }
+    }
+}
+
+fn statuses(trace: &Value) -> Vec<(u64, &str, &str)> {
+    trace["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| {
+            (
+                step["attempt"].as_u64().unwrap(),
+                step["action"].as_str().unwrap(),
+                step["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deja114_run_trace_covers_all_attempts_and_is_redacted() {
+    let ws = TempWs::new("trace-run");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[
+        Launch::Passes,
+        Launch::Passes,
+        Launch::MissesButton,
+        Launch::Passes,
+    ]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+
+    // Without `--trace` nothing is written.
+    let (code, _) = run_json(&ws, &driver, &["deja", "run", "checkout", "--json"]).await;
+    assert_eq!(code, 0);
+    assert!(!ws.path.join(".deja/reports/traces").exists());
+
+    let args = [
+        "deja",
+        "run",
+        "--trace",
+        "checkout",
+        "--rerun-failed",
+        "--json",
+    ];
+    let (code, rep) = run_json(&ws, &driver, &args).await;
+    assert_eq!(code, 7, "{rep}");
+    let (dir, trace) = read_trace(&ws, &rep);
+    assert!(dir.starts_with(ws.path.join(".deja/reports/traces")));
+    check_private_and_redacted(&dir, &ws);
+    assert_eq!(
+        statuses(&trace),
+        [
+            (1, "launchApp", "passed"),
+            (1, "tapOn", "failed"),
+            (2, "launchApp", "passed"),
+            (2, "tapOn", "passed"),
+            (2, "assertVisible", "passed"),
+        ]
+    );
+    assert_eq!(trace["goal"], "checkout");
+    assert_eq!(trace["outcome"], "flaky");
+    assert_eq!(trace["failingStep"], 2);
+    let failed = &trace["steps"][1];
+    assert_eq!(failed["error"]["category"], "selector");
+    assert_eq!(failed["flowLine"], 4);
+    let label = failed["hierarchy"]["nodes"][0]["label"].as_str().unwrap();
+    assert!(label.starts_with("Signed in as <redacted"), "{label}");
+    assert_eq!(
+        trace["steps"][3]["tapPoint"],
+        json!({"x": 60.0, "y": 42.0, "viewportWidth": 390.0, "viewportHeight": 844.0})
+    );
+    for step in trace["steps"].as_array().unwrap() {
+        assert!(dir.join(step["screenshot"].as_str().unwrap()).is_file());
+    }
+    let html = fs::read_to_string(dir.join("trace.html")).unwrap();
+    assert_eq!(html.matches("data:image/png;base64,").count(), 5);
+}
+
+#[tokio::test]
+async fn deja114_test_trace_goes_to_a_directory_per_flow() {
+    let ws = TempWs::new("trace-suite");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    write_suite_flow(&ws, "flows/b.yaml", "", "b");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "flows", "--trace=out/traces", "--json"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    let mut dirs = Vec::new();
+    for (goal, name) in report["goals"].as_array().unwrap().iter().zip(["a", "b"]) {
+        let (dir, trace) = read_trace(&ws, &goal["report"]);
+        assert_eq!(dir.parent().unwrap(), ws.path.join("out/traces"));
+        assert_eq!(trace["goal"], format!("flows/{name}.yaml"));
+        assert_eq!(trace["steps"].as_array().unwrap().len(), 3);
+        assert!(trace.get("failingStep").is_none());
+        dirs.push(dir);
+    }
+    assert_ne!(dirs[0], dirs[1]);
+
+    for bad in ["../out", ".deja/memory/x", "deja.config.json"] {
+        let argv = ["deja", "test", "flows", &format!("--trace={bad}")];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{bad}");
+        assert!(out.stderr.contains("`--trace`"), "{}", out.stderr);
+    }
+    #[cfg(unix)]
+    {
+        let outside = TempWs::new("trace-outside");
+        std::os::unix::fs::symlink(&outside.path, ws.path.join("link")).unwrap();
+        let argv = ["deja", "test", "flows", "--trace=link/x"];
+        assert_eq!(run_deja(&ws, &factory, &argv).await.0, 2);
+        assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn deja114_cancelled_runs_leave_no_trace() {
+    let ws = TempWs::new("trace-cancel");
+    write_evidence_ws(&ws, json!({}));
+    let mut driver = scripted_driver(&[Launch::Passes, Launch::MissesButton]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+    let cancel = CancellationToken::new();
+    driver.screenshot = MockScreenshot::Cancels(cancel.clone());
+    let argv = ["deja", "run", "checkout", "--trace", "--json"];
+    let (code, out) = run_cancellable(&ws, &driver, &argv, cancel).await;
+    assert_ne!(code, 0);
+    assert!(!out.stdout.contains("trace.html"), "{}", out.stdout);
+    let traces = ws.path.join(".deja/reports/traces");
+    assert!(!traces.exists() || fs::read_dir(traces).unwrap().count() == 0);
+}
+
+#[tokio::test]
+async fn deja114_trace_build_and_inspect_accept_every_input() {
+    let ws = TempWs::new("trace-build");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[Launch::Passes, Launch::MissesDone]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+    let (code, rep) = run_json(
+        &ws,
+        &driver,
+        &[
+            "deja",
+            "run",
+            "checkout",
+            "--trace",
+            "--report",
+            "report.json",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1, "{rep}");
+    let (bundle, _) = read_trace(&ws, &rep);
+    let trace_json = bundle.join("trace.json");
+    let evidence_path = rep["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["kind"] == "failure-trace")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap();
+    let failures = ws.path.join(evidence_path).parent().unwrap().to_path_buf();
+    // The same report, as a run without `--trace` leaves it.
+    let mut plain = rep.clone();
+    plain["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|artifact| artifact["kind"] != "trace");
+    let plain = ws.write("plain.json", &plain.to_string());
+
+    for (input, screenshots) in [
+        (&trace_json, 3),
+        (&bundle, 3),
+        (&ws.path.join("report.json"), 3),
+        (&plain, 1),
+        (&failures, 1),
+    ] {
+        let input = input.to_str().unwrap();
+        let argv = ["deja", "trace", "inspect", input, "--json"];
+        let (code, summary) = run_json(&ws, &driver, &argv).await;
+        assert_eq!(code, 0, "{input}: {summary}");
+        assert_eq!(summary["goal"], "checkout", "{input}");
+        assert_eq!(
+            summary["steps"],
+            json!({"total": 3, "passed": 2, "failed": 1, "skipped": 0}),
+            "{input}"
+        );
+        assert_eq!(summary["slowestSteps"].as_array().unwrap().len(), 3);
+        let failing = &summary["failingStep"];
+        assert_eq!(failing["index"], 3, "{input}");
+        assert_eq!(failing["action"], "assertVisible");
+        assert_eq!(failing["flowLine"], 6);
+        assert_eq!(failing["error"]["category"], "product_assertion");
+        assert_eq!(summary["artifacts"]["screenshots"], screenshots, "{input}");
+
+        let argv = [
+            "deja",
+            "trace",
+            "build",
+            input,
+            "--out",
+            "out/t.html",
+            "--json",
+        ];
+        let (code, built) = run_json(&ws, &driver, &argv).await;
+        assert_eq!(code, 0, "{input}: {built}");
+        assert_eq!(built["path"], "out/t.html");
+        assert_eq!(built["embeddedScreenshots"], screenshots, "{input}");
+        let html = fs::read_to_string(ws.path.join("out/t.html")).unwrap();
+        assert!(html.contains("deja-trace-data") && !html.contains("hunter2"));
+    }
+
+    let bundle = bundle.to_str().unwrap();
+    let (code, out) = run_with(&ws, &driver, &["deja", "trace", "inspect", bundle]).await;
+    assert_eq!(code, 0);
+    assert!(out.stdout.contains("failing step: #3"), "{}", out.stdout);
+
+    for argv in [
+        ["deja", "trace", "build", bundle, "--out=../t.html"],
+        [
+            "deja",
+            "trace",
+            "build",
+            bundle,
+            "--out=flows/checkout.yaml",
+        ],
+        ["deja", "trace", "build", "missing", "--out=t.html"],
+        ["deja", "trace", "build", "deja.config.json", "--out=t.html"],
+    ] {
+        let (code, out) = run_with(&ws, &driver, &argv).await;
+        assert_eq!(code, 2, "{argv:?}");
+        assert!(out.stderr.starts_with("deja trace error: "), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn deja114_trace_shows_the_redacted_crash_report() {
+    let ws = TempWs::new("trace-crash");
+    write_evidence_ws(&ws, json!({"crashReportDirectory": "crashes"}));
+    ws.write(
+        "crashes/App.ips",
+        "{\"app_name\":\"App\"}\n{\"note\": \"as hunter2-secret\"}\n",
+    );
+    let driver = scripted_driver(&[Launch::Passes, Launch::MissesButton]);
+    assert_eq!(run_json(&ws, &driver, REMEMBER).await.0, 0);
+    let driver = driver.with_crash(DriverCrashSignal {
+        source: CrashSignalSource::CrashReport,
+        report_file: Some("App.ips".to_string()),
+        process: Some("App".to_string()),
+        detail: None,
+    });
+    let argv = ["deja", "run", "checkout", "--trace", "--json"];
+    let (code, rep) = run_json(&ws, &driver, &argv).await;
+    assert_eq!(code, 1, "{rep}");
+    let (dir, trace) = read_trace(&ws, &rep);
+    check_private_and_redacted(&dir, &ws);
+    assert_eq!(trace["steps"][1]["error"]["category"], "app_crash");
+    let crash = trace["crashReport"].as_str().unwrap();
+    assert!(crash.contains("app_name"), "{crash}");
+}
