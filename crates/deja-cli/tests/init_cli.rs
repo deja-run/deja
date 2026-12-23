@@ -580,6 +580,9 @@ fn secret_values_of_flows_are_never_printed() {
     // This file cannot be loaded, but its header still counts.
     let broken = format!("{app}{env}---\n- launchApp\n- runFlow: missing.yaml\n");
     let hook = format!("{env}onFlowStart:\n  - startRecording: {SECRET}\n");
+    // Subflows outside the suite that cannot be loaded, so nobody knows that this is a secret.
+    let names_missing = format!("{env}---\n- runFlow: {SECRET}.yaml\n");
+    let names_variable = format!("{env}---\n- runFlow: {SECRET}/${{NAME}}.yaml\n");
     let flow = |text| (".maestro/a.yaml", text);
 
     // The flag says whether the message quotes the value, so that the mask must show.
@@ -616,6 +619,28 @@ fn secret_values_of_flows_are_never_printed() {
             true,
         ),
         ("subfolder", vec![(".maestro/sub/a.yaml", &own_env)], true),
+        (
+            "file named after the secret",
+            vec![flow(subflow_env), ("shared/sub.yaml", &names_missing)],
+            false,
+        ),
+        (
+            "variable path with the secret",
+            vec![flow(subflow_env), ("shared/sub.yaml", &names_variable)],
+            false,
+        ),
+        (
+            "suite hook",
+            vec![
+                (
+                    ".maestro/config.yaml",
+                    "onFlowStart:\n  - runFlow: ../shared/sub.yaml\n",
+                ),
+                flow("- launchApp\n"),
+                ("shared/sub.yaml", &names_missing),
+            ],
+            false,
+        ),
     ] {
         let project = Project::new(&files);
         for args in [&["init", "--dry-run"][..], &["init", "--dry-run", "--json"]] {
@@ -639,5 +664,30 @@ fn secret_values_of_flows_are_never_printed() {
         let (code, out, err) = project.deja(args);
         assert_eq!(code, 2);
         assert!(!(out + &err).contains(SECRET));
+    }
+}
+
+#[test]
+fn fixed_words_of_the_report_are_never_masked() {
+    for word in ["other-app", "would-create", "not-ignored", "placeholder"] {
+        let flow =
+            format!("appId: com.${{API_TOKEN}}\nenv:\n  API_TOKEN: {word}\n---\n- launchApp\n");
+        let project = Project::new(&[(".maestro/a.yaml", &flow)]);
+        let report = project.init(&["--dry-run"]);
+        let issue = &report["flows"][0]["issue"];
+        assert_eq!(issue["code"], "other-app", "{word}");
+        assert_eq!(report["files"][0]["action"], "would-create", "{word}");
+        assert_eq!(report["gitignore"], "not-ignored", "{word}");
+        assert_eq!(report["appIdSource"], "placeholder", "{word}");
+        // The same text from the flow is still a secret.
+        let message = issue["message"].as_str().unwrap();
+        assert!(
+            !message.contains(word) && message.contains("<redacted"),
+            "{message}"
+        );
+
+        let (_, out, _) = project.deja(&["init", "--dry-run"]);
+        assert!(out.contains("[other-app]"), "{out}");
+        assert!(!out.contains(&format!("com.{word}")), "{out}");
     }
 }

@@ -9,8 +9,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use deja_core::{
-    ClosureFile, FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest, assertions_sha256,
-    collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
+    ClosureFile, CoreError, FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest,
+    assertions_sha256, collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
     parse_walk_manifest, serialize_walk_manifest,
 };
 use deja_driver_android::validate_package_id;
@@ -48,6 +48,8 @@ const WORKFLOW_FILE: &str = ".github/workflows/deja.yml";
 const GITIGNORE_FILE: &str = ".gitignore";
 const GITIGNORE_ENTRY: &str = ".deja/";
 
+/// Names of the suite's own config.
+const SUITE_CONFIGS: [&str; 2] = ["config.yaml", "config.yml"];
 /// Where Maestro flows usually are, in the order they are tried.
 const FLOW_DIRS: [&str; 3] = [".maestro", "maestro", "flows"];
 /// Where project files are looked for: the root, and the native folders of cross-platform apps.
@@ -152,20 +154,39 @@ struct InitReport {
     next_steps: [String; 3],
 }
 
+impl InitReport {
+    /// Masks everything that comes from the project. The other fields and the issue codes are fixed
+    /// words that scripts compare, so they stay as they are, even if a secret has the same text.
+    fn redacted(mut self, redaction: &RedactionContext) -> Self {
+        let mask = |text: &mut String| *text = redaction.redact_str(text);
+        mask(&mut self.app_id);
+        mask(&mut self.flows_dir);
+        for flow in &mut self.flows {
+            mask(&mut flow.flow);
+            flow.goal.iter_mut().for_each(mask);
+            if let Some(ref mut issue) = flow.issue {
+                mask(&mut issue.message);
+            }
+        }
+        self.notes.iter_mut().for_each(mask);
+        self.next_steps.iter_mut().for_each(mask);
+        self
+    }
+}
+
 pub fn run(args: &InitArgs, explicit_config: Option<&Path>, json_mode: bool, deps: &CliDeps) -> u8 {
-    // Every message goes through this once, below. `init` adds the secrets of the flows it finds.
+    // Everything from the project goes through this once, below. `init` adds the secrets of the flows it finds.
     let mut redaction = RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
     let result = init(args, explicit_config, deps, &mut redaction);
     match result {
         Ok(report) => {
+            let report = report.redacted(&redaction);
             if json_mode {
-                let value = serde_json::to_value(&report).expect("init report serializes");
                 deps.output.writeln_stdout(
-                    &serde_json::to_string_pretty(&redaction.redact_json(&value))
-                        .expect("init report serializes"),
+                    &serde_json::to_string_pretty(&report).expect("init report serializes"),
                 );
             } else {
-                print_report(&report, deps, &redaction);
+                print_report(&report, deps);
             }
             EXIT_OK
         }
@@ -436,10 +457,20 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
             });
         }
         Ok(_) => {}
-        Err(err) => notes.push(format!(
-            "`deja test {}` cannot run yet: {err}",
-            posix_single_quote(&rel_dir)
-        )),
+        Err(err) => {
+            // The hooks in the config can run subflows too, and `err` can then quote those.
+            let hooks_problem = SUITE_CONFIGS
+                .iter()
+                .map(|name| dir.join(name))
+                .filter(|path| path.exists())
+                .find_map(|path| collect_flow_closure(root, &path).err())
+                .map(|err| format!("config.yaml: {}", closure_problem(&err)));
+            notes.push(format!(
+                "`deja test {}` cannot run yet: {}",
+                posix_single_quote(&rel_dir),
+                hooks_problem.unwrap_or_else(|| err.to_string())
+            ));
+        }
     }
 
     // The flows are in subfolders, or one of them breaks the suite: look at each file by itself.
@@ -475,7 +506,7 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
 /// The suite's `config.yaml`, read apart from its flows, so that a broken flow does not hide it. The
 /// issue is set if the flows need steps from it that `deja run` would leave out.
 fn read_suite_config(dir: &Path, rel_dir: &str) -> (WorkspaceConfig, Option<FlowIssue>) {
-    let Some(path) = ["config.yaml", "config.yml"]
+    let Some(path) = SUITE_CONFIGS
         .iter()
         .map(|name| dir.join(name))
         .find(|path| fs::symlink_metadata(path).is_ok())
@@ -575,7 +606,7 @@ fn inspect_closures(
 ) -> (BTreeSet<PathBuf>, BTreeSet<(String, String)>) {
     let mut used = BTreeSet::new();
     let mut env: BTreeSet<(String, String)> = suite_env.clone().into_iter().collect();
-    let configs = ["config.yaml", "config.yml"].map(|name| dir.join(name));
+    let configs = SUITE_CONFIGS.map(|name| dir.join(name));
     for file in files.iter().chain(&configs) {
         let closure = match collect_flow_closure(root, file) {
             Ok(closure) => {
@@ -1009,6 +1040,21 @@ fn parse_issue(err: &FlowParseError, subflow: Option<&str>) -> FlowIssue {
     )
 }
 
+/// Why the files of a flow could not be collected, without the text of the error. That can quote a
+/// file that was not loaded, so its secrets are not known and could not be masked.
+fn closure_problem(err: &CoreError) -> &'static str {
+    match err {
+        CoreError::MissingFlowFile { .. } => "a referenced subflow or asset does not exist",
+        CoreError::Io(_) => "a referenced subflow or asset could not be resolved",
+        CoreError::YamlParse(_) | CoreError::FlowReference(_) | CoreError::FlowFileCommand(_) => {
+            "the flow or a referenced subflow is invalid"
+        }
+        _ => {
+            "a referenced subflow or asset cannot be used; each one must be a file in the project, named by a relative path without variables, and flows must not run each other in a cycle"
+        }
+    }
+}
+
 /// Whether Déjà can run the flow and every subflow, against `app_id`.
 fn check_flow(
     root: &Path,
@@ -1020,7 +1066,7 @@ fn check_flow(
         .map_err(|err| issue("unreadable", err.to_string()))?;
     parse_flow(&text).map_err(|err| parse_issue(&err, None))?;
     let closure = collect_flow_closure(root, &flow.path)
-        .map_err(|err| issue("invalid-flow", err.to_string()))?;
+        .map_err(|err| issue("invalid-flow", closure_problem(&err)))?;
     for file in &closure.files {
         if file.kind == FlowReferenceKind::Flow && file.source != flow.rel {
             parse_flow(&String::from_utf8_lossy(&file.bytes))
@@ -1337,11 +1383,9 @@ fn next_steps(
     ]
 }
 
-fn print_report(report: &InitReport, deps: &CliDeps, redaction: &RedactionContext) {
-    let print = |line: &str| {
-        deps.output
-            .writeln_stdout(&escape_unsafe_chars(&redaction.redact_str(line)));
-    };
+/// Prints a report that is already [`InitReport::redacted`].
+fn print_report(report: &InitReport, deps: &CliDeps) {
+    let print = |line: &str| deps.output.writeln_stdout(&escape_unsafe_chars(line));
     print(&format!(
         "Déjà init{}: {} app {}{}",
         if report.dry_run {
