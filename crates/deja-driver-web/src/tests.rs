@@ -1456,6 +1456,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
             screen_size: ScreenSize::default(),
             startup_timeout: Duration::from_secs(5),
             env: BTreeMap::new(),
+            isolate_network: false,
         },
         &cancel,
     )
@@ -1526,6 +1527,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
                 screen_size: ScreenSize::default(),
                 startup_timeout: Duration::from_secs(5),
                 env: BTreeMap::new(),
+                isolate_network: false,
             },
             &cancel,
         )
@@ -1561,6 +1563,7 @@ async fn an_exit_seen_before_the_startup_deadline_is_never_reported_as_a_timeout
         // Shorter than the wait for the end of stderr.
         startup_timeout: Duration::from_millis(400),
         env: BTreeMap::new(),
+        isolate_network: false,
     };
     // On a busy computer the script itself can take too long to start, which is a real timeout.
     for _ in 0..10 {
@@ -2701,4 +2704,73 @@ fn codex_r3_f4_f5_f7_dom_script_scrollport_labelledby_and_native_disabled_invari
     // Finding 7: native `:disabled` matching replaces manual fieldset ancestor walk.
     assert!(script.contains("el.matches(':disabled')"));
     assert!(!script.contains("fieldset[disabled]"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn with_a_proxy_the_browser_itself_has_no_network() {
+    let dir = TempDir::new("proxy-args");
+    let args_file = dir.path().join("args");
+    let fake_chrome = dir.path().join("fake-chrome.sh");
+    write_executable(
+        &fake_chrome,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"DevTools listening on ws://127.0.0.1:45555/devtools/browser/x\" >&2\nexec /bin/sleep 60\n",
+            args_file.display()
+        ),
+    );
+    for isolate_network in [false, true] {
+        let mut browser = ManagedBrowser::launch(
+            &BrowserLaunchOptions {
+                executable: fake_chrome.clone(),
+                headless: true,
+                screen_size: ScreenSize::default(),
+                startup_timeout: Duration::from_secs(5),
+                env: BTreeMap::new(),
+                isolate_network,
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        browser.terminate_now().await;
+        let args = fs::read_to_string(&args_file).unwrap();
+        for arg in [
+            "--proxy-server=127.0.0.1:1",
+            "--proxy-bypass-list=<-loopback>",
+        ] {
+            assert_eq!(
+                args.lines().any(|line| line == arg),
+                isolate_network,
+                "{arg}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_app_context_sends_everything_to_the_proxy() {
+    for proxy in [None, Some("http://127.0.0.1:4567")] {
+        let server = MockCdpServer::start(standard_mock_handler(
+            Arc::new(StdMutex::new(sample_dom_snapshot(false))),
+            Arc::new(StdMutex::new(None)),
+        ))
+        .await;
+        let cfg = WebDriverConfig::new().with_proxy_server(proxy.map(ToString::to_string));
+        let driver = WebDriver::with_cdp_url_for_tests(cfg, server.ws_url.clone());
+        driver
+            .ensure_session(&CancellationToken::new())
+            .await
+            .unwrap();
+        let calls = server.calls();
+        let context = calls
+            .iter()
+            .find(|call| call.method == "Target.createBrowserContext")
+            .unwrap();
+        assert_eq!(context.params["proxyServer"].as_str(), proxy);
+        assert_eq!(
+            context.params["proxyBypassList"].as_str(),
+            proxy.map(|_| "<-loopback>")
+        );
+    }
 }

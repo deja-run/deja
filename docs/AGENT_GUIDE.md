@@ -25,6 +25,14 @@ deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 
+# Control the app's HTTP traffic
+deja test .maestro --record-net net/shop.json    # save it to a cassette
+deja test .maestro --replay-net net/shop.json    # answer from the cassette, with no server
+deja test .maestro --net-fault 'POST:/api/checkout=503' --net-fault 'GET:/api/*=delay:400'
+deja test .maestro --offline                     # every request through the proxy fails
+deja net inspect net/shop.json                   # what a cassette holds, without the bodies
+deja net proxy --replay net/shop.json --port 8080   # the same proxy on its own
+
 # Remember, replay and gate
 deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it only on a full pass
 deja run <goal> [--device <id>]                  # replay a remembered goal
@@ -42,6 +50,10 @@ deja run <goal> --trace                          # record every step (also: deja
 deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
 deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
 
+# Clean up
+deja checkpoints list                            # saved app states of --checkpoints
+deja checkpoints prune [--all]                   # remove old ones, or all
+
 # Integrate
 deja mcp --config deja.config.json               # MCP server on stdio
 deja guide                                       # print this guide
@@ -50,6 +62,8 @@ deja guide                                       # print this guide
 Commands that work with an app read `deja.config.json` in the current directory, or the file given with `--config`. Add `--json` for machine-readable output. `deja <command> --help` lists every option.
 
 `--shards <n>` needs at least `n` different `--devices`. Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down.
+
+On Web, all traffic of the browser goes through the network proxy, so `--offline` also blocks the page itself: break only its API with `--net-fault` instead. On iOS and Android, the app has to use the address in `DEJA_NET_PROXY` itself. Encrypted connections cannot be recorded or broken by path. A `502` with the header `X-Deja-Net: cassette-miss` means that the request is not in the cassette: record again. Runs with a network flag never count for `deja gate`.
 
 ## When a Run Fails
 
@@ -95,6 +109,7 @@ Or give each server its own `--config` with a different `device`, and still pass
 ## Privacy Rules
 
 - Never commit `.deja/`. It is local state.
+- Read a network cassette before you commit it. Known secrets and credential headers are removed, but other private data in a response body is not.
 - Failure and trace screenshots are not redacted, also inside `trace.html`. Check them before you share them.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.
