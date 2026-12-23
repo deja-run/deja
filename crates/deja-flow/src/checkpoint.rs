@@ -542,29 +542,42 @@ fn is_unlabelled_target(node: &UiNode) -> bool {
         && (has_state || !is_container)
 }
 
-/// Adds the unlabelled targets of `hierarchy` to a signature: type, state, rounded position, and index
-/// among the elements of the same type in the same parent.
+/// Adds the unlabelled targets of `hierarchy` to a signature: type, state, rounded position, and the
+/// type and index among same-type siblings of the element and of each of its ancestors. The ancestors
+/// tell apart screens where the same icon sits at the same place in a different container.
 fn hash_unlabelled_targets(hierarchy: &UiHierarchy, hasher: &mut Sha256) {
     let mut siblings: BTreeMap<(Option<usize>, &str), u64> = BTreeMap::new();
+    let mut places: BTreeMap<usize, (&UiNode, u64)> = BTreeMap::new();
     for node in &hierarchy.nodes {
         let index = siblings
             .entry((node.parent_index, node.element_type.as_str()))
             .or_default();
-        let sibling_index = *index;
+        places.insert(node.index, (node, *index));
         *index += 1;
+    }
+    for node in &hierarchy.nodes {
         if !is_unlabelled_target(node) {
             continue;
         }
         hasher.update(b"unlabelled");
-        hasher.update((node.element_type.len() as u64).to_le_bytes());
-        hasher.update(node.element_type.as_bytes());
         hasher.update([
             u8::from(node.enabled),
             u8::from(node.checked),
             u8::from(node.selected),
             u8::from(node.has_focus),
         ]);
-        hasher.update(sibling_index.to_le_bytes());
+        let mut cursor = Some(node.index);
+        // A malformed tree could have a cycle.
+        for _ in 0..=hierarchy.nodes.len() {
+            let Some((place, sibling_index)) = cursor.and_then(|index| places.get(&index)) else {
+                break;
+            };
+            hasher.update(b"in");
+            hasher.update((place.element_type.len() as u64).to_le_bytes());
+            hasher.update(place.element_type.as_bytes());
+            hasher.update(sibling_index.to_le_bytes());
+            cursor = place.parent_index;
+        }
         let frame = &node.frame;
         for v in [frame.x, frame.y, frame.width, frame.height] {
             hasher.update(((v / BOUNDS_BUCKET).round() as i64).to_le_bytes());
@@ -1656,6 +1669,21 @@ mod tests {
         assert_ne!(changed(|n| n.is_on_screen = false), reference);
         assert_eq!(changed(|n| n.frame.x = 81.0), reference, "within a bucket");
         assert_ne!(sig(&base[..2]), reference);
+
+        // The same icon at the same place, but in another container.
+        let in_row = |row: usize| {
+            let mut nodes = vec![base[0].clone()];
+            for index in 1..=2 {
+                let mut container = icon(index, 0.0);
+                container.element_type = "Other".to_string();
+                nodes.push(container);
+            }
+            let mut button = icon(3, 0.0);
+            button.parent_index = Some(row);
+            nodes.push(button);
+            sig(&nodes)
+        };
+        assert_ne!(in_row(1), in_row(2));
 
         // What a dismissed keyboard leaves behind still does not count.
         let mut with_window = base.to_vec();

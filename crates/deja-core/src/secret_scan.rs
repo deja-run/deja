@@ -142,6 +142,37 @@ pub fn bytes_hold_forbidden_value(bytes: &[u8], values: &[String]) -> bool {
     })
 }
 
+/// How often `text` holds `value`: written in any spelling, and in its decoded YAML strings. Either
+/// number grows when a flow gets another copy.
+#[must_use]
+pub fn count_forbidden_value(text: &str, value: &str) -> (usize, usize) {
+    if value.is_empty() {
+        return (0, 0);
+    }
+    let decoded = find_flow_strings(text).unwrap_or_default();
+    let in_strings = decoded.iter().map(|item| item.matches(value).count()).sum();
+    (count_forbidden_bytes(text.as_bytes(), value), in_strings)
+}
+
+/// How often `bytes` hold any encoded spelling of `value`. Spellings that overlap count once.
+#[must_use]
+pub fn count_forbidden_bytes(bytes: &[u8], value: &str) -> usize {
+    if value.is_empty() {
+        return 0;
+    }
+    let mut forms = spellings(value);
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    let (mut count, mut at) = (0, 0);
+    while at < bytes.len() {
+        let form = forms
+            .iter()
+            .find(|form| bytes[at..].starts_with(form.as_bytes()));
+        count += usize::from(form.is_some());
+        at += form.map_or(1, String::len);
+    }
+    count
+}
+
 fn parse_hex4(bytes: &[u8]) -> Option<u16> {
     if bytes.len() < 4 {
         return None;
@@ -287,4 +318,22 @@ pub fn json_holds_forbidden_value(text: &str, values: &[String]) -> bool {
             .any(|form| text.contains(form.as_str()))
             || strings.iter().any(|item| item.contains(value.as_str()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_every_copy_in_any_spelling() {
+        let one = "- inputText: a/b c # note\n";
+        assert_eq!(count_forbidden_value(one, "a/b c"), (1, 1));
+        let two = "- inputText: a/b c\n- inputText: \"a%2Fb%20c\"\n# a/b c\n";
+        assert_eq!(count_forbidden_value(two, "a/b c"), (3, 1));
+        let escaped = "- inputText: \"a\\x2fb c\"\n- inputText: a/b c\n";
+        assert_eq!(count_forbidden_value(escaped, "a/b c"), (1, 2));
+        assert_eq!(count_forbidden_value(one, ""), (0, 0));
+        // `''x` also holds `'x`, but it is one copy.
+        assert_eq!(count_forbidden_bytes(b"''x", "'x"), 1);
+    }
 }

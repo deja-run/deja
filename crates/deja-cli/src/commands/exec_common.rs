@@ -26,7 +26,7 @@ use deja_flow::{
 };
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, FailedStepEvent, RunEvent, RunEventStatus,
-    SqliteWalkStore, now_iso8601,
+    SqliteWalkStore, UNVERSIONED_GRAPH_BUILD, now_iso8601,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1228,8 +1228,9 @@ pub fn record_run_event(
         created_at: now_iso8601(),
         failed_steps,
     };
+    let is_installed_app = identity.build_fingerprint == INSTALLED_APP_FINGERPRINT;
     let mut identity = Cow::Borrowed(identity);
-    if identity.build_fingerprint == INSTALLED_APP_FINGERPRINT {
+    if is_installed_app {
         // The store accepts only SHA-256 digests; all zeros stands for "no build".
         identity.to_mut().build_fingerprint = "0".repeat(64);
     }
@@ -1238,9 +1239,14 @@ pub fn record_run_event(
             "deja warning: could not record this run for `deja stats`: {err}"
         )));
     }
+    let graph_build = if is_installed_app {
+        UNVERSIONED_GRAPH_BUILD
+    } else {
+        &identity.build_fingerprint
+    };
     record_run_graph(
         store,
-        &identity.build_fingerprint,
+        graph_build,
         attempts.iter().map(|attempt| &attempt.graph),
     );
 }
@@ -1705,6 +1711,7 @@ mod tests {
                 proxy_url: format!("http://127.0.0.1:{port}"),
                 signature: signature.to_string(),
                 allows_checkpoints,
+                failure: None,
             })));
             config
         };

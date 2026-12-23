@@ -354,6 +354,9 @@ fn plan(
         &inputs,
         &mut reporting.outputs,
     )?;
+    if let Some(message) = config.net_failure() {
+        return Err(("NET_ERROR", message.to_string()));
+    }
 
     for warning in &suite.warnings {
         deps.output

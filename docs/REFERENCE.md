@@ -88,7 +88,8 @@ Run it in the project folder. It needs no flags and writes:
   A bundle ID in the flows rules out Web, and a URL rules out iOS and Android. If nothing matches, it is iOS.
 - **`appId`:** the most common one in the flow headers that is valid on the platform, or else a placeholder.
 - **Flows with problems** are not in `deja.walks.json`. The report gives the first problem of each, as `flows[].issue.code`:
-  `unsupported-command`, `invalid-flow`, `other-app`, `workspace-hooks`, `invalid-suite-config`, `unreadable` or `not-allowed-in-manifest`.
+  `unsupported-command`, `invalid-flow`, `other-app`, `workspace-hooks`, `invalid-suite-config`, `unreadable`,
+  `unsupported-on-platform` or `not-allowed-in-manifest`.
 
 The entries in `deja.walks.json` have real checksums, but no pass is recorded, so `deja gate` stays closed until
 the flows have passed. `deja run --all --verify` runs them.
@@ -932,7 +933,7 @@ each action, the screen a wait or assertion ended on, and the last one. With ret
 | Rule | Severity | Finds |
 | --- | --- | --- |
 | `a11y.small-tap-target` | warning | A control under 44×44 points (iOS) or CSS pixels (web), or 48×48 dp (Android). |
-| `a11y.missing-label` | error | A control with no label, title, placeholder or accessibility id. Text inside the control counts as its label. |
+| `a11y.missing-label` | error | A control with no label, title, placeholder or accessibility id. Visible text inside the control counts as its label. On the web, a `data-testid`, `id` or `name` does not count, because screen readers do not read it. |
 | `a11y.duplicate-id` | warning | Controls next to each other (same parent) with the same id. |
 | `layout.offscreen-clip` | warning | A control that reaches more than 2 points outside the screen. Content of scroll views is skipped, and so are the top and bottom of web pages. |
 | `layout.interactive-overlap` | error | Two controls with the same parent, where over 40% of the smaller one is covered. |
@@ -948,7 +949,7 @@ and `deja stats`.
 
 With `--json`, and in the saved report, each run gets an `audit` object: `schemaVersion`, `categories`, `strict`,
 `findings` (`category`, `ruleId`, `severity`, `stepIndex`, `elementKey`, `summary`, `bounds`, `remediation`), `errorCount`,
-`warningCount`, `passed`, and `notes` on rules that could not be checked. `bounds` is `[x, y, width, height]`, in raw
+`warningCount`, `passed`, and `notes` on rules that could not be checked, for example because every screen had too many elements to read in full. Text that a user typed is not quoted. `bounds` is `[x, y, width, height]`, in raw
 pixels on Android. At most 500 a11y and layout findings are listed, errors first; the counts include all of them. Findings are redacted like the rest of the report.
 
 ### Collect screenshots: `deja shots`
@@ -960,12 +961,12 @@ deja shots .maestro --out shots/new --baseline shots/old      # compare with an 
 ```
 
 It runs each flow, once per theme, and collects what `takeScreenshot` captures. A flow without that step gets one
-`final` screenshot after its last step, before any `onFlowComplete` hook. An argument that is not an existing path is the name of a remembered goal; quote it
+`final` screenshot after its last step, before any `onFlowComplete` hook, unless a hook takes one with that name. An argument that is not an existing path is the name of a remembered goal; quote it
 if it has spaces.
 
 | Option | Meaning |
 | --- | --- |
-| `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`. |
+| `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`, whose screenshots are deleted. |
 | `--themes light,dark` | iOS simulators only. Switches the appearance between passes and restores it afterwards. |
 | `--status-bar-clean` | iOS simulators only. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. |
 | `--contact-sheet=false` | Do not write `contact-sheet.html`. |
@@ -1481,7 +1482,7 @@ does not run: review it and use `deja run <goal> --verify` first. A flaky goal d
 there is no build to verify. If the manifest changes during the run, no receipt is written.
 
 The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `browser` (Web only), `runtime`, `buildFingerprint`, `manifestSha256`, the sorted
-`goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`), `allPassed`, `passedCount`, `failedCount`,
+`goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`, and `goalDigest` if a secret was removed from the goal's text), `allPassed`, `passedCount`, `failedCount`,
 `healedCount`, `generatedAt` and `receiptSha256`, the SHA-256 of all other fields.
 
 `--check` fails if the digest is wrong, the receipt is for another app, platform, adapter or browser, a goal did not pass, a goal of `--goals` is missing, or a flow or its assertions

@@ -586,6 +586,21 @@ pub async fn run(
         );
     }
 
+    if let Some(message) = config.net_failure() {
+        return emit_early_exec_error(
+            deps,
+            "run",
+            &raw_goal,
+            effective_junit.as_deref(),
+            json_mode,
+            args.summary,
+            &redaction,
+            "NET_ERROR",
+            message,
+            EXIT_USAGE_OR_CONFIG,
+        );
+    }
+
     if args.verify && config.manifest.is_none() {
         return emit_early_exec_error(
             deps,

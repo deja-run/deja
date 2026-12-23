@@ -264,7 +264,11 @@ fn resolve_build<'a>(builds: &'a [String], query: &str) -> Result<&'a str, Graph
             format!("more than one recorded build starts with \"{query}\""),
         )),
         (None, _) => {
-            let known: Vec<&str> = builds.iter().take(5).map(|build| &build[..12]).collect();
+            let known: Vec<&str> = builds
+                .iter()
+                .take(5)
+                .map(|build| build.get(..12).unwrap_or(build))
+                .collect();
             Err(GraphError::usage(
                 "UNKNOWN_BUILD",
                 format!(

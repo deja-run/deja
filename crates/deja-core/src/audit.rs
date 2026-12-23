@@ -10,6 +10,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph::is_text_input;
+
 pub const AUDIT_SCHEMA_VERSION: u32 = 1;
 
 /// Smallest tap target on iOS and the web, in points or CSS pixels.
@@ -351,6 +353,37 @@ fn is_text_area(element_type: &str) -> bool {
     element_type.eq_ignore_ascii_case("textarea")
 }
 
+/// Elements that the Web driver reports for a rich text editor.
+fn is_text_editor(element_type: &str) -> bool {
+    is_text_area(element_type)
+        || ["textfield", "searchfield"]
+            .iter()
+            .any(|kind| element_type.eq_ignore_ascii_case(kind))
+}
+
+/// Indices of all text fields, of what is inside them and of everything around them. Their labels can
+/// repeat what the user typed, as in the UI graph.
+fn may_show_typed(by_index: &BTreeMap<usize, &AuditNode<'_>>) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    for node in by_index.values() {
+        // The way up to the root. A malformed tree could have a cycle.
+        let mut path = Vec::new();
+        let mut next = Some(*node);
+        while let Some(node) = next.filter(|_| path.len() < by_index.len()) {
+            path.push(node);
+            next = node
+                .parent_index
+                .and_then(|index| by_index.get(&index).copied());
+        }
+        if is_text_input(node.element_type) {
+            found.extend(path.iter().map(|node| node.index));
+        } else if path.iter().any(|node| is_text_input(node.element_type)) {
+            found.insert(node.index);
+        }
+    }
+    found
+}
+
 fn shorten(text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= MAX_ELEMENT_TEXT_CHARS {
@@ -361,8 +394,9 @@ fn shorten(text: &str) -> String {
     short
 }
 
-/// A name for the element that stays the same from one screen to the next where possible.
-fn element_key(node: &AuditNode<'_>, text: &dyn Fn(&str) -> String) -> String {
+/// A name for the element that stays the same from one screen to the next where possible. With
+/// `is_typed`, only its id and placeholder are used.
+fn element_key(node: &AuditNode<'_>, is_typed: bool, text: &dyn Fn(&str) -> String) -> String {
     let id = node.identifier.trim();
     if !id.is_empty() {
         return shorten(&text(id));
@@ -372,7 +406,12 @@ fn element_key(node: &AuditNode<'_>, text: &dyn Fn(&str) -> String) -> String {
     } else {
         node.element_type
     };
-    match node.name() {
+    let name = if is_typed {
+        Some(node.placeholder.trim()).filter(|text| !text.is_empty())
+    } else {
+        node.name()
+    };
+    match name {
         Some(name) => format!("{kind} \"{}\"", shorten(&text(name))),
         None => format!("{kind}@{:.0},{:.0}", node.bounds.x, node.bounds.y),
     }
@@ -443,6 +482,8 @@ pub struct SnapshotAuditor {
     findings: Vec<AuditFinding>,
     omitted: OmittedFindings,
     unknown_density: bool,
+    /// [`may_show_typed`] for the screen that is being checked.
+    typed: BTreeSet<usize>,
 }
 
 impl SnapshotAuditor {
@@ -458,11 +499,12 @@ impl SnapshotAuditor {
             findings: Vec::new(),
             omitted: OmittedFindings::default(),
             unknown_density: false,
+            typed: BTreeSet::new(),
         }
     }
 
     fn key(&self, node: &AuditNode<'_>) -> String {
-        element_key(node, &self.redact)
+        element_key(node, self.typed.contains(&node.index), &self.redact)
     }
 
     /// Checks one screen. `step_index` is the step during which it was captured.
@@ -496,9 +538,10 @@ impl SnapshotAuditor {
                     && is_interactive(snapshot.platform, node.element_type)
                     && !is_inside(node, is_keyboard)
                     // The Web driver reports each line of a rich text editor as a text area too.
-                    && !(is_text_area(node.element_type) && is_inside(node, is_text_area))
+                    && !(is_text_area(node.element_type) && is_inside(node, is_text_editor))
             })
             .collect();
+        self.typed = may_show_typed(&by_index);
         let mut siblings: BTreeMap<Option<usize>, Vec<&AuditNode<'_>>> = BTreeMap::new();
         for &control in &controls {
             siblings
@@ -509,7 +552,7 @@ impl SnapshotAuditor {
 
         if self.categories.contains(AuditCategory::A11y) {
             self.check_tap_targets(step_index, snapshot, &controls);
-            self.check_labels(step_index, &by_index, &controls);
+            self.check_labels(step_index, snapshot.platform, &by_index, &controls);
             for group in siblings.values() {
                 self.check_duplicate_ids(step_index, group);
             }
@@ -626,12 +669,19 @@ impl SnapshotAuditor {
     fn check_labels(
         &mut self,
         step_index: usize,
+        platform: &str,
         by_index: &BTreeMap<usize, &AuditNode<'_>>,
         controls: &[&AuditNode<'_>],
     ) {
-        // Screen readers name a control after the text inside it, so a named descendant is enough.
+        // On the web, the id is a `data-testid`, `id` or `name`, which screen readers do not read.
+        let id_is_a_name = !platform.eq_ignore_ascii_case("web");
+        // Screen readers name a control after the text inside it, so a named descendant is enough, unless
+        // it is hidden.
         let mut named: BTreeSet<usize> = BTreeSet::new();
-        for node in by_index.values().filter(|node| node.name().is_some()) {
+        for node in by_index
+            .values()
+            .filter(|node| node.visible && node.name().is_some())
+        {
             let mut current = Some(node.index);
             while let Some(index) = current
                 && named.insert(index)
@@ -640,9 +690,14 @@ impl SnapshotAuditor {
             }
         }
         for control in controls {
-            if control.identifier.trim().is_empty() && !named.contains(&control.index) {
+            let has_id = id_is_a_name && !control.identifier.trim().is_empty();
+            if !has_id && !named.contains(&control.index) {
                 let key = self.key(control);
-                let summary = format!("{key} has no label, text or accessibility id");
+                let summary = if id_is_a_name {
+                    format!("{key} has no label, text or accessibility id")
+                } else {
+                    format!("{key} has no label or text")
+                };
                 self.add(&MISSING_LABEL, step_index, key, control.bounds, summary);
             }
         }
@@ -760,10 +815,26 @@ pub fn audit_flow_duration(
     })
 }
 
-/// Whether `duration_ms` is more than `budget_pct` percent above `baseline_ms`.
+/// Whether `duration_ms` is more than `budget_pct` percent above `baseline_ms`. Exact for the percentage
+/// as it was written: 115 ms is not more than 15% above 100 ms.
 #[must_use]
 pub fn exceeds_baseline(duration_ms: u64, baseline_ms: u64, budget_pct: f64) -> bool {
-    duration_ms as f64 > baseline_ms as f64 * (1.0 + budget_pct / 100.0)
+    exceeds_exactly(duration_ms, baseline_ms, budget_pct)
+        .unwrap_or_else(|| duration_ms as f64 > baseline_ms as f64 * (1.0 + budget_pct / 100.0))
+}
+
+/// `None` if the percentage is negative or needs too many digits.
+fn exceeds_exactly(duration_ms: u64, baseline_ms: u64, budget_pct: f64) -> Option<bool> {
+    // The shortest decimal number that reads back as this one, so `0.1` is a tenth.
+    let decimal = budget_pct.to_string();
+    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    let budget: u128 = format!("{whole}{fraction}").parse().ok()?;
+    let scale = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    let Some(increase) = duration_ms.checked_sub(baseline_ms) else {
+        return Some(false);
+    };
+    let increase = u128::from(increase).checked_mul(100)?.checked_mul(scale)?;
+    Some(increase > u128::from(baseline_ms).checked_mul(budget)?)
 }
 
 /// Nearest-rank 95th percentile, or `None` without values.
@@ -905,6 +976,14 @@ mod tests {
         field.placeholder = "Email";
         assert!(found(&screen("ios", vec![field])).is_empty());
 
+        // A test id is not read to anybody.
+        let mut only_test_id = button(1, "buy-btn", rect);
+        only_test_id.label = "";
+        assert_eq!(
+            found(&screen("web", vec![only_test_id])),
+            [pair("a11y.missing-label", "buy-btn")]
+        );
+
         // Compose puts the text of a button in a descendant.
         let mut text = button(3, "", rect);
         text.element_type = "TextView";
@@ -917,6 +996,43 @@ mod tests {
         let mut compose = screen("android", vec![button(1, "", rect), wrapper, text]);
         compose.density = Some(1.0);
         assert!(found(&compose).is_empty());
+        compose.nodes[2].visible = false;
+        assert_eq!(
+            found(&compose),
+            [pair("a11y.missing-label", "Button@10,20")],
+            "nobody hears hidden text"
+        );
+    }
+
+    #[test]
+    fn typed_text_is_not_quoted() {
+        let small = |index, element_type, label, x, parent_index| AuditNode {
+            element_type,
+            label,
+            parent_index,
+            ..button(index, "", [x, 0.0, 20.0, 20.0])
+        };
+        let mut field = small(2, "EditText", "jane@example.com", 0.0, Some(1));
+        let mut android = screen(
+            "android",
+            vec![
+                small(1, "Button", "jane@example.com", 0.0, None),
+                field.clone(),
+                small(3, "Button", "remove jane", 30.0, Some(2)),
+                small(4, "Button", "Send", 60.0, None),
+            ],
+        );
+        android.density = Some(1.0);
+        let findings = audit(&android).findings;
+        assert!(findings.len() >= 4, "{findings:?}");
+        assert!(!format!("{findings:?}").contains("jane"), "{findings:?}");
+        assert!(findings.iter().any(|f| f.element_key == "Button \"Send\""));
+
+        field.parent_index = None;
+        field.placeholder = "Email";
+        android.nodes = vec![field];
+        let key = "EditText \"Email\"";
+        assert_eq!(found(&android), [pair("a11y.small-tap-target", key)]);
     }
 
     #[test]
@@ -1095,13 +1211,16 @@ mod tests {
             node.parent_index = parent;
             node
         };
-        let editor = area(1, "", None, [0.0, 0.0, 300.0, 200.0]);
-        let line = area(2, "", Some(1), [0.0, 0.0, 300.0, 18.0]);
-        let bold = area(3, "", Some(2), [0.0, 0.0, 30.0, 18.0]);
-        assert_eq!(
-            found(&screen("web", vec![editor, line, bold])),
-            [pair("a11y.missing-label", "TextArea@0,0")]
-        );
+        for host in ["TextArea", "TextField", "SearchField"] {
+            let mut editor = area(1, "", None, [0.0, 0.0, 300.0, 200.0]);
+            editor.element_type = host;
+            let line = area(2, "", Some(1), [0.0, 0.0, 300.0, 18.0]);
+            let bold = area(3, "", Some(2), [0.0, 0.0, 30.0, 18.0]);
+            assert_eq!(
+                found(&screen("web", vec![editor, line, bold])),
+                [pair("a11y.missing-label", &format!("{host}@0,0"))]
+            );
+        }
     }
 
     #[test]
@@ -1127,6 +1246,28 @@ mod tests {
         let slower = audit_flow_duration(1_251, 1_000, 25.0).unwrap();
         assert_eq!(slower.rule_id, "perf.regression");
         assert_eq!(slower.severity, AuditSeverity::Error);
+    }
+
+    #[test]
+    fn budgets_are_compared_without_rounding() {
+        for (limit, baseline, pct) in [
+            (115, 100, 15.0),
+            (110, 100, 10.0),
+            (107, 100, 7.0),
+            (1_001, 1_000, 0.1),
+            (1_123, 1_000, 12.3),
+            (100, 100, 0.0),
+        ] {
+            let exceeds = |duration| exceeds_baseline(duration, baseline, pct);
+            assert!(!exceeds(limit), "{limit} is {baseline} + {pct}%");
+            assert!(
+                exceeds(limit + 1),
+                "{limit} + 1 is over {baseline} + {pct}%"
+            );
+        }
+        assert!(!exceeds_baseline(u64::MAX, u64::MAX, 1e300));
+        assert!(!exceeds_baseline(5, 0, f64::INFINITY));
+        assert!(!exceeds_baseline(1, 100, 1e-300));
     }
 
     #[test]

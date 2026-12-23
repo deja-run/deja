@@ -1038,12 +1038,12 @@ async fn run_flow(
             .map(|artifact| artifact.path)
             .collect(),
     };
-    if let Some(taken) = attempt.final_screenshot {
-        let file = dir.join(format!("{FINAL_SHOT}.png"));
+    let file = dir.join(format!("{FINAL_SHOT}.png"));
+    // The flow's own hooks can have taken one with this name since, which is the one to keep.
+    let is_taken = fs::symlink_metadata(&file).is_ok();
+    if let Some(taken) = attempt.final_screenshot.filter(|_| !is_taken) {
         let saved = taken.and_then(|png| write_private(&file, &png).map_err(|err| err.to_string()));
         match saved {
-            // The flow's own hooks can have taken one with this name since.
-            Ok(()) if shots.iter().any(|(_, other)| *other == file) => {}
             Ok(()) => shots.insert(0, (FINAL_SHOT.to_string(), file)),
             Err(message) => {
                 run.passed = false;
@@ -1066,11 +1066,17 @@ fn save_shots(
 ) -> io::Result<(Vec<Shot>, Vec<SheetCard>)> {
     let root = &plan.config.workspace_root;
     create_private_dir_confined(root, &plan.out)?;
+    let report_path = plan.out.join(REPORT_FILE);
+    let old = read_bounded(&report_path)
+        .ok()
+        .and_then(|bytes| baseline_files(&serde_json::from_slice(&bytes).ok()?))
+        .unwrap_or_default();
     // Written first and again at the end: from here on the directory is recognizably ours, even if
     // this is interrupted.
     let marker =
         json!({ "schemaVersion": REPORT_SCHEMA_VERSION, "kind": REPORT_KIND, "passed": false });
-    write_private(&plan.out.join(REPORT_FILE), marker.to_string().as_bytes())?;
+    write_private(&report_path, marker.to_string().as_bytes())?;
+    remove_old_shots(&plan.out, old.values())?;
 
     let mut screens: Vec<(usize, &str, Vec<&Capture>)> = Vec::new();
     for capture in captures {
@@ -1149,6 +1155,38 @@ fn save_shots(
         });
     }
     Ok((shots, cards))
+}
+
+/// Deletes the screenshots that the last report in `out` lists, so that none of them looks like a new one.
+/// Leaves everything else alone, also if someone edited the report.
+fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a PathBuf>) -> io::Result<()> {
+    let themes = [
+        theme_name(None),
+        theme_name(Some(Appearance::Light)),
+        theme_name(Some(Appearance::Dark)),
+    ];
+    for relative in old {
+        let parts: Vec<_> = relative.iter().collect();
+        let is_generated = parts.len() == 3
+            && themes.iter().any(|theme| parts[0] == *theme)
+            && relative.extension().is_some_and(|ext| ext == "png");
+        let path = out.join(relative);
+        // Also without links on the way to it.
+        if !is_generated
+            || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            || fs::canonicalize(&path)? != fs::canonicalize(out)?.join(relative)
+        {
+            continue;
+        }
+        fs::remove_file(&path)?;
+        // Only if nothing else is in them.
+        for dir in path.ancestors().skip(1).take(2) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compare_with_baseline(

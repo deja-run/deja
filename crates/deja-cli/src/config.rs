@@ -172,10 +172,16 @@ impl LoadedConfig {
         !self.env_overrides.is_empty() || self.net.is_some()
     }
 
+    /// Why the network that the flags ask for could not be set up. Then nothing may run.
+    #[must_use]
+    pub fn net_failure(&self) -> Option<&str> {
+        self.net.as_ref()?.failure.as_deref()
+    }
+
     /// Sends the network of this run through a proxy, and tells the flows and the app about it. The
     /// project's own `HTTP_PROXY` and `HTTPS_PROXY` stay as they are.
     pub fn attach_net(&mut self, net: Option<Arc<NetSession>>) {
-        if let Some(net) = &net {
+        if let Some(net) = net.as_ref().filter(|net| net.failure.is_none()) {
             self.env
                 .insert(NET_PROXY_ENV.to_string(), net.proxy_url.clone());
             for name in ["HTTP_PROXY", "HTTPS_PROXY"] {

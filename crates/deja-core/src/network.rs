@@ -408,7 +408,34 @@ impl CassetteRedactor<'_> {
     /// parameters, known secrets anywhere, and the fragment. Doing it twice changes nothing.
     #[must_use]
     pub fn url(&self, url: &str) -> String {
-        let url = url.split('#').next().unwrap_or_default();
+        self.url_without_fragment(url.split('#').next().unwrap_or_default())
+    }
+
+    /// Like [`Self::url`], but keeps the fragment, because a client that follows a redirect uses it as
+    /// a route, for example `/app#/checkout`. A fragment can also be a list of parameters, as in
+    /// `#access_token=...`, or a route with a query, so secret-like parameters are hidden there too.
+    #[must_use]
+    pub fn redirect_url(&self, url: &str) -> String {
+        let Some((head, fragment)) = url.split_once('#') else {
+            return self.url(url);
+        };
+        let mut fragment = redact_fragment(fragment).unwrap_or_else(|| {
+            // Encoded parameters cannot be cut out without changing the rest.
+            match redact_fragment(&percent_decode(fragment)) {
+                Some(_) => REDACTED_URL_PART.to_string(),
+                None => fragment.to_string(),
+            }
+        });
+        if self.text(&percent_decode(&fragment)) != percent_decode(&fragment)
+            && self.text(&fragment) == fragment
+        {
+            fragment = REDACTED_URL_PART.to_string();
+        }
+        let fragment = replace_placeholders(&self.text(&fragment));
+        format!("{}#{fragment}", self.url(head))
+    }
+
+    fn url_without_fragment(&self, url: &str) -> String {
         let (head, query) = match url.split_once('?') {
             Some((head, query)) => (head, Some(query)),
             None => (url, None),
@@ -431,16 +458,7 @@ impl CassetteRedactor<'_> {
             None => head.to_string(),
         };
         if let Some(query) = query {
-            let params: Vec<Cow<'_, str>> = query
-                .split('&')
-                .map(|param| match param.split_once('=') {
-                    Some((name, value)) if !value.is_empty() && is_secret_query_name(name) => {
-                        Cow::Owned(format!("{name}={REDACTED_URL_PART}"))
-                    }
-                    _ => Cow::Borrowed(param),
-                })
-                .collect();
-            out = format!("{out}?{}", params.join("&"));
+            out = format!("{out}?{}", redact_params(query));
         }
         replace_placeholders(&self.text(&out))
     }
@@ -457,10 +475,9 @@ impl CassetteRedactor<'_> {
                 let name = name.to_ascii_lowercase();
                 let value = if is_sensitive_header(&name) {
                     REDACTED_HEADER_VALUE.to_string()
-                } else if matches!(
-                    name.as_str(),
-                    "location" | "content-location" | "referer" | "origin"
-                ) {
+                } else if name == "location" {
+                    self.redirect_url(value)
+                } else if matches!(name.as_str(), "content-location" | "referer" | "origin") {
                     self.url(value)
                 } else {
                     self.text(value)
@@ -532,6 +549,51 @@ pub fn is_sensitive_header(name: &str) -> bool {
         .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
         || is_key_like_name(name)
         || is_json_secret_key(name)
+}
+
+/// Hides the values of secret-like parameters in `a=1&b=2`.
+fn redact_params(params: &str) -> String {
+    let params: Vec<Cow<'_, str>> = params
+        .split('&')
+        .map(|param| match param.split_once('=') {
+            Some((name, value)) if !value.is_empty() && is_secret_query_name(name) => {
+                Cow::Owned(format!("{name}={REDACTED_URL_PART}"))
+            }
+            _ => Cow::Borrowed(param),
+        })
+        .collect();
+    params.join("&")
+}
+
+/// Hides secret-like parameters and long random-looking parts of a URL fragment, such as the token of a
+/// sign-in link. `None` when there are none.
+fn redact_fragment(fragment: &str) -> Option<String> {
+    let mut out = String::with_capacity(fragment.len());
+    let mut has_secret = false;
+    for piece in fragment.split_inclusive(['/', '?', '&', ';', '#', '!']) {
+        let (part, end) = match piece.char_indices().next_back() {
+            Some((at, '/' | '?' | '&' | ';' | '#' | '!')) => piece.split_at(at),
+            _ => (piece, ""),
+        };
+        let (name, value) = part
+            .split_once('=')
+            .map_or(("", part), |(name, value)| (&part[..=name.len()], value));
+        let is_secret = !value.is_empty()
+            && value != REDACTED_URL_PART
+            && (is_secret_query_name(name.trim_end_matches('=')) || is_opaque(value));
+        has_secret |= is_secret;
+        out.push_str(name);
+        out.push_str(if is_secret { REDACTED_URL_PART } else { value });
+        out.push_str(end);
+    }
+    has_secret.then_some(out)
+}
+
+/// Whether `text` looks like a token rather than a word or a number.
+fn is_opaque(text: &str) -> bool {
+    text.len() >= 20
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && text.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 fn is_secret_query_name(name: &str) -> bool {
@@ -715,6 +777,41 @@ mod tests {
                 assert_eq!(once, expected);
                 assert_eq!(redactor.url(&once), once, "must not change again");
             }
+        });
+    }
+
+    #[test]
+    fn redirects_keep_their_fragment_without_secrets() {
+        with_redactor(|redactor| {
+            for (raw, expected) in [
+                ("/app#/checkout", "/app#/checkout"),
+                (
+                    "http://me:pw@h/app?token=x#top",
+                    "http://h/app?token=REDACTED#top",
+                ),
+                (
+                    "/cb#access_token=abc&state=1",
+                    "/cb#access_token=REDACTED&state=1",
+                ),
+                (
+                    "/app#/reset?token=abc&step=2",
+                    "/app#/reset?token=REDACTED&step=2",
+                ),
+                ("/app#/reset;token=abc", "/app#/reset;token=REDACTED"),
+                ("/app#/reset%3Ftoken%3Dabc", "/app#REDACTED"),
+                ("/app#/u/fixture%2Dpass", "/app#REDACTED"),
+                ("/app#eyJhbGciOiJIUzI1NiJ9.e30.abc", "/app#REDACTED"),
+                ("/app#/u/fixture-pass", "/app#/u/REDACTED"),
+                ("/app", "/app"),
+            ] {
+                let headers = redactor.headers([("Location", raw)]);
+                assert_eq!(headers[0].value, expected);
+                assert_eq!(redactor.redirect_url(expected), expected);
+            }
+            assert_eq!(
+                redactor.headers([("Referer", "http://h/a#b")])[0].value,
+                "http://h/a"
+            );
         });
     }
 

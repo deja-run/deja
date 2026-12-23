@@ -15,7 +15,7 @@ use deja_core::{
 use deja_explore::{
     AppliedHeal, ApplyContext, CleanState, ElementChooser, FlowName, FlowOwner, HealLimits,
     HealReport, HealRequest, HealStatus, ModelChooser, ResolvedFlow, apply_heal,
-    check_added_forbidden_values, heal_flow, resolve_flow,
+    check_added_forbidden_values, heal_flow, keep_fixed_words, resolve_flow,
 };
 use deja_flow::{PlatformDriver, closure_env};
 use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError};
@@ -587,7 +587,9 @@ fn print(command: &Command<'_>, healed: &Healed, json_mode: bool) -> u8 {
         if let Some(Err((_, message))) = applied {
             value["applyError"] = json!(message);
         }
-        let text = serde_json::to_string_pretty(&redaction.redact_json(&value));
+        let mut shown = redaction.redact_json(&value);
+        keep_fixed_words(report, &mut shown);
+        let text = serde_json::to_string_pretty(&shown);
         out.writeln_stdout(&text.unwrap_or_default());
         return exit;
     }

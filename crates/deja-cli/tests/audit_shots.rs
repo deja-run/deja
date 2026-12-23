@@ -112,6 +112,9 @@ struct Device {
     platform: &'static str,
     capabilities: DriverCapabilities,
     nodes: Vec<UiNode>,
+    /// Shown instead of `nodes` after a swipe, until the next launch.
+    nodes_below: Vec<UiNode>,
+    is_scrolled: Arc<AtomicBool>,
     launch_delay: Duration,
     cancel_on_launch: Option<CancellationToken>,
     hierarchy_calls: Arc<AtomicUsize>,
@@ -186,6 +189,8 @@ impl Device {
             platform: "ios",
             capabilities: DriverCapabilities::with([DriverCapability::AccessibilityTree]),
             nodes,
+            nodes_below: Vec::new(),
+            is_scrolled: Arc::default(),
             launch_delay: Duration::ZERO,
             cancel_on_launch: None,
             hierarchy_calls: Arc::default(),
@@ -248,6 +253,7 @@ impl PlatformDriver for Device {
             }
             tokio::time::sleep(self.launch_delay).await;
             self.stopped.store(false, Ordering::SeqCst);
+            self.is_scrolled.store(false, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -268,9 +274,22 @@ impl PlatformDriver for Device {
             truncated: false,
             hierarchy_hash: String::new(),
             unchanged: false,
-            nodes: self.nodes.clone(),
+            nodes: if self.is_scrolled.load(Ordering::SeqCst) && !self.nodes_below.is_empty() {
+                self.nodes_below.clone()
+            } else {
+                self.nodes.clone()
+            },
         };
         Box::pin(async { Ok(hierarchy) })
+    }
+
+    fn swipe<'a>(
+        &'a self,
+        _params: &'a SwipeParams,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.is_scrolled.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 
     fn stop_app<'a>(
@@ -319,7 +338,6 @@ impl PlatformDriver for Device {
         tap_point(app_id: &'a str, point: UiPoint);
         long_press_point(app_id: &'a str, point: UiPoint, duration_ms: Option<u64>);
         double_tap_point(app_id: &'a str, point: UiPoint);
-        swipe(params: &'a SwipeParams);
         input_text(app_id: &'a str, text: &'a str);
         erase_text(app_id: &'a str, count: u32);
         press_key(app_id: &'a str, key: &'a KeyPress);
@@ -449,6 +467,25 @@ async fn audit_reports_findings_without_extra_device_calls() {
             .contains("audit (a11y,layout): passed, 1 error(s), 1 warning(s)"),
         "{output:?}"
     );
+}
+
+#[tokio::test]
+async fn the_last_screen_is_audited_before_hooks_leave_it() {
+    let ws = Workspace::new("audit-hook");
+    ws.write(
+        "flows/a.yaml",
+        &format!(
+            "appId: {APP}\nonFlowComplete:\n  - launchApp\n  - assertVisible: Done\n---\n- launchApp\n- scrollUntilVisible:\n    element: Below\n"
+        ),
+    );
+    let mut device = Device::new();
+    device.nodes_below = vec![button("Below", UiRect::new(10.0, 300.0, 100.0, 20.0))];
+    let args = ["test", "flows/a.yaml", "--audit", "a11y"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+    let audit = &report["goals"][0]["report"]["audit"];
+    assert_eq!(rules(audit), ["a11y.small-tap-target"], "{audit}");
+    assert_eq!(audit["findings"][0]["stepIndex"], 1);
 }
 
 #[tokio::test]
@@ -717,6 +754,60 @@ async fn shots_compares_with_a_baseline() {
     let (code, _) = shots(&[&args[..], &["--contact-sheet=false"]].concat()).await;
     assert_eq!(code, 0);
     assert!(!ws.0.join("new/contact-sheet.html").exists());
+}
+
+#[tokio::test]
+async fn shots_keeps_a_final_screenshot_that_a_hook_took() {
+    let ws = Workspace::new("shots-hook-final");
+    ws.write(
+        "flows/hook.yaml",
+        &format!(
+            "appId: {APP}\nonFlowComplete:\n  - stopApp\n  - takeScreenshot: final\n---\n- launchApp\n"
+        ),
+    );
+    let args = ["shots", "flows/hook.yaml", "--out", "out"];
+    let (code, report) = deja_json(&ws, &Device::new(), &args).await;
+    assert_eq!(code, 0, "{report}");
+    let shots = report["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 1, "{report}");
+    assert_eq!(shots[0]["name"], "final");
+    // Taken by the hook, after the app was closed.
+    let png = fs::read(ws.0.join("out/default/flows-hook/final.png")).unwrap();
+    assert_eq!(png, b"home screen");
+}
+
+#[tokio::test]
+async fn shots_removes_the_screenshots_of_the_last_run() {
+    let ws = Workspace::new("shots-reuse");
+    ws.flow("flows/a.yaml", "- launchApp\n- takeScreenshot: old\n");
+    ws.flow("flows/b.yaml", SHOT_FLOW);
+    let device = Device::new();
+    let args = ["shots", "flows/a.yaml", "flows/b.yaml", "--out", "out"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+    let out = ws.0.join("out");
+    assert!(out.join("default/flows-a/old.png").exists());
+    ws.write("out/default/flows-a/mine.png", "mine");
+    ws.write("notes.png", "outside");
+    // Someone edited the report: nothing but screenshots is deleted.
+    let mut edited = ws.json("out/shots.json");
+    let image = |path: &str| json!({ "theme": "default", "path": path });
+    for path in ["out/keep.png", "out/default/flows-a/mine"] {
+        let shot = json!({ "flow": path, "name": path, "images": [image(path)] });
+        edited["shots"].as_array_mut().unwrap().push(shot);
+    }
+    ws.write("out/shots.json", &edited.to_string());
+    ws.write("out/keep.png", "keep");
+
+    ws.flow("flows/a.yaml", "- launchApp\n- takeScreenshot: new\n");
+    let args = ["shots", "flows/a.yaml", "--out", "out"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(!out.join("default/flows-a/old.png").exists());
+    assert!(!out.join("default/flows-b").exists());
+    assert!(out.join("default/flows-a/new.png").exists());
+    assert!(out.join("default/flows-a/mine.png").exists());
+    assert!(out.join("keep.png").exists());
 }
 
 #[tokio::test]

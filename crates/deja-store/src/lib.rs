@@ -28,6 +28,7 @@ pub use consumer_flows::{
 };
 pub use error::{GATE_INVALID_EXIT_CODE, StoreError};
 pub use gate::{StoreGateGoalResult, StoreGateOptions, evaluate_gate, store_gate_passed};
+pub use graph_store::UNVERSIONED_GRAPH_BUILD;
 pub use lock::{
     BeforeMoveAsideHook, CanonicalMetadataTarget, LEGACY_JSON_MEMORY_PATH, LockHolder,
     SQLITE_MEMORY_PATH, WriterLock, canonical_metadata_target, current_hostname,

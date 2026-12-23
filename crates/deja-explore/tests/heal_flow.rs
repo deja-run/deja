@@ -670,6 +670,7 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
             generated_at: "2026-10-01T12:00:00Z".to_string(),
         };
         let goal = ReceiptGoalEntry {
+            goal_digest: None,
             goal: "save a note".to_string(),
             outcome: "passed".to_string(),
             closure_sha256: Some(after.closure_sha256.clone()),
@@ -735,6 +736,7 @@ fn a_receipt_of_one_browser_never_passes_for_another() {
             generated_at: "2026-10-01T12:00:00Z".to_string(),
         };
         let goal = ReceiptGoalEntry {
+            goal_digest: None,
             goal: entry.goal.clone(),
             outcome: "passed".to_string(),
             closure_sha256: Some(closure.sha256.clone()),

@@ -1,12 +1,12 @@
 //! Compares a verification receipt with the workspace, without a device (`deja verify --check`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use deja_core::{
     FlowClosure, RECEIPT_OUTCOME_PASSED, VerificationReceipt, WalkIdentity, assertions_sha256,
-    normalize_goal, verify_receipt_digest,
+    goal_digest, normalize_goal, verify_receipt_digest,
 };
 use deja_store::{ConsumerFlows, InspectedConsumerEntry, SqliteWalkStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,12 @@ pub fn check_receipt(
         problems.push(err.to_string());
     }
     let identity = context.identity;
+    // Other platforms have no browser, whatever the configuration or an older receipt says.
+    let on_web = |browser: &'_ Option<String>| {
+        let is_web = identity.platform.eq_ignore_ascii_case("web");
+        browser.clone().filter(|_| is_web)
+    };
+    let (recorded_browser, browser) = (on_web(&receipt.browser), on_web(&identity.browser));
     for (what, recorded, configured) in [
         ("app", Some(&receipt.app_id), Some(&identity.app_id)),
         (
@@ -71,11 +77,7 @@ pub fn check_receipt(
             receipt.adapter.as_ref(),
             identity.adapter.as_ref(),
         ),
-        (
-            "browser",
-            receipt.browser.as_ref(),
-            identity.browser.as_ref(),
-        ),
+        ("browser", recorded_browser.as_ref(), browser.as_ref()),
     ] {
         if recorded != configured {
             let show = |value: Option<&String>| value.map_or("none", String::as_str).to_string();
@@ -96,16 +98,30 @@ pub fn check_receipt(
         Err(err) => problems.push(format!("cannot read the walk manifest: {}", err.kind())),
     }
 
-    let mut outcomes = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    let mut digests = BTreeSet::new();
+    let mut known = None;
     for goal in &receipt.goals {
-        if let Ok(normalized) = normalize_goal(&goal.goal) {
-            outcomes.insert(normalized.key, goal.outcome.as_str());
+        if let Some(ref digest) = goal.goal_digest {
+            digests.insert(digest.as_str());
+        } else if let Ok(normalized) = normalize_goal(&goal.goal) {
+            keys.insert(normalized.key);
         }
         if goal.outcome != RECEIPT_OUTCOME_PASSED {
             problems.push(format!("{:?} did not pass ({})", goal.goal, goal.outcome));
             continue;
         }
-        let (closure, assertions) = match current_hashes(&goal.goal, context) {
+        let hashes = match goal.goal_digest {
+            Some(ref digest) => known
+                .get_or_insert_with(|| known_goals(context))
+                .get(digest)
+                .map_or_else(
+                    || Err(StoreError::ConsumerFlow("it is not known here".to_string())),
+                    |name| current_hashes(name, context),
+                ),
+            None => current_hashes(&goal.goal, context),
+        };
+        let (closure, assertions) = match hashes {
             Ok(hashes) => hashes,
             Err(err) => {
                 problems.push(format!("{:?}: {err}", goal.goal));
@@ -122,8 +138,10 @@ pub fn check_receipt(
         problems.push("the receipt has no goals".to_string());
     }
     for goal in context.required_goals.unwrap_or_default() {
-        let known = normalize_goal(goal).is_ok_and(|goal| outcomes.contains_key(&goal.key));
-        if !known {
+        let is_listed = normalize_goal(goal).is_ok_and(|goal| keys.contains(&goal.key))
+            || (!digests.is_empty()
+                && goal_digest(goal).is_some_and(|digest| digests.contains(digest.as_str())));
+        if !is_listed {
             problems.push(format!("{goal:?} is required, but not in the receipt"));
         }
     }
@@ -134,6 +152,26 @@ pub fn check_receipt(
         goals_checked: receipt.goals.len(),
         problems,
     }
+}
+
+/// All goals of the manifest or, without one, of the store, by [`goal_digest`]. Those that cannot be read
+/// are missing, so that a receipt with them is not valid.
+fn known_goals(context: &ReceiptCheckContext<'_>) -> BTreeMap<String, String> {
+    let goals: BTreeSet<String> = match (context.consumer, context.store) {
+        (Some(consumer), _) => consumer
+            .load()
+            .map(|manifest| manifest.walks.into_iter().map(|walk| walk.goal).collect())
+            .unwrap_or_default(),
+        (None, Some(store)) => store
+            .list_walks()
+            .map(|walks| walks.into_iter().map(|walk| walk.goal).collect())
+            .unwrap_or_default(),
+        (None, None) => BTreeSet::new(),
+    };
+    goals
+        .into_iter()
+        .filter_map(|goal| Some((goal_digest(&goal)?, goal)))
+        .collect()
 }
 
 /// `closureSha256` and `assertionsSha256` of a goal's flow as it is on disk now.

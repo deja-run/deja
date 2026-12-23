@@ -772,6 +772,7 @@ async fn live_web_typed_text_is_only_ever_a_value() {
 <h2 id="heading" class="fill" contenteditable aria-label="Headline">x</h2>
 <div id="rich" contenteditable><p class="fill">x</p><h2 class="fill">x</h2><a href="/" class="fill">x</a></div>
 <div id="aria" role="textbox" class="fill">x</div>
+<div id="search" role="searchbox" aria-valuetext="announced"></div>
 <div id="combo" role="combobox" class="fill" contenteditable>x</div>
 <label id="label">Bio <textarea class="fill">x</textarea></label>
 <span id="name" hidden>Send <b class="fill" contenteditable>x</b></span>
@@ -821,6 +822,8 @@ async fn live_web_typed_text_is_only_ever_a_value() {
     for id in ["bare", "plain", "heading", "rich", "combo"] {
         assert_eq!(by_id(&filled, id).element_type, "TextArea", "{id}");
     }
+    // Without text of its own, a search box is what it announces.
+    assert_eq!(by_id(&filled, "search").value.as_deref(), Some("announced"));
     for id in ["bare", "plain", "heading", "rich", "aria", "combo"] {
         let value = by_id(&filled, id).value.unwrap_or_default();
         assert!(value.contains(TYPED), "{id}: {value:?}");

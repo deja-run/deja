@@ -160,8 +160,11 @@ fn graph_key(element: &ObservedElement) -> String {
     element_key(&element.role, &element.id, &element.label, id_is_shared)
 }
 
-/// Whether this chooser may do what `edge` did: no gestures that it cannot repeat, and no taps that it
-/// would not do on its own.
+/// Scrolls on one screen, at most. Something that moves by itself also looks like progress.
+const MAX_SCROLLS: usize = 10;
+
+/// Whether this chooser may do what `edge` did: no gestures or typing that it cannot repeat, and no taps
+/// that it would not do on its own.
 fn is_replayable(context: &ChooseContext<'_>, goal: &BTreeSet<String>, edge: &GraphEdge) -> bool {
     match edge.action_kind {
         GraphActionKind::Tap => {
@@ -169,9 +172,13 @@ fn is_replayable(context: &ChooseContext<'_>, goal: &BTreeSet<String>, edge: &Gr
             words.extend(keywords(&edge.selector));
             !is_destructive(&words, goal)
         }
-        GraphActionKind::LongPress | GraphActionKind::DoubleTap => false,
         GraphActionKind::Back => context.can_go_back,
-        GraphActionKind::Input | GraphActionKind::Scroll | GraphActionKind::Launch => true,
+        // Swipes and directed scrolls say so in the selector.
+        GraphActionKind::Scroll => edge.selector.is_empty(),
+        GraphActionKind::LongPress
+        | GraphActionKind::DoubleTap
+        | GraphActionKind::Input
+        | GraphActionKind::Launch => false,
     }
 }
 
@@ -187,10 +194,19 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
     let goal = keywords(context.goal);
     let here = context.screen.fingerprint.as_str();
     let tried = |action: &ExploreAction| {
-        context
+        let mut uses = context
             .history
             .iter()
-            .any(|entry| entry.screen == here && entry.action == *action)
+            .filter(|entry| entry.screen == here && entry.action == *action);
+        if *action != ExploreAction::Scroll {
+            return uses.next().is_some();
+        }
+        // The next scroll can show more, as long as the last one did.
+        let count = uses.clone().count();
+        count >= MAX_SCROLLS
+            || uses
+                .next_back()
+                .is_some_and(|last| !(last.ok && last.changed))
     };
 
     // A word is met by using an element named like it, if that had an effect.
@@ -241,29 +257,25 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         return Ok(tap(element));
     }
 
-    let route = |to: &str| {
-        context
-            .graph
-            .shortest_path_where(here, to, |edge| is_replayable(context, &goal, edge))
-    };
+    // Nearest first.
+    let routes = context
+        .graph
+        .shortest_paths_from(here, |edge| is_replayable(context, &goal, edge));
     let first_step =
         |path: &GraphPath| step_on_screen(context, &goal, path).filter(|action| !tried(action));
-    let mut known: Vec<(usize, &str)> = context
-        .graph
-        .nodes
+    let mut known: Vec<(usize, &GraphPath)> = routes
         .iter()
-        .filter(|node| node.screen_fingerprint != here)
-        .map(|node| {
-            let score = matches(&open, &keywords(&node.title));
-            (score, node.screen_fingerprint.as_str())
+        .filter_map(|route| {
+            let node = context.graph.node(&route.to_screen)?;
+            Some((matches(&open, &keywords(&node.title)), route))
         })
         .filter(|(score, _)| *score > 0)
         .collect();
-    known.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-    if let Some(action) = known
-        .iter()
-        .find_map(|(_, screen)| first_step(&route(screen)?))
-    {
+    known.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_screen.cmp(&b.1.to_screen))
+    });
+    if let Some(action) = known.iter().find_map(|(_, route)| first_step(route)) {
         return Ok(action);
     }
 
@@ -280,26 +292,15 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         return Ok(tap(element));
     }
 
-    let mut unexplored: Vec<GraphPath> = context
-        .graph
-        .nodes
-        .iter()
-        .filter(|node| node.screen_fingerprint != here)
-        .filter(|node| {
-            !context
-                .graph
-                .frontier_candidates(&node.screen_fingerprint)
-                .is_empty()
-        })
-        .filter_map(|node| route(&node.screen_fingerprint))
-        .collect();
-    unexplored.sort_by(|a, b| {
-        a.steps
-            .len()
-            .cmp(&b.steps.len())
-            .then_with(|| a.to_screen.cmp(&b.to_screen))
+    let to_frontier = routes.iter().find_map(|route| {
+        let action = first_step(route)?;
+        let is_unexplored = !context
+            .graph
+            .frontier_candidates(&route.to_screen)
+            .is_empty();
+        is_unexplored.then_some(action)
     });
-    if let Some(action) = unexplored.iter().find_map(first_step) {
+    if let Some(action) = to_frontier {
         return Ok(action);
     }
 

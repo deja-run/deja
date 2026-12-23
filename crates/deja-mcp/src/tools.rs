@@ -438,7 +438,11 @@ pub async fn dispatch_tool_call(
 // ---------------------------------------------------------------------------
 
 fn tool_response(redaction: &RedactionContext, payload: Value, is_error: bool) -> Value {
-    let redacted = redaction.redact_json(&payload);
+    tool_response_as_is(redaction.redact_json(&payload), is_error)
+}
+
+/// [`tool_response`] for a payload that is redacted already.
+fn tool_response_as_is(redacted: Value, is_error: bool) -> Value {
     let text = serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string());
     json!({
         "content": [

@@ -107,6 +107,16 @@ pub enum ScrollDirection {
 }
 
 impl ScrollDirection {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Up => "up",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
     fn parse(raw: &str, command: &str) -> Result<Self, FlowParseError> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "DOWN" => Ok(Self::Down),
@@ -2539,6 +2549,23 @@ fn check_flow_app_id_confinement(
     result
 }
 
+/// The app that a flow header means by `raw`, its `appId` or `url`, when the header's own `flow_env` and
+/// the `base_env` of the run define every variable in it. `None` for anything that is only known at runtime.
+#[must_use]
+pub fn static_app_id(
+    raw: &str,
+    base_env: &BTreeMap<String, String>,
+    flow_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut env = EnvStack::new(base_env.clone());
+    let frame = flow_env
+        .iter()
+        .map(|(name, value)| Some((name.clone(), env.interpolate(value).ok()?)))
+        .collect::<Option<_>>()?;
+    env.push(frame);
+    resolve_static_app_id(raw, &env, "appId").ok()
+}
+
 fn resolve_static_app_id(raw: &str, env: &EnvStack, location: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -3189,7 +3216,7 @@ fn validate_referenced_subflows(
     Ok(())
 }
 
-fn resolve_closure_rel_path(current_dir: &Path, target: &str) -> String {
+pub(crate) fn resolve_closure_rel_path(current_dir: &Path, target: &str) -> String {
     let joined = if current_dir.as_os_str().is_empty() {
         PathBuf::from(target)
     } else {

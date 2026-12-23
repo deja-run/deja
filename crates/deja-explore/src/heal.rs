@@ -10,7 +10,7 @@ use deja_core::{CandidateElement, SelectorQuery};
 use deja_core::{
     ChangedStep, ClosureFile, FailureCategory, FlowClosure, FlowReferenceKind, HealGuardConfig,
     HealGuardError, ScoredCandidate, SourceDiff, asserting_flow_references, assertions_sha256,
-    bytes_hold_forbidden_value, closure_sha256_of, find_flow_references, holds_forbidden_value,
+    closure_sha256_of, count_forbidden_bytes, count_forbidden_value, find_flow_references,
     is_masked, propose_deterministic_selector_patch_with, rank_selector_candidates,
     redact_combined, selector_of_step, step_index_at_line, validate_assertion_locked_patch,
 };
@@ -19,6 +19,7 @@ use deja_flow::{
     FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::chooser::{ElementChoice, ElementChooser, MAX_CHOICES};
@@ -225,6 +226,27 @@ pub async fn heal_flow(request: &HealRequest<'_>, cancel: &CancellationToken) ->
     report.notes.append(&mut healer.notes);
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report
+}
+
+/// Puts the words of the report's schema back into `shown`, which is `report` as JSON after redaction. A
+/// secret can be equal to one of them, and tools read them.
+pub fn keep_fixed_words(report: &HealReport, shown: &mut serde_json::Value) {
+    let words = json!({
+        "status": report.status,
+        "category": report.category,
+        "source": report.source,
+    });
+    for (key, word) in words.as_object().into_iter().flatten() {
+        shown[key] = word.clone();
+    }
+    if let Some(ref verification) = report.verification {
+        shown["verification"]["cleanState"] = json!(verification.clean_state);
+    }
+    for (index, step) in report.changed_steps.iter().enumerate() {
+        if let Some(shown) = shown.pointer_mut(&format!("/changedSteps/{index}/kind")) {
+            *shown = json!(step.kind);
+        }
+    }
 }
 
 impl HealReport {
@@ -655,19 +677,19 @@ fn with_file(closure: &FlowClosure, file: usize, contents: &str) -> FlowClosure 
     closure
 }
 
-/// Refuses `candidate` if one of its files holds one of `values` that the same file of `original` does
-/// not. A flow that is not in a manifest may hold such a value already, but a repair must not add one.
+/// Refuses `candidate` if one of its files holds one of `values` more often than the same file of
+/// `original`. A flow that is not in a manifest may hold such a value already, but a repair must not add
+/// one, nor another copy.
 pub fn check_added_forbidden_values(
     original: &FlowClosure,
     candidate: &FlowClosure,
     values: &[String],
 ) -> Result<(), String> {
-    let holds = |file: &ClosureFile, value: &String| {
-        let value = std::slice::from_ref(value);
+    let count = |file: &ClosureFile, value: &str| {
         if file.kind == FlowReferenceKind::Media {
-            bytes_hold_forbidden_value(&file.bytes, value)
+            (count_forbidden_bytes(&file.bytes, value), 0)
         } else {
-            holds_forbidden_value(&String::from_utf8_lossy(&file.bytes), value)
+            count_forbidden_value(&String::from_utf8_lossy(&file.bytes), value)
         }
     };
     for file in &candidate.files {
@@ -675,10 +697,13 @@ pub fn check_added_forbidden_values(
         if before.is_some_and(|before| before.bytes == file.bytes) {
             continue;
         }
-        let is_new = |value: &&String| {
-            holds(file, value) && !before.is_some_and(|before| holds(before, value))
+        let is_added = |value: &String| {
+            let (written, decoded) = count(file, value);
+            let (written_before, decoded_before) =
+                before.map_or((0, 0), |before| count(before, value));
+            written > written_before || decoded > decoded_before
         };
-        if values.iter().any(|value| is_new(&value)) {
+        if values.iter().any(is_added) {
             return Err(format!(
                 "the repair adds a configured fixture credential or secret value to {}; pass credentials via env instead",
                 file.source

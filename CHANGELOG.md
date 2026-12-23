@@ -39,6 +39,13 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 - `deja test` hides configured secrets in errors about finding the suite.
 - `takeScreenshot` adds `.png` to every path that does not end in it, as Maestro does. Before, a name with a dot, such as `home.v2`, was written without it.
+- Network recording: encoded answers without a body can be recorded, redirects keep their fragment, stalled answers end, and a cassette that changed during the recording is not replaced. Setup failures are reported as `NET_ERROR`, also in JUnit.
+- `deja init` leaves flows with steps that the platform does not support out of `deja.walks.json`, resolves app IDs from variables, and follows Git's rules for `.gitignore`.
+- UI graph and `deja explore`: runs that only look at a screen are recorded, failures of optional steps count as failures, and installed apps have a graph of their own.
+- Audits: hidden text and web test ids no longer count as labels, typed text is not quoted, and budgets are compared exactly.
+- `deja shots` keeps a `final` screenshot that a hook took, and deletes the screenshots of the last run in `--out`.
+- `deja heal` refuses a second copy of a configured secret, and secrets never change the fixed words of its JSON report. `deja_heal` over MCP also hides secrets that a flow sets in `env:`.
+- Receipts name a browser only on Web, and can be checked if a goal holds a secret. `deja_verify` over MCP does not delete a file that is not a receipt.
 
 ## [0.4.0] - 2026-12-23
 

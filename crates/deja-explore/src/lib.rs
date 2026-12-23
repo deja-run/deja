@@ -38,7 +38,7 @@ pub use frontier::GraphFrontierChooser;
 pub use heal::{
     CleanState, HEAL_REPORT_SCHEMA_VERSION, HealLimits, HealReport, HealRequest, HealSource,
     HealStatus, HealVerification, PatchedFile, VerifiedPatch, check_added_forbidden_values,
-    heal_flow,
+    heal_flow, keep_fixed_words,
 };
 pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
 pub use passive::{observe_run, record_run_graph};

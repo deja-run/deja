@@ -226,7 +226,7 @@ pub fn ensure_confined_parent_dir(canonical_root: &Path, target: &Path) -> io::R
 }
 
 /// Generate a collision-resistant nonce for temporary sibling files.
-fn temp_nonce() -> String {
+pub(crate) fn temp_nonce() -> String {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -376,7 +376,11 @@ fn check_target_not_symlink_or_dir(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn stage_temp_file(target: &Path, bytes: &[u8]) -> io::Result<(PathBuf, TempFileGuard)> {
+fn stage_temp_file(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<(PathBuf, TempFileGuard)> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -389,7 +393,7 @@ fn stage_temp_file(target: &Path, bytes: &[u8]) -> io::Result<(PathBuf, TempFile
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "deja.out".to_string());
     let temp_path = target.with_file_name(format!(".{file_name}.{}.tmp", temp_nonce()));
-    let mut file = create_new_nofollow(&temp_path)?;
+    let mut file = create_new_nofollow_with_mode(&temp_path, unix_mode)?;
     let guard = TempFileGuard::new(temp_path.clone());
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -405,8 +409,8 @@ pub fn write_atomic_pair_nofollow_excl(
     second_target: &Path,
     second_bytes: &[u8],
 ) -> io::Result<()> {
-    let (first_tmp, mut first_guard) = stage_temp_file(first_target, first_bytes)?;
-    let (second_tmp, mut second_guard) = stage_temp_file(second_target, second_bytes)?;
+    let (first_tmp, mut first_guard) = stage_temp_file(first_target, first_bytes, None)?;
+    let (second_tmp, mut second_guard) = stage_temp_file(second_target, second_bytes, None)?;
 
     check_target_not_symlink_or_dir(first_target)?;
     check_target_not_symlink_or_dir(second_target)?;
@@ -439,6 +443,16 @@ pub fn write_atomic_confined(canonical_root: &Path, target: &Path, bytes: &[u8])
 /// Publishes `bytes` as the new file `target` strictly inside `canonical_root`. Fails with
 /// [`ErrorKind::AlreadyExists`] if there is anything at `target`, also if it appeared only just now.
 pub fn write_new_confined(canonical_root: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_new_confined_with_mode(canonical_root, target, bytes, None)
+}
+
+/// [`write_new_confined`] with explicit Unix permissions `unix_mode` (when `Some`).
+pub fn write_new_confined_with_mode(
+    canonical_root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
     let canonical_parent = ensure_confined_parent_dir(canonical_root, target)?;
     let file_name = target.file_name().ok_or_else(|| {
         io::Error::new(
@@ -450,16 +464,21 @@ pub fn write_new_confined(canonical_root: &Path, target: &Path, bytes: &[u8]) ->
     if fs::symlink_metadata(&target).is_ok() {
         return Err(ErrorKind::AlreadyExists.into());
     }
-    let (staged, _guard) = stage_temp_file(&target, bytes)?;
-    publish_new(&staged, &target, bytes)
+    let (staged, _guard) = stage_temp_file(&target, bytes, unix_mode)?;
+    publish_new(&staged, &target, bytes, unix_mode)
 }
 
 /// Unlike a rename, a hard link never replaces what is at `target`.
-fn publish_new(staged: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+fn publish_new(
+    staged: &Path,
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
     match fs::hard_link(staged, target) {
         Err(err) if err.kind() != ErrorKind::AlreadyExists => {
             // Some file systems have no hard links.
-            let mut file = create_new_nofollow(target)?;
+            let mut file = create_new_nofollow_with_mode(target, unix_mode)?;
             let mut guard = TempFileGuard::new(target.to_path_buf());
             file.write_all(bytes)?;
             file.sync_all()?;
@@ -893,18 +912,18 @@ mod tests {
 
         // Someone creates the file after the check, while the new one is being staged.
         let raced = dir.join("sub/raced.yaml");
-        let (staged, guard) = stage_temp_file(&raced, b"ours").unwrap();
+        let (staged, guard) = stage_temp_file(&raced, b"ours", None).unwrap();
         fs::write(&raced, b"theirs").unwrap();
-        let err = publish_new(&staged, &raced, b"ours").unwrap_err();
+        let err = publish_new(&staged, &raced, b"ours", None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         drop(guard);
 
         // Without hard links: a missing source makes linking fail in the same way.
         let missing = dir.join("sub/missing.tmp");
-        let err = publish_new(&missing, &raced, b"ours").unwrap_err();
+        let err = publish_new(&missing, &raced, b"ours", None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         let copied = dir.join("sub/copied.yaml");
-        publish_new(&missing, &copied, b"ours").unwrap();
+        publish_new(&missing, &copied, b"ours", None).unwrap();
 
         for (path, content) in [(&file, "first"), (&raced, "theirs"), (&copied, "ours")] {
             assert_eq!(fs::read_to_string(path).unwrap(), content);

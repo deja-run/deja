@@ -448,6 +448,47 @@ async fn fix_names_the_goal_of_a_flow_in_a_store_of_its_own() {
 }
 
 #[tokio::test]
+async fn heal_hides_the_secrets_of_the_flow_but_not_the_words_of_the_report() {
+    let mut ws = Ws::new(false);
+    ws.forbidden = &["healed", "selector"];
+    let flow = "appId: com.example.notes
+env:
+  PIN_PASSWORD: flow-literal
+---
+- launchApp
+- inputText: flow-literal
+- tapOn: Save
+- assertVisible: Saved
+";
+    ws.write("flows/save.yaml", flow);
+    let args = json!({ "flow": "flows/save.yaml", "apply": true });
+    let (report, is_error) = ws.call(&App::renamed(), "deja_heal", args).await;
+    assert!(!is_error, "{report}");
+    assert_eq!(report["status"], "healed", "{report}");
+    assert_eq!(report["category"], "selector", "{report}");
+    assert!(!report.to_string().contains("flow-literal"), "{report}");
+    let patch = ws.read(report["applied"]["patchPath"].as_str().unwrap());
+    assert!(patch.contains("Save note"), "{patch}");
+    assert!(!patch.contains("flow-literal"), "{patch}");
+}
+
+#[tokio::test]
+async fn verify_never_deletes_a_file_that_is_not_a_receipt() {
+    let ws = Ws::new(true);
+    for text in ["my notes", "{\"kind\": \"something else\"}"] {
+        ws.write(".deja/receipts/latest.json", text);
+        let (error, is_error) = ws.call(&working(), "deja_verify", json!({})).await;
+        assert!(is_error && error["code"] == "OUTPUT_ERROR", "{error}");
+        assert_eq!(ws.read(".deja/receipts/latest.json"), text);
+    }
+    // An old receipt may be replaced, also one that is damaged.
+    ws.write(".deja/receipts/latest.json", "{\"receiptSha256\": \"x\"}");
+    let (result, is_error) = ws.call(&working(), "deja_verify", json!({})).await;
+    assert!(!is_error, "{result}");
+    VerificationReceipt::parse(&ws.read(".deja/receipts/latest.json")).unwrap();
+}
+
+#[tokio::test]
 async fn heal_refuses_only_the_forbidden_values_that_a_candidate_adds() {
     let mut ws = Ws::new(false);
     ws.forbidden = &["first-value", "second-value"];
@@ -456,10 +497,14 @@ async fn heal_refuses_only_the_forbidden_values_that_a_candidate_adds() {
             .replace("- launchApp", &format!("- launchApp\n- inputText: {typed}"))
     };
     ws.write("flows/save.yaml", &flow("first-value", "Save"));
-    for (typed, status) in [("second-value", "rejected"), ("first-value", "healed")] {
-        let args = json!({
-            "flow": "flows/save.yaml", "candidateYaml": flow(typed, "Save note"),
-        });
+    let again = "- inputText: first-value\n- assertVisible";
+    let twice = flow("first-value", "Save note").replace("- assertVisible", again);
+    for (candidate, status) in [
+        (flow("second-value", "Save note"), "rejected"),
+        (twice, "rejected"),
+        (flow("first-value", "Save note"), "healed"),
+    ] {
+        let args = json!({ "flow": "flows/save.yaml", "candidateYaml": candidate });
         let (report, is_error) = ws.call(&App::renamed(), "deja_heal", args).await;
         assert!(!is_error, "{report}");
         assert_eq!(report["status"], status, "{report}");

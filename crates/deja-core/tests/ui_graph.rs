@@ -231,6 +231,51 @@ fn frontier_lists_untried_interactive_elements_once() {
 }
 
 #[test]
+fn an_edge_that_names_an_id_does_not_cover_other_elements_with_its_label() {
+    let mut by_id = edge("aaaa", "bbbb", "Edit", 1, 0);
+    by_id.selector = "id=edit_name".to_string();
+    let elements = vec![
+        el("button", "edit_name", "Edit", true),
+        el("button", "edit_email", "Edit", true),
+    ];
+    let keys = |edge: GraphEdge| -> Vec<String> {
+        graph(vec![screen("aaaa", "Home", elements.clone())], vec![edge])
+            .frontier_candidates("aaaa")
+            .into_iter()
+            .map(|el| el.element_key)
+            .collect()
+    };
+    assert_eq!(keys(by_id.clone()), ["id=edit_email"]);
+    // An edge that only knows the label could mean either.
+    by_id.selector = "text=edit".to_string();
+    assert!(keys(by_id).is_empty());
+}
+
+#[test]
+fn one_search_finds_the_same_paths_as_one_for_each_screen() {
+    let names = ["aaaa", "bbbb", "cccc", "dddd", "eeee"];
+    let g = graph(
+        names.map(|name| screen(name, name, vec![])).to_vec(),
+        vec![
+            edge("aaaa", "bbbb", "B", 3, 0),
+            edge("bbbb", "cccc", "C", 3, 0),
+            // Shorter, but it mostly fails.
+            edge("aaaa", "cccc", "Flaky", 1, 5),
+            edge("cccc", "dddd", "Flaky too", 1, 5),
+            edge("dddd", "eeee", "Refused", 3, 0),
+        ],
+    );
+    let usable = |edge: &GraphEdge| edge.label != "Refused";
+    let paths = g.shortest_paths_from("aaaa", usable);
+    let reached: Vec<&str> = paths.iter().map(|path| path.to_screen.as_str()).collect();
+    assert_eq!(reached, ["bbbb", "cccc", "dddd"]);
+    for path in &paths {
+        let single = g.shortest_path_where("aaaa", &path.to_screen, usable);
+        assert_eq!(single.as_ref(), Some(path));
+    }
+}
+
+#[test]
 fn diff_reports_screens_and_edges_that_changed() {
     let baseline = graph(
         vec![
