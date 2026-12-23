@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use deja_core::{
-    FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest, assertions_sha256,
+    ClosureFile, FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest, assertions_sha256,
     collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
     parse_walk_manifest, serialize_walk_manifest,
 };
@@ -17,7 +17,7 @@ use deja_driver_android::validate_package_id;
 use deja_driver_ios::validate_bundle_id;
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
-    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, parse_flow,
+    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, closure_env, parse_flow,
     validate_closure_app_id_confinement,
 };
 use deja_store::check_flows_dir;
@@ -109,6 +109,8 @@ struct FoundFlows {
     env: BTreeMap<String, String>,
     /// Why no flow of this suite works on its own, without its `config.yaml`.
     suite_issue: Option<FlowIssue>,
+    /// Every variable that the suite, its flows and their subflows may set, for redaction only.
+    flow_env: BTreeSet<(String, String)>,
     notes: Vec<String>,
 }
 
@@ -151,8 +153,10 @@ struct InitReport {
 }
 
 pub fn run(args: &InitArgs, explicit_config: Option<&Path>, json_mode: bool, deps: &CliDeps) -> u8 {
-    let redaction = RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
-    match init(args, explicit_config, deps, &redaction) {
+    // Every message goes through this once, below. `init` adds the secrets of the flows it finds.
+    let mut redaction = RedactionContext::new(&deps.cwd, deps.home_dir.as_deref(), &[], &deps.env);
+    let result = init(args, explicit_config, deps, &mut redaction);
+    match result {
         Ok(report) => {
             if json_mode {
                 let value = serde_json::to_value(&report).expect("init report serializes");
@@ -187,7 +191,7 @@ fn init(
     args: &InitArgs,
     explicit_config: Option<&Path>,
     deps: &CliDeps,
-    redaction: &RedactionContext,
+    redaction: &mut RedactionContext,
 ) -> Result<InitReport> {
     if explicit_config.is_some() {
         return Err(InitError::new(
@@ -203,8 +207,16 @@ fn init(
     })?;
 
     let mut notes = Vec::new();
-    let mut found = find_flows(args, &root, redaction, &mut notes)?;
+    let mut found = find_flows(args, &root, &mut notes)?;
     if let Some(ref mut found) = found {
+        // Before anything else can fail: messages can quote an `appId` with the values filled in.
+        *redaction = RedactionContext::with_flow_env(
+            &root,
+            deps.home_dir.as_deref(),
+            &[],
+            &deps.env,
+            found.flow_env.iter().map(|(name, value)| (name, value)),
+        );
         notes.append(&mut found.notes);
     }
     let flow_ids = rank_app_ids(found.as_ref());
@@ -240,7 +252,7 @@ fn init(
     let mut flows = Vec::new();
     match found {
         Some(ref found) => {
-            let (manifest, reports) = build_manifest(&root, found, platform, &app_id, redaction)?;
+            let (manifest, reports) = build_manifest(&root, found, platform, &app_id)?;
             contents.push((MANIFEST_FILE, manifest));
             flows = reports;
         }
@@ -289,12 +301,7 @@ fn init(
 // ---------------------------------------------------------------------------------------------
 // Detection
 
-fn find_flows(
-    args: &InitArgs,
-    root: &Path,
-    redaction: &RedactionContext,
-    notes: &mut Vec<String>,
-) -> Result<Option<FoundFlows>> {
+fn find_flows(args: &InitArgs, root: &Path, notes: &mut Vec<String>) -> Result<Option<FoundFlows>> {
     if let Some(Some(ref dir)) = args.from_maestro {
         let shown = dir.display();
         let path = fs::canonicalize(root.join(dir)).map_err(|err| {
@@ -314,7 +321,7 @@ fn find_flows(
         })?;
         check_flows_dir(&rel)
             .map_err(|err| InitError::new("INVALID_FLOWS_DIR", err.to_string()))?;
-        return match read_flows_dir(root, &path, rel, redaction) {
+        return match read_flows_dir(root, &path, rel) {
             Some(found) => Ok(Some(found)),
             None => Err(InitError::new(
                 "NO_FLOWS_FOUND",
@@ -334,7 +341,7 @@ fn find_flows(
             notes.push(format!("{dir} is a link that leaves the project; skipped"));
             continue;
         };
-        if let Some(found) = read_flows_dir(root, &path, rel, redaction)
+        if let Some(found) = read_flows_dir(root, &path, rel)
             // Other tools use these names too, so something in there must be a Maestro flow.
             && (dir == ".maestro" || found.flows.iter().any(is_maestro_flow))
         {
@@ -358,15 +365,10 @@ fn is_maestro_flow(flow: &FoundFlow) -> bool {
 }
 
 /// The flows in `dir` (canonical), or `None` if there are none.
-fn read_flows_dir(
-    root: &Path,
-    dir: &Path,
-    rel_dir: String,
-    redaction: &RedactionContext,
-) -> Option<FoundFlows> {
+fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows> {
     let mut notes = Vec::new();
     let all = walk_flow_files(dir);
-    let (workspace, suite_issue) = read_suite_config(dir, &rel_dir, redaction);
+    let (workspace, suite_issue) = read_suite_config(dir, &rel_dir);
     let WorkspaceConfig { env, app_id, .. } = workspace;
     if !env.is_empty() {
         notes.push(format!(
@@ -387,13 +389,14 @@ fn read_flows_dir(
     if let Some(ref issue) = suite_issue {
         notes.push(issue.message.clone());
     }
+    let (used, mut flow_env) = inspect_closures(root, dir, &all, &env);
     match Suite::discover(&SuiteOptions {
         workspace_root: root,
         path: dir,
         config_file: None,
     }) {
         Ok(suite) if !suite.flows.is_empty() => {
-            notes.extend(suite.warnings.iter().map(|text| redaction.redact_str(text)));
+            notes.extend(suite.warnings);
             let flows: Vec<FoundFlow> = suite
                 .flows
                 .into_iter()
@@ -405,8 +408,14 @@ fn read_flows_dir(
                     })
                 })
                 .collect();
+            // `flows` patterns can also select links and `node_modules`, which are not in `all`.
+            let others: Vec<PathBuf> = flows
+                .iter()
+                .map(|flow| flow.path.clone())
+                .filter(|path| !all.contains(path))
+                .collect();
+            flow_env.extend(inspect_closures(root, dir, &others, &env).1);
             let selected: BTreeSet<&Path> = flows.iter().map(|flow| flow.path.as_path()).collect();
-            let used = referenced_flows(root, &all);
             let skipped = all
                 .iter()
                 .filter(|path| !selected.contains(path.as_path()) && !used.contains(*path))
@@ -422,18 +431,18 @@ fn read_flows_dir(
                 is_suite: true,
                 env,
                 suite_issue,
+                flow_env,
                 notes,
             });
         }
         Ok(_) => {}
-        Err(err) => notes.push(redaction.redact_str(&format!(
+        Err(err) => notes.push(format!(
             "`deja test {}` cannot run yet: {err}",
             posix_single_quote(&rel_dir)
-        ))),
+        )),
     }
 
     // The flows are in subfolders, or one of them breaks the suite: look at each file by itself.
-    let used = referenced_flows(root, &all);
     let flows: Vec<FoundFlow> = all
         .into_iter()
         .filter(|path| !used.contains(path))
@@ -458,17 +467,14 @@ fn read_flows_dir(
         is_suite: false,
         env,
         suite_issue,
+        flow_env,
         notes,
     })
 }
 
 /// The suite's `config.yaml`, read apart from its flows, so that a broken flow does not hide it. The
 /// issue is set if the flows need steps from it that `deja run` would leave out.
-fn read_suite_config(
-    dir: &Path,
-    rel_dir: &str,
-    redaction: &RedactionContext,
-) -> (WorkspaceConfig, Option<FlowIssue>) {
+fn read_suite_config(dir: &Path, rel_dir: &str) -> (WorkspaceConfig, Option<FlowIssue>) {
     let Some(path) = ["config.yaml", "config.yml"]
         .iter()
         .map(|name| dir.join(name))
@@ -513,7 +519,7 @@ fn read_suite_config(
             WorkspaceConfig::default(),
             Some(issue(
                 "invalid-suite-config",
-                redaction.redact_str(&format!("cannot use the config.yaml in {rel_dir}: {err}")),
+                format!("cannot use the config.yaml in {rel_dir}: {err}"),
             )),
         ),
     }
@@ -559,20 +565,48 @@ fn walk_flow_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The files that another flow in `files` runs, so subflows and not flows of their own.
-fn referenced_flows(root: &Path, files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    files
-        .iter()
-        .filter_map(|file| Some((file, collect_flow_closure(root, file).ok()?)))
-        .flat_map(|(main, closure)| {
-            closure
-                .files
-                .into_iter()
-                .map(|file| root.join(file.source))
-                .filter(|path| path != main)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+/// Looks at everything that `files` run. Returns the files that another one runs, so subflows and not
+/// flows of their own, and every variable that the files or the config of the suite may set.
+fn inspect_closures(
+    root: &Path,
+    dir: &Path,
+    files: &[PathBuf],
+    suite_env: &BTreeMap<String, String>,
+) -> (BTreeSet<PathBuf>, BTreeSet<(String, String)>) {
+    let mut used = BTreeSet::new();
+    let mut env: BTreeSet<(String, String)> = suite_env.clone().into_iter().collect();
+    let configs = ["config.yaml", "config.yml"].map(|name| dir.join(name));
+    for file in files.iter().chain(&configs) {
+        let closure = match collect_flow_closure(root, file) {
+            Ok(closure) => {
+                if !configs.contains(file) {
+                    let sources = closure.files.iter().map(|file| root.join(&file.source));
+                    used.extend(sources.filter(|source| source != file));
+                }
+                closure
+            }
+            // A missing subflow or a broken step must not hide the values in the file itself.
+            Err(_) => {
+                let Ok(text) = read_to_string_nofollow_bounded(file, MAX_FLOW_BYTES) else {
+                    continue;
+                };
+                env.extend(FlowFrontmatter::parse(&text).unwrap_or_default().env);
+                FlowClosure {
+                    main: String::new(),
+                    files: vec![ClosureFile {
+                        path: String::new(),
+                        sha256: String::new(),
+                        bytes: text.into_bytes(),
+                        kind: FlowReferenceKind::Flow,
+                        source: String::new(),
+                    }],
+                    sha256: String::new(),
+                }
+            }
+        };
+        env.extend(closure_env(&closure, suite_env, &BTreeMap::new()));
+    }
+    (used, env)
 }
 
 /// `path` from `root`, with `/` separators. `None` if it is `root` itself or not inside it.
@@ -896,7 +930,6 @@ fn build_manifest(
     found: &FoundFlows,
     platform: Platform,
     app_id: &str,
-    redaction: &RedactionContext,
 ) -> Result<(String, Vec<FlowReport>)> {
     let mut walks: Vec<ManifestWalk> = Vec::new();
     let mut reports = Vec::new();
@@ -931,10 +964,7 @@ fn build_manifest(
                 walks.push(walk);
                 (Some(goal), None)
             }
-            Err(mut problem) => {
-                problem.message = redaction.redact_str(&problem.message);
-                (None, Some(problem))
-            }
+            Err(problem) => (None, Some(problem)),
         };
         reports.push(FlowReport {
             flow: flow.rel.clone(),

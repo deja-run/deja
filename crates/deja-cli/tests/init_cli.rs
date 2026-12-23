@@ -559,3 +559,85 @@ fn a_negated_gitignore_entry_does_not_count() {
     );
     assert_eq!(project.read(".gitignore"), ".deja/\n!/.deja/\n.deja/\n");
 }
+
+#[test]
+fn secret_values_of_flows_are_never_printed() {
+    const SECRET: &str = "super-secret-value";
+    let env = format!("env:\n  API_TOKEN: {SECRET}\n");
+    let suite = (".maestro/config.yaml", env.as_str());
+    let app = "appId: com.acme.${API_TOKEN}\n";
+    let own_env = format!("{app}{env}---\n- launchApp\n");
+    let from_suite = format!("{app}---\n- launchApp\n");
+    // The step's `env` reaches the subflow, which names the app.
+    let step_env =
+        format!("- runFlow:\n    file: ../shared/sub.yaml\n    env:\n      API_TOKEN: {SECRET}\n");
+    let subflow_env = "- runFlow: ../shared/sub.yaml\n";
+    // A variable with a harmless name that is made from the secret one.
+    let derived = format!(
+        "{env}---\n- runFlow:\n    file: ../shared/sub.yaml\n    env:\n      TARGET: com.${{API_TOKEN}}.app\n"
+    );
+    let from_target = "appId: ${TARGET}\n---\n- launchApp\n";
+    // This file cannot be loaded, but its header still counts.
+    let broken = format!("{app}{env}---\n- launchApp\n- runFlow: missing.yaml\n");
+    let hook = format!("{env}onFlowStart:\n  - startRecording: {SECRET}\n");
+    let flow = |text| (".maestro/a.yaml", text);
+
+    // The flag says whether the message quotes the value, so that the mask must show.
+    for (name, files, quoted) in [
+        ("flow header", vec![flow(own_env.as_str())], true),
+        ("suite", vec![suite, flow(&from_suite)], true),
+        (
+            "step",
+            vec![flow(&step_env), ("shared/sub.yaml", &from_suite)],
+            true,
+        ),
+        (
+            "subflow header",
+            vec![flow(subflow_env), ("shared/sub.yaml", &own_env)],
+            true,
+        ),
+        (
+            "derived",
+            vec![flow(&derived), ("shared/sub.yaml", from_target)],
+            true,
+        ),
+        ("missing subflow", vec![flow(&broken)], false),
+        (
+            "invalid suite",
+            vec![(".maestro/config.yaml", &hook), flow(&from_suite)],
+            false,
+        ),
+        (
+            "file that only the suite finds",
+            vec![
+                (".maestro/config.yaml", "flows: ['**/*.yaml']\n"),
+                (".maestro/node_modules/kit/a.yaml", &own_env),
+            ],
+            true,
+        ),
+        ("subfolder", vec![(".maestro/sub/a.yaml", &own_env)], true),
+    ] {
+        let project = Project::new(&files);
+        for args in [&["init", "--dry-run"][..], &["init", "--dry-run", "--json"]] {
+            let (code, out, err) = project.deja(&[args, &["--app-id", "com.acme.shop"]].concat());
+            assert_eq!(code, 0, "{name}: {err}");
+            let printed = out + &err;
+            assert!(!printed.contains(SECRET), "{name}: {printed}");
+            assert!(
+                !quoted || printed.contains("<redacted"),
+                "{name}: {printed}"
+            );
+        }
+    }
+
+    // An error after the flows were read uses the same mask.
+    let project = Project::new(&[flow(&own_env)]);
+    for args in [
+        &["init", "--app-id", SECRET][..],
+        &["init", "--json", "--app-id", SECRET],
+    ] {
+        let (code, out, err) = project.deja(args);
+        assert_eq!(code, 2);
+        assert!(!(out + &err).contains(SECRET));
+    }
+}
