@@ -23,14 +23,15 @@ use deja_store::now_iso8601;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::fs_safe::{
-    ensure_confined_parent_dir, read_to_string_nofollow_bounded,
-    write_atomic_nofollow_excl_with_mode,
+    FileIdentity, ensure_confined_parent_dir, read_to_string_nofollow_bounded,
+    write_atomic_nofollow_excl_with_mode, write_new_confined_with_mode,
 };
 use crate::output::RedactionContext;
 
@@ -134,6 +135,8 @@ struct Shared {
     port: u16,
     redaction: RedactionContext,
     client: Client,
+    /// How long a server may pause in the middle of an answer to a recording.
+    idle_timeout: Duration,
     state: Mutex<State>,
 }
 
@@ -150,6 +153,10 @@ struct State {
 
 impl NetProxy {
     pub async fn start(options: NetProxyOptions) -> io::Result<Self> {
+        Self::start_with(options, UPSTREAM_TIMEOUT).await
+    }
+
+    async fn start_with(options: NetProxyOptions, idle_timeout: Duration) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).await?;
         let addr = listener.local_addr()?;
         let client = Client::builder()
@@ -166,6 +173,7 @@ impl NetProxy {
             port: addr.port(),
             redaction: options.redaction,
             client,
+            idle_timeout,
             state: Mutex::default(),
         });
         let stop = CancellationToken::new();
@@ -209,17 +217,53 @@ pub fn load_cassette(path: &Path) -> Result<(NetworkCassette, String), String> {
     Ok((cassette, text))
 }
 
+/// The cassette that a recording is going to replace, as it was when the recording began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalCassette {
+    identity: FileIdentity,
+    sha256: String,
+}
+
+impl OriginalCassette {
+    /// Fails for anything that is not a cassette.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let identity = || {
+            path.symlink_metadata()
+                .map(|meta| FileIdentity::from_metadata(&meta))
+                .map_err(|err| format!("cannot read cassette {}: {err}", path.display()))
+        };
+        let before = identity()?;
+        let (_, text) = load_cassette(path)?;
+        if identity()? != before {
+            return Err(format!("{} is being replaced", path.display()));
+        }
+        Ok(Self {
+            identity: before,
+            sha256: hex::encode(Sha256::digest(text)),
+        })
+    }
+}
+
 /// Atomically writes a cassette inside `root`, readable only by the current user: response bodies can
 /// hold data that no redactor knows about. A cassette that [`load_cassette`] would refuse as too large is
 /// not written, and an existing file stays as it is.
-pub fn save_cassette(root: &Path, path: &Path, cassette: &NetworkCassette) -> io::Result<()> {
-    save_cassette_within(root, path, cassette, MAX_CASSETTE_FILE_BYTES)
+///
+/// Without `original`, there was nothing at `path` when the recording began, so a file that appeared
+/// since is somebody else's and stays. With it, only that same file with the same contents is replaced.
+pub fn save_cassette(
+    root: &Path,
+    path: &Path,
+    cassette: &NetworkCassette,
+    original: Option<&OriginalCassette>,
+) -> io::Result<()> {
+    save_cassette_within(root, path, cassette, original, MAX_CASSETTE_FILE_BYTES)
 }
 
 fn save_cassette_within(
     root: &Path,
     path: &Path,
     cassette: &NetworkCassette,
+    original: Option<&OriginalCassette>,
     max_bytes: u64,
 ) -> io::Result<()> {
     let json = cassette.to_json().map_err(io::Error::other)?;
@@ -236,7 +280,28 @@ fn save_cassette_within(
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
-    write_atomic_nofollow_excl_with_mode(&parent.join(name), json.as_bytes(), Some(0o600))
+    let path = parent.join(name);
+    let mode = Some(0o600);
+    let original = original.filter(|_| path.symlink_metadata().is_ok());
+    let Some(original) = original else {
+        return write_new_confined_with_mode(root, &path, json.as_bytes(), mode).map_err(|err| {
+            if err.kind() == ErrorKind::AlreadyExists {
+                io::Error::new(
+                    err.kind(),
+                    "another file appeared there during the recording",
+                )
+            } else {
+                err
+            }
+        });
+    };
+    if OriginalCassette::read(&path).as_ref() != Ok(original) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "the file there changed during the recording",
+        ));
+    }
+    write_atomic_nofollow_excl_with_mode(&path, json.as_bytes(), mode)
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>, stop: CancellationToken) {
@@ -861,9 +926,12 @@ impl Shared {
         let is_encoded = is_encoded(&headers);
         let headers: Vec<_> = end_to_end_headers(&headers).cloned().collect();
         let is_head = request.method == "HEAD";
+        let has_no_body = is_head || matches!(status, 204 | 304);
+        // Without a body, `Content-Encoding` only describes what another request would get.
+        let is_encoded = is_encoded && !has_no_body;
         let is_endless = header(&headers, "content-type")
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
-        let too_large = !is_head
+        let too_large = !has_no_body
             && response
                 .content_length()
                 .is_some_and(|length| length > MAX_CASSETTE_BODY_BYTES as u64);
@@ -872,7 +940,7 @@ impl Shared {
         let mut is_complete = false;
         if is_recording && !is_encoded && !is_endless && !too_large {
             while body.len() <= MAX_CASSETTE_BODY_BYTES {
-                match tokio::time::timeout(UPSTREAM_TIMEOUT, response.chunk()).await {
+                match tokio::time::timeout(self.idle_timeout, response.chunk()).await {
                     Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
                     Ok(Ok(None)) => {
                         is_complete = body.len() <= MAX_CASSETTE_BODY_BYTES;
@@ -908,15 +976,31 @@ impl Shared {
             stats.encoded += u64::from(is_encoded);
         }
         // Without a length, only the end of the connection tells the client that the body is complete.
-        let has_length =
-            is_head || matches!(status, 204 | 304) || header(&headers, "content-length").is_some();
+        let has_length = has_no_body || header(&headers, "content-length").is_some();
         let keep_alive = request.keep_alive && has_length;
         connection
             .write_all(&head(status, &headers, None, keep_alive))
             .await?;
         connection.write_all(&body).await?;
         connection.flush().await?;
-        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+        loop {
+            let chunk = if is_endless || !is_recording {
+                // Events can be hours apart, and a proxy that only passes on answers must not judge.
+                response.chunk().await
+            } else {
+                match tokio::time::timeout(self.idle_timeout, response.chunk()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        // The headers are sent, so only closing the connection can tell the client.
+                        self.state().stats.upstream_errors += 1;
+                        let _ = connection.get_mut().shutdown().await;
+                        return Ok(false);
+                    }
+                }
+            };
+            let Some(chunk) = chunk.map_err(io::Error::other)? else {
+                break;
+            };
             connection.write_all(&chunk).await?;
             connection.flush().await?;
         }
@@ -1057,15 +1141,17 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let path = root.join("shop.json");
         let old = NetworkCassette::new("old".to_string(), Vec::new());
-        save_cassette(&root, &path, &old).unwrap();
+        save_cassette(&root, &path, &old, None).unwrap();
 
         let new = NetworkCassette::new("new".to_string(), Vec::new());
         let size = new.to_json().unwrap().len() as u64;
-        let err = save_cassette_within(&root, &path, &new, size - 1).unwrap_err();
+        let original = OriginalCassette::read(&path).unwrap();
+        let original = Some(&original);
+        let err = save_cassette_within(&root, &path, &new, original, size - 1).unwrap_err();
         assert!(err.to_string().contains("can be replayed"), "{err}");
         assert_eq!(load_cassette(&path).unwrap().0, old);
         let missing = root.join("sub/new.json");
-        assert!(save_cassette_within(&root, &missing, &new, size - 1).is_err());
+        assert!(save_cassette_within(&root, &missing, &new, None, size - 1).is_err());
         assert_eq!(
             fs::read_dir(&root).unwrap().count(),
             1,
@@ -1073,12 +1159,102 @@ mod tests {
         );
 
         // The limit itself is fine, for the writer and for the reader.
-        save_cassette_within(&root, &path, &new, size).unwrap();
+        save_cassette_within(&root, &path, &new, original, size).unwrap();
         assert_eq!(
             read_to_string_nofollow_bounded(&path, size).unwrap().len() as u64,
             size
         );
         assert_eq!(load_cassette(&path).unwrap().0, new);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_changed_during_the_recording_is_not_replaced() {
+        let root = std::env::temp_dir().join(format!("deja-net-raced-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("shop.json");
+        let cassette = NetworkCassette::new("new".to_string(), Vec::new());
+
+        // Replaces an existing cassette, but nothing that appeared later, not even a cassette.
+        save_cassette(&root, &path, &cassette, None).unwrap();
+        let original = OriginalCassette::read(&path).unwrap();
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
+        assert!(save_cassette(&root, &path, &cassette, None).is_err());
+
+        let original = OriginalCassette::read(&path).unwrap();
+        let own = fs::read_to_string(&path).unwrap();
+        let other = NetworkCassette::new("other".to_string(), Vec::new());
+        for text in [other.to_json().unwrap(), "{\"name\":\"shop\"}".to_string()] {
+            // The same file with other contents, also if they are a cassette.
+            fs::write(&path, &text).unwrap();
+            for original in [Some(&original), None] {
+                assert!(save_cassette(&root, &path, &cassette, original).is_err());
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        fs::write(&path, &own).unwrap();
+        #[cfg(unix)]
+        {
+            // Another file with the same contents.
+            let copy = root.join("copy.json");
+            fs::write(&copy, &own).unwrap();
+            let moved = root.join("moved.json");
+            fs::rename(&path, &moved).unwrap();
+            fs::rename(&copy, &path).unwrap();
+            let err = save_cassette(&root, &path, &cassette, Some(&original)).unwrap_err();
+            assert!(err.to_string().contains("changed during"), "{err}");
+            fs::rename(&moved, &path).unwrap();
+        }
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
+
+        fs::remove_file(&path).unwrap();
+        save_cassette(&root, &path, &cassette, Some(&original)).unwrap();
+        assert_eq!(load_cassette(&path).unwrap().0, cassette);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_encoded_answer_ends_the_connection() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = server.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\nabc",
+                )
+                .await
+                .unwrap();
+            // Keeps the connection open without sending the rest.
+            std::future::pending::<()>().await;
+        });
+        let options = NetProxyOptions {
+            mode: NetMode::Record,
+            faults: Vec::new(),
+            port: 0,
+            redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
+        };
+        let proxy = NetProxy::start_with(options, Duration::from_millis(100))
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        client
+            .write_all(format!("GET http://{origin}/ HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer))
+            .await
+            .expect("the proxy closes the connection")
+            .unwrap();
+        assert!(answer.ends_with(b"\r\n\r\nabc"));
+        let outcome = proxy.stop().await;
+        assert_eq!(outcome.stats.upstream_errors, 1);
+        assert!(outcome.cassette.unwrap().entries.is_empty());
+        stalled.abort();
     }
 }

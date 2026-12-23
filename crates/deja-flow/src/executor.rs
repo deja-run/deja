@@ -1823,6 +1823,8 @@ impl FlowExecutor {
                 && state.checkpoint_info.abort.is_none()
                 && !flow.header.on_flow_complete.is_empty()
             {
+                // The hooks can leave the last screen of the flow.
+                state.audit_screen();
                 let complete_result = self
                     .execute_steps(
                         driver,
@@ -2805,6 +2807,8 @@ impl FlowExecutor {
                 ))
                 .await;
             }
+            // The app failed here even if the flow goes on.
+            state.record_step_end(step, &res, elapsed);
             let res = match res {
                 Err(err) if step.is_optional() && is_ignorable(err.kind) => {
                     warn!(command, error = %self.scrub(&err.message), "ignoring the failure of an optional step");
@@ -2812,7 +2816,6 @@ impl FlowExecutor {
                 }
                 res => res,
             };
-            state.record_step_end(step, &res, elapsed);
 
             state.timing.steps.push(StepTiming {
                 step_index,

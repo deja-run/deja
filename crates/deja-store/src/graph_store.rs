@@ -23,6 +23,10 @@ use crate::run_events::to_i64;
 use crate::schema::{domain_sha256, is_sha256_hex};
 use crate::store::SqliteWalkStore;
 
+/// The graph's bucket for an app that was already installed, so of no known build. Its screens are kept
+/// apart from those of every build. Only the graph uses it, never a `buildFingerprint`.
+pub const UNVERSIONED_GRAPH_BUILD: &str = "unversioned";
+
 const DOMAIN_NODE: &str = "deja-sqlite-v5:ui_graph_node\n";
 const DOMAIN_EDGE: &str = "deja-sqlite-v5:ui_graph_edge\n";
 
@@ -288,9 +292,11 @@ fn check_identity(
     screens: &[&str],
     at: &str,
 ) -> Result<(), StoreError> {
-    if app_id.trim().is_empty() || platform.trim().is_empty() || !is_sha256_hex(build) {
+    let is_build = is_sha256_hex(build) || build == UNVERSIONED_GRAPH_BUILD;
+    if app_id.trim().is_empty() || platform.trim().is_empty() || !is_build {
         return Err(StoreError::InvalidIdentity(
-            "A UI graph row needs an app, a platform, and a SHA-256 build fingerprint".to_string(),
+            "A UI graph row needs an app, a platform, and a SHA-256 build fingerprint or `unversioned`"
+                .to_string(),
         ));
     }
     if screens.iter().any(|screen| !is_sha256_hex(screen)) {

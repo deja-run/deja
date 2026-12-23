@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use deja_core::{
     EdgeObservation, GraphActionKind, GraphEdge, LAUNCH_SCREEN, MAX_OBSERVED_ELEMENTS,
-    ObservedElement, ScreenNode, compute_screen_fingerprint_v2, element_key,
+    ObservedElement, ScreenNode, compute_screen_fingerprint_v2, element_key, is_text_input,
 };
 
 use crate::driver::{UiHierarchy, UiNode, UiSize};
@@ -27,13 +27,18 @@ const BOUNDS_STEPS: f64 = 20.0;
 /// Hides every secret in a text. Applied to all text before it leaves this module.
 pub type RedactText<'a> = &'a (dyn Fn(&str) -> String + 'a);
 
-/// What one action did, with the hierarchies that the run captured around it. Not redacted.
+/// What one action did, with the hierarchies that the run captured around it, or a look at a screen that
+/// no recorded action led to. Not redacted.
 #[derive(Debug, Clone)]
 pub struct StepObservation {
     pub app_id: String,
     /// The screen the action started on. `None` for a launch, or if nothing looked at it.
     pub before: Option<Arc<UiHierarchy>>,
-    pub action_kind: GraphActionKind,
+    /// `None` for a look at the screen `before`, without an action.
+    pub action_kind: Option<GraphActionKind>,
+    /// What a swipe or a directed scroll did, as written in the flow. `None` for a plain `scroll`, which
+    /// is the only one that can be repeated without the flow.
+    pub gesture: Option<String>,
     /// The selector as written in the flow.
     pub selector: Option<Selector>,
     /// The element the action used.
@@ -70,6 +75,8 @@ pub(crate) struct StepRecorder {
     log: Option<StepObservationLog>,
     /// The last action, until the next one shows which screen it led to.
     pending: Option<StepObservation>,
+    /// The last screen that a step looked at while no action was pending.
+    standing: Option<StepObservation>,
     before: Option<Arc<UiHierarchy>>,
     target: Option<UiNode>,
     dispatched: bool,
@@ -127,7 +134,7 @@ impl StepRecorder {
             if self.dispatched || !leaves_screen_alone(step) {
                 self.flush();
             } else {
-                self.see(current);
+                self.look(app_id, current);
             }
             return;
         };
@@ -147,7 +154,8 @@ impl StepRecorder {
                 .before
                 .take()
                 .filter(|_| action_kind != GraphActionKind::Launch),
-            action_kind,
+            action_kind: Some(action_kind),
+            gesture: gesture(step),
             selector: step_selector(step).cloned(),
             target: self.target.take(),
             after: None,
@@ -168,6 +176,25 @@ impl StepRecorder {
         self.flush();
     }
 
+    /// A step that only looks saw `current`.
+    fn look(&mut self, app_id: Option<&str>, current: Option<&UiHierarchy>) {
+        if self.pending.is_some() {
+            self.see(current);
+        } else if let Some(current) = current {
+            self.standing = Some(StepObservation {
+                app_id: app_id.unwrap_or_default().to_string(),
+                before: Some(Arc::new(current.clone())),
+                action_kind: None,
+                gesture: None,
+                selector: None,
+                target: None,
+                after: None,
+                succeeded: true,
+                duration_ms: 0,
+            });
+        }
+    }
+
     fn see(&mut self, current: Option<&UiHierarchy>) {
         if let (Some(pending), Some(current)) = (&mut self.pending, current) {
             pending.after = Some(Arc::new(current.clone()));
@@ -175,8 +202,12 @@ impl StepRecorder {
     }
 
     fn flush(&mut self) {
-        if let (Some(log), Some(pending)) = (&self.log, self.pending.take()) {
-            log.push(pending);
+        let standing = self.standing.take();
+        if let Some(log) = &self.log {
+            // At most one of them is there.
+            for seen in standing.into_iter().chain(self.pending.take()) {
+                log.push(seen);
+            }
         }
     }
 }
@@ -197,6 +228,17 @@ fn action_kind(step: &FlowStep) -> Option<GraphActionKind> {
             Some(GraphActionKind::Scroll)
         }
         FlowStep::Back => Some(GraphActionKind::Back),
+        _ => None,
+    }
+}
+
+fn gesture(step: &FlowStep) -> Option<String> {
+    match step {
+        FlowStep::Swipe(s) => Some(match s.direction {
+            Some(direction) => format!("swipe {}", direction.as_str()),
+            None => "swipe".to_string(),
+        }),
+        FlowStep::ScrollUntilVisible(s) => Some(format!("scroll {} until", s.direction.as_str())),
         _ => None,
     }
 }
@@ -297,27 +339,68 @@ fn is_control(element_type: &str) -> bool {
         || ALSO.iter().any(|kind| leaf.eq_ignore_ascii_case(kind))
 }
 
-/// Whether a user types into an element of this type. Also matches subclasses that name themselves
-/// after their base, such as `TextInputEditText`. Not `TextView`, which is plain text on Android, and
-/// which on iOS has what was typed only in its value.
-fn is_text_input(element_type: &str) -> bool {
-    const KINDS: &[&str] = &[
-        "textfield",
-        "searchfield",
-        "textarea",
-        "edittext",
-        "autocompletetextview",
-        "searchautocomplete",
-    ];
-    let leaf = element_type_leaf(element_type).to_ascii_lowercase();
-    KINDS.iter().any(|kind| leaf.ends_with(kind))
-}
-
 fn is_static_text(node: &UiNode) -> bool {
     let leaf = element_type_leaf(&node.element_type);
     ["StaticText", "Text", "TextView", "Label"]
         .iter()
         .any(|kind| leaf.eq_ignore_ascii_case(kind))
+}
+
+/// The names of everything in one hierarchy, worked out once for many lookups.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenTexts {
+    /// By [`UiNode::index`], unredacted.
+    names: HashMap<usize, String>,
+    /// Unredacted, and as shown, in document order.
+    shown: Vec<(String, String)>,
+    /// Ids that more than one visible element has.
+    shared_ids: HashSet<String>,
+}
+
+impl ScreenTexts {
+    #[must_use]
+    pub fn of(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Self {
+        let screen = Screen::of(hierarchy);
+        Self {
+            names: hierarchy
+                .nodes
+                .iter()
+                .map(|node| (node.index, screen.label(node).to_string()))
+                .collect(),
+            shown: screen
+                .nodes
+                .iter()
+                .map(|node| screen.label(node))
+                .filter(|raw| !raw.trim().is_empty())
+                .map(|raw| (raw.to_string(), clean(raw, redact)))
+                .collect(),
+            shared_ids: screen
+                .ids
+                .iter()
+                .filter(|(id, uses)| !id.is_empty() && **uses > 1)
+                .map(|(id, _)| (*id).to_string())
+                .collect(),
+        }
+    }
+
+    /// [`element_text`] for a node of the hierarchy.
+    #[must_use]
+    pub fn name(&self, node: &UiNode) -> &str {
+        self.names.get(&node.index).map_or("", String::as_str)
+    }
+
+    /// [`find_text`] in the hierarchy.
+    #[must_use]
+    pub fn find(&self, text: &str) -> Option<&str> {
+        let found = self.shown.iter().find(|(_, shown)| shown == text);
+        found.map(|(raw, _)| raw.as_str())
+    }
+
+    /// Whether another visible element has the same id.
+    #[must_use]
+    pub fn shares_id(&self, node: &UiNode) -> bool {
+        self.shared_ids.contains(node.identifier.trim())
+    }
 }
 
 /// The parts of a hierarchy that make up a screen, and what they are called.
@@ -661,8 +744,13 @@ pub fn graph_observations<'a>(
         };
         let from = match &step.before {
             Some(before) => Some(visit(before, &mut out)),
-            None if step.action_kind == GraphActionKind::Launch => Some(LAUNCH_SCREEN.to_string()),
+            None if step.action_kind == Some(GraphActionKind::Launch) => {
+                Some(LAUNCH_SCREEN.to_string())
+            }
             None => None,
+        };
+        let Some(action_kind) = step.action_kind else {
+            continue;
         };
         let to = match &step.after {
             Some(after) => Some(visit(after, &mut out)),
@@ -679,7 +767,7 @@ pub fn graph_observations<'a>(
                 to_screen,
                 app_id: step.app_id.clone(),
                 platform: context.platform.to_string(),
-                action_kind: step.action_kind,
+                action_kind,
                 selector,
                 label,
                 success_count: 0,
@@ -700,7 +788,7 @@ fn edge_target(step: &StepObservation, redact: RedactText<'_>) -> (String, Strin
     let focused = || {
         step.before
             .as_ref()
-            .filter(|_| step.action_kind == GraphActionKind::Input)
+            .filter(|_| step.action_kind == Some(GraphActionKind::Input))
             .and_then(|before| before.nodes.iter().find(|node| node.has_focus))
     };
     if let (Some(before), Some(target)) = (&step.before, step.target.as_ref().or_else(focused)) {
@@ -711,6 +799,9 @@ fn edge_target(step: &StepObservation, redact: RedactText<'_>) -> (String, Strin
             element.label
         };
         return (element.element_key, label);
+    }
+    if let Some(gesture) = &step.gesture {
+        return (format!("gesture={gesture}"), gesture.clone());
     }
     let Some(selector) = &step.selector else {
         return (String::new(), String::new());

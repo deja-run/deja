@@ -52,14 +52,19 @@ pub fn stored_walk(
     identity: &WalkIdentity,
 ) -> Result<Option<StoredWalk>, StoreError> {
     let key = normalize_goal(&identity.goal)?.key;
-    Ok(store.list_walks()?.into_iter().find(|walk| {
-        walk.goal_key == key
-            && walk.app_id == identity.app_id
-            && walk.platform == identity.platform
-            && walk.flow_schema_version == identity.flow_schema_version
-            && walk.adapter == identity.adapter
-            && walk.browser == identity.browser
-    }))
+    Ok(store
+        .list_walks()?
+        .into_iter()
+        .find(|walk| walk.goal_key == key && is_stored_target(walk, identity)))
+}
+
+/// Whether `walk` is for the app and target of `identity`, on any build.
+pub(crate) fn is_stored_target(walk: &StoredWalk, identity: &WalkIdentity) -> bool {
+    walk.app_id == identity.app_id
+        && walk.platform == identity.platform
+        && walk.flow_schema_version == identity.flow_schema_version
+        && walk.adapter == identity.adapter
+        && walk.browser == identity.browser
 }
 
 /// Collects a remembered walk's own copy of the flow, if nobody has edited it.

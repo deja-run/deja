@@ -6,12 +6,15 @@ use std::sync::{Arc, PoisonError};
 
 use deja_core::{
     Goal, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, VerificationReceipt,
-    WalkIdentity, format_receipt_markdown,
+    WalkIdentity, format_receipt_markdown, is_receipt_text,
 };
 use deja_explore::{
-    ReceiptCheckContext, check_receipt, is_healed_closure, manifest_sha256, stored_walk,
+    ReceiptCheckContext, ReceiptManifest, check_receipt, is_healed_closure, manifest_index,
+    manifest_sha256, stored_walk,
 };
-use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601};
+use deja_store::{
+    ConsumerFlows, ManifestSnapshot, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601,
+};
 
 use crate::CliDeps;
 use crate::cli::{AuditArgs, NetFlags, RunArgs, VerifyArgs};
@@ -136,13 +139,15 @@ fn check(
         None => None,
     };
     let consumer = consumer_of(config)?;
-    let required = match (required, &consumer) {
-        (None, Some(consumer)) if args.all => {
+    // Read only here, so that everything is compared with the same manifest.
+    let snapshot = consumer.as_ref().map(ConsumerFlows::snapshot);
+    let required = match (required, &snapshot) {
+        (None, Some(snapshot)) if args.all => {
             let filter = GoalTargetFilter::from_config(config);
-            let manifest = consumer.load().map_err(|err| store_error(&err))?;
-            let walks = manifest.walks.into_iter();
+            let manifest = &snapshot.as_ref().map_err(store_error)?.manifest;
+            let walks = manifest.walks.iter();
             let goals = walks.filter(|walk| filter.matches_manifest_walk(walk));
-            Some(goals.map(|walk| walk.goal).collect())
+            Some(goals.map(|walk| walk.goal.clone()).collect())
         }
         (None, None) if args.all => {
             return Err(usage("`--all` requires `manifest` in deja.config.json"));
@@ -164,8 +169,15 @@ fn check(
             workspace_root: &config.workspace_root,
             identity: &identity,
             store: store.as_ref(),
-            consumer: consumer.as_ref(),
+            manifest: consumer
+                .as_ref()
+                .zip(snapshot.as_ref())
+                .map(|(consumer, snapshot)| ReceiptManifest {
+                    consumer,
+                    snapshot: snapshot.as_ref(),
+                }),
             required_goals: required.as_deref(),
+            redact: &|goal| redaction.redact_str(goal),
         },
     );
     if json_mode {
@@ -238,9 +250,7 @@ fn check_outputs(
     // An old receipt must not outlive a run that does not get as far as writing a new one.
     if receipt.exists() {
         let is_receipt = read_to_string_nofollow_bounded(&receipt, MAX_RECEIPT_BYTES)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .is_some_and(|value| value.get("receiptSha256").is_some());
+            .is_ok_and(|text| is_receipt_text(&text));
         if !is_receipt {
             return Err(refuse(
                 "`--out` names an existing file that is not a receipt".to_string(),
@@ -307,7 +317,14 @@ async fn verify(
             "the verification was cancelled; no receipt was written".to_string(),
         ));
     }
-    if manifest_hash()? != manifest_before {
+    // The digest and the positions of the goals come from the same bytes.
+    let manifest = consumer.as_ref().map(ConsumerFlows::snapshot).transpose();
+    let manifest = manifest.map_err(|err| store_error(&err))?;
+    if manifest
+        .as_ref()
+        .and_then(|manifest| manifest.sha256.as_ref())
+        != manifest_before.as_ref()
+    {
         return Err(Stopped(
             EXIT_GATE_CLOSED,
             "MANIFEST_CHANGED",
@@ -315,7 +332,7 @@ async fn verify(
         ));
     }
 
-    let receipt = build_receipt(&report, &verification, config, redaction, manifest_before)?;
+    let receipt = build_receipt(&report, &verification, config, redaction, manifest)?;
     let mut text = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
     text.push('\n');
     let markdown = format_receipt_markdown(&receipt);
@@ -392,7 +409,7 @@ fn build_receipt(
     verification: &Verification,
     config: &LoadedConfig,
     redaction: &RedactionContext,
-    manifest: Option<String>,
+    manifest: Option<ManifestSnapshot>,
 ) -> Result<VerificationReceipt, Stopped> {
     let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&config.workspace_root))
         .map_err(|err| store_error(&err))?;
@@ -416,8 +433,15 @@ fn build_receipt(
             let several = run.core.attempts.as_ref().map(Vec::len);
             several.unwrap_or(usize::from(run.core.execution.is_some()))
         });
+        let shown = redaction.redact_str(&goal.goal);
+        let goal_redacted = shown != goal.goal;
         goals.push(ReceiptGoalEntry {
-            goal: redaction.redact_str(&goal.goal),
+            goal_redacted,
+            manifest_index: manifest
+                .as_ref()
+                .filter(|_| goal_redacted)
+                .and_then(|snapshot| manifest_index(&snapshot.manifest, &goal.goal, &identity)),
+            goal: shown,
             outcome: if goal.passed {
                 RECEIPT_OUTCOME_PASSED.to_string()
             } else {
@@ -440,7 +464,7 @@ fn build_receipt(
             .first()
             .and_then(|shard| shard.runtime.clone()),
         build_fingerprint: report.build_fingerprint.clone(),
-        manifest_sha256: manifest,
+        manifest_sha256: manifest.and_then(|snapshot| snapshot.sha256),
         generated_at: now_iso8601(),
     };
     VerificationReceipt::seal(subject, goals)

@@ -17,7 +17,8 @@ use deja_driver_android::validate_package_id;
 use deja_driver_ios::validate_bundle_id;
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
-    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, closure_env, parse_flow,
+    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, closure_env,
+    find_unsupported_step, matching_flow_files, parse_flow, static_app_id,
     validate_closure_app_id_confinement,
 };
 use deja_store::check_flows_dir;
@@ -34,9 +35,8 @@ use crate::config::{CommandCapability, LoadConfigOptions, parse_config};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
     ensure_confined_parent_dir, read_to_string_nofollow_bounded,
-    write_atomic_nofollow_excl_with_mode,
+    write_atomic_nofollow_excl_with_mode, write_new_confined,
 };
-use crate::glob::compile_glob;
 use crate::output::RedactionContext;
 
 const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -343,8 +343,9 @@ fn find_flows(args: &InitArgs, root: &Path, notes: &mut Vec<String>) -> Result<O
         check_flows_dir(&rel)
             .map_err(|err| InitError::new("INVALID_FLOWS_DIR", err.to_string()))?;
         return match read_flows_dir(root, &path, rel) {
-            Some(found) => Ok(Some(found)),
-            None => Err(InitError::new(
+            Found::Flows(found) => Ok(Some(*found)),
+            Found::NoneSelected(reason) => Err(InitError::new("NO_FLOWS_FOUND", reason)),
+            Found::Nothing => Err(InitError::new(
                 "NO_FLOWS_FOUND",
                 format!("no Maestro flows in {shown}"),
             )),
@@ -362,11 +363,13 @@ fn find_flows(args: &InitArgs, root: &Path, notes: &mut Vec<String>) -> Result<O
             notes.push(format!("{dir} is a link that leaves the project; skipped"));
             continue;
         };
-        if let Some(found) = read_flows_dir(root, &path, rel)
+        match read_flows_dir(root, &path, rel) {
             // Other tools use these names too, so something in there must be a Maestro flow.
-            && (dir == ".maestro" || found.flows.iter().any(is_maestro_flow))
-        {
-            return Ok(Some(found));
+            Found::Flows(found) if dir == ".maestro" || found.flows.iter().any(is_maestro_flow) => {
+                return Ok(Some(*found));
+            }
+            Found::NoneSelected(reason) => notes.push(format!("{reason}; skipped")),
+            Found::Flows(_) | Found::Nothing => {}
         }
     }
     if args.from_maestro.is_some() {
@@ -385,12 +388,26 @@ fn is_maestro_flow(flow: &FoundFlow) -> bool {
             .is_ok_and(|text| parse_flow(&text).is_ok_and(|flow| !flow.steps.is_empty()))
 }
 
-/// The flows in `dir` (canonical), or `None` if there are none.
-fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows> {
+/// What a folder that may hold flows has in it.
+enum Found {
+    Flows(Box<FoundFlows>),
+    /// The `flows` patterns of its config leave out everything. The project decided that, so the files
+    /// they leave out are not imported instead.
+    NoneSelected(String),
+    Nothing,
+}
+
+/// The flows in `dir` (canonical).
+fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Found {
     let mut notes = Vec::new();
     let all = walk_flow_files(dir);
     let (workspace, suite_issue) = read_suite_config(dir, &rel_dir);
-    let WorkspaceConfig { env, app_id, .. } = workspace;
+    let WorkspaceConfig {
+        env,
+        app_id,
+        flows: patterns,
+        ..
+    } = workspace;
     if !env.is_empty() {
         notes.push(format!(
             "copied `env` from the config.yaml in {rel_dir} to {CONFIG_FILE}"
@@ -446,7 +463,7 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
                     "{skipped} more flow file(s) in {rel_dir} are not part of the suite; to add them, set `flows` in {rel_dir}/config.yaml"
                 ));
             }
-            return Some(FoundFlows {
+            return Found::Flows(Box::new(FoundFlows {
                 dir: rel_dir,
                 flows,
                 is_suite: true,
@@ -454,7 +471,7 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
                 suite_issue,
                 flow_env,
                 notes,
-            });
+            }));
         }
         Ok(_) => {}
         Err(err) => {
@@ -474,9 +491,33 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
     }
 
     // The flows are in subfolders, or one of them breaks the suite: look at each file by itself.
-    let flows: Vec<FoundFlow> = all
+    let files: Vec<PathBuf> = match patterns {
+        Some(ref patterns) => {
+            let selected: Vec<PathBuf> = matching_flow_files(dir, patterns)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|rel| dir.join(rel))
+                .collect();
+            if selected.is_empty() {
+                return Found::NoneSelected(format!(
+                    "`flows` in the config.yaml in {rel_dir} selects no flow file"
+                ));
+            }
+            let others: Vec<PathBuf> = selected
+                .iter()
+                .filter(|path| !all.contains(path))
+                .cloned()
+                .collect();
+            flow_env.extend(inspect_closures(root, dir, &others, &env).1);
+            selected
+        }
+        None => all
+            .into_iter()
+            .filter(|path| !used.contains(path))
+            .collect(),
+    };
+    let flows: Vec<FoundFlow> = files
         .into_iter()
-        .filter(|path| !used.contains(path))
         .filter_map(|path| {
             let mut frontmatter = FlowFrontmatter::read(root, &path).unwrap_or_default();
             if frontmatter.app_id.is_none() {
@@ -490,9 +531,9 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
         })
         .collect();
     if flows.is_empty() {
-        return None;
+        return Found::Nothing;
     }
-    Some(FoundFlows {
+    Found::Flows(Box::new(FoundFlows {
         dir: rel_dir,
         flows,
         is_suite: false,
@@ -500,7 +541,7 @@ fn read_flows_dir(root: &Path, dir: &Path, rel_dir: String) -> Option<FoundFlows
         suite_issue,
         flow_env,
         notes,
-    })
+    }))
 }
 
 /// The suite's `config.yaml`, read apart from its flows, so that a broken flow does not hide it. The
@@ -653,18 +694,29 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
         .map(|segments| segments.join("/"))
 }
 
-/// The app ids that flows name, most common first, then in the order they appear. Ids with
-/// variables are left out.
+/// The app ids that flows name, most common first, then in the order they appear. Variables are filled
+/// in from the `env` of the flow and of the suite. Ids with any other variable, or with one that is named
+/// like a secret, are left out: the id goes into the config as plain text.
 fn rank_app_ids(found: Option<&FoundFlows>) -> Vec<String> {
+    let public = |env: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        env.iter()
+            .filter(|(name, _)| !is_key_like_name(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    };
+    let suite_env = found.map(|found| public(&found.env)).unwrap_or_default();
     let mut counts: Vec<(String, usize)> = Vec::new();
     let ids = found
         .into_iter()
         .flat_map(|found| &found.flows)
-        .filter_map(|flow| flow.frontmatter.app_id.as_deref());
-    for id in ids.filter(|id| !id.contains("${")) {
-        match counts.iter_mut().find(|(known, _)| known == id) {
+        .filter_map(|flow| {
+            let FlowFrontmatter { app_id, env, .. } = &flow.frontmatter;
+            static_app_id(app_id.as_deref()?, &suite_env, &public(env))
+        });
+    for id in ids {
+        match counts.iter_mut().find(|(known, _)| *known == id) {
             Some((_, count)) => *count += 1,
-            None => counts.push((id.to_string(), 1)),
+            None => counts.push((id, 1)),
         }
     }
     counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -966,7 +1018,7 @@ fn build_manifest(
     let mut reports = Vec::new();
     let mut goal_keys = BTreeSet::new();
     for flow in &found.flows {
-        let entry = check_flow(root, flow, app_id, &found.env).and_then(|closure| {
+        let entry = check_flow(root, flow, platform, app_id, &found.env).and_then(|closure| {
             if let Some(ref problem) = found.suite_issue {
                 return Err(problem.clone());
             }
@@ -1055,10 +1107,11 @@ fn closure_problem(err: &CoreError) -> &'static str {
     }
 }
 
-/// Whether Déjà can run the flow and every subflow, against `app_id`.
+/// Whether Déjà can run the flow and every subflow on `platform`, against `app_id`.
 fn check_flow(
     root: &Path,
     flow: &FoundFlow,
+    platform: Platform,
     app_id: &str,
     env: &BTreeMap<String, String>,
 ) -> std::result::Result<FlowClosure, FlowIssue> {
@@ -1075,6 +1128,21 @@ fn check_flow(
     }
     validate_closure_app_id_confinement(&closure, app_id, env)
         .map_err(|err| issue("other-app", err))?;
+    if let Some(step) = find_unsupported_step(&closure, platform.as_str()) {
+        let place = if step.source == flow.rel {
+            String::new()
+        } else {
+            format!("in {}: ", step.source)
+        };
+        return Err(issue(
+            "unsupported-on-platform",
+            format!(
+                "{place}`{}` does not work on {}",
+                step.command,
+                platform.as_str()
+            ),
+        ));
+    }
     Ok(closure)
 }
 
@@ -1201,7 +1269,10 @@ fn plan_files(
 fn ignores_deja(gitignore: &str) -> bool {
     let mut ignored = false;
     for line in gitignore.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim_end();
+        if line.starts_with('#') {
+            continue;
+        }
+        let line = trim_unescaped_spaces(line);
         let (pattern, ignores) = match line.strip_prefix('!') {
             Some(pattern) => (pattern, false),
             None => (line, true),
@@ -1211,15 +1282,109 @@ fn ignores_deja(gitignore: &str) -> bool {
             .strip_prefix("**/")
             .or_else(|| name.strip_prefix('/'))
             .unwrap_or(name);
-        // Deeper patterns are about files in the folder. Braces have no meaning in `.gitignore`.
-        if name.is_empty() || name.starts_with('#') || name.contains(['/', '{']) {
-            continue;
-        }
-        if name == ".deja" || compile_glob(name).is_ok_and(|glob| glob.matches(".deja")) {
+        // Deeper patterns are about files in the folder.
+        if !name.contains('/') && matches_gitignore_name(name.as_bytes(), b".deja") {
             ignored = ignores;
         }
     }
     ignored
+}
+
+/// `line` without the spaces at its end. As in git, a backslash keeps the space after it.
+fn trim_unescaped_spaces(line: &str) -> &str {
+    let mut end = 0;
+    let mut escaped = false;
+    for (at, ch) in line.char_indices() {
+        if ch != ' ' || escaped {
+            end = at + ch.len_utf8();
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    &line[..end]
+}
+
+/// Matches one path segment like git does: `*`, `?`, `[a-z]`, `[!a-z]`, and `\` before a character that
+/// stands for itself. Braces have no meaning here.
+fn matches_gitignore_name(pattern: &[u8], name: &[u8]) -> bool {
+    let Some((&first, rest)) = pattern.split_first() else {
+        return name.is_empty();
+    };
+    if first == b'*' {
+        return (0..=name.len()).any(|skipped| matches_gitignore_name(rest, &name[skipped..]));
+    }
+    let Some((&ch, name)) = name.split_first() else {
+        return false;
+    };
+    let rest = match first {
+        b'?' => rest,
+        b'\\' => match rest.split_first() {
+            Some((&literal, rest)) if literal == ch => rest,
+            _ => return false,
+        },
+        b'[' => match match_gitignore_class(rest, ch) {
+            Some((true, rest)) => rest,
+            _ => return false,
+        },
+        literal if literal == ch => rest,
+        _ => return false,
+    };
+    matches_gitignore_name(rest, name)
+}
+
+/// Whether the class that starts after `[` holds `ch`, and what follows the class. `None` if it does not
+/// end or uses a name such as `[:alpha:]` that git does not know.
+fn match_gitignore_class(class: &[u8], ch: u8) -> Option<(bool, &[u8])> {
+    let (negated, mut rest) = match class.split_first()? {
+        (b'!' | b'^', rest) => (true, rest),
+        _ => (false, class),
+    };
+    let literal = |rest: &mut &[u8]| -> Option<u8> {
+        let (&first, tail) = rest.split_first()?;
+        *rest = tail;
+        if first != b'\\' {
+            return Some(first);
+        }
+        let (&escaped, tail) = rest.split_first()?;
+        *rest = tail;
+        Some(escaped)
+    };
+    let mut matched = false;
+    let mut is_first = true;
+    loop {
+        if rest.first() == Some(&b']') && !is_first {
+            return Some((matched != negated, &rest[1..]));
+        }
+        is_first = false;
+        if let Some(named) = rest.strip_prefix(b"[:") {
+            let end = named.windows(2).position(|pair| pair == b":]")?;
+            matched |= match &named[..end] {
+                b"alnum" => ch.is_ascii_alphanumeric(),
+                b"alpha" => ch.is_ascii_alphabetic(),
+                b"blank" => matches!(ch, b' ' | b'\t'),
+                b"cntrl" => ch.is_ascii_control(),
+                b"digit" => ch.is_ascii_digit(),
+                b"graph" => ch.is_ascii_graphic(),
+                b"lower" => ch.is_ascii_lowercase(),
+                b"print" => ch.is_ascii_graphic() || ch == b' ',
+                b"punct" => ch.is_ascii_punctuation(),
+                b"space" => ch.is_ascii_whitespace(),
+                b"upper" => ch.is_ascii_uppercase(),
+                b"xdigit" => ch.is_ascii_hexdigit(),
+                _ => return None,
+            };
+            rest = &named[end + 2..];
+            continue;
+        }
+        let low = literal(&mut rest)?;
+        let is_range = rest.first() == Some(&b'-') && rest.get(1).is_some_and(|b| *b != b']');
+        if is_range {
+            rest = &rest[1..];
+            let high = literal(&mut rest)?;
+            matched |= (low..=high).contains(&ch);
+        } else {
+            matched |= low == ch;
+        }
+    }
 }
 
 /// The `.gitignore` status for the report, and the file to write if it changes.
@@ -1261,6 +1426,19 @@ fn plan_gitignore(root: &Path, update: bool) -> Result<(&'static str, Option<Pla
     ))
 }
 
+/// Writes a planned file. One that did not exist when the files were planned is only ever created, so a
+/// file that another program wrote there since then stays.
+fn write_file(root: &Path, target: &Path, file: &PlannedFile) -> io::Result<()> {
+    let bytes = file.contents.as_bytes();
+    match file.previous {
+        Some(ref previous) => {
+            ensure_confined_parent_dir(root, target)?;
+            replace_file(target, bytes, Some(previous))
+        }
+        None => write_new_confined(root, target, bytes),
+    }
+}
+
 /// Writes a file atomically, with the permissions of the one it replaces.
 fn replace_file(target: &Path, bytes: &[u8], previous: Option<&Previous>) -> io::Result<()> {
     #[cfg(unix)]
@@ -1290,9 +1468,12 @@ fn write_files(root: &Path, files: &[PlannedFile]) -> Result<()> {
                 .take_while(|dir| *dir != root && !dir.exists())
                 .map(Path::to_path_buf),
         );
-        let written = ensure_confined_parent_dir(root, &target)
-            .and_then(|_| replace_file(&target, file.contents.as_bytes(), file.previous.as_ref()));
-        if let Err(err) = written {
+        if let Err(err) = write_file(root, &target, file) {
+            let err = if err.kind() == ErrorKind::AlreadyExists {
+                "another program created it just now".to_string()
+            } else {
+                err.to_string()
+            };
             let left = undo(root, &files[..index], &mut new_dirs);
             let outcome = if left.is_empty() {
                 "nothing was changed".to_string()
@@ -1447,6 +1628,11 @@ mod tests {
             "!.deja/\n.deja/",
             ".*",
             "!.deja\n*",
+            r"\.deja/",
+            r"\.d[a-f]j\a",
+            "[[:punct:]]deja",
+            "[!a]deja",
+            ".deja\n!.deja\\ ",
         ] {
             assert!(ignores_deja(yes), "{yes:?}");
         }
@@ -1459,9 +1645,73 @@ mod tests {
             ".deja/\n!/.deja/",
             ".deja\n!.*",
             "{.deja}",
+            ".deja/\n!\\.deja/",
+            "\\#.deja",
+            ".deja\\",
+            "[^.]deja",
+            "[.deja",
+            ".deja\\ ",
         ] {
             assert!(!ignores_deja(no), "{no:?}");
         }
+    }
+
+    #[test]
+    fn gitignore_rules_mean_what_git_says() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("deja-init-git-{}", std::process::id()));
+        fs::create_dir_all(root.join(".deja")).unwrap();
+        let git = |args: &[&str]| Command::new("git").args(args).current_dir(&root).output();
+        if !git(&["init", "-q"]).is_ok_and(|out| out.status.success()) {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        for rules in [
+            ".deja/",
+            ".deja/\n!\\.deja/",
+            "\\.deja/\n",
+            ".deja\\/",
+            ".deja\\",
+            ".deja\\ ",
+            ".deja/ \r\n",
+            ".deja\n!.de\\ja",
+            "\\!.deja",
+            "[.]deja",
+            "[!.]deja",
+            "[^a-c]deja",
+            "[]-a.]deja",
+            "[[:punct:]]deja",
+            "[[:nope:]]deja",
+            "[.deja",
+            ".dej[a-",
+            ".*\n!.d??a",
+            "{.deja}",
+            " .deja",
+            "/.deja\n#!.deja",
+        ] {
+            fs::write(root.join(GITIGNORE_FILE), rules).unwrap();
+            let out = git(&["check-ignore", "-q", "--no-index", ".deja/"]).unwrap();
+            assert_eq!(ignores_deja(rules), out.status.success(), "{rules:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_appeared_after_planning_is_kept() {
+        let dir = std::env::temp_dir().join(format!("deja-init-raced-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let contents = vec![
+            (CONFIG_FILE, "ours".to_string()),
+            (MANIFEST_FILE, "ours".to_string()),
+        ];
+        let files = plan_files(&root, contents, true).ok().unwrap();
+        fs::write(root.join(MANIFEST_FILE), "theirs").unwrap();
+        let err = write_files(&root, &files).expect_err("the manifest is there now");
+        assert!(err.message.contains("just now"), "{}", err.message);
+        assert_eq!(fs::read(root.join(MANIFEST_FILE)).unwrap(), b"theirs");
+        assert!(!root.join(CONFIG_FILE).exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

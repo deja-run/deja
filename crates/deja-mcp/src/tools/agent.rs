@@ -1,25 +1,29 @@
 //! `deja_heal`, `deja_fix` and `deja_verify`, and the failure evidence that `deja_fix` reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
 use deja_core::{
     RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, ReceiptSubject, SourceDiff, VerificationReceipt,
-    format_fix_markdown, format_receipt_markdown, secret_floor,
+    WalkManifest, format_fix_markdown, format_receipt_markdown, is_receipt_text, secret_floor,
 };
 use deja_explore::{
     ApplyContext, ApplyError, ElementChooser, FAILURES_DIR, FlowName, FlowOwner, HealLimits,
-    HealRequest, HealStatus, ModelChooser, apply_heal, check_added_forbidden_values,
-    diagnose_failure, heal_flow, is_healed_closure, load_failure, manifest_sha256, resolve_flow,
-    stored_closure, stored_walk,
+    HealReport, HealRequest, HealStatus, ModelChooser, apply_heal, check_added_forbidden_values,
+    diagnose_failure, heal_flow, is_healed_closure, keep_fixed_words, load_failure, manifest_index,
+    manifest_sha256, resolve_flow, stored_closure, stored_walk,
 };
+use deja_flow::closure_env;
 
 use super::*;
-use crate::fs_safe::{verify_no_symlink_components, write_private_confined};
+use crate::fs_safe::{
+    read_bytes_nofollow_bounded, verify_no_symlink_components, write_private_confined,
+};
 
 const MAX_CANDIDATE_YAML_BYTES: usize = 256 * 1024;
 const MAX_HEAL_CHANGED_STEPS: u64 = 50;
 const MAX_VERIFY_GOALS: usize = 200;
+const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
 const RECEIPT_PATH: &str = ".deja/receipts/latest.json";
 
 /// A tool that stopped: error code and message.
@@ -100,12 +104,28 @@ pub(super) fn definitions() -> Vec<Value> {
 /// The server's redaction, which also hides the secret flow variables of the configuration. For what
 /// quotes a flow or the screen, where such a value can have been typed.
 pub(super) fn flow_redaction(config: &McpServerConfig) -> RedactionContext {
+    flow_redaction_with(config, &BTreeSet::new())
+}
+
+/// [`flow_redaction`] that also hides the secret variables in `flow_env`, which a flow sets itself.
+fn flow_redaction_with(
+    config: &McpServerConfig,
+    flow_env: &BTreeSet<(String, String)>,
+) -> RedactionContext {
     let mut hidden = config.forbidden_values.clone();
-    hidden.extend(config.env.iter().filter_map(|(name, value)| {
-        let is_secret = secret_floor(name).is_some_and(|floor| value.chars().count() >= floor);
-        // `${NAME}` only refers to a value.
-        (is_secret && !value.starts_with("${")).then(|| value.clone())
-    }));
+    let flow_env = flow_env.iter().map(|(name, value)| (name, value));
+    hidden.extend(
+        config
+            .env
+            .iter()
+            .chain(flow_env)
+            .filter_map(|(name, value)| {
+                let is_secret =
+                    secret_floor(name).is_some_and(|floor| value.chars().count() >= floor);
+                // `${NAME}` only refers to a value.
+                (is_secret && !value.starts_with("${")).then(|| value.clone())
+            }),
+    );
     RedactionContext::new(
         &config.canonical_workspace_root,
         config.home_dir.as_deref(),
@@ -278,12 +298,57 @@ impl HealArgs {
     }
 }
 
+/// Every key that the result of `deja_heal` can have. A secret can be equal to one, and tools read them.
+const HEAL_KEYS: &[&str] = &[
+    "affectedFiles",
+    "after",
+    "applied",
+    "assertionsExecuted",
+    "assertionsSha256",
+    "attemptId",
+    "autoCommit",
+    "before",
+    "category",
+    "changedSteps",
+    "cleanState",
+    "closureSha256",
+    "confidence",
+    "contents",
+    "detail",
+    "diff",
+    "durationMs",
+    "flowPath",
+    "goal",
+    "id",
+    "kind",
+    "line",
+    "modelCalls",
+    "notes",
+    "passed",
+    "patchPath",
+    "path",
+    "recorded",
+    "replacements",
+    "role",
+    "runs",
+    "schemaVersion",
+    "score",
+    "source",
+    "status",
+    "text",
+    "uniqueId",
+    "uniqueText",
+    "verification",
+    "warning",
+    "writtenFiles",
+];
+
 pub(super) async fn handle_heal(
     ctx: &ToolContext,
     raw_args: Value,
     cancel: &CancellationToken,
 ) -> ToolDispatchResult {
-    let redaction = flow_redaction(&ctx.config);
+    let mut redaction = flow_redaction(&ctx.config);
     let args = match HealArgs::parse(&raw_args) {
         Ok(args) => args,
         Err(message) => return respond(&redaction, Err(invalid(message))),
@@ -295,7 +360,7 @@ pub(super) async fn handle_heal(
     };
     let result = match SqliteWalkStore::open_writable(store_options(&ctx.config)) {
         Ok(store) => {
-            let result = heal(ctx, &args, &redaction, &store, &mut session, cancel).await;
+            let result = heal(ctx, &args, &mut redaction, &store, &mut session, cancel).await;
             store.close();
             result
         }
@@ -305,7 +370,15 @@ pub(super) async fn handle_heal(
         session.teardown_driver().await;
     }
     session.release_daemon_lease_if_any().await;
-    respond(&redaction, result)
+    match result {
+        Ok(Some((report, payload))) => {
+            let mut shown = redaction.redact_json_keeping_keys(&payload, HEAL_KEYS);
+            keep_fixed_words(&report, &mut shown);
+            ToolDispatchResult::Response(tool_response_as_is(shown, false))
+        }
+        Ok(None) => ToolDispatchResult::Cancelled,
+        Err(stopped) => respond(&redaction, Err(stopped)),
+    }
 }
 
 /// The rules that every flow run over MCP follows.
@@ -339,15 +412,16 @@ fn check_policy(
     Ok(())
 }
 
-/// `None` if the heal was cancelled.
+/// The report and the answer with it, or `None` if the heal was cancelled. Adds the secrets of the flow to
+/// `redaction` as soon as the flow is known.
 async fn heal(
     ctx: &ToolContext,
     args: &HealArgs,
-    redaction: &RedactionContext,
+    redaction: &mut RedactionContext,
     store: &SqliteWalkStore,
     session: &mut WarmSessionState,
     cancel: &CancellationToken,
-) -> Result<Option<Value>, Stopped> {
+) -> Result<Option<(HealReport, Value)>, Stopped> {
     let config = &ctx.config;
     let root = &config.canonical_workspace_root;
     let store_error = |err: StoreError| (err.code(), err.to_string());
@@ -374,6 +448,10 @@ async fn heal(
     let identity = make_walk_identity(config, &goal, fingerprint.clone());
     let flow =
         resolve_flow(root, name, &identity, Some(store), consumer.as_ref()).map_err(store_error)?;
+    // From here on, texts can quote the flow, which can set variables of its own.
+    let flow_env = closure_env(&flow.closure, &config.env, &BTreeMap::new());
+    *redaction = flow_redaction_with(config, &flow_env);
+    let redaction = &*redaction;
     verify_closure_files_nofollow(root, &flow.closure)
         .map_err(|message| ("PATH_CONFINEMENT", message))?;
     check_policy(config, &flow.closure, &flow.owner, consumer.is_some())?;
@@ -468,7 +546,7 @@ async fn heal(
         })?;
         payload["applied"] = json!(applied);
     }
-    Ok(Some(payload))
+    Ok(Some((report, payload)))
 }
 
 // ---------------------------------------------------------------------------
@@ -627,13 +705,29 @@ async fn verify(
         }),
         None => Ok(None),
     };
-    let manifest = manifest_hash()?;
+    // The digest and the positions of the goals come from the same bytes.
+    let snapshot = consumer.as_ref().map(ConsumerFlows::snapshot).transpose();
+    let snapshot = snapshot.map_err(|err| (err.code(), err.to_string()))?;
+    let (walks, manifest) = snapshot.map(|s| (s.manifest, s.sha256)).unzip();
+    let manifest = manifest.flatten();
 
     // An old receipt must not outlive a verification that does not finish.
     let receipt_path = root.join(RECEIPT_PATH);
     let segments: Vec<String> = RECEIPT_PATH.split('/').map(str::to_string).collect();
     match verify_no_symlink_components(root, &segments) {
-        Ok(path) => fs::remove_file(path).map_err(|err| ("OUTPUT_ERROR", err.to_string()))?,
+        Ok(path) => {
+            let is_receipt = read_bytes_nofollow_bounded(&path, MAX_RECEIPT_BYTES, false)
+                .is_ok_and(|bytes| is_receipt_text(&String::from_utf8_lossy(&bytes)));
+            if !is_receipt {
+                return Err((
+                    "OUTPUT_ERROR",
+                    format!(
+                        "`{RECEIPT_PATH}` is not a receipt, so it is not replaced; move it away first"
+                    ),
+                ));
+            }
+            fs::remove_file(path).map_err(|err| ("OUTPUT_ERROR", err.to_string()))?;
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(("PATH_CONFINEMENT", format!("`{RECEIPT_PATH}`: {err}"))),
     }
@@ -675,8 +769,17 @@ async fn verify(
                 "reportPath": result["reportPath"],
             }));
         }
+        let shown = redaction.redact_str(goal);
+        let goal_redacted = shown != *goal;
+        let index = |walks: &WalkManifest| {
+            let goal = normalize_goal(goal).ok()?;
+            let identity = make_walk_identity(config, &goal, String::new());
+            manifest_index(walks, &goal.text, &identity)
+        };
         entries.push(ReceiptGoalEntry {
-            goal: redaction.redact_str(goal),
+            goal_redacted,
+            manifest_index: walks.as_ref().filter(|_| goal_redacted).and_then(index),
+            goal: shown,
             outcome: if passed {
                 RECEIPT_OUTCOME_PASSED.to_string()
             } else {

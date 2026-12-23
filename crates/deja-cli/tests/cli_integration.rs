@@ -13914,7 +13914,8 @@ async fn explore_writes_verifies_and_remembers_a_flow() {
     let (code, ..) = deja_graph(&ws, &["graph", "path", "launch", "Dark mode"]).await;
     assert_eq!(code, 0);
 
-    // Without `--out` the flow is only printed, and nothing is left behind.
+    // Without `--out` the flow is only printed, and nothing is left behind or replaced.
+    ws.write(".deja/explore/other.yaml", "of another run");
     let goal = ["explore", "settings", "--deterministic", "--remember"];
     let (code, stdout, stderr, _) = deja_with(&ws, little_app(account), &goal).await;
     assert_eq!(code, 0, "{stdout}{stderr}");
@@ -13923,7 +13924,9 @@ async fn explore_writes_verifies_and_remembers_a_flow() {
         "{stdout}"
     );
     let staged = fs::read_dir(ws.path.join(".deja/explore")).unwrap().count();
-    assert_eq!(staged, 0);
+    assert_eq!(staged, 1);
+    let other = fs::read_to_string(ws.path.join(".deja/explore/other.yaml")).unwrap();
+    assert_eq!(other, "of another run");
 
     // An unreachable goal writes and remembers nothing.
     let args = [

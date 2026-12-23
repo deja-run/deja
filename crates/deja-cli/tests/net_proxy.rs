@@ -115,6 +115,12 @@ fn answer(mut stream: TcpStream, hit: usize) {
         status = "404 Not Found";
         b"nothing".to_vec()
     };
+    if let Some(code) = path.strip_prefix("/bodyless/") {
+        let head =
+            format!("HTTP/1.1 {code} X\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        return;
+    }
     let head = format!(
         "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -395,10 +401,17 @@ fn encoded_answers_reach_the_client_but_not_the_cassette() {
     }
     let plain = proxy.get(&format!("{}/encoded/Identity", backend.origin));
     assert_eq!(plain.body, b"plain body-secret");
+    // These have no body in which a secret could hide.
+    let head = proxy.send("HEAD", &format!("{}/encoded/gzip", backend.origin), "", "");
+    assert_eq!(head.headers("content-encoding"), ["gzip"]);
+    for status in [204, 304] {
+        let bodyless = proxy.get(&format!("{}/bodyless/{status}", backend.origin));
+        assert_eq!(bodyless.status(), status);
+    }
     let (stats, stderr) = proxy.stop();
     assert_eq!(
         (&stats["recorded"], &stats["unrecorded"], &stats["encoded"]),
-        (&1.into(), &4.into(), &4.into())
+        (&4.into(), &4.into(), &4.into())
     );
     assert!(stderr.contains("4 answer(s) had a Content-Encoding"));
     assert!(!stderr.contains("too large"), "{stderr}");
@@ -407,7 +420,7 @@ fn encoded_answers_reach_the_client_but_not_the_cassette() {
     let text = fs::read_to_string(dir.0.join("a.json")).unwrap();
     let cassette: Value = serde_json::from_str(&text).unwrap();
     let entries = cassette["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{text}");
+    assert_eq!(entries.len(), 4, "{text}");
     assert!(entries[0].to_string().contains("/encoded/Identity"));
     // `H4sI` is how every gzip body starts in Base64.
     for leaked in ["body-secret", "H4sI"] {
@@ -563,6 +576,49 @@ fn unsafe_paths_and_bad_rules_are_refused_before_anything_runs() {
     }
     let package = fs::read_to_string(work.join("package.json")).unwrap();
     assert_eq!(package, "{\"name\":\"shop\"}");
+}
+
+#[test]
+fn a_network_setup_failure_replaces_a_stale_junit_file() {
+    let dir = TempDir::new("junit");
+    let config = r#"{"workspaceRoot":".","platform":"web","appId":"http://127.0.0.1:9","adapter":"maestro-web/v1","browser":"chromium","device":"chromium","buildPath":"app.txt","junit":"config.xml"}"#;
+    fs::write(dir.0.join("deja.config.json"), config).unwrap();
+    fs::write(dir.0.join("app.txt"), "app").unwrap();
+    fs::create_dir(dir.0.join("flows")).unwrap();
+    fs::write(
+        dir.0.join("flows/a.yaml"),
+        "appId: http://127.0.0.1:9\n---\n- launchApp\n",
+    )
+    .unwrap();
+    for command in [
+        &["run", "checkout"][..],
+        &["run", "--all"],
+        &["test", "flows"],
+    ] {
+        for (junit, flag) in [
+            ("config.xml", &[][..]),
+            ("cli.xml", &["--junit", "cli.xml"]),
+        ] {
+            fs::write(dir.0.join(junit), "<testsuite failures=\"0\"/>").unwrap();
+            let args = [command, &["--replay-net", "gone.json"], flag].concat();
+            let out = run(&dir.0, &args);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?} {stderr}");
+            assert!(stderr.contains("cannot read cassette"), "{args:?} {stderr}");
+            let xml = fs::read_to_string(dir.0.join(junit)).unwrap();
+            assert!(xml.contains("cannot read cassette"), "{args:?} {xml}");
+        }
+    }
+    // A command would delete its own output first, so a cassette cannot be one.
+    fs::write(dir.0.join("tape.json"), "{}").unwrap();
+    for flag in ["--record-net", "--replay-net"] {
+        let out = run(
+            &dir.0,
+            &["test", "flows", flag, "tape.json", "--junit", "tape.json"],
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(fs::read_to_string(dir.0.join("tape.json")).unwrap(), "{}");
+    }
 }
 
 #[test]

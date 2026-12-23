@@ -17,7 +17,7 @@ use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
 use crate::net_proxy::{
-    NetMode, NetOutcome, NetProxy, NetProxyOptions, load_cassette, save_cassette,
+    NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette, save_cassette,
 };
 use crate::output::RedactionContext;
 
@@ -29,22 +29,33 @@ pub struct NetSession {
     pub signature: String,
     /// Whether restoring a checkpoint, which skips requests, leaves later answers as they are.
     pub allows_checkpoints: bool,
+    /// Why there is no proxy. The command then reports this like its own errors, also in its JUnit file,
+    /// and runs nothing.
+    pub failure: Option<String>,
 }
 
 /// How the proxy was asked to work, after all checks.
 struct Plan {
     mode: NetMode,
     faults: Vec<FaultRule>,
-    record_to: Option<PathBuf>,
+    record_to: Option<Recording>,
     signature: String,
     allows_checkpoints: bool,
+}
+
+/// Where a recording goes.
+#[derive(Debug, Clone)]
+struct Recording {
+    path: PathBuf,
+    /// The cassette that was already there.
+    original: Option<OriginalCassette>,
 }
 
 /// Reads the flags. `check_record_path` returns the path to write to.
 fn plan(
     flags: &NetFlags,
     cwd: &Path,
-    check_record_path: impl FnOnce(&Path) -> Result<PathBuf, String>,
+    check_record_path: impl FnOnce(&Path) -> Result<Recording, String>,
 ) -> Result<Plan, String> {
     // `--offline` comes first, so that no other rule can make an exception.
     let mut faults = Vec::new();
@@ -81,22 +92,21 @@ fn plan(
 }
 
 /// Refuses to record over anything that is not a cassette, and anywhere outside `root`.
-fn check_record_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+fn check_record_path(root: &Path, path: &Path) -> Result<Recording, String> {
     let shown = path.display();
     if path.extension().is_none_or(|extension| extension != "json") {
         return Err(format!("the cassette path must end in `.json`: {shown}"));
     }
-    match path.symlink_metadata() {
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!("refusing to replace a link or directory: {shown}"));
-        }
-        Ok(_) => {
-            load_cassette(path).map_err(|err| {
+    let original =
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("refusing to replace a link or directory: {shown}"));
+            }
+            Ok(_) => Some(OriginalCassette::read(path).map_err(|err| {
                 format!("refusing to replace a file that is not a cassette: {err}")
-            })?;
-        }
-        Err(_) => {}
-    }
+            })?),
+            Err(_) => None,
+        };
     let resolved = resolve_with_nearest_ancestor(path)
         .map_err(|err| format!("cannot resolve cassette path {shown}: {err}"))?;
     if !path_inside(root, &resolved) {
@@ -105,7 +115,10 @@ fn check_record_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
             root.display()
         ));
     }
-    Ok(resolved)
+    Ok(Recording {
+        path: resolved,
+        original,
+    })
 }
 
 /// What [`begin`] needs to know about the command it works for.
@@ -127,13 +140,16 @@ pub struct NetRequest<'a> {
 
 /// A run whose network goes through the proxy.
 pub struct ActiveNet {
-    proxy: NetProxy,
-    record: Option<(PathBuf, PathBuf)>,
+    /// `None` when it could not be started.
+    proxy: Option<NetProxy>,
+    record: Option<(PathBuf, Recording)>,
     redaction: RedactionContext,
     deps: CliDeps,
 }
 
-/// Starts the proxy when a network flag was given. `Err` is an exit code, and the error is printed.
+/// Starts the proxy when a network flag was given. If that fails, the command still has to run: it finds
+/// the reason in [`NetSession::failure`] and reports it. `Err` is an exit code, and the error is printed.
+/// That is only for a cassette that the command itself could overwrite.
 pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<ActiveNet>, u8> {
     let NetRequest {
         command,
@@ -166,17 +182,58 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             EXIT_USAGE_OR_CONFIG,
         )
     };
-    let env_overrides =
-        parse_env_args(env).map_err(|err| refuse(&early_redaction, "USAGE_ERROR", &err))?;
-    let config = load_config(&LoadConfigOptions {
+    // A command prepares its own outputs, which would delete a cassette with the same path.
+    let refuse_shared_path = |junit: Option<&Path>, redaction: &RedactionContext| {
+        let resolve = |path: &Path| {
+            let path = lexical_normalize(&deps.cwd.join(path));
+            resolve_with_nearest_ancestor(&path).unwrap_or(path)
+        };
+        for (flag, cassette) in [
+            ("--record-net", &flags.record_net),
+            ("--replay-net", &flags.replay_net),
+        ] {
+            let Some(cassette) = cassette.as_deref().map(resolve) else {
+                continue;
+            };
+            let mut outputs = outputs.iter().copied().chain([junit]).flatten();
+            if outputs.any(|output| resolve(output) == cassette) {
+                let message = format!("`{flag}` and another output have the same path");
+                return Err(refuse(redaction, "NET_ERROR", &message));
+            }
+        }
+        Ok(())
+    };
+    refuse_shared_path(junit, &early_redaction)?;
+    let failed = |redaction: RedactionContext, message: &str| {
+        let mut run_deps = deps.clone();
+        run_deps.net = Some(Arc::new(NetSession {
+            proxy_url: String::new(),
+            signature: String::new(),
+            allows_checkpoints: false,
+            failure: Some(redaction.redact_str(message)),
+        }));
+        Ok(Some(ActiveNet {
+            proxy: None,
+            record: None,
+            redaction,
+            deps: run_deps,
+        }))
+    };
+    let env_overrides = match parse_env_args(env) {
+        Ok(env) => env,
+        Err(err) => return failed(early_redaction, &err),
+    };
+    let config = match load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
         capability,
         device_override: device.map(str::trim),
         build_override: None,
         env: &deps.env,
-    })
-    .map_err(|err| refuse(&early_redaction, "CONFIG_ERROR", &err.to_string()))?;
+    }) {
+        Ok(config) => config,
+        Err(err) => return failed(early_redaction, &err.to_string()),
+    };
     let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
@@ -187,32 +244,30 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
     );
 
     let root = config.workspace_root.clone();
+    refuse_shared_path(junit.or(config.junit.as_deref()), &redaction)?;
     let plan = plan(flags, &deps.cwd, |path| {
-        let path = check_record_path(&root, path)?;
-        validate_explicit_output_path(&path, "--record-net", &config, None, &[])?;
-        let junit = junit.or(config.junit.as_deref());
-        let is_taken = outputs.into_iter().chain([junit]).flatten().any(|output| {
-            let output = lexical_normalize(&deps.cwd.join(output));
-            resolve_with_nearest_ancestor(&output).unwrap_or(output) == path
-        });
-        if is_taken {
-            return Err("`--record-net` and another output have the same path".to_string());
-        }
-        Ok(path)
-    })
-    .map_err(|err| refuse(&redaction, "NET_ERROR", &err))?;
+        let recording = check_record_path(&root, path)?;
+        validate_explicit_output_path(&recording.path, "--record-net", &config, None, &[])?;
+        Ok(recording)
+    });
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(err) => return failed(redaction, &err),
+    };
 
-    let proxy = NetProxy::start(NetProxyOptions {
+    let started = NetProxy::start(NetProxyOptions {
         mode: plan.mode,
         faults: plan.faults,
         port: 0,
         redaction: redaction.clone(),
     })
-    .await
-    .map_err(|err| {
-        let message = format!("cannot start the network proxy: {err}");
-        refuse(&redaction, "NET_ERROR", &message)
-    })?;
+    .await;
+    let proxy = match started {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            return failed(redaction, &format!("cannot start the network proxy: {err}"));
+        }
+    };
 
     if config.platform != "web" {
         deps.output.writeln_stderr(&format!(
@@ -225,14 +280,15 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         proxy_url: proxy.url(),
         signature: plan.signature,
         allows_checkpoints: plan.allows_checkpoints,
+        failure: None,
     }));
     if config.platform == "web" {
         // The address of the proxy is a launch argument of the browser, so a warm one is of no use.
         run_deps.driver_factory = Arc::clone(&deps.driver_factory).without_daemon();
     }
     Ok(Some(ActiveNet {
-        proxy,
-        record: plan.record_to.map(|path| (root, path)),
+        proxy: Some(proxy),
+        record: plan.record_to.map(|recording| (root, recording)),
         redaction,
         deps: run_deps,
     }))
@@ -247,11 +303,19 @@ impl ActiveNet {
 
     /// Stops the proxy, writes the cassette, and returns the exit code of the whole command.
     pub async fn finish(self, exit_code: u8) -> u8 {
-        let outcome = self.proxy.stop().await;
+        let Some(proxy) = self.proxy else {
+            // The command reported the failure, and must not pass in any case.
+            return if exit_code == EXIT_OK {
+                EXIT_USAGE_OR_CONFIG
+            } else {
+                exit_code
+            };
+        };
+        let outcome = proxy.stop().await;
         let record = self
             .record
             .as_ref()
-            .map(|(root, path)| (root.as_path(), path.as_path()));
+            .map(|(root, recording)| (root.as_path(), recording));
         let saved = report(&outcome, record, &self.redaction, &self.deps);
         if outcome.stats.requests == 0 {
             self.deps
@@ -269,7 +333,7 @@ impl ActiveNet {
 /// Writes the recording and prints what happened. Returns `false` when a recording could not be saved.
 fn report(
     outcome: &NetOutcome,
-    record: Option<(&Path, &Path)>,
+    record: Option<(&Path, &Recording)>,
     redaction: &RedactionContext,
     deps: &CliDeps,
 ) -> bool {
@@ -310,14 +374,15 @@ fn report(
             stats.upstream_errors
         ));
     }
-    let (Some((root, path)), Some(cassette)) = (record, &outcome.cassette) else {
+    let (Some((root, Recording { path, original })), Some(cassette)) = (record, &outcome.cassette)
+    else {
         return true;
     };
     if cassette.entries.is_empty() {
         say("deja warning: nothing was recorded, so no cassette was written");
         return true;
     }
-    match save_cassette(root, path, cassette) {
+    match save_cassette(root, path, cassette, original.as_ref()) {
         Ok(()) => {
             say(&format!("deja net: wrote {}", path.display()));
             true
@@ -394,7 +459,10 @@ async fn proxy(
 
     deps.cancel.cancelled().await;
     let outcome = proxy.stop().await;
-    let record = plan.record_to.as_deref().map(|path| (root.as_path(), path));
+    let record = plan
+        .record_to
+        .as_ref()
+        .map(|recording| (root.as_path(), recording));
     let saved = report(&outcome, record, redaction, deps);
     if json_mode {
         deps.output.writeln_stdout(

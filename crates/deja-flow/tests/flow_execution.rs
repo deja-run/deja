@@ -6052,6 +6052,52 @@ async fn records_the_screens_around_each_action() {
 }
 
 #[tokio::test]
+async fn a_flow_that_only_looks_records_its_screen() {
+    let flow =
+        "appId: dev.deja.checkout\n---\n- assertVisible: Welcome\n- assertVisible: Settings\n";
+    let mut runs = Vec::new();
+    for record in [true, false] {
+        let ws = TempDir::new("observe-look");
+        let (mut config, log) = observed_run_config(&ws);
+        if !record {
+            config.step_observations = None;
+        }
+        let driver = observed_driver();
+        let outcome = FlowExecutor::new(config)
+            .execute_yaml(&driver, flow, &CancellationToken::new())
+            .await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        runs.push(driver.events());
+        if record {
+            let graph = to_graph(&log.take());
+            let titles: Vec<&str> = graph.screens.iter().map(|s| s.title.as_str()).collect();
+            assert_eq!(titles, ["Welcome"]);
+            assert_eq!(graph.screens[0].app_id, "dev.deja.checkout");
+            assert!(graph.edges.is_empty());
+        }
+    }
+    assert_eq!(runs[0], runs[1], "without extra driver calls");
+}
+
+#[tokio::test]
+async fn an_ignored_failure_is_recorded_as_a_failure() {
+    let ws = TempDir::new("observe-optional");
+    let (config, log) = observed_run_config(&ws);
+    let flow = "appId: dev.deja.checkout\n---\n- launchApp\n- assertVisible: Welcome\n\
+        - scrollUntilVisible:\n    element: Nowhere\n    timeout: 50\n    optional: true\n";
+    let outcome = FlowExecutor::new(config)
+        .execute_yaml(&observed_driver(), flow, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let graph = to_graph(&log.take());
+    let last = graph.edges.last().unwrap();
+    assert!(!last.succeeded, "{last:?}");
+    assert_eq!(last.edge.action_kind.as_str(), "scroll");
+    // Tells it apart from a plain `scroll`, which leaves the selector empty.
+    assert!(last.edge.selector.starts_with("gesture="), "{last:?}");
+}
+
+#[tokio::test]
 async fn recording_adds_no_driver_calls() {
     // The flow without its failing last step, whose number of polls depends on time.
     let flow = OBSERVED_FLOW.split("- tapOn:\n").next().unwrap();
@@ -6184,7 +6230,8 @@ fn text_typed_into_a_field_is_neither_observed_nor_a_new_screen() {
         let step = |action_kind, before: &Arc<UiHierarchy>, target| deja_flow::StepObservation {
             app_id: "dev.deja.checkout".to_string(),
             before: Some(Arc::clone(before)),
-            action_kind,
+            action_kind: Some(action_kind),
+            gesture: None,
             selector: None,
             target,
             after: Some(Arc::clone(&filled)),

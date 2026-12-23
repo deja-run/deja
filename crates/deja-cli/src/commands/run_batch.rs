@@ -723,6 +723,20 @@ async fn run_batch_inner(
             EXIT_USAGE_OR_CONFIG,
         );
     }
+    if let Some(message) = config.net_failure() {
+        return emit_early_exec_error(
+            deps,
+            command_name,
+            "batch",
+            effective_junit.as_deref(),
+            json_mode,
+            args.summary,
+            &redaction,
+            "NET_ERROR",
+            message,
+            EXIT_USAGE_OR_CONFIG,
+        );
+    }
 
     let trace_root =
         match resolve_trace_root(args.trace.as_ref(), &deps.cwd, &config.workspace_root) {
@@ -1857,6 +1871,18 @@ async fn acquire_manifest_lock_cancellable<'a>(
         return None;
     }
     Some(guard)
+}
+
+/// Runs `apply` while holding the manifest lock, unless the run is cancelled first.
+async fn apply_with_manifest_lock<T>(
+    manifest_mutex: &AsyncMutex<()>,
+    cancel: &CancellationToken,
+    apply: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match acquire_manifest_lock_cancellable(manifest_mutex, cancel).await {
+        Some(_guard) => apply(),
+        None => Err("the run was cancelled".to_string()),
+    }
 }
 
 async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
@@ -3030,19 +3056,24 @@ async fn heal_suite_flow(
                 ))
             } else if heal.apply {
                 // One flow at a time, since flows can share files and all share the manifest.
-                let _guard = ctx.manifest_mutex.lock().await;
-                apply_report(
-                    &ctx.config,
-                    &ctx.redaction,
-                    &resolved,
-                    &report,
-                    identity,
-                    runtime,
-                    Some(store),
-                    consumer.as_ref(),
-                )
-                .map(|applied| (report, Some(applied)))
-                .map_err(|(_, err)| format!("the verified repair was not written: {err}"))
+                let applied =
+                    apply_with_manifest_lock(&ctx.manifest_mutex, &ctx.deps.cancel, || {
+                        apply_report(
+                            &ctx.config,
+                            &ctx.redaction,
+                            &resolved,
+                            &report,
+                            identity,
+                            runtime,
+                            Some(store),
+                            consumer.as_ref(),
+                        )
+                        .map_err(|(_, err)| err)
+                    })
+                    .await;
+                applied
+                    .map(|applied| (report, Some(applied)))
+                    .map_err(|err| format!("the verified repair was not written: {err}"))
             } else {
                 Ok((report, None))
             }
@@ -3369,6 +3400,25 @@ mod tests {
             .unwrap();
         assert!(!acquired);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_suite_repair_that_waits_for_the_manifest_stops_when_cancelled() {
+        let mutex = AsyncMutex::new(());
+        let cancel = CancellationToken::new();
+        let written = apply_with_manifest_lock(&mutex, &cancel, || Ok("written")).await;
+        assert_eq!(written, Ok("written"));
+
+        let _held = mutex.lock().await;
+        let waiting = apply_with_manifest_lock(&mutex, &cancel, || -> Result<(), String> {
+            panic!("nothing may be written")
+        });
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(waiting, async { cancel.cancel() })
+        })
+        .await
+        .expect("must not wait for the lock");
+        assert!(result.unwrap_err().contains("cancelled"));
     }
 
     #[tokio::test]

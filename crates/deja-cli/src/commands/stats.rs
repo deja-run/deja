@@ -10,7 +10,8 @@ use deja_core::audit::{baseline_p95, exceeds_baseline, p95};
 use deja_core::normalize_goal;
 use deja_store::{
     RunEventFilter, RunEventStatus, SQLITE_MEMORY_PATH, SqliteStoreOptions, SqliteWalkStore,
-    StoreError, StoredRunEvent, canonical_metadata_target, store_metadata_path, validate_store_id,
+    StoreError, StoredRunEvent, canonical_metadata_target, parse_rfc3339_utc, store_metadata_path,
+    validate_store_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -351,8 +352,8 @@ fn budget_checks(events: &[StoredRunEvent], budgets: Budgets) -> Vec<BudgetCheck
                 .copied()
                 .filter(|run| run.event.status == RunEventStatus::Passed)
                 .collect();
-            // Several stores are read one after the other.
-            passed.sort_by(|a, b| a.event.created_at.cmp(&b.event.created_at));
+            // Several stores are read one after the other. As text, `00:00:00Z` is after `00:00:00.5Z`.
+            passed.sort_by_key(|run| parse_rfc3339_utc(&run.event.created_at));
             let durations: Vec<u64> = passed.iter().map(|run| run.event.duration_ms).collect();
             let (latest, earlier) = match durations.split_last() {
                 Some((latest, earlier)) => (Some(*latest), earlier),
@@ -667,6 +668,13 @@ mod tests {
         // The latest by time, whatever order the stores were read in.
         events.rotate_right(1);
         assert_eq!(status(&events, regression), BudgetStatus::Exceeded);
+
+        // By the instant, not by how it is written.
+        let mut written = runs("login", &[100, 900]);
+        written[0].event.created_at = "2026-01-01T00:00:00Z".to_string();
+        written[1].event.created_at = "2026-01-01T00:00:00.500Z".to_string();
+        let check = &budget_checks(&written, budgets(Some(500), None))[0];
+        assert_eq!(check.latest_duration_ms, Some(900));
 
         for event in &mut events {
             event.event.status = RunEventStatus::Failed;

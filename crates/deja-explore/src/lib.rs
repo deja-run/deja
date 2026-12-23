@@ -38,11 +38,14 @@ pub use frontier::GraphFrontierChooser;
 pub use heal::{
     CleanState, HEAL_REPORT_SCHEMA_VERSION, HealLimits, HealReport, HealRequest, HealSource,
     HealStatus, HealVerification, PatchedFile, VerifiedPatch, check_added_forbidden_values,
-    heal_flow,
+    heal_flow, keep_fixed_words,
 };
 pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
 pub use passive::{observe_run, record_run_graph};
-pub use receipt_check::{ReceiptCheck, ReceiptCheckContext, check_receipt, manifest_sha256};
+pub use receipt_check::{
+    ReceiptCheck, ReceiptCheckContext, ReceiptManifest, check_receipt, manifest_index,
+    manifest_sha256,
+};
 pub use screen::{candidate_elements, landmarks};
 pub use target::{FlowName, FlowOwner, ResolvedFlow, resolve_flow, stored_closure, stored_walk};
 

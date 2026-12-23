@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use deja_core::{
     GraphActionKind, GraphEdge, LAUNCH_SCREEN, ObservedElement, ScreenNode, UiTransitionGraph,
 };
-use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError};
+use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError, UNVERSIONED_GRAPH_BUILD};
 use rusqlite::Connection;
 
 struct Workspace(PathBuf);
@@ -231,6 +231,28 @@ fn rejects_rows_without_a_valid_identity() {
         Err(StoreError::InvalidTimestamp(_))
     ));
     assert!(load(&store, None).nodes.is_empty());
+}
+
+#[test]
+fn an_installed_app_has_its_own_bucket() {
+    let ws = Workspace::new("unversioned");
+    let store = ws.open();
+    let at = "2026-12-01T00:00:00Z";
+    store
+        .record_screen_observation(&node('a', '1', at, "Built"))
+        .unwrap();
+    let mut installed = node('b', '1', at, "Installed");
+    installed.last_build_fingerprint = UNVERSIONED_GRAPH_BUILD.to_string();
+    store.record_screen_observation(&installed).unwrap();
+
+    let screens = |build: Option<&str>| -> Vec<String> {
+        let graph = store.load_graph("dev.deja.app", "ios", build).unwrap();
+        let nodes = graph.nodes.into_iter();
+        nodes.map(|node| node.screen_fingerprint).collect()
+    };
+    assert_eq!(screens(Some(UNVERSIONED_GRAPH_BUILD)), [hex('b')]);
+    assert_eq!(screens(Some(&hex('1'))), [hex('a')]);
+    assert_eq!(screens(None).len(), 2);
 }
 
 #[test]

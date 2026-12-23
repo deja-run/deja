@@ -591,7 +591,11 @@ fn step_action(step: &FlatStep) -> String {
         // Here, how long it waits is the action.
         Some(YamlValue::Map(entries)) if step.command == "waitForAnimationToEnd" => {
             let timeout = entries.iter().filter(|(key, _)| key == "timeout");
-            YamlValue::Map(timeout.map(|(key, v)| (key.clone(), as_text(v))).collect())
+            YamlValue::Map(
+                timeout
+                    .map(|(key, v)| (key.clone(), as_integer(v)))
+                    .collect(),
+            )
         }
         Some(value) => long_form(value, main),
     };
@@ -615,7 +619,11 @@ fn long_form(value: &YamlValue, main: &str) -> YamlValue {
                     selector,
                 ) => long_form(selector, "text"),
                 ("containsDescendants", YamlValue::Seq(selectors)) => {
-                    YamlValue::Seq(selectors.iter().map(|s| long_form(s, "text")).collect())
+                    // All of them have to match, in any order.
+                    let mut selectors: Vec<YamlValue> =
+                        selectors.iter().map(|s| long_form(s, "text")).collect();
+                    selectors.sort_by_cached_key(canonical_json);
+                    YamlValue::Seq(selectors)
                 }
                 (_, value) => as_text(value),
             };
@@ -627,6 +635,18 @@ fn long_form(value: &YamlValue, main: &str) -> YamlValue {
 /// The parser reads `5` and `"5"` as the same text.
 fn as_text(value: &YamlValue) -> YamlValue {
     scalar_text(value).map_or_else(|| value.clone(), YamlValue::String)
+}
+
+/// The parser reads `500`, `"500"` and `"0500"` as the same time.
+fn as_integer(value: &YamlValue) -> YamlValue {
+    let text = as_text(value);
+    match &text {
+        YamlValue::String(digits) => match digits.trim().parse::<u64>() {
+            Ok(number) => YamlValue::String(number.to_string()),
+            Err(_) => text,
+        },
+        _ => text,
+    }
 }
 
 /// The first `key` that fewer steps of one segment have in `candidate`, and more steps of another.
@@ -913,6 +933,11 @@ pub struct ScoredCandidate {
     /// this is about [`selector_for`] the `id`, and not about equal ones.
     pub unique_id: bool,
     pub unique_text: bool,
+    /// How to write each of the two, so that it is unique.
+    #[serde(skip)]
+    spelling_of_id: Spelling,
+    #[serde(skip)]
+    spelling_of_text: Spelling,
 }
 
 /// Ranks the elements of a screen by how likely each is the one that `missing_selector` meant, best
@@ -991,16 +1016,19 @@ pub fn rank_selector_candidates(
             };
             candidates.iter().enumerate().filter(not_this)
         };
-        let unique_id = !candidate.id.is_empty() && {
-            let selector = selector_for("id", &candidate.id);
-            let id = SelectorPattern::new(&selector);
-            others().all(|(_, other)| !id.matches(&other.id))
+        // The first spelling that finds no other element.
+        let unique = |key: &str, value: &str, finds: &dyn Fn(&SelectorPattern<'_>) -> bool| {
+            Spelling::ALL.into_iter().find(|spelling| {
+                let selector = selector_for(key, value, *spelling);
+                !value.is_empty() && !finds(&SelectorPattern::new(&selector))
+            })
         };
-        let unique_text = !text.is_empty() && {
-            let selector = selector_for("text", text);
-            let text = SelectorPattern::new(&selector);
-            others().all(|(_, other)| !other.texts().any(|other| text.matches(other)))
-        };
+        let id = unique("id", &candidate.id, &|id| {
+            others().any(|(_, other)| id.matches(&other.id))
+        });
+        let unique_text = unique("text", text, &|text| {
+            others().any(|(_, other)| other.texts().any(|other| text.matches(other)))
+        });
         ranked.push((
             i,
             ScoredCandidate {
@@ -1008,8 +1036,10 @@ pub fn rank_selector_candidates(
                 text: Some(text.to_string()).filter(|text| !text.is_empty()),
                 role: Some(candidate.role.clone()).filter(|role| !role.is_empty()),
                 score: score as f32,
-                unique_id,
-                unique_text,
+                unique_id: id.is_some(),
+                unique_text: unique_text.is_some(),
+                spelling_of_id: id.unwrap_or_default(),
+                spelling_of_text: unique_text.unwrap_or_default(),
             },
         ));
     }
@@ -1252,19 +1282,35 @@ impl<'a> SelectorPattern<'a> {
     }
 }
 
+/// How a selector writes the characters that mean something in a pattern.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Spelling {
+    /// `Room \(new\)`
+    #[default]
+    Backslash,
+    /// `Room \x28new\x29`, for a screen where another element is called `Room \(new\)` to the letter. A
+    /// selector also finds the exact value.
+    Hex,
+}
+
+impl Spelling {
+    const ALL: [Self; 2] = [Self::Backslash, Self::Hex];
+}
+
 /// How a repair writes `value` as an `id` or text, so that it finds this value and no other. The dots of
 /// an `id` such as `com.example:id/save` stay as they are, like everyone writes them.
-fn selector_for(key: &str, value: &str) -> String {
+fn selector_for(key: &str, value: &str, spelling: Spelling) -> String {
     let is_plain = |ch: char| !REGEX_META.contains(&ch) || key == "id" && ch == '.';
     if value.chars().all(is_plain) {
         return value.to_string();
     }
     let mut escaped = String::with_capacity(value.len() + 8);
     for ch in value.chars() {
-        if REGEX_META.contains(&ch) {
-            escaped.push('\\');
+        match spelling {
+            _ if !REGEX_META.contains(&ch) => escaped.push(ch),
+            Spelling::Backslash => escaped.extend(['\\', ch]),
+            Spelling::Hex => escaped.push_str(&format!("\\x{:02x}", u32::from(ch))),
         }
-        escaped.push(ch);
     }
     escaped
 }
@@ -1379,15 +1425,25 @@ pub fn propose_deterministic_selector_patch_with(
         detail: detail.to_string(),
     };
 
-    let usable = |key: &'static str, value: &Option<String>, unique: bool| {
+    let usable = |key: &'static str, value: &Option<String>, unique: bool, spelling: Spelling| {
         value
             .as_ref()
             .filter(|value| unique && !value.contains("${") && !value.trim().is_empty())
-            .map(|value| (key, selector_for(key, value)))
+            .map(|value| (key, selector_for(key, value, spelling)))
             .filter(|(_, selector)| selector.len() <= MAX_SELECTOR_BYTES)
     };
-    let new_id = usable("id", &replacement.id, replacement.unique_id);
-    let new_text = usable("text", &replacement.text, replacement.unique_text);
+    let new_id = usable(
+        "id",
+        &replacement.id,
+        replacement.unique_id,
+        replacement.spelling_of_id,
+    );
+    let new_text = usable(
+        "text",
+        &replacement.text,
+        replacement.unique_text,
+        replacement.spelling_of_text,
+    );
     let finds = |selector: &str, value: &Option<String>| {
         let pattern = SelectorPattern::new(selector);
         value.as_ref().is_some_and(|value| pattern.matches(value))
@@ -1663,6 +1719,8 @@ appId: com.example.notes
             score: 0.9,
             unique_id: true,
             unique_text: true,
+            spelling_of_id: Spelling::default(),
+            spelling_of_text: Spelling::default(),
         }
     }
 
@@ -2230,6 +2288,27 @@ appId: com.example.notes
                 "{first} / {second}: {result:?}"
             );
         }
+        // The same steps, written differently.
+        for [first, second, new_first, new_second] in [
+            [
+                "tapOn: {id: a, containsDescendants: [One, Two]}",
+                "tapOn: {id: a, containsDescendants: [One, Three]}",
+                "tapOn: {id: a, containsDescendants: [Three, {text: One}]}",
+                "tapOn: {id: a, containsDescendants: [{text: Two}, One]}",
+            ],
+            [
+                "waitForAnimationToEnd: {timeout: 500}",
+                "waitForAnimationToEnd: {timeout: '09000'}",
+                "waitForAnimationToEnd: {timeout: 9000}",
+                "waitForAnimationToEnd: {timeout: ' 0500'}",
+            ],
+        ] {
+            let result = check(first, second, new_first, new_second);
+            assert!(
+                matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+                "{first} / {second}: {result:?}"
+            );
+        }
         // Only the exact comparison sees this one: the action is the same without the timeouts.
         let result = check(
             "tapOn: {text: Save, timeout: 1}",
@@ -2317,6 +2396,35 @@ appId: com.example.notes
             propose_deterministic_selector_patch("- tapOn: Room (new)\n", 0, replacement),
             Err(HealGuardError::NoChange)
         );
+    }
+
+    #[test]
+    fn an_element_named_like_the_escaped_text_is_no_obstacle() {
+        let screen = [
+            element("", "Room (new)", "Button"),
+            element("", r"Room \(new\)", "Button"),
+        ];
+        let flow = "- tapOn: Room (now)\n- assertVisible: Done\n";
+        let ranked = rank_selector_candidates(&by_text("Room (now)"), &screen);
+        assert_eq!(ranked.len(), 2);
+        for replacement in &ranked {
+            assert!(replacement.unique_text, "{ranked:?}");
+            let patched = propose_deterministic_selector_patch(flow, 0, replacement).unwrap();
+            let (_, query) = selector_of_step(&patched, 0).unwrap();
+            let text = query.unwrap().text.unwrap();
+            let pattern = SelectorPattern::new(&text);
+            let found: Vec<&str> = screen
+                .iter()
+                .map(|element| element.label.as_str())
+                .filter(|label| pattern.matches(label))
+                .collect();
+            assert_eq!(found, [replacement.text.as_deref().unwrap()], "{text}");
+        }
+
+        // Two elements with the same text stay ambiguous.
+        let twins = [screen[0].clone(), screen[0].clone()];
+        let ranked = rank_selector_candidates(&by_text("Room (now)"), &twins);
+        assert!(ranked.iter().all(|c| !c.unique_text), "{ranked:?}");
     }
 
     #[test]

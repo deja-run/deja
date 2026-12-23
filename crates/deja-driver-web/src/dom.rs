@@ -339,7 +339,9 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     }
     if (isTextEntry(el)) {
       const t = visibleSubtreeText(el, { typed: true });
-      return t.length > 0 ? t : null;
+      if (t.length > 0) return t;
+      // A custom search box can keep its text elsewhere and only announce it.
+      if (role !== 'searchbox') return null;
     }
     const vt = el.getAttribute('aria-valuetext');
     if (vt && vt.trim()) return vt.trim();

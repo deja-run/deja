@@ -231,6 +231,77 @@ fn frontier_lists_untried_interactive_elements_once() {
 }
 
 #[test]
+fn an_edge_that_names_an_id_does_not_cover_other_elements_with_its_label() {
+    let mut by_id = edge("aaaa", "bbbb", "Edit", 1, 0);
+    by_id.selector = "id=edit_name".to_string();
+    let elements = vec![
+        el("button", "edit_name", "Edit", true),
+        el("button", "edit_email", "Edit", true),
+    ];
+    let keys = |edge: GraphEdge| -> Vec<String> {
+        graph(vec![screen("aaaa", "Home", elements.clone())], vec![edge])
+            .frontier_candidates("aaaa")
+            .into_iter()
+            .map(|el| el.element_key)
+            .collect()
+    };
+    assert_eq!(keys(by_id.clone()), ["id=edit_email"]);
+    // An edge that only knows the label could mean either.
+    by_id.selector = "text=edit".to_string();
+    assert!(keys(by_id).is_empty());
+}
+
+#[test]
+fn one_search_finds_the_same_routes_as_one_for_each_screen() {
+    let names = ["aaaa", "bbbb", "cccc", "dddd", "eeee"];
+    let g = graph(
+        names.map(|name| screen(name, name, vec![])).to_vec(),
+        vec![
+            edge("aaaa", "bbbb", "B", 3, 0),
+            edge("bbbb", "cccc", "C", 3, 0),
+            // Shorter, but it mostly fails.
+            edge("aaaa", "cccc", "Flaky", 1, 5),
+            edge("cccc", "dddd", "Flaky too", 1, 5),
+            edge("dddd", "eeee", "Refused", 3, 0),
+        ],
+    );
+    let usable = |edge: &GraphEdge| edge.label != "Refused";
+    let routes = g.routes_from("aaaa", usable);
+    let reached: Vec<_> = routes.iter().map(|r| (r.to_screen, r.distance)).collect();
+    // Two screens are two actions away: `cccc` over what works, `dddd` over what mostly fails.
+    assert_eq!(reached, [("bbbb", 1), ("cccc", 2), ("dddd", 2)]);
+    for route in &routes {
+        let single = g.shortest_path_where("aaaa", route.to_screen, usable);
+        let steps = single.unwrap().steps;
+        assert_eq!(steps.len(), route.distance);
+        assert_eq!(&steps[0].edge, route.first_edge);
+    }
+    assert!(g.routes_from("missing", usable).is_empty());
+}
+
+#[test]
+fn routes_through_a_long_chain_of_screens_hold_only_their_first_edge() {
+    const SCREENS: usize = 20_000;
+    let name = |index: usize| format!("{index:08}");
+    let edges = (1..SCREENS).map(|i| edge(&name(i - 1), &name(i), "Next", 3, 0));
+    let g = graph(Vec::new(), edges.collect());
+    let start = name(0);
+    let routes = g.routes_from(&start, |_| true);
+    assert_eq!(routes.len(), SCREENS - 1);
+    let last = routes.last().unwrap();
+    assert_eq!(
+        (last.to_screen, last.distance),
+        (name(SCREENS - 1).as_str(), SCREENS - 1)
+    );
+    // The same edge in memory: nothing was copied.
+    assert!(
+        routes
+            .iter()
+            .all(|route| std::ptr::eq(route.first_edge, &g.edges[0]))
+    );
+}
+
+#[test]
 fn diff_reports_screens_and_edges_that_changed() {
     let baseline = graph(
         vec![

@@ -235,6 +235,88 @@ fn maestro_flows_are_listed_and_problems_are_reported() {
 }
 
 #[test]
+fn explicit_flow_patterns_are_authoritative() {
+    let draft = flow("com.acme.draft", "tapOn: A");
+    let none = Project::new(&[
+        (".maestro/config.yaml", "flows:\n  - ready/*\n"),
+        (".maestro/draft.yaml", &draft),
+    ]);
+    assert_eq!(none.refused(&["--from-maestro"]), "NO_FLOWS_FOUND");
+    assert_eq!(
+        none.refused(&["--from-maestro", ".maestro"]),
+        "NO_FLOWS_FOUND"
+    );
+    let report = none.init(&["--dry-run"]);
+    assert_eq!(report["flows"], serde_json::json!([]));
+    assert_ne!(report["appId"], "com.acme.draft");
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("selects no flow file"), "{notes}");
+
+    // A broken flow does not bring the others in either.
+    let broken = Project::new(&[
+        (".maestro/config.yaml", "flows:\n  - ready/*\n"),
+        (".maestro/draft.yaml", &draft),
+        (".maestro/ready/a.yaml", &flow("com.acme.shop", "tapOn: A")),
+        (".maestro/ready/b.yaml", "appId: [\n---\n- launchApp\n"),
+    ]);
+    let report = broken.init(&["--dry-run"]);
+    let flows: Vec<&Value> = report["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flow| &flow["flow"])
+        .collect();
+    assert_eq!(flows, [".maestro/ready/a.yaml", ".maestro/ready/b.yaml"]);
+}
+
+#[test]
+fn app_id_variables_are_resolved_before_ranking() {
+    let project = Project::new(&[
+        (".maestro/config.yaml", "env:\n  APP_ID: com.acme.shop\n"),
+        (".maestro/a.yaml", &flow("${APP_ID}", "tapOn: A")),
+        (".maestro/b.yaml", &flow("${APP_ID}", "tapOn: B")),
+        (".maestro/c.yaml", &flow("com.acme.other", "tapOn: C")),
+        (".maestro/d.yaml", &flow("${UNKNOWN}", "tapOn: D")),
+    ]);
+    let report = project.init(&[]);
+    assert_eq!(report["appId"], "com.acme.shop");
+    assert_eq!(report["appIdSource"], "flows");
+    assert_eq!(report["flows"][0]["inManifest"], true);
+    assert_eq!(report["flows"][1]["inManifest"], true);
+    assert_eq!(report["flows"][2]["issue"]["code"], "other-app");
+}
+
+#[test]
+fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
+    let project = Project::new(&[
+        (".maestro/a.yaml", &flow("com.acme.shop", "back")),
+        (
+            ".maestro/b.yaml",
+            &flow("com.acme.shop", "setOrientation: PORTRAIT"),
+        ),
+        (
+            ".maestro/c.yaml",
+            &flow(
+                "com.acme.shop",
+                "runFlow:\n    when:\n      platform: Android\n    commands:\n      - back",
+            ),
+        ),
+    ]);
+    for (platform, ready) in [
+        ("ios", [false, true, true]),
+        ("android", [true, false, true]),
+    ] {
+        let report = project.init(&["--dry-run", "--platform", platform]);
+        for (flow, ready) in report["flows"].as_array().unwrap().iter().zip(ready) {
+            assert_eq!(flow["inManifest"], ready, "{platform} {flow}");
+            if !ready {
+                assert_eq!(flow["issue"]["code"], "unsupported-on-platform");
+            }
+        }
+    }
+}
+
+#[test]
 fn flows_in_subfolders_or_beside_a_broken_one_are_still_found() {
     let nested = Project::new(&[
         (".maestro/flows/a.yaml", &flow("com.acme.shop", "tapOn: A")),

@@ -14,6 +14,7 @@ use deja_cli::{CliDeps, run_cli_from_args};
 use deja_core::{CrashSignalSource, VerificationReceipt, verify_receipt_digest};
 use deja_flow::{CancellationToken, DriverCrashSignal, PlatformDriver};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[path = "../../deja-explore/tests/support/mod.rs"]
 mod support;
@@ -739,6 +740,150 @@ async fn the_audit_of_a_healed_flow_does_not_compare_its_time() {
 }
 
 #[tokio::test]
+async fn a_secret_equal_to_a_word_of_the_report_does_not_change_the_report() {
+    let ws = Ws::new();
+    ws.config(
+        json!({"secrets": ["healed", "heuristic", "cleared", "selector", "edited", "Save note"]}),
+    );
+    let args = [
+        "heal",
+        "flows/save.yaml",
+        "--json",
+        "--candidate",
+        "new.yaml",
+    ];
+    ws.write("new.yaml", &FLOW.replace("Save #", "Save note #"));
+    let ran = ws.deja(&App::renamed(), &args[..3]).await;
+    let report = ran.json();
+    assert_eq!(report["category"], "selector", "{report}");
+    assert!(!ran.out.contains("Save note"), "{report}");
+    // The matcher does not use secret names, but a flow can.
+    assert_eq!(report["status"], "no-candidate", "{report}");
+
+    ws.config(json!({"secrets": ["healed", "candidate", "cleared", "selector", "edited"]}));
+    let ran = ws.deja(&App::renamed(), &args).await;
+    let report = ran.json();
+    assert_eq!(report["status"], "healed", "{report}");
+    assert_eq!(report["category"], "selector");
+    assert_eq!(report["source"], "candidate");
+    assert_eq!(report["changedSteps"][0]["kind"], "edited");
+    let clean = &report["verification"]["cleanState"];
+    assert!(
+        ["cleared", "relaunched"].contains(&clean.as_str().unwrap()),
+        "{clean}"
+    );
+}
+
+#[tokio::test]
+async fn goals_with_secrets_are_found_again_but_never_shown() {
+    let ws = Ws::new();
+    ws.config(json!({
+        "manifest": "deja.walks.json", "adapter": "ios-native",
+        "secrets": ["jane-secret", "john-secret", "jack-secret"],
+    }));
+    let goals = ["save as jane-secret", "save as john-secret"];
+    ws.pin(&goals.map(|goal| (goal, "flows/save.yaml")));
+    let ran = ws.deja(&working(), &["verify", "--json"]).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let receipt = ran.json();
+    assert_eq!(receipt["passedCount"], 2);
+    assert!(!ran.out.contains("-secret\""), "{ran:?}");
+    assert!(
+        !ran.out.contains("jane") && !ran.out.contains("john"),
+        "{ran:?}"
+    );
+    // Nor anything that a secret could be guessed from: every hash is one of these.
+    let file = ws.read(".deja/receipts/latest.json");
+    let manifest: Value = serde_json::from_str(&ws.read("deja.walks.json")).unwrap();
+    let mut hashes = vec![
+        receipt["receiptSha256"].clone(),
+        receipt["buildFingerprint"].clone(),
+        hex::encode(Sha256::digest(ws.read("deja.walks.json"))).into(),
+    ];
+    for walk in manifest["walks"].as_array().unwrap() {
+        hashes.extend([
+            walk["closureSha256"].clone(),
+            walk["assertionsSha256"].clone(),
+        ]);
+    }
+    for word in file.split(|c: char| !c.is_ascii_hexdigit()) {
+        let is_known = hashes.iter().any(|hash| hash == word);
+        assert!(word.len() < 16 || is_known, "{word} in {file}");
+    }
+    for goal in receipt["goals"].as_array().unwrap() {
+        let fields: Vec<&String> = goal.as_object().unwrap().keys().collect();
+        let known = [
+            "assertionsSha256",
+            "attempts",
+            "closureSha256",
+            "durationMs",
+            "goal",
+            "goalRedacted",
+            "healed",
+            "manifestIndex",
+            "outcome",
+        ];
+        assert!(
+            fields.iter().all(|field| known.contains(&field.as_str())),
+            "{goal}"
+        );
+        assert_eq!(goal["goalRedacted"], true, "{goal}");
+    }
+    let check = [
+        "verify",
+        "--check",
+        ".deja/receipts/latest.json",
+        "--all",
+        "--json",
+    ];
+    let ran = ws.deja(&working(), &check).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(!ran.out.contains("jane"), "{ran:?}");
+
+    // One of them is replaced by a third goal that looks the same.
+    ws.pin(&[
+        (goals[0], "flows/save.yaml"),
+        ("save as jack-secret", "flows/save.yaml"),
+    ]);
+    let ran = ws.deja(&working(), &check).await;
+    assert_eq!(ran.code, 10, "{ran:?}");
+    assert!(ran.out.contains("manifest changed"), "{ran:?}");
+    assert!(!ran.out.contains("jack"), "{ran:?}");
+}
+
+#[tokio::test]
+async fn a_receipt_for_one_goal_never_passes_for_one_that_differs_in_a_secret() {
+    let ws = Ws::new();
+    let config = |secret: &str| {
+        ws.config(json!({
+            "manifest": "deja.walks.json", "adapter": "ios-native", "secrets": [secret],
+        }));
+    };
+    let goals = ["save as jane-secret", "save as john-secret"];
+    ws.pin(&goals.map(|goal| (goal, "flows/save.yaml")));
+    ws.write("jane.txt", goals[0]);
+    ws.write("john.txt", goals[1]);
+    config("jane-secret");
+    let ran = ws
+        .deja(&working(), &["verify", "--goals", "jane.txt", "--json"])
+        .await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["goals"][0]["manifestIndex"], 0, "{ran:?}");
+    assert!(!ran.out.contains("jane"), "{ran:?}");
+
+    // Now only the other goal looks like the one in the receipt.
+    config("john-secret");
+    for (required, code) in [("jane.txt", 0), ("john.txt", 10)] {
+        let receipt = ".deja/receipts/latest.json";
+        let args = ["verify", "--check", receipt, "--goals", required, "--json"];
+        let ran = ws.deja(&working(), &args).await;
+        assert_eq!(ran.code, code, "{ran:?}");
+        assert_eq!(ran.out.contains("not in the receipt"), code != 0, "{ran:?}");
+        assert!(!ran.out.contains("john"), "{ran:?}");
+    }
+}
+
+#[tokio::test]
 async fn heal_refuses_only_the_fixture_values_that_a_candidate_adds() {
     let ws = Ws::new();
     ws.config(json!({"fixtureCredentials": [{"label": "old", "value": "first-value"}, {"label": "new", "value": "second-value"}]}));
@@ -750,6 +895,9 @@ async fn heal_refuses_only_the_fixture_values_that_a_candidate_adds() {
     ws.write("flows/save.yaml", &original);
     ws.write("good.yaml", &flow("first-value", "Save note"));
     ws.write("bad.yaml", &flow("second-value", "Save note"));
+    let again = "- inputText: first-value\n- assertVisible";
+    let twice = flow("first-value", "Save note").replace("- assertVisible", again);
+    ws.write("twice.yaml", &twice);
     let heal = |candidate: &'static str| {
         let ws = &ws;
         async move {
@@ -766,9 +914,12 @@ async fn heal_refuses_only_the_fixture_values_that_a_candidate_adds() {
             ran.json()
         }
     };
-    let bad = heal("bad.yaml").await;
-    assert_eq!(bad["status"], "rejected", "{bad}");
-    assert!(bad["detail"].as_str().unwrap().contains("fixture"), "{bad}");
+    // Neither another value nor another copy of the one that is there.
+    for candidate in ["bad.yaml", "twice.yaml"] {
+        let bad = heal(candidate).await;
+        assert_eq!(bad["status"], "rejected", "{bad}");
+        assert!(bad["detail"].as_str().unwrap().contains("fixture"), "{bad}");
+    }
     assert_eq!(heal("good.yaml").await["status"], "healed");
 }
 

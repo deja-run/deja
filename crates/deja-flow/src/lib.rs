@@ -13,6 +13,7 @@ pub mod js;
 pub mod junit;
 pub mod observe;
 pub mod parser;
+pub mod platform_support;
 mod random;
 pub mod selector;
 mod template;
@@ -64,9 +65,9 @@ pub use junit::{
     synthesized_junit, write_errored_junit, write_redacted_junit,
 };
 pub use observe::{
-    GraphObservations, ObservationContext, ObservedScreen, RedactText, StepObservation,
-    StepObservationLog, element_text, find_element, find_text, graph_observations, live_controls,
-    observe_screen, redacted_line, static_texts,
+    GraphObservations, ObservationContext, ObservedScreen, RedactText, ScreenTexts,
+    StepObservation, StepObservationLog, element_text, find_element, find_text, graph_observations,
+    live_controls, observe_screen, redacted_line, static_texts,
 };
 pub use parser::{
     AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertTrueStep,
@@ -76,10 +77,12 @@ pub use parser::{
     PressKeyStep, RandomInput, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, RunScriptStep,
     ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep, SetLocationStep, SetOrientationStep,
     StepLines, StepOptions, SwipeStep, TakeScreenshotStep, TapStep, TravelStep,
-    WaitForAnimationToEndStep, closure_env, parse_flow, validate_closure_app_id_confinement,
-    validate_closure_app_id_confinement_with_overrides, validate_flow_app_id_confinement,
-    validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
+    WaitForAnimationToEndStep, closure_env, parse_flow, static_app_id,
+    validate_closure_app_id_confinement, validate_closure_app_id_confinement_with_overrides,
+    validate_flow_app_id_confinement, validate_workspace_hooks_app_id_confinement,
+    workspace_hooks_env,
 };
+pub use platform_support::{UnsupportedStep, find_unsupported_step};
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, Selector, SelectorError, build_visible_context,
@@ -94,7 +97,7 @@ pub use trace::{
 };
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
-    WorkspaceConfigError, WorkspaceHooks,
+    WorkspaceConfigError, WorkspaceHooks, matching_flow_files,
 };
 
 #[cfg(test)]

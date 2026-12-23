@@ -31,7 +31,10 @@ use crate::exit_codes::{
     EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG,
     exit_code_for_cancel_signal, exit_code_for_store_error,
 };
-use crate::fs_safe::{lexical_normalize, path_inside, write_new_confined};
+use crate::fs_safe::{
+    FileIdentity, create_private_dir_confined, lexical_normalize, path_inside, remove_created_file,
+    temp_nonce, write_new_confined,
+};
 use crate::output::{RedactionContext, workspace_relative_display};
 
 const EXPLORE_SCHEMA_VERSION: u32 = 1;
@@ -318,25 +321,51 @@ async fn explore_with_store(
     }
     if args.remember {
         let staged = if out.is_none() {
-            let path = config
-                .workspace_root
-                .join(format!(".deja/explore/{}.yaml", std::process::id()));
-            // Left over from a process that was killed.
-            let _ = fs::remove_file(&path);
-            write_new_flow(config, &path, yaml)?;
-            Some(path)
+            Some(StagedFlow::write(config, yaml)?)
         } else {
             None
         };
-        let flow = staged.as_deref().or(out).expect("staged without --out");
-        let remembered = remember(config, store, &finished, flow, runtime);
-        if let Some(staged) = &staged {
-            let _ = fs::remove_file(staged);
-        }
-        remembered?;
+        let flow = staged
+            .as_ref()
+            .map(|staged| staged.path.as_path())
+            .or(out)
+            .expect("staged without --out");
+        remember(config, store, &finished, flow, runtime)?;
         finished.remembered = true;
     }
     Ok(finished)
+}
+
+/// A flow file that only exists until it is remembered. Deletes itself, but never another file.
+struct StagedFlow {
+    root: PathBuf,
+    path: PathBuf,
+    created: FileIdentity,
+}
+
+impl StagedFlow {
+    fn write(config: &LoadedConfig, yaml: &str) -> Result<Self, CommandError> {
+        let root = &config.workspace_root;
+        let failed = |err: std::io::Error| {
+            CommandError::usage("OUTPUT_ERROR", format!("cannot stage the flow: {err}"))
+        };
+        let dir = create_private_dir_confined(root, &root.join(".deja/explore")).map_err(failed)?;
+        // Another run can be in the same directory, also one with the same process id in a container.
+        let path = dir.join(format!("{}.yaml", temp_nonce()));
+        write_new_flow(config, &path, yaml)?;
+        let meta = fs::symlink_metadata(&path).map_err(failed)?;
+        Ok(Self {
+            root: root.clone(),
+            path,
+            created: FileIdentity::from_metadata(&meta),
+        })
+    }
+}
+
+impl Drop for StagedFlow {
+    fn drop(&mut self) {
+        let _ = remove_created_file(&self.root, &self.path, self.created);
+    }
 }
 
 /// Resolves `--out` and refuses what must not be written.

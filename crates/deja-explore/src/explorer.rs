@@ -13,9 +13,10 @@ use deja_core::{
 use deja_flow::{
     CancellationToken, DriverCapability, DriverError, FailedStepReport, FlowExecutionConfig,
     FlowExecutor, GraphObservations, ObservationContext, ObservedScreen, PlatformDriver,
-    StepObservation, StepObservationLog, UiHierarchy, UiNode, count_assertions_in_flow_yaml,
-    element_text, find_element, find_text, graph_observations, literal_pattern, live_controls,
-    observe_screen, parse_flow, redacted_line, static_texts, validate_flow_app_id_confinement,
+    ScreenTexts, StepObservation, StepObservationLog, UiHierarchy, UiNode,
+    count_assertions_in_flow_yaml, find_element, graph_observations, literal_pattern,
+    live_controls, observe_screen, parse_flow, redacted_line, static_texts,
+    validate_flow_app_id_confinement,
 };
 use deja_store::{SqliteWalkStore, now_iso8601};
 use serde::Serialize;
@@ -141,6 +142,8 @@ struct Shot {
     hierarchy: Arc<UiHierarchy>,
     screen: ObservedScreen,
     texts: Vec<String>,
+    /// The names of all elements, for the many lookups of one step.
+    names: ScreenTexts,
     /// Changes with anything on the screen, also with what was typed or selected.
     state: String,
 }
@@ -333,7 +336,15 @@ impl Explorer<'_> {
         let mut unchanged = 0;
         let mut done_before: HashMap<(String, ExploreAction), u32> = HashMap::new();
 
-        for step in 0..self.options.max_steps {
+        // One more round after the last action: if that was a passed assertion, `Done` can still follow.
+        for step in 0..=self.options.max_steps {
+            let is_asserted = history.last().is_some_and(|last: &HistoryEntry| {
+                last.ok && matches!(last.action, ExploreAction::AssertVisible { .. })
+            });
+            let is_over = step == self.options.max_steps;
+            if is_over && !is_asserted {
+                break;
+            }
             let screen = self.usable_screen(&shot);
             let context = ChooseContext {
                 goal,
@@ -350,6 +361,9 @@ impl Explorer<'_> {
                 () = self.cancel.cancelled() => return Err(ExploreError::Cancelled),
                 choice = chooser.choose(&context) => choice,
             };
+            if is_over && !matches!(choice, Ok(ExploreAction::Done)) {
+                break;
+            }
             let action = match choice {
                 Ok(action) => action,
                 Err(ChooserError::NothingLeft) => {
@@ -372,9 +386,6 @@ impl Explorer<'_> {
                 }
             };
 
-            let is_asserted = history.last().is_some_and(|last| {
-                last.ok && matches!(last.action, ExploreAction::AssertVisible { .. })
-            });
             if action == ExploreAction::Done && is_asserted {
                 report.stop_reason = StopReason::Done;
                 push_step(report, &shot, &action, true, "");
@@ -454,11 +465,7 @@ impl Explorer<'_> {
                     .as_ref()
                     .and_then(|plan| plan.target.as_ref())
                     .map(|node| {
-                        self.redact(&format!(
-                            "{} {}",
-                            element_text(&shot.hierarchy, node),
-                            node.identifier
-                        ))
+                        self.redact(&format!("{} {}", shot.names.name(node), node.identifier))
                     })
                     .unwrap_or_default(),
                 ok: result.is_ok(),
@@ -508,9 +515,8 @@ impl Explorer<'_> {
         shot: &Shot,
         history: &[HistoryEntry],
     ) -> Option<TrailStep> {
-        let redact = |text: &str| self.redact(text);
         let previous = previous?;
-        let was_shown = |text: &str| find_text(&previous.hierarchy, text, &redact).is_some();
+        let was_shown = |text: &str| previous.names.find(text).is_some();
         let ExploreAction::AssertVisible { text } = &history.last()?.action else {
             return None;
         };
@@ -544,7 +550,9 @@ impl Explorer<'_> {
         screen.elements.extend(
             live_controls(&shot.hierarchy, &redact)
                 .into_iter()
-                .filter(|(_, node)| node.enabled && self.selector(shot, node, false).is_some())
+                .filter(|(element, node)| {
+                    node.enabled && self.selector(shot, node, &element.element_key).is_some()
+                })
                 .map(|(element, _)| element)
                 .take(MAX_OBSERVED_ELEMENTS),
         );
@@ -584,6 +592,7 @@ impl Explorer<'_> {
             last = Some(Shot {
                 screen: observe_screen(&hierarchy, &redact),
                 texts: static_texts(&hierarchy, &redact),
+                names: ScreenTexts::of(&hierarchy, &redact),
                 hierarchy: Arc::new(hierarchy),
                 state,
             });
@@ -650,11 +659,17 @@ impl Explorer<'_> {
         }
     }
 
-    /// A selector for `node` as indented YAML lines, or `None` if only a secret names it.
-    fn selector(&self, shot: &Shot, node: &UiNode, with_text: bool) -> Option<String> {
+    /// A selector for `node`, which choosers know as `key`, as indented YAML lines. `None` if only a
+    /// secret names it, or if other elements have the same id and only a secret tells them apart.
+    fn selector(&self, shot: &Shot, node: &UiNode, key: &str) -> Option<String> {
         let usable = |text: &str| !text.trim().is_empty() && self.is_public(text);
+        let with_text = key.contains("&text=") || shot.names.shares_id(node);
+        let name = shot.names.name(node);
         let id = Some(node.identifier.as_str()).filter(|id| usable(id));
-        let text = Some(element_text(&shot.hierarchy, node)).filter(|text| usable(text));
+        let text = Some(name).filter(|text| usable(text));
+        if with_text && text.is_none() && !name.trim().is_empty() {
+            return None;
+        }
         let mut out = String::new();
         if let Some(id) = id {
             let _ = writeln!(out, "    id: {}", quoted(&literal_pattern(id)));
@@ -675,7 +690,7 @@ impl Explorer<'_> {
                 return Err("the element is disabled");
             }
             let selector = self
-                .selector(shot, node, key.contains("&text="))
+                .selector(shot, node, key)
                 .ok_or("the element has no name that a flow can use")?;
             Ok((format!("- tapOn:\n{selector}"), node.clone()))
         };
@@ -715,7 +730,9 @@ impl Explorer<'_> {
                 target: None,
             },
             ExploreAction::AssertVisible { text } => {
-                let shown = find_text(&shot.hierarchy, text, &redact)
+                let shown = shot
+                    .names
+                    .find(text)
                     .ok_or("there is no such text on the screen")?;
                 if !self.is_public(shown) {
                     return Err("the text holds a secret".to_string());
@@ -766,7 +783,8 @@ impl Explorer<'_> {
         let observation = StepObservation {
             app_id: self.options.app_id.clone(),
             before: before.map(|shot| Arc::clone(&shot.hierarchy)),
-            action_kind,
+            action_kind: Some(action_kind),
+            gesture: None,
             selector: None,
             target,
             after: after.map(|shot| Arc::clone(&shot.hierarchy)),

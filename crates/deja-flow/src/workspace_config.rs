@@ -485,6 +485,12 @@ fn read_confined(root: &Path, path: &Path) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| invalid(format!("{shown} is not UTF-8 text")))
 }
 
+/// The flow files below `root` (canonical) that the `flows` patterns of a workspace config select, as
+/// sorted `/` paths. Unlike [`Suite::discover`], this does not read them.
+pub fn matching_flow_files(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
+    discover(root, Some(patterns), &mut Vec::new())
+}
+
 /// Flow files below `root` as sorted `/` paths. Hidden files and directories are left out.
 fn discover(
     root: &Path,

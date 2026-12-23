@@ -359,14 +359,18 @@ impl GraphEdge {
         }
     }
 
+    /// Whether the action used `element`. Two elements can show the same label, so that only counts if
+    /// the edge does not say more about its target.
     fn targets(&self, element: &ObservedElement) -> bool {
-        if self.selector.is_empty() {
-            return false;
-        }
-        self.selector == element.element_key
-            || (!element.id.is_empty() && self.selector == element.id)
-            || (!element.label.is_empty()
-                && (self.selector == element.label || self.label == element.label))
+        let is_only_label = self.selector.is_empty()
+            || ["text=", "role="]
+                .iter()
+                .any(|kind| self.selector.starts_with(kind));
+        let names = |text: &str| !text.is_empty() && self.selector == text;
+        names(&element.element_key)
+            || names(&element.id)
+            || names(&element.label)
+            || is_only_label && !element.label.is_empty() && self.label == element.label
     }
 
     fn describe(&self) -> String {
@@ -392,6 +396,15 @@ pub struct GraphPathStep {
     pub to_title: String,
     #[serde(flatten)]
     pub edge: GraphEdge,
+}
+
+/// The start of the shortest path to a screen, without the rest of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphRoute<'g> {
+    pub to_screen: &'g str,
+    /// How many actions it takes.
+    pub distance: usize,
+    pub first_edge: &'g GraphEdge,
 }
 
 /// The fewest known actions between two screens.
@@ -637,6 +650,77 @@ impl UiTransitionGraph {
         stats: &ActionStats<'_>,
         usable: impl Fn(&GraphEdge) -> bool,
     ) -> Option<GraphPath> {
+        let (reached_by, order) = self.reach(sources, stats, usable);
+        let screen = order.into_iter().find(|screen| targets.contains(screen))?;
+        Some(self.path_to(screen, &reached_by, stats))
+    }
+
+    /// How to get from the screen with fingerprint `from` to every other screen that the edges `usable`
+    /// accepts lead to, nearest first and then by fingerprint. Each route starts and is as long as the
+    /// path that [`Self::shortest_path_where`] finds, but all of them together take one search, and none
+    /// holds its whole path.
+    #[must_use]
+    pub fn routes_from<'g>(
+        &'g self,
+        from: &'g str,
+        usable: impl Fn(&GraphEdge) -> bool,
+    ) -> Vec<GraphRoute<'g>> {
+        let stats = ActionStats::new(&self.edges);
+        let works = |edge: &GraphEdge| edge.success_count > 0 && usable(edge);
+        let reliable = self.reach(&[from], &stats, |edge| {
+            works(edge) && stats.is_reliable(edge)
+        });
+        // Only then over actions that often fail.
+        let any = self.reach(&[from], &stats, works);
+        let mut found: BTreeMap<&str, GraphRoute<'_>> = BTreeMap::new();
+        for (reached_by, order) in [reliable, any] {
+            let mut routes: BTreeMap<&str, GraphRoute<'_>> = BTreeMap::new();
+            // The screen before another one comes earlier in `order`.
+            for to_screen in order {
+                let Some(edge) = reached_by.get(to_screen).copied().flatten() else {
+                    continue;
+                };
+                let before = routes.get(edge.from_screen.as_str());
+                let route = GraphRoute {
+                    to_screen,
+                    distance: before.map_or(1, |before| before.distance + 1),
+                    first_edge: before.map_or(edge, |before| before.first_edge),
+                };
+                routes.insert(to_screen, route);
+                found.entry(to_screen).or_insert(route);
+            }
+        }
+        let mut routes: Vec<_> = found.into_values().collect();
+        // Stable, so equally far screens stay sorted by fingerprint.
+        routes.sort_by_key(|route| route.distance);
+        routes
+    }
+
+    fn path_to(
+        &self,
+        screen: &str,
+        reached_by: &BTreeMap<&str, Option<&GraphEdge>>,
+        stats: &ActionStats<'_>,
+    ) -> GraphPath {
+        let mut steps = Vec::new();
+        let mut start = screen;
+        while let Some(edge) = reached_by.get(start).copied().flatten() {
+            steps.push(edge);
+            start = &edge.from_screen;
+        }
+        steps.reverse();
+        self.path_of(start, screen, steps, stats)
+    }
+
+    /// Every screen that `usable` edges lead to from `sources`, in the order of a breadth-first search,
+    /// and the edge that reached it.
+    #[allow(clippy::type_complexity)]
+    fn reach<'g>(
+        &'g self,
+        sources: &[&'g str],
+        stats: &ActionStats<'_>,
+        usable: impl Fn(&GraphEdge) -> bool,
+    ) -> (BTreeMap<&'g str, Option<&'g GraphEdge>>, Vec<&'g str>) {
         let mut outgoing: BTreeMap<&str, Vec<&GraphEdge>> = BTreeMap::new();
         for edge in &self.edges {
             if !edge.is_loop() && usable(edge) {
@@ -658,17 +742,9 @@ impl UiTransitionGraph {
         let mut reached_by: BTreeMap<&str, Option<&GraphEdge>> =
             sources.iter().map(|source| (*source, None)).collect();
         let mut queue: VecDeque<&str> = sources.iter().copied().collect();
+        let mut order = Vec::new();
         while let Some(screen) = queue.pop_front() {
-            if targets.contains(&screen) {
-                let mut steps = Vec::new();
-                let mut start = screen;
-                while let Some(edge) = reached_by.get(start).copied().flatten() {
-                    steps.push(edge);
-                    start = &edge.from_screen;
-                }
-                steps.reverse();
-                return Some(self.path_of(start, screen, steps, stats));
-            }
+            order.push(screen);
             for edge in outgoing.get(screen).into_iter().flatten().copied() {
                 if !reached_by.contains_key(edge.to_screen.as_str()) {
                     reached_by.insert(&edge.to_screen, Some(edge));
@@ -676,7 +752,7 @@ impl UiTransitionGraph {
                 }
             }
         }
-        None
+        (reached_by, order)
     }
 
     fn path_of(
@@ -971,4 +1047,21 @@ fn mermaid_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a user types into an element of this type. Also matches subclasses that name themselves
+/// after their base, such as `TextInputEditText`. Not `TextView`, which is plain text on Android, and
+/// which on iOS has what was typed only in its value.
+#[must_use]
+pub fn is_text_input(element_type: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "textfield",
+        "searchfield",
+        "textarea",
+        "edittext",
+        "autocompletetextview",
+        "searchautocomplete",
+    ];
+    let element_type = element_type.to_ascii_lowercase();
+    KINDS.iter().any(|kind| element_type.ends_with(kind))
 }

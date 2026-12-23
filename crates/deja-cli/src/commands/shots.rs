@@ -16,6 +16,7 @@ use deja_flow::{PlatformDriver, Suite, SuiteOptions, closure_env};
 use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::CliDeps;
@@ -38,6 +39,7 @@ use crate::exit_codes::{
 use crate::fs_safe::{
     FileIdentity, create_private_dir_confined, is_symlink_or_escapes, lexical_normalize,
     open_read_nofollow, path_inside, write_atomic_nofollow_excl_with_mode,
+    write_new_confined_with_mode,
 };
 use crate::output::{OutputSink, RedactionContext, workspace_relative_display};
 
@@ -110,6 +112,8 @@ struct ShotImage {
     theme: &'static str,
     /// Workspace-relative.
     path: String,
+    /// Of the PNG file, so that a later run deletes it only if nobody changed it.
+    sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline: Option<PixelDiff>,
 }
@@ -584,7 +588,7 @@ struct Baseline {
     dir: PathBuf,
     /// Files relative to `dir`, from its report. `None` if it has no report, for example because only
     /// the pictures were kept; then files are matched by name.
-    files: Option<BTreeMap<ShotKey, PathBuf>>,
+    files: Option<BTreeMap<ShotKey, ListedShot>>,
 }
 
 impl Baseline {
@@ -626,7 +630,7 @@ impl Baseline {
     ) -> PixelDiff {
         match &self.files {
             Some(files) => match files.get(key) {
-                Some(file) => compare_with_baseline(&self.dir, file, png, pixels),
+                Some(old) => compare_with_baseline(&self.dir, &old.file, png, pixels),
                 None => PixelDiff::Missing,
             },
             None => compare_with_baseline(&self.dir, relative, png, pixels),
@@ -634,8 +638,17 @@ impl Baseline {
     }
 }
 
+/// A screenshot listed in a report.
+#[derive(Debug, Clone)]
+struct ListedShot {
+    /// Below the directory of the report.
+    file: PathBuf,
+    /// Missing in older reports.
+    sha256: Option<String>,
+}
+
 /// The screenshots listed in a report, or `None` if it is not a finished report of `deja shots`.
-fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, PathBuf>> {
+fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, ListedShot>> {
     if report["kind"] != REPORT_KIND || report["schemaVersion"] != REPORT_SCHEMA_VERSION {
         return None;
     }
@@ -657,7 +670,11 @@ fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, PathBuf>> {
                 return None;
             }
             let key = ShotKey::new(flow, name, image["theme"].as_str()?, *count);
-            files.insert(key, file.to_path_buf());
+            let listed = ListedShot {
+                file: file.to_path_buf(),
+                sha256: image["sha256"].as_str().map(str::to_string),
+            };
+            files.insert(key, listed);
         }
         *count += 1;
     }
@@ -1038,12 +1055,12 @@ async fn run_flow(
             .map(|artifact| artifact.path)
             .collect(),
     };
-    if let Some(taken) = attempt.final_screenshot {
-        let file = dir.join(format!("{FINAL_SHOT}.png"));
+    let file = dir.join(format!("{FINAL_SHOT}.png"));
+    // The flow's own hooks can have taken one with this name since, which is the one to keep.
+    let is_taken = fs::symlink_metadata(&file).is_ok();
+    if let Some(taken) = attempt.final_screenshot.filter(|_| !is_taken) {
         let saved = taken.and_then(|png| write_private(&file, &png).map_err(|err| err.to_string()));
         match saved {
-            // The flow's own hooks can have taken one with this name since.
-            Ok(()) if shots.iter().any(|(_, other)| *other == file) => {}
             Ok(()) => shots.insert(0, (FINAL_SHOT.to_string(), file)),
             Err(message) => {
                 run.passed = false;
@@ -1066,12 +1083,11 @@ fn save_shots(
 ) -> io::Result<(Vec<Shot>, Vec<SheetCard>)> {
     let root = &plan.config.workspace_root;
     create_private_dir_confined(root, &plan.out)?;
-    // Written first and again at the end: from here on the directory is recognizably ours, even if
-    // this is interrupted.
-    let marker =
-        json!({ "schemaVersion": REPORT_SCHEMA_VERSION, "kind": REPORT_KIND, "passed": false });
-    write_private(&plan.out.join(REPORT_FILE), marker.to_string().as_bytes())?;
-
+    let report_path = plan.out.join(REPORT_FILE);
+    let old = read_bounded(&report_path)
+        .ok()
+        .and_then(|bytes| baseline_files(&serde_json::from_slice(&bytes).ok()?))
+        .unwrap_or_default();
     let mut screens: Vec<(usize, &str, Vec<&Capture>)> = Vec::new();
     for capture in captures {
         // Names can become equal by redaction, so each theme fills the first screen without it.
@@ -1087,18 +1103,37 @@ fn save_shots(
     }
     screens.sort_by_key(|(flow, ..)| *flow);
 
-    let mut occurrences: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let mut taken: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
+    let screens: Vec<_> = screens
+        .into_iter()
+        .map(|(flow, name, captures)| {
+            let slug = unique_slug(name, taken.entry(flow).or_default());
+            (flow, name, format!("{slug}.png"), captures)
+        })
+        .collect();
+    for (flow, _, file_name, captures) in &screens {
+        for capture in captures {
+            let relative = Path::new(capture.theme)
+                .join(&plan.flows[*flow].slug)
+                .join(file_name);
+            refuse_to_replace_foreign_file(root, &plan.out, &relative, &old)?;
+        }
+    }
+
+    // Written first and again at the end: from here on the directory is recognizably ours, even if
+    // this is interrupted.
+    let marker =
+        json!({ "schemaVersion": REPORT_SCHEMA_VERSION, "kind": REPORT_KIND, "passed": false });
+    write_private(&report_path, marker.to_string().as_bytes())?;
+    remove_old_shots(&plan.out, old.values())?;
+
+    let mut occurrences: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let (mut shots, mut cards) = (Vec::new(), Vec::new());
-    for (flow_index, name, captures) in screens {
+    for (flow_index, name, file_name, captures) in screens {
         let flow = &plan.flows[flow_index];
         let count = occurrences.entry((flow.label.as_str(), name)).or_insert(0);
         let occurrence = *count;
         *count += 1;
-        let file_name = format!(
-            "{}.png",
-            unique_slug(name, taken.entry(flow_index).or_default())
-        );
         let mut images = Vec::new();
         let mut sheet_images = Vec::new();
         let mut decoded = Vec::new();
@@ -1110,7 +1145,8 @@ fn save_shots(
             create_private_dir_confined(root, &plan.out.join(capture.theme).join(&flow.slug))?;
             let path = plan.out.join(&relative);
             let key = ShotKey::new(&flow.label, name, capture.theme, occurrence);
-            write_private(&path, &png)?;
+            // The last run's screenshot is gone by now, so whatever is there is somebody else's.
+            write_new_confined_with_mode(root, &path, &png, Some(0o600))?;
             let baseline = plan
                 .baseline
                 .as_ref()
@@ -1125,6 +1161,7 @@ fn save_shots(
             images.push(ShotImage {
                 theme: capture.theme,
                 path: workspace_relative_display(root, &path),
+                sha256: hex::encode(Sha256::digest(&png)),
                 baseline,
             });
             decoded.push((capture.theme, pixels));
@@ -1149,6 +1186,79 @@ fn save_shots(
         });
     }
     Ok((shots, cards))
+}
+
+/// Whether the file at `path` is still the one with the digest from the report.
+fn is_unchanged(path: &Path, sha256: Option<&str>) -> bool {
+    read_bounded(path).is_ok_and(|png| Some(hex::encode(Sha256::digest(png)).as_str()) == sha256)
+}
+
+/// Fails if a new screenshot would replace a file that is not exactly one that the last run wrote.
+fn refuse_to_replace_foreign_file(
+    root: &Path,
+    out: &Path,
+    relative: &Path,
+    old: &BTreeMap<ShotKey, ListedShot>,
+) -> io::Result<()> {
+    let path = out.join(relative);
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    let is_ours = old
+        .values()
+        .any(|listed| listed.file == relative && is_unchanged(&path, listed.sha256.as_deref()));
+    if is_ours {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "refusing to replace {}: it was edited, or `deja shots` did not write it; move it away or use another `--out`",
+            workspace_relative_display(root, &path)
+        ),
+    ))
+}
+
+/// Deletes the screenshots that the last report in `out` lists, so that none of them looks like a new one.
+/// Leaves everything else alone, also if someone edited the report, and every file that is not exactly
+/// what the report says was written.
+fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a ListedShot>) -> io::Result<()> {
+    let themes = [
+        theme_name(None),
+        theme_name(Some(Appearance::Light)),
+        theme_name(Some(Appearance::Dark)),
+    ];
+    for ListedShot {
+        file: relative,
+        sha256,
+    } in old
+    {
+        let parts: Vec<_> = relative.iter().collect();
+        let is_generated = parts.len() == 3
+            && themes.iter().any(|theme| parts[0] == *theme)
+            && relative.extension().is_some_and(|ext| ext == "png");
+        let path = out.join(relative);
+        // Also without links on the way to it.
+        if !is_generated
+            || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            || fs::canonicalize(&path)? != fs::canonicalize(out)?.join(relative)
+        {
+            continue;
+        }
+        if !is_unchanged(&path, sha256.as_deref()) {
+            continue;
+        }
+        fs::remove_file(&path)?;
+        // Only if nothing else is in them.
+        for dir in path.ancestors().skip(1).take(2) {
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compare_with_baseline(

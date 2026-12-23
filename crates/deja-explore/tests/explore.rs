@@ -706,6 +706,44 @@ async fn stops_when_nothing_changes_or_the_model_goes_in_circles() {
 }
 
 #[tokio::test]
+async fn an_assertion_as_the_last_step_can_still_finish() {
+    let mut bounded = options("Open the menu");
+    bounded.max_steps = 2;
+    let steps = [tap("id=menu_btn"), assert_text("Menu")];
+    let model = Scripted::new(steps.clone().into_iter().chain([ExploreAction::Done]));
+    let report = explore(&shop(), &model, &bounded).await;
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(report.stop_reason, StopReason::Done);
+
+    // Anything else is one step too many, and is not done.
+    let app = shop();
+    let model = Scripted::new(steps.into_iter().chain([tap("text=settings")]));
+    let report = explore(&app, &model, &bounded).await;
+    assert_eq!(report.stop_reason, StopReason::MaxSteps);
+    assert_eq!(report.steps.len(), 2);
+    assert_eq!(app.log(), ["launch", "tap Menu"]);
+}
+
+#[tokio::test]
+async fn a_control_that_only_a_secret_tells_apart_is_not_tapped() {
+    let mut app = shop();
+    app.screens[0].1.push(row("Button", "account", "Personal"));
+    app.screens[0].1.push(row("Button", "account", "hunter22"));
+    app.taps.push(("home", "Personal", "offers"));
+    let model = Scripted::new([
+        tap("id=account&text=<redacted-secret>"),
+        tap("id=account&text=personal"),
+    ]);
+    let report = explore(&app, &model, &options("x")).await;
+    assert!(!report.steps[0].ok, "{:?}", report.steps);
+    assert!(report.steps[1].ok, "{:?}", report.steps);
+    assert_eq!(app.log(), ["launch", "tap Personal"]);
+    let first = &model.seen.lock().unwrap()[0];
+    let offered = first.split("graph:").next().unwrap();
+    assert!(!offered.contains("<redacted"), "{offered}");
+}
+
+#[tokio::test]
 async fn refuses_what_a_model_must_not_do() {
     for (action, reason) in [
         (tap("id=invented"), "no such element"),
