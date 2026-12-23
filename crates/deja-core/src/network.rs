@@ -413,11 +413,20 @@ impl CassetteRedactor<'_> {
             Some((head, query)) => (head, Some(query)),
             None => (url, None),
         };
-        let mut out = match head.split_once("://") {
-            Some((scheme, rest)) => {
-                let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        // `//user:password@host/path` keeps the scheme of the page. Look for it first: its path can hold
+        // another URL. Browsers read `\` like `/`.
+        let is_slash = |c: char| matches!(c, '/' | '\\');
+        let authority_start = if head.starts_with(is_slash) && head[1..].starts_with(is_slash) {
+            Some(2)
+        } else {
+            head.find("://").map(|colon| colon + 3)
+        };
+        let mut out = match authority_start {
+            Some(start) => {
+                let (prefix, rest) = head.split_at(start);
+                let (authority, path) = rest.split_at(rest.find(is_slash).unwrap_or(rest.len()));
                 let host = authority.rsplit('@').next().unwrap_or_default();
-                format!("{scheme}://{host}{path}")
+                format!("{prefix}{host}{path}")
             }
             None => head.to_string(),
         };
@@ -696,6 +705,11 @@ mod tests {
                     "/next?token=REDACTED&keyboard=1",
                 ),
                 ("http://h?token=x", "http://h?token=REDACTED"),
+                ("//me:pw@h/a?token=x", "//h/a?token=REDACTED"),
+                ("//me@h", "//h"),
+                ("//me:pw@h/go/http://x/a@b", "//h/go/http://x/a@b"),
+                (r"/\me:pw@h\a", r"/\h\a"),
+                ("/a/me@h", "/a/me@h"),
             ] {
                 let once = redactor.url(raw);
                 assert_eq!(once, expected);
@@ -724,6 +738,7 @@ mod tests {
                 response_headers: &[
                     ("Set-Cookie", "sid=hunter2"),
                     ("Location", "http://h/home?session=hunter2"),
+                    ("Location", "//me:hunter2@h/home"),
                 ],
                 response_body: b"{\"name\":\"fixture-pass\"}",
                 duration_ms: 3,
@@ -744,6 +759,7 @@ mod tests {
             entry.response_headers[1].value,
             "http://h/home?session=REDACTED"
         );
+        assert_eq!(entry.response_headers[2].value, "//h/home");
         assert_eq!(NetworkCassette::parse(&json).unwrap().entries, [entry]);
     }
 

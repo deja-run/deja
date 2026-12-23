@@ -924,9 +924,10 @@ header `X-Deja-Net: cassette-miss`. With several `--devices`, that order depends
 **What a cassette holds** (`schemaVersion` 1): method, URL, headers, the SHA-256 of the request body, and the
 status, headers, body and duration of the answer. Before anything is stored, Déjà removes the values of
 `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization` and other headers with a
-secret-like name, credentials and secret-like parameters in URLs, and every value that reports redact, also
-in text bodies. It cannot know other private data in a body, such as a new session token, so read a
-cassette before you commit it. The file is readable only by you (`0600`). A replay leaves out redacted
+secret-like name, credentials and secret-like parameters in URLs, and the secrets it knows from
+`deja.config.json`, `-e` and the environment, also in text bodies. It does not look for secrets in the `env`
+block of a flow or `config.yaml`, and it cannot know other private data in a body, such as a new session
+token, so read a cassette before you commit it. The file is readable only by you (`0600`). A replay leaves out redacted
 headers, so the app gets no cookies.
 
 Limits: 2 MiB per answer, 64 MiB and 10000 requests per cassette, 32 MiB per request body, and 30 s for a

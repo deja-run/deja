@@ -136,7 +136,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                     .device
                     .as_deref()
                     .or(args.devices.first().map(String::as_str)),
-                outputs: vec![args.junit.as_deref(), args.report.as_deref()],
+                env: &args.env,
+                junit: args.junit.as_deref(),
+                outputs: vec![args.report.as_deref()],
                 json_mode: cli.json,
                 summary: args.summary,
             };
@@ -161,11 +163,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                     installed_app: args.installed_app,
                 },
                 device: args.devices.first().map(String::as_str),
-                outputs: vec![
-                    args.junit.as_deref(),
-                    args.report.as_deref(),
-                    args.markdown_summary.as_deref(),
-                ],
+                env: &args.env,
+                junit: args.junit.as_deref(),
+                outputs: vec![args.report.as_deref(), args.markdown_summary.as_deref()],
                 json_mode: cli.json,
                 summary: false,
             };

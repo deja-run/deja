@@ -208,13 +208,32 @@ pub fn load_cassette(path: &Path) -> Result<(NetworkCassette, String), String> {
 }
 
 /// Atomically writes a cassette inside `root`, readable only by the current user: response bodies can
-/// hold data that no redactor knows about.
+/// hold data that no redactor knows about. A cassette that [`load_cassette`] would refuse as too large is
+/// not written, and an existing file stays as it is.
 pub fn save_cassette(root: &Path, path: &Path, cassette: &NetworkCassette) -> io::Result<()> {
+    save_cassette_within(root, path, cassette, MAX_CASSETTE_FILE_BYTES)
+}
+
+fn save_cassette_within(
+    root: &Path,
+    path: &Path,
+    cassette: &NetworkCassette,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let json = cassette.to_json().map_err(io::Error::other)?;
+    if json.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            ErrorKind::FileTooLarge,
+            format!(
+                "the cassette has {} bytes, but at most {max_bytes} can be replayed; record fewer flows at once",
+                json.len()
+            ),
+        ));
+    }
     let parent = ensure_confined_parent_dir(root, path)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
-    let json = cassette.to_json().map_err(io::Error::other)?;
     write_atomic_nofollow_excl_with_mode(&parent.join(name), json.as_bytes(), Some(0o600))
 }
 
@@ -1007,5 +1026,43 @@ impl Resolve for SafeResolver {
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_cassette_too_large_to_read_never_replaces_a_file() {
+        let root = std::env::temp_dir().join(format!("deja-net-save-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("shop.json");
+        let old = NetworkCassette::new("old".to_string(), Vec::new());
+        save_cassette(&root, &path, &old).unwrap();
+
+        let new = NetworkCassette::new("new".to_string(), Vec::new());
+        let size = new.to_json().unwrap().len() as u64;
+        let err = save_cassette_within(&root, &path, &new, size - 1).unwrap_err();
+        assert!(err.to_string().contains("can be replayed"), "{err}");
+        assert_eq!(load_cassette(&path).unwrap().0, old);
+        let missing = root.join("sub/new.json");
+        assert!(save_cassette_within(&root, &missing, &new, size - 1).is_err());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "nothing is left behind"
+        );
+
+        // The limit itself is fine, for the writer and for the reader.
+        save_cassette_within(&root, &path, &new, size).unwrap();
+        assert_eq!(
+            read_to_string_nofollow_bounded(&path, size).unwrap().len() as u64,
+            size
+        );
+        assert_eq!(load_cassette(&path).unwrap().0, new);
+        let _ = fs::remove_dir_all(&root);
     }
 }

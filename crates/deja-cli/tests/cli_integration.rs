@@ -13597,3 +13597,77 @@ async fn deja116_a_run_with_a_network_flag_never_counts_for_the_gate() {
     assert_ne!(manifest(), before);
     assert_eq!(run_deja(&ws, &factory, &gate).await.0, 0);
 }
+
+#[tokio::test]
+async fn deja116_cassettes_hide_secrets_given_with_env_flags() {
+    const SECRET: &str = "correct-horse-battery";
+    let ws = TempWs::new("net-env-secrets");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    let (origin, server) = serve_orders(3);
+    ws.write(
+        "flows/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- evalScript: |-\n    ${{http.post('{origin}/u/' + SHOP_PASSWORD, {{headers: {{'X-Note': SHOP_PASSWORD}}, body: SHOP_PASSWORD}})}}\n- assertVisible: Done\n"
+        ),
+    );
+    let entry = (
+        "goal a",
+        TEST_APP_ID,
+        "ios",
+        "maestro-ios/v1",
+        "flows/a.yaml",
+    );
+    seed_manifest_walk(&ws, &[entry]);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let env = format!("SHOP_PASSWORD={SECRET}");
+    for command in [
+        &["test", "flows/a.yaml"][..],
+        &["run", "goal a", "--verify"],
+        &["run", "--all", "--verify"],
+    ] {
+        let flags = ["-e", &env, "--record-net", "shop.json"];
+        let argv = [&["deja"], command, &flags].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{argv:?} {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("recorded=1"), "{}", out.stderr);
+        let cassette = fs::read_to_string(ws.path.join("shop.json")).unwrap();
+        assert!(!cassette.contains(SECRET), "{argv:?} {cassette}");
+        assert!(cassette.contains("/u/REDACTED"), "{argv:?} {cassette}");
+        fs::remove_file(ws.path.join("shop.json")).unwrap();
+    }
+    server.join().unwrap();
+
+    let argv = ["deja", "test", "flows", "--offline", "-e", SECRET];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2);
+    assert!(!format!("{out:?}").contains(SECRET), "{out:?}");
+}
+
+#[tokio::test]
+async fn deja116_a_recording_never_shares_a_path_with_the_junit_report() {
+    let ws = TempWs::new("net-junit");
+    write_suite_config(&ws, json!({"junit": "out/result.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let record = ["--record-net", "out/result.json"];
+    for command in [
+        &["test", "flows"][..],
+        &["run", "goal a"],
+        &["run", "--all"],
+    ] {
+        let argv = [&["deja"], command, &record].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{argv:?} {}", out.stderr);
+        assert!(out.stderr.contains("same path"), "{argv:?} {}", out.stderr);
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // `--junit` replaces the path from the config, so that one is free then.
+    let argv = [
+        &["deja", "test", "flows", "--junit", "out/junit.xml"],
+        &record[..],
+    ]
+    .concat();
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+}

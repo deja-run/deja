@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::CliDeps;
 use crate::cli::{NetArgs, NetCommand, NetFlags, NetInspectArgs, NetProxyArgs};
-use crate::commands::exec_common::{emit_early_exec_error, validate_explicit_output_path};
+use crate::commands::exec_common::{
+    emit_early_exec_error, parse_env_args, validate_explicit_output_path,
+};
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
@@ -113,6 +115,10 @@ pub struct NetRequest<'a> {
     pub explicit_config: Option<&'a Path>,
     pub capability: CommandCapability,
     pub device: Option<&'a str>,
+    /// The `-e KEY=VAL` values.
+    pub env: &'a [String],
+    /// `--junit`. Without it, the command writes to the config's `junit`.
+    pub junit: Option<&'a Path>,
     /// Other files that the command writes.
     pub outputs: Vec<Option<&'a Path>>,
     pub json_mode: bool,
@@ -135,6 +141,8 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         explicit_config,
         capability,
         device,
+        env,
+        junit,
         outputs,
         json_mode,
         summary,
@@ -158,6 +166,8 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             EXIT_USAGE_OR_CONFIG,
         )
     };
+    let env_overrides =
+        parse_env_args(env).map_err(|err| refuse(&early_redaction, "USAGE_ERROR", &err))?;
     let config = load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
@@ -172,14 +182,16 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
-        &config.env,
+        // Both, because a flow can still send a value that `-e` replaces.
+        config.env.iter().chain(&env_overrides),
     );
 
     let root = config.workspace_root.clone();
     let plan = plan(flags, &deps.cwd, |path| {
         let path = check_record_path(&root, path)?;
         validate_explicit_output_path(&path, "--record-net", &config, None, &[])?;
-        let is_taken = outputs.into_iter().flatten().any(|output| {
+        let junit = junit.or(config.junit.as_deref());
+        let is_taken = outputs.into_iter().chain([junit]).flatten().any(|output| {
             let output = lexical_normalize(&deps.cwd.join(output));
             resolve_with_nearest_ancestor(&output).unwrap_or(output) == path
         });
