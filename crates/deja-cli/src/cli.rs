@@ -41,6 +41,15 @@ pub enum Commands {
     /// Run a Maestro flow or suite directory as is, without remembering it first.
     Test(TestArgs),
 
+    /// Repair a flow whose element was renamed or moved, without touching its assertions.
+    Heal(HealArgs),
+
+    /// Explain the last failure: its cause, a flow patch if one is safe, and what to search the code for.
+    Fix(FixArgs),
+
+    /// Run required goals on this build and write a receipt, or check a receipt offline.
+    Verify(VerifyArgs),
+
     /// Run flows and collect their screenshots, with an HTML contact sheet.
     Shots(ShotsArgs),
 
@@ -543,6 +552,87 @@ pub struct TestArgs {
     /// Each flow gets its own directory. Needs `=` before DIR, which must be in the workspace.
     #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
     pub trace: Option<Option<PathBuf>>,
+
+    /// Try to repair a flow that fails because an element or a navigation target moved. A repaired flow
+    /// counts as passed and is reported as `repaired`. Files stay as they are without `--apply-heal`.
+    #[arg(long)]
+    pub heal: bool,
+
+    /// Write the repairs that `--heal` verified to the flow files.
+    #[arg(long, requires = "heal")]
+    pub apply_heal: bool,
+}
+
+/// Arguments for `deja heal <flow-or-goal>`.
+#[derive(Debug, Args)]
+pub struct HealArgs {
+    /// A flow file, or the goal of a remembered flow.
+    #[arg(num_args = 1.., required = true, value_name = "FLOW_OR_GOAL")]
+    pub target: Vec<String>,
+
+    /// Verify this YAML as the new contents of the flow, instead of searching for a repair.
+    #[arg(long, value_name = "FILE")]
+    pub candidate: Option<PathBuf>,
+
+    /// Write the verified repair. Without this, only show it.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Most steps that a repair may change.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=50), default_value_t = 6)]
+    pub max_changed_steps: u32,
+
+    /// Override the target device (`--device` > `DEJA_DEVICE` > `config.device`).
+    #[arg(long, value_name = "ID")]
+    pub device: Option<String>,
+
+    /// Set a flow variable (repeatable). The repair is then not recorded in the store.
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+}
+
+/// Arguments for `deja fix [<failure>]`.
+#[derive(Debug, Args)]
+pub struct FixArgs {
+    /// A directory in `.deja/reports/failures/`, or a trace file in one. Defaults to the latest failure.
+    #[arg(value_name = "FAILURE")]
+    pub failure: Option<PathBuf>,
+}
+
+/// Arguments for `deja verify`.
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// Required goals (plain lines, JSON array, or `deja.walks.json`).
+    #[arg(long, value_name = "FILE", conflicts_with = "all")]
+    pub goals: Option<PathBuf>,
+
+    /// Every goal of the configured manifest. This is the default without `--goals`.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Where to write the receipt, inside the workspace.
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = ".deja/receipts/latest.json"
+    )]
+    pub out: PathBuf,
+
+    /// Also write the receipt as Markdown (for example to `$GITHUB_STEP_SUMMARY`).
+    #[arg(long, value_name = "FILE")]
+    pub markdown: Option<PathBuf>,
+
+    /// Check this receipt against the flows and the manifest on disk. Runs nothing.
+    #[arg(long, value_name = "RECEIPT", conflicts_with_all = ["out", "markdown", "device", "installed_app"])]
+    pub check: Option<PathBuf>,
+
+    /// Override the target device (`--device` > `DEJA_DEVICE` > `config.device`).
+    #[arg(long, value_name = "ID")]
+    pub device: Option<String>,
+
+    /// Always refused: an app without a build has nothing to verify.
+    #[arg(long, hide = true)]
+    pub installed_app: bool,
 }
 
 /// Platform names accepted on the command line.

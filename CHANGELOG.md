@@ -16,6 +16,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Preview of the native Android driver. `deja test`, `run` and `remember` work with emulators and devices over `adb`, using an agent APK embedded in the binary. Clipboard, location and orientation commands are not supported yet.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
+- `deja heal <flow-or-goal>` repairs a flow that fails because an element or a navigation target was renamed or moved. Assertions never change, and a repair must pass a run from a clean state. It shows a diff, and writes only with `--apply`. It needs no model; a model can be set up to pick an element when the built-in matcher is not sure.
+- `deja test --heal` tries such repairs in a suite and reports healed flows as `repaired`. `--apply-heal` also writes them.
+- `deja fix` explains the last failure: what kind it is, whether to change the flow or the app, a flow patch if one is safe, and what to search the code for.
+- `deja verify` runs required goals on the current build and writes a receipt with the build, flow and assertion hashes, as JSON and optional Markdown. `deja verify --check` checks a receipt offline.
+- MCP tools `deja_heal`, `deja_fix` and `deja_verify`.
 - `--audit <a11y,layout,perf|all>` for `deja run` and `deja test` finds small tap targets, missing labels, duplicate ids, clipped and overlapping controls, slow steps and slower runs, without extra device calls. `--audit-strict` exits `1` on errors.
 - `deja stats --budget-ms` and `--budget-regression-pct` exit `10` when the latest passed run of a goal is too slow.
 - `deja shots` runs flows and collects their screenshots, with an offline HTML contact sheet, light and dark themes, a clean status bar (both iOS) and a comparison with an earlier run.
@@ -25,6 +30,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Changed
 
+- Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
 - Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
 - Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.

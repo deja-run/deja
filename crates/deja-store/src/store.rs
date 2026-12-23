@@ -285,6 +285,34 @@ pub struct UpsertWalkInput {
     pub repair_history: Option<Vec<RepairProvenance>>,
 }
 
+impl UpsertWalkInput {
+    /// Records that `walk` itself, as it was read from the store, ran again, on the build in `identity`.
+    ///
+    /// [`SqliteWalkStore::record_validation`] goes back to the flow that this build was validated with
+    /// before. That is wrong if the flow that ran is a newer one, such as a repair made on another build.
+    #[must_use]
+    pub fn revalidation(
+        walk: &StoredWalk,
+        identity: &WalkIdentity,
+        validation: RecordValidationInput,
+    ) -> Self {
+        Self {
+            identity: WalkIdentity {
+                goal: walk.goal.clone(),
+                ..identity.clone()
+            },
+            flow_path: walk.flow_path.clone(),
+            flow_sha256: walk.flow_sha256.clone(),
+            subflow_files: walk.subflow_files.clone(),
+            legacy_closure: walk.legacy_closure == Some(true),
+            closure_sha256: walk.closure_sha256.clone(),
+            validation,
+            exploration: None,
+            repair_history: None,
+        }
+    }
+}
+
 /// Input for materializing a verified candidate closure under `.deja/flows/` and persisting its walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistVerifiedCandidateOptions {
@@ -1530,6 +1558,50 @@ impl SqliteWalkStore {
             validation: options.validation.clone(),
             exploration: options.exploration.clone(),
             repair_history: options.repair_history.clone(),
+        })
+    }
+
+    /// Adds one repair to the history of an existing walk (`DEJA-72`). Earlier repairs stay.
+    pub fn append_repair_history(
+        &self,
+        identity: &WalkIdentity,
+        repair: &RepairProvenance,
+    ) -> Result<(), StoreError> {
+        let norm = normalize_walk_identity(identity)?;
+        validate_repair_provenance(repair)?;
+        self.with_write_tx(|tx| {
+            let walk = query_walk_by_identity(tx, &norm)?.ok_or_else(|| {
+                StoreError::InvalidWalkMemory(format!(
+                    "cannot record a repair for unknown walk {:?}",
+                    norm.goal_key
+                ))
+            })?;
+            let position = i64::try_from(query_repair_history(tx, walk.id)?.len())
+                .map_err(|_| StoreError::InvalidWalkMemory("repair history is too long".into()))?;
+            let integrity = compute_repair_history_integrity(
+                walk.id,
+                position,
+                &repair.attempt_id,
+                &repair.patch_path,
+                &repair.previous_build_fingerprint,
+                &repair.previous_flow_sha256,
+            );
+            tx.execute(
+                "INSERT INTO repair_history (
+                    walk_id, position, attempt_id, patch_path, previous_build_fingerprint,
+                    previous_flow_sha256, integrity_sha256
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    walk.id,
+                    position,
+                    repair.attempt_id,
+                    repair.patch_path,
+                    repair.previous_build_fingerprint,
+                    repair.previous_flow_sha256,
+                    integrity,
+                ],
+            )?;
+            Ok(())
         })
     }
 

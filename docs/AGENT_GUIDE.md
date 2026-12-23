@@ -9,6 +9,7 @@ Déjà is a native Rust test runner and verified flow memory for `maestro/v1` YA
 3. **Replay after each code edit.** Rebuild the app, then run `deja run <goal>`. Pin the device per call (`--device` or `DEJA_DEVICE`) so that parallel agents never share one.
 4. **Gate releases.** Run `deja manifest check` before device suites. `deja gate` must exit `0` on the current build.
 5. **Respect product assertions.** A failing assertion may be a real bug. Never weaken or remove one to get a green run.
+6. **Explain, then repair.** After a failure run `deja fix`. Use `deja heal` only for renamed or moved elements, and review its diff.
 
 ## Commands
 
@@ -48,6 +49,14 @@ deja run --all --changed-from origin/main        # only goals affected by change
 deja manifest check                              # do flows still match deja.walks.json? (no device)
 deja gate --goals deja.walks.json                # did every goal pass on this exact build?
 
+# Explain, repair and prove
+deja fix                                         # explain the last failure: fix the flow or the app?
+deja heal <flow.yaml|goal>                       # propose a repair of a renamed element, as a diff
+deja heal <flow.yaml|goal> --apply               # also write it
+deja test .maestro --heal                        # repaired flows pass as `repaired`; files stay as they are
+deja verify                                      # run every goal in the manifest, write a receipt
+deja verify --check .deja/receipts/latest.json   # is this receipt intact and still true? (no device)
+
 # Learn the app and write new flows
 deja graph show                                  # known screens and the actions between them (no device)
 deja graph path launch "<screen or element>"     # fewest known actions to get there
@@ -83,10 +92,11 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 
 ## When a Run Fails
 
-1. Read the failure class, failing step and `file:line` in the output or in `.deja/reports/latest.json`.
-2. Open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save no evidence there. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
-3. Decide whether the app or the flow is wrong. Fix the app for a product bug. For an intended UI change, edit the flow and verify it again.
-4. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
+1. Run `deja fix` (or call `deja_fix`). It names the category, the failing step and the next command.
+2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save only the hierarchy and the step trace. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
+3. `product-assertion` and `app-crash`: fix the app. `deja heal` refuses these. Search the code for the hints that `deja fix` gives.
+4. `selector-drift` or `navigation-regression`: check that the change in the app is intended. Then run `deja heal <flow-or-goal>`, review the diff, and run it again with `--apply`. You can write the repair yourself and pass it with `--candidate <file.yaml>`; it has to follow the same rules.
+5. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -99,12 +109,12 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 | `6` | The flow, its assertions or its validation do not match the manifest |
 | `7` | Flaky: it failed, then passed or failed differently on a rerun |
 | `8` | `deja manifest check` found a mismatch |
-| `10` | `deja gate`: a required goal has not passed on this build. `deja stats`: a goal is over its time budget |
+| `10` | `deja gate`: a required goal has not passed on this build. `deja verify`: a goal failed, or the receipt is not valid. `deja stats`: a goal is over its time budget |
 | `11` | `deja gate`: it could not decide, so treat it as closed |
 
 ## MCP Tools
 
-`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch` and `deja_graph`, and `deja_explore` when the config sets `"mcp": { "explore": true }`. The app, device and store come from the config and flags; no tool can change them.
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_graph`, `deja_heal`, `deja_fix` and `deja_verify`, and `deja_explore` when the config sets `"mcp": { "explore": true }`. The app, device and store come from the config and flags; no tool can change them.
 
 - **Call `deja_graph` before you look around the app.** Its default `summary` costs about 400 tokens. `action: "path"` with `to` gives the taps to a screen, and `action: "frontier"` lists elements no run has used yet. It fills up on its own with every run.
 - `deja_explore` returns a verified flow as `yaml` and saves nothing. Read it, write it to a file in the workspace, then call `deja_remember`.
@@ -123,8 +133,8 @@ Or give each server its own `--config` with a different `device`, and still pass
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
 - **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
+- **Repair:** `deja heal` looks for a renamed or moved element. It never changes an assertion, and it clears the app's data before each run.
 - **Exploration:** `deja explore` works without a model. Set `DEJA_MODEL_BASE_URL`, `DEJA_MODEL_NAME` and `DEJA_MODEL_API_KEY` to let a model pick the steps. It taps real buttons, so use a test account.
-- **Automatic repair:** planned. Edit the flow YAML yourself.
 
 ## Privacy Rules
 

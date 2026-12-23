@@ -1,11 +1,21 @@
-//! Bounded, graph-guided exploration: finds a way to a goal in a running app, writes it as a
+//! Exploration, self-healing, failure diagnosis and receipt checks over `PlatformDriver` and the walk
+//! store.
+//!
+//! Exploration is bounded and graph-guided: it finds a way to a goal in a running app, writes it as a
 //! `maestro/v1` flow with an assertion, and passes only when that flow also passes on its own from a
 //! clean state.
 
+pub mod apply;
+pub mod chooser;
+pub mod evidence;
 mod explorer;
 mod frontier;
+pub mod heal;
 mod openai;
 mod passive;
+pub mod receipt_check;
+pub mod screen;
+pub mod target;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -15,13 +25,26 @@ use deja_flow::ObservedScreen;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use apply::{AppliedHeal, ApplyContext, ApplyError, apply_heal, is_healed_closure};
+/// [`ChooserFuture`] is the one of [`Chooser`], which picks the steps of an exploration.
+pub use chooser::ChooserFuture as ElementChooserFuture;
+pub use chooser::{ElementChoice, ElementChooser, ModelChooser};
+pub use evidence::{EvidenceError, FAILURES_DIR, FailureBundle, diagnose_failure, load_failure};
 pub use explorer::{
     DEFAULT_MAX_STEPS, ExploreError, ExploreOptions, ExploreReport, ExploreStep, MAX_STEPS_LIMIT,
     StopReason, explore_goal,
 };
 pub use frontier::GraphFrontierChooser;
+pub use heal::{
+    CleanState, HEAL_REPORT_SCHEMA_VERSION, HealLimits, HealReport, HealRequest, HealSource,
+    HealStatus, HealVerification, PatchedFile, VerifiedPatch, check_added_forbidden_values,
+    heal_flow,
+};
 pub use openai::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, OpenAiCompatibleChooser};
 pub use passive::{observe_run, record_run_graph};
+pub use receipt_check::{ReceiptCheck, ReceiptCheckContext, check_receipt, manifest_sha256};
+pub use screen::{candidate_elements, landmarks};
+pub use target::{FlowName, FlowOwner, ResolvedFlow, resolve_flow, stored_closure, stored_walk};
 
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-explore";

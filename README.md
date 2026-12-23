@@ -159,8 +159,8 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
 | Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
 | Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. Clipboard, location and orientation commands are not supported yet. |
+| Self-heal of renamed or moved elements | Available | `deja heal`, `deja test --heal`. Assertions never change, and no model is needed. |
 | UI graph and exploration | Available | `deja graph` and `deja explore`. A model is optional. |
-| Bounded repair | Planned | `deja-explore` |
 
 The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
 
@@ -203,7 +203,7 @@ Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/work
 | `deja-mcp` | MCP server over stdio | Implemented |
 | `deja-cli` | The `deja` binary, warm daemon and `deja-repo-check` | Implemented |
 | `deja-driver-android` | Android driver over `adb` with an embedded UiAutomator agent | Preview |
-| `deja-explore` | UI graph recording, exploration with or without a model | Implemented; repair planned |
+| `deja-explore` | UI graph recording, exploration with or without a model, failure diagnosis, assertion-locked repair and receipt checks | Implemented |
 
 <h2 id="docs">Documentation</h2>
 

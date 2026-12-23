@@ -18,7 +18,7 @@ They work in a terminal, in CI and in a code editor, usually next to an iOS simu
 
 ## Product Purpose
 
-Déjà is an open-source verified app test memory and native `maestro/v1` runner built in Rust. Today a test comes from YAML you already have, which needs no model. Déjà runs it and saves it only if every check passes. Later runs replay the saved test with zero model calls, and a real product bug still fails. Déjà can also explore the app once to write the test, with or without an AI model. Planned: one small, scoped repair proposal when a selector changes.
+Déjà is an open-source verified app test memory and native `maestro/v1` runner built in Rust. Today a test comes from YAML you already have, which needs no model. Déjà runs it and saves it only if every check passes. Later runs replay the saved test with zero model calls, and a real product bug still fails. When an element is renamed or moved, `deja heal` proposes a small repair that keeps every assertion, and `deja fix` tells an agent whether the flow or the app is wrong. `deja verify` writes a receipt of what passed on which build. Déjà can also explore the app once to write the test, with or without an AI model.
 
 Success means a team owns plain test files that keep working across builds, with no model cost after the first run and no external JVM/Maestro runtime dependency.
 
@@ -33,12 +33,14 @@ Verification gates every saved test, and replay uses no model. `deja explore` le
 - Current version: `0.4.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
 - Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (preview: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
-- Exploration (`deja explore`) follows the UI graph on its own, or asks any OpenAI-compatible model the user configures with `DEJA_MODEL_*`. `deja test`, remember, replay, and gating work with zero model calls and no API key.
+- Exploration (`deja explore`) follows the UI graph on its own, or asks any OpenAI-compatible model the user configures with `DEJA_MODEL_*`. `deja test`, remember, replay, repair, and gating work with zero model calls and no API key.
 
 ## Capabilities and Constraints
 
 - The repository is Apache-2.0. The maintainer may later offer paid features under other terms (`DEJA-28`).
 - Replay never needs a model or a provider key.
+- Self-heal (`deja heal`, `deja test --heal`) works without a model. It refuses failed assertions and crashes, never changes an assertion, and writes only when asked. An OpenAI-compatible model is optional and sees only redacted screen elements.
+- A `deja verify` receipt has an integrity digest, not a signature. Don't call it signed or tamper-proof.
 
 ## Brand Commitments
 

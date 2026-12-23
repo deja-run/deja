@@ -193,6 +193,9 @@ pub struct BatchCounts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_by_selection: Option<usize>,
     pub errored: usize,
+    /// How many of `passed` only passed after `--heal` repaired the flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed: Option<usize>,
 }
 
 /// One goal's deterministic result entry in a [`CliBatchRunReport`] (ordered by input index `0..N`).
@@ -971,6 +974,9 @@ pub fn print_human_batch_report(
         {
             out.writeln_stdout(&format!("  {line}"));
         }
+        if let Some(line) = healed_note(entry) {
+            out.writeln_stdout(&format!("    {}", redaction.redact_str(&line)));
+        }
         if let Some(audit) = entry.report.as_ref().and_then(|run| run.audit.as_ref()) {
             for line in audit_lines(audit) {
                 out.writeln_stdout(&format!("    {}", redaction.redact_str(&line)));
@@ -983,6 +989,23 @@ pub fn print_human_batch_report(
     for err in &report.errors {
         out.writeln_stderr(&format!("  error: {}", redaction.redact_str(err)));
     }
+}
+
+/// What `--heal` did to this flow, or `None` if it was not repaired.
+#[must_use]
+pub fn healed_note(entry: &BatchGoalResult) -> Option<String> {
+    let repair = entry.report.as_ref()?.core.repair.as_ref()?;
+    if repair.status != deja_core::RepairStatus::Repaired {
+        return None;
+    }
+    let diff = repair.diffs.first()?;
+    let files = diff.affected_files.join(", ");
+    Some(match diff.path {
+        Some(ref patch) => format!("healed: repaired and wrote {files} (patch: {patch})"),
+        None => format!(
+            "healed: passes only with a repair of {files}, which was not written; run `deja heal --apply` to keep it"
+        ),
+    })
 }
 
 /// Emit the `deja-summary v=1` trailer to the right stream (stderr when `--json`, stdout otherwise).
