@@ -748,22 +748,28 @@ async fn controls_that_differ_only_in_a_number_are_not_mixed_up() {
     assert!(report.yaml.unwrap().contains("text: \"Order 5678\""));
     assert_eq!(second.log()[..2], ["launch", "tap Order 5678"]);
 
-    // The graph knows a way to `Packed`, but not over which order. Trying them is fine, and what the
-    // flow says then is what was tapped.
+    // The graph knows a way to `Packed`, but not over which order, so the chooser has to try them,
+    // after everything that no run used yet.
     let app = app();
-    let report = explore_with(
+    let mut patient = options("Find the packed order");
+    patient.max_steps = 30;
+    let cancel = CancellationToken::new();
+    let report = explore_goal(
         &app,
         &GraphFrontierChooser,
         &mut graph,
-        "See what is packed",
+        None,
+        &patient,
+        &cancel,
     )
-    .await;
-    if let Some(yaml) = &report.yaml {
-        assert!(
-            yaml.contains("Order 5678") && !yaml.contains("Order 1234"),
-            "{yaml}"
-        );
-    }
+    .await
+    .unwrap();
+    assert!(report.passed, "{report:#?}");
+    let yaml = report.yaml.unwrap();
+    assert!(
+        yaml.contains("Order 5678") && !yaml.contains("Order 1234"),
+        "{yaml}"
+    );
 }
 
 #[tokio::test]

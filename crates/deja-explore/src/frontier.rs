@@ -303,6 +303,15 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         return Ok(action);
     }
 
+    // The graph counts rows like `Order 1234` and `Order 5678` as one element, but they can lead to
+    // different places.
+    if let Some((element, _)) = buttons
+        .iter()
+        .find(|(el, _)| el.element_key != graph_key(el))
+    {
+        return Ok(tap(element));
+    }
+
     if !tried(&ExploreAction::Scroll) {
         return Ok(ExploreAction::Scroll);
     }
