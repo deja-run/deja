@@ -77,6 +77,24 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     }
 }
 
+/// `path` without symlinks. The socket may not exist yet, so this resolves the nearest directory that does
+/// and keeps the rest of the path.
+fn resolve_socket_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .find_map(|ancestor| {
+            let resolved = fs::canonicalize(ancestor).ok()?;
+            let rest = path.strip_prefix(ancestor).ok()?;
+            // Joining an empty path would add a trailing slash.
+            Some(if rest.as_os_str().is_empty() {
+                resolved
+            } else {
+                resolved.join(rest)
+            })
+        })
+        .unwrap_or(path)
+}
+
 /// The ADB server that `env` selects, or `None` for the default one on this computer. Different spellings
 /// of one endpoint give the same result.
 fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
@@ -85,6 +103,10 @@ fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
     // Like `adb`, which ignores the other two variables if this one is set.
     let (host, port) = match var("ADB_SERVER_SOCKET") {
         Some(socket) => {
+            if let Some(path) = socket.strip_prefix("localfilesystem:") {
+                let path = resolve_socket_path(Path::new(path));
+                return Some(format!("localfilesystem:{}", path.display()));
+            }
             let Some(address) = socket.strip_prefix("tcp:") else {
                 return Some(socket.to_string());
             };
@@ -100,9 +122,11 @@ fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
             var("ANDROID_ADB_SERVER_PORT").unwrap_or(DEFAULT_PORT),
         ),
     };
-    let host = match host.to_ascii_lowercase() {
-        host if ["127.0.0.1", "::1", "[::1]"].contains(&host.as_str()) => "localhost".to_string(),
-        host => host,
+    // `adb` tries IPv4 first for `localhost`. A server on `::1` is a different one, even on the same port.
+    let host = match host.to_ascii_lowercase().as_str() {
+        "127.0.0.1" => "localhost".to_string(),
+        "::1" => "[::1]".to_string(),
+        host => host.to_string(),
     };
     (host != "localhost" || port != DEFAULT_PORT).then(|| format!("tcp:{host}:{port}"))
 }
@@ -2052,6 +2076,58 @@ mod tests {
             scoped("R5CT123", &[("ANDROID_ADB_SERVER_PORT", "5038")]),
             "R5CT123"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_of_one_adb_socket_path_share_the_emulator_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "deja-android-adb-socket-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = dir.join("real");
+        let alias = dir.join("alias");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let key = |path: &std::path::Path| {
+            let socket = format!("localfilesystem:{}", path.display());
+            let env = [("ADB_SERVER_SOCKET".to_string(), socket)].into();
+            super::server_scoped_serial("emulator-5554", &env)
+        };
+
+        // Neither the socket nor its directory exists yet.
+        let before = key(&real.join("run/adb.sock"));
+        assert_eq!(key(&alias.join("run/adb.sock")), before);
+        assert_ne!(key(&real.join("run/other.sock")), before);
+
+        // The key stays the same after the server creates the socket.
+        std::fs::create_dir(real.join("run")).unwrap();
+        std::fs::write(real.join("run/adb.sock"), "").unwrap();
+        assert_eq!(key(&real.join("run/adb.sock")), before);
+        assert_eq!(key(&alias.join("run/adb.sock")), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_loopback_adb_servers_have_separate_emulator_locks() {
+        let key = |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())].into();
+            super::server_scoped_serial("emulator-5554", &env)
+        };
+        let socket = |value: &str| key("ADB_SERVER_SOCKET", value);
+        for port in ["5037", "5038"] {
+            let v4 = socket(&format!("tcp:127.0.0.1:{port}"));
+            assert_eq!(socket(&format!("tcp:localhost:{port}")), v4);
+            assert_ne!(socket(&format!("tcp:[::1]:{port}")), v4);
+        }
+        // With and without brackets, it is the same IPv6 server.
+        let v6 = socket("tcp:[::1]:5037");
+        assert_eq!(key("ANDROID_ADB_SERVER_ADDRESS", "::1"), v6);
+        assert_eq!(key("ANDROID_ADB_SERVER_ADDRESS", "[::1]"), v6);
     }
 
     #[test]
