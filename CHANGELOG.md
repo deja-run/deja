@@ -7,6 +7,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 ### Added
 
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
+- `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
 
 ### Changed
 

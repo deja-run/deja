@@ -26,7 +26,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | --- | --- |
 | `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: the prototype explored on a miss, and native exploration is DEJA-71; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
-| `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. |
+| `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. `--changed-from <git-ref>` runs only the goals a change affects: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
@@ -50,6 +50,49 @@ as one shell argument.
 and in the flows. Such a run is ad hoc: it tests other values than your project's own, so neither a pass
 nor a failure is recorded as a validation. It cannot open or close `deja gate`, and with `--verify` it does
 not update the manifest. A note on stderr says so. `deja stats` still counts the run.
+
+### Run only affected goals: `--changed-from`
+
+```bash
+deja run --all --changed-from origin/main
+deja run --goals goals.txt --changed-from origin/main --always-include login --fallback-all-on 'ci/**'
+```
+
+`--changed-from <git-ref>` needs `--all` or `--goals`. It collects the files that changed since the merge
+base with that ref, plus staged, unstaged and untracked files that are not ignored. A goal runs when:
+
+1. its flow, or a file the flow uses (subflow, script, media), changed. For a symlink, both the link
+   and the file it points to count. In the classic store this covers
+   the recorded flow of every runtime;
+2. an `affectedSources` entry in the config links the goal to a changed file; or
+3. `--always-include` names it. The value is a goal name or a glob over flow paths, and is repeatable.
+
+The other goals are skipped, and no device is used when nothing is selected. That run passes (exit `0`).
+
+Déjà runs every goal instead of guessing when git or the ref fails, when git finds no merge base (for
+example in a shallow CI checkout, so fetch enough history), or when one of these changed: the
+Déjà config, the manifest, `.maestro/config.yaml` (or `.yml`), a submodule or nested repository, or a file
+that matches `--fallback-all-on <glob>` (repeatable). A submodule with uncommitted or untracked files counts
+as changed. A goal whose flow files cannot be read is also selected.
+
+Paths and globs are relative to the workspace root. `--fallback-all-on` also matches paths relative to the
+git root, so it sees files outside the workspace. Globs support `*`, `?`, `**`, `[a-z]` and `{a,b}`.
+
+`affectedSources` in `deja.config.json` maps a goal name, a flow path glob or a `tag:<name>` to source globs:
+
+```json
+{
+  "affectedSources": {
+    "checkout": ["src/checkout/**"],
+    "flows/auth/*.yaml": ["src/auth/**"],
+    "tag:payments": ["src/billing/**"]
+  }
+}
+```
+
+With `--json`, the batch report gets a `selection` object (`baseRef`, `fallbackAll`, `fallbackReason`,
+`changedFilesCount`, `selectedCount`, `skippedCount`, `skippedGoals`) and `counts.skippedBySelection`. Each goal
+gets a `selectionReason`: `changed-closure` (also for `affectedSources`), `always-include` or `fallback-all`.
 
 ### Run a Maestro suite: `deja test`
 
@@ -343,6 +386,7 @@ workspaces.
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
 | Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. No exploration backend ships yet, so `deja_explore` is not advertised even when this is `true`. See [MCP server](#mcp-server). |
+| Optional `affectedSources` | Object that maps a goal name, flow path glob or `tag:<name>` to an array of source globs. Used by `run --changed-from`: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
 When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
@@ -855,7 +899,7 @@ Grammar (one physical line, fields in this order, single spaces between them):
 
 ```text
 line        = "deja-summary v=1 outcome=" outcome " cache=" cache " fingerprint=" fingerprint
-              " engine=" engine " model_calls=" calls " failure=" failure [rerun] " goal=" goal
+              " engine=" engine " model_calls=" calls " failure=" failure [rerun] [selection] " goal=" goal
 outcome     = 1*( %x61-7A / "-" )              ; a run outcome, or "error" when no result exists
 cache       = "hit" / "miss" / "not-checked" / "unknown"
 fingerprint = 12LOWHEX / "unknown"             ; first 12 hex characters of the build fingerprint
@@ -866,6 +910,7 @@ failure     = 1*( %x61-7A / "_" )              ; selector, navigation, product_a
 rerun       = " attempts=2 attempt1=" label " attempt2=" label
               [" attempt1_step=" enc] [" attempt1_artifact=" enc]
               [" attempt2_step=" enc] [" attempt2_artifact=" enc]   ; only after a --rerun-failed rerun
+selection   = " selection=" ( "changed-closure" / "always-include" / "fallback-all" )   ; only with --changed-from
 label       = 1*32( %x61-7A / "_" )            ; that attempt's failure label, or "none" if it passed
 enc         = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )   ; redacted, at most 200 chars
 goal        = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )

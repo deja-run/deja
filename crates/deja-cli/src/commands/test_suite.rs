@@ -416,6 +416,9 @@ fn plan(
         } else {
             Vec::new()
         },
+        changed_from: None,
+        always_include: Vec::new(),
+        fallback_all_on: Vec::new(),
         verify: false,
         checkpoints: args.checkpoints,
         include_tags: Vec::new(),

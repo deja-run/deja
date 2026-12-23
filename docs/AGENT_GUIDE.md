@@ -30,6 +30,7 @@ deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it 
 deja run <goal> [--device <id>]                  # replay a remembered goal
 deja run <goal> --verify                         # re-verify after the flow file changed
 deja run --all [--devices <d1,d2>]               # replay every goal in the manifest
+deja run --all --changed-from origin/main        # only goals affected by changes since a git ref
 deja manifest check                              # do flows still match deja.walks.json? (no device)
 deja gate --goals deja.walks.json                # did every goal pass on this exact build?
 
