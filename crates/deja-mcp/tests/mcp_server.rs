@@ -4300,6 +4300,48 @@ async fn deja_explore_finds_a_flow_and_deja_graph_reads_what_it_and_runs_saw() {
 }
 
 #[tokio::test]
+async fn deja_explore_refuses_a_flow_with_an_encoded_credential() {
+    let ws = TempWs::new("explore-encoded-secret");
+    let build = ws.write_bytes("build/App.bin", b"v1");
+    let mut config = default_config(&ws, Some(build));
+    config.mcp_explore = true;
+    config.explore_backend_available = true;
+    config.forbidden_values = vec!["jane.doe@example.com".to_string()];
+    let factory = Arc::new(MockFactory::new(
+        Some("ios-27.2"),
+        little_app("jane.doe%40example.com"),
+    ));
+    let mut client = McpTestClient::spawn(
+        config,
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let goal = json!({"goal": "open the settings of jane doe"});
+    let response = client
+        .call_tool(json!(1), "deja_explore", goal.clone())
+        .await;
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    let error = &result["structuredContent"];
+    assert_eq!(error["code"], "FORBIDDEN_SECRET", "{response}");
+    assert_eq!(error["yaml"], Value::Null, "{response}");
+    assert!(!response.to_string().contains("%40example"), "{response}");
+
+    // No flow in the workspace, and no walk.
+    let mut files: Vec<_> = std::fs::read_dir(&ws.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, [".deja", "build"]);
+    assert!(!ws.path.join(".deja/explore").exists());
+    let ran = client.call_tool(json!(2), "deja_run", goal).await;
+    let ran = &ran["result"]["structuredContent"];
+    assert_eq!(ran["cacheMissReason"], "not-found", "{ran}");
+}
+
+#[tokio::test]
 async fn cancelling_deja_explore_shuts_the_driver_down_and_frees_the_store() {
     let ws = TempWs::new("explore-cancel");
     let build = ws.write_bytes("build/App.bin", b"v1");

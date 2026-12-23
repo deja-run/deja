@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use deja_core::{
     GraphActionKind, MAX_OBSERVED_ELEMENTS, UiTransitionGraph, find_flow_references,
-    normalize_volatile_text, redact_combined, trim_es_whitespace,
+    find_flow_strings, holds_forbidden_value, normalize_volatile_text, redact_combined,
+    trim_es_whitespace,
 };
 use deja_flow::{
     CancellationToken, DriverCapability, DriverError, FailedStepReport, FlowExecutionConfig,
@@ -49,6 +50,8 @@ pub struct ExploreOptions {
     pub max_depth: Option<usize>,
     /// Workspace, variables, redactors, and step timeouts, as for running a flow.
     pub flow: FlowExecutionConfig,
+    /// Fixture credentials and secrets that no written flow may hold, also not encoded.
+    pub forbidden_values: Vec<String>,
     pub verification_timeout: Duration,
     /// Time between two looks at a screen that is still moving.
     pub settle_interval: Duration,
@@ -113,6 +116,11 @@ pub struct ExploreReport {
 pub enum ExploreError {
     #[error("invalid exploration: {0}")]
     InvalidOptions(String),
+    /// Names neither value nor step: redaction does not know encoded values.
+    #[error(
+        "the written flow would contain a configured fixture credential or secret value, so it was discarded"
+    )]
+    ForbiddenValue,
     #[error("exploration cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -204,6 +212,16 @@ fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
+/// Undoes [`literal_pattern`].
+fn without_escapes(pattern: &str) -> String {
+    let mut chars = pattern.chars();
+    let mut out = String::with_capacity(pattern.len());
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
+}
+
 impl Explorer<'_> {
     fn redact(&self, text: &str) -> String {
         redact_combined(
@@ -250,6 +268,9 @@ impl Explorer<'_> {
 
         for trail in &trails {
             let yaml = self.write_flow(&goal, trail);
+            if self.holds_forbidden(&yaml) {
+                return Err(ExploreError::ForbiddenValue);
+            }
             if let Err(reason) = self.check_flow(&yaml) {
                 report.errors.push(self.redact(&reason));
                 continue;
@@ -786,6 +807,17 @@ impl Explorer<'_> {
             yaml.push_str(&step.yaml);
         }
         yaml
+    }
+
+    /// Whether `yaml` holds a forbidden value in any spelling. Selectors are patterns, so their escapes
+    /// (`shopper%40example\.com`) have to go before an encoded value shows.
+    fn holds_forbidden(&self, yaml: &str) -> bool {
+        let values = &self.options.forbidden_values;
+        holds_forbidden_value(yaml, values)
+            || find_flow_strings(yaml)
+                .unwrap_or_default()
+                .iter()
+                .any(|text| holds_forbidden_value(&without_escapes(text), values))
     }
 
     /// The checks every remembered flow has to pass, and that it is on its own and asserts something.

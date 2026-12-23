@@ -265,6 +265,7 @@ async fn explore_with_store(
         max_steps: args.max_steps as usize,
         max_depth: None,
         flow,
+        forbidden_values: config.forbidden_values.clone(),
         verification_timeout: Duration::from_millis(config.verification_timeout_ms),
         settle_interval: SETTLE_INTERVAL,
     };
@@ -285,6 +286,9 @@ async fn explore_with_store(
         .map_err(|err| match err {
             ExploreError::Driver(err) => err.into(),
             ExploreError::Cancelled => DriverError::Cancelled.into(),
+            err @ ExploreError::ForbiddenValue => {
+                CommandError::usage("FORBIDDEN_SECRET", err.to_string())
+            }
             ExploreError::InvalidOptions(message) => CommandError::usage("USAGE_ERROR", message),
         })
     }

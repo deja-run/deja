@@ -5058,6 +5058,7 @@ async fn explore_with_store(
         max_steps: request.max_steps,
         max_depth: request.max_depth,
         flow,
+        forbidden_values: config.forbidden_values.clone(),
         verification_timeout: Duration::from_millis(config.verification_timeout_ms),
         settle_interval: EXPLORE_SETTLE_INTERVAL,
     };
@@ -5069,6 +5070,9 @@ async fn explore_with_store(
         .map_err(|err| match err {
             ExploreError::Cancelled => ExploreFailure::Cancelled,
             ExploreError::Driver(err) => err.into(),
+            err @ ExploreError::ForbiddenValue => {
+                ExploreFailure::Error("FORBIDDEN_SECRET", err.to_string())
+            }
             ExploreError::InvalidOptions(msg) => ExploreFailure::Error("INVALID_INPUT", msg),
         })?;
 

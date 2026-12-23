@@ -13785,6 +13785,50 @@ async fn explore_writes_verifies_and_remembers_a_flow() {
 }
 
 #[tokio::test]
+async fn explore_refuses_a_flow_with_an_encoded_credential() {
+    let ws = TempWs::new("explore-encoded-secret");
+    let credentials = json!([{ "label": "Account", "value": "jane.doe@example.com" }]);
+    write_graph_config(&ws, json!({ "fixtureCredentials": credentials }));
+    // Redaction knows a value only as the config spells it.
+    let shown = "jane.doe%40example.com";
+    let explore = [
+        "explore",
+        "open the settings of jane doe",
+        "--deterministic",
+    ];
+    for extra in [
+        &["--out", "jane.yaml", "--remember", "--json"][..],
+        &["--out", "jane.yaml"],
+        &["--remember"],
+        &["--json"],
+    ] {
+        let args = [&explore[..], extra].concat();
+        let (code, stdout, stderr, created) = deja_with(&ws, little_app(shown), &args).await;
+        let output = format!("{stdout}{stderr}");
+        assert_eq!((code, created), (2, 1), "{extra:?}: {output}");
+        assert!(output.contains("configured fixture credential"), "{output}");
+        assert!(!output.contains("%40example"), "{extra:?}: {output}");
+        if extra.contains(&"--json") {
+            let error: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(error["code"], "FORBIDDEN_SECRET", "{error}");
+        }
+        assert!(!ws.path.join("jane.yaml").exists(), "{extra:?}");
+        assert!(!ws.path.join(".deja/explore").exists(), "{extra:?}");
+        let inspect = ["inspect", "open the settings of jane doe"];
+        let (code, ..) = deja_with(&ws, little_app(shown), &inspect).await;
+        assert_ne!(code, 0, "{extra:?} remembered the walk");
+    }
+
+    // The same goal is fine if what the app shows is no credential.
+    let args = [&explore[..], &["--out", "jane.yaml"]].concat();
+    let (code, stdout, stderr, _) =
+        deja_with(&ws, little_app("jane.doe%40example.org"), &args).await;
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let flow = fs::read_to_string(ws.path.join("jane.yaml")).unwrap();
+    assert!(flow.contains("%40example"), "{flow}");
+}
+
+#[tokio::test]
 async fn explore_refuses_bad_input_before_it_uses_a_device() {
     let ws = TempWs::new("explore-refuse");
     write_graph_config(&ws, json!({}));

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use deja_core::{UiTransitionGraph, create_redactor};
+use deja_core::{UiTransitionGraph, create_redactor, spellings};
 use deja_explore::{
     ChooseContext, Chooser, ChooserError, ChooserFuture, ExploreAction, ExploreError,
     ExploreOptions, ExploreReport, GraphFrontierChooser, StopReason, explore_goal,
@@ -379,6 +379,7 @@ fn options(goal: &str) -> ExploreOptions {
         max_steps: 15,
         max_depth: None,
         flow,
+        forbidden_values: vec![],
         verification_timeout: Duration::from_secs(5),
         settle_interval: Duration::ZERO,
     }
@@ -458,6 +459,37 @@ async fn a_known_graph_leads_straight_to_the_goal() {
     )
     .await;
     assert!(matches!(err, Err(ExploreError::InvalidOptions(_))));
+}
+
+#[tokio::test]
+async fn refuses_a_flow_that_would_hold_a_credential_in_any_spelling() {
+    // URL encoding keeps the `.` and base64 has a `+`, which selectors escape.
+    let secret = "shopper.k/\"o'>>@example.com".to_string();
+    let mut options = options("Read the profile");
+    options.forbidden_values = vec![secret.clone()];
+    let forms = spellings(&secret);
+    assert!(forms.iter().any(|form| form.contains("%40example.com")));
+    assert!(forms.iter().any(|form| form.contains('+')), "{forms:?}");
+    for shown in forms {
+        let mut app = shop();
+        app.screens[0].1.push(row("Text", "", &shown));
+        let model = Scripted::new([assert_text(&shown), ExploreAction::Done]);
+        let mut graph = UiTransitionGraph::new(APP, "android");
+        let result = explore_goal(
+            &app,
+            &model,
+            &mut graph,
+            None,
+            &options,
+            &CancellationToken::new(),
+        )
+        .await;
+        let Err(err @ ExploreError::ForbiddenValue) = result else {
+            panic!("{shown}: {result:#?}");
+        };
+        assert!(!err.to_string().contains(&shown));
+        assert_eq!(app.state.lock().unwrap().launches, 1, "not even verified");
+    }
 }
 
 #[tokio::test]

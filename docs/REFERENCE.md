@@ -885,6 +885,8 @@ remembers nothing and exits `3`.
   It does not tap buttons such as `Delete` unless the goal says so.
 - **With a model** (see [Models](#models)) a model picks each action. It can type, but only `${NAME}` for the
   value of a configured variable. It can use only elements of the current screen.
+- **It never keeps a flow with a credential.** If the flow would contain a value from `fixtureCredentials`, `secrets`, or
+  `redact`, also URL-encoded or in base64, it is discarded. The command then exits `2` with `FORBIDDEN_SECRET`.
 - It stops early when three actions in a row change nothing or when it repeats itself.
 - **Use a test account.** Exploring taps real buttons in the app.
 - Read the flow before you commit it. A passing flow proves that it works, not that it checks what you meant.
