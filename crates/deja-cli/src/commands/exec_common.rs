@@ -15,11 +15,12 @@ use deja_core::{
     RunResult, WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity, bytes_hold_forbidden_value,
     holds_forbidden_value, normalize_goal, parse_walk_manifest,
 };
+use deja_explore::{observe_run, record_run_graph};
 pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
     ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
     FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown,
-    TagFilter, VisibleContext, count_assertions_in_closure,
+    StepObservationLog, TagFilter, VisibleContext, count_assertions_in_closure,
     validate_closure_app_id_confinement_with_overrides,
 };
 use deja_store::{
@@ -799,6 +800,8 @@ pub struct ExecutedAttempt {
     pub artifacts: Vec<RunArtifact>,
     /// How the attempt used app-state checkpoints (`None` when disabled).
     pub checkpoint: Option<deja_flow::CheckpointReport>,
+    /// Screens and actions seen, redacted, without a build fingerprint.
+    pub graph: deja_flow::GraphObservations,
 }
 
 /// Where one attempt writes its files.
@@ -855,6 +858,8 @@ pub async fn execute_single_attempt(
     exec_cfg.checkpoints = config.checkpoints.clone();
     exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
+    let step_observations = StepObservationLog::default();
+    exec_cfg.step_observations = Some(step_observations.clone());
 
     let main_source = closure
         .files
@@ -871,6 +876,14 @@ pub async fn execute_single_attempt(
         redactor: redaction.redactor.clone(),
         provider: runtime_secrets.add_to(&redaction.provider),
     };
+
+    let graph = observe_run(
+        &step_observations,
+        &config.platform,
+        &redaction.redactor,
+        &redaction.provider,
+        config.env.iter().chain(&config.env_overrides),
+    );
 
     // Post-executor crash check fallback: ONLY run when `FlowExecutor` did not already finish
     // a full `driver.check_app_crash` probe (e.g., if `flow_timeout` truncated the in-flow probe).
@@ -951,6 +964,7 @@ pub async fn execute_single_attempt(
         errors,
         artifacts,
         checkpoint: outcome.checkpoint.clone(),
+        graph,
     }
 }
 
@@ -975,8 +989,8 @@ pub fn run_artifacts(attempts: &[ExecutedAttempt]) -> Vec<RunArtifact> {
 /// matches a build and summaries print `fingerprint=unknown`.
 pub const INSTALLED_APP_FINGERPRINT: &str = "installed-app";
 
-/// Records a finished run and its failed attempts for `deja stats`. A failure here only warns: it must
-/// not change the result of the run.
+/// Records a finished run and its failed attempts for `deja stats`, and what it saw for
+/// `deja graph`. A failure here must not change the result of the run.
 #[allow(clippy::too_many_arguments)]
 pub fn record_run_event(
     store: &SqliteWalkStore,
@@ -1027,6 +1041,11 @@ pub fn record_run_event(
             "deja warning: could not record this run for `deja stats`: {err}"
         )));
     }
+    record_run_graph(
+        store,
+        &identity.build_fingerprint,
+        attempts.iter().map(|attempt| &attempt.graph),
+    );
 }
 
 /// Convert an [`ExecutedAttempt`] into a schema-1 [`ExecutionResult`].

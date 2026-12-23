@@ -10,8 +10,8 @@ Long reference material moved from the README.
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
 | Android | In progress. Runs fail with a configuration error | No driver yet |
 
-Cold exploration and repair do not ship on any platform yet (DEJA-71 to DEJA-72). A flow that works on
-one platform is not proof that it works on another. For timings against plain Maestro, see
+`deja explore` works on the platforms that have a driver. Repair does not ship on any platform yet
+(DEJA-72). A flow that works on one platform is not proof that it works on another. For timings against plain Maestro, see
 [PERFORMANCE.md](PERFORMANCE.md).
 
 The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Android](../spikes/001-android-deja/README.md),
@@ -24,8 +24,9 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 
 | Command | Behavior |
 | --- | --- |
-| `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
-| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: the prototype explored on a miss, and native exploration is DEJA-71; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
+| `explore <goal>` | Find a way to a goal in the running app, write it as a flow, and verify that flow from a clean state. Works without a model. See [Explore](#explore-deja-explore). |
+| `graph show`, `graph path`, `graph diff`, `graph clear` | The map of screens and actions that runs recorded. Never touches a device. See [UI graph](#ui-graph-deja-graph). |
+| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: use `deja explore` for that; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. `--changed-from <git-ref>` runs only the goals a change affects: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
@@ -41,8 +42,8 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
 `-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--store <id>` keeps this run's history in its own store (see
-[One store per device](#one-store-per-device)). `--flow` is valid only with `remember`. `--junit <file>` (`explore`, `run`,
-`remember`) and `--summary` (those three and `inspect`) are described in
+[One store per device](#one-store-per-device)). `--flow` is valid only with `remember`. `--junit <file>` (`run`,
+`remember`) and `--summary` (those two and `inspect`) are described in
 [JUnit and summary output](#junit-and-summary-output-for-ci-hosts). Goals may contain multiple words; quote them
 as one shell argument.
 
@@ -385,7 +386,7 @@ workspaces.
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
-| Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. No exploration backend ships yet, so `deja_explore` is not advertised even when this is `true`. See [MCP server](#mcp-server). |
+| Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
 | Optional `affectedSources` | Object that maps a goal name, flow path glob or `tag:<name>` to an array of source globs. Used by `run --changed-from`: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
@@ -779,6 +780,61 @@ deja stats --store shard-a --store shard-b  # combine device shards; each databa
 - Recording starts with the first run after you upgrade. The newest 1,000 runs of each goal and target
   are kept.
 
+### UI graph: `deja graph`
+
+Every `deja run`, `deja test`, `deja remember` and `deja explore`, and the same tools over MCP, also records which
+screens it saw and which actions led from one to the next. This uses only what the run read anyway, so it adds
+no device calls. If the graph cannot be saved, the run's result does not change.
+
+```sh
+deja graph show                                       # short text summary, about 400 tokens
+deja graph show --format mermaid                      # or json
+deja graph path launch "Dark mode"                    # fewest known actions between two screens
+deja graph diff --from-build 3f2a --to-build 91bc     # what changed between two builds
+deja graph clear                                      # forget the graph; walks and statistics stay
+```
+
+- A screen is known by its structure: the roles, ids and labels of the app's elements. Counters, dates, long
+  numbers, field values, the keyboard and system bars do not make a new screen.
+- `path` takes a screen fingerprint, a title, or a part of a title or element. `launch` is the app launch. It
+  avoids actions that often fail, and says so when there is no other way. Exit `1` when there is no known way.
+- `diff` takes a build fingerprint or the start of one. It compares what runs saw, so a screen that no run
+  visited on the new build is listed as missing too. Differences do not change the exit code.
+- `--app-id`, `--platform` and `--store` pick another graph than the configured one. `--json` works with
+  every command.
+- The graph lives in the local store under `.deja/`. Titles, labels, ids and selectors are redacted
+  before they are written, and the values of secret-like `env` variables are hidden as well. The store keeps at most 2,000
+  screens and 10,000 actions per app and platform.
+
+### Explore: `deja explore`
+
+```sh
+deja explore "open the privacy settings" --out .maestro/privacy.yaml --remember
+```
+
+`deja explore` installs and launches the app and takes one action at a time until it reaches the goal. Then
+it writes the way there as a `maestro/v1` flow that ends in an assertion, without the detours, and runs
+that flow on its own from a clean state. It passes (exit `0`) only if that run passes. Otherwise it writes and
+remembers nothing and exits `3`.
+
+| Option | Meaning |
+| --- | --- |
+| `--max-steps <n>` | Most actions before it gives up, 1 to 500. Default 15 |
+| `--out <flow.yaml>` | Write the verified flow to this new file inside the workspace. An existing file is never replaced |
+| `--remember` | Also save it, as `deja remember` does. With `manifest`, this needs `--out`, since your project owns its flows |
+| `--deterministic` | Never ask a model |
+| `--device`, `--store` | As for `deja run` |
+
+- **Without a model** it uses the words of the goal and the UI graph, and tries the closest unused element
+  first. This suits goals that name what is on the screen. It fills a field from the variable that is
+  named like it, such as `${LOGIN_EMAIL}` for `Email`, and a search field with what the goal puts in double quotes.
+  It does not tap buttons such as `Delete` unless the goal says so.
+- **With a model** (see [Models](#models)) a model picks each action. It can type, but only `${NAME}` for the
+  value of a configured variable. It can use only elements of the current screen.
+- It stops early when three actions in a row change nothing or when it repeats itself.
+- **Use a test account.** Exploring taps real buttons in the app.
+- Read the flow before you commit it. A passing flow proves that it works, not that it checks what you meant.
+
 ### App-state checkpoints (iOS, opt-in)
 
 `deja run --checkpoints` (or `DEJA_CHECKPOINTS=1`) lets flows that share an expensive start, such as
@@ -1035,7 +1091,8 @@ another workspace, device or store. Tool names use underscores because the Claud
 | `deja_run` | `goal` | The schema-1 `RunResult` plus `report` (the saved report's paths). Replay only. |
 | `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) | A saved, redacted `RunResult`. |
 | `deja_remember` | `goal`, `flow` (workspace-relative `.yaml` or `.yml`) | The `RunResult`. Saved only on a full pass. |
-| `deja_explore` | `goal` | The `RunResult`. Advertised only when `"mcp": { "explore": true }` is set **and** an exploration backend is available. None ships yet, so it is not listed today. Spends model calls once it exists. |
+| `deja_graph` | `action?` (`summary`, `json`, `mermaid`, `path` or `frontier`), `from?` and `to` for `path`, `screen?` for `frontier` | The [UI graph](#ui-graph-deja-graph) of the configured app. `summary` is the cheapest way for an agent to learn how to move around the app. `frontier` lists the elements no run has used yet. No device, no model. |
+| `deja_explore` | `goal`, `maxSteps?`, `maxDepth?`, `deterministic?` | `{ passed, stopReason, yaml, steps, modelCalls, ... }`, see [Explore](#explore-deja-explore). Advertised only with `"mcp": { "explore": true }`; otherwise a call returns `EXPLORE_DISABLED`. It writes no flow file and saves no walk: save `yaml` in the workspace and call `deja_remember`. |
 
 What the server will not do, whatever a tool call says:
 
@@ -1073,7 +1130,7 @@ What the server will not do, whatever a tool call says:
   follows the rules of `openLink` (Web only, on the configured origin), airplane mode commands are refused, and
   clipboard commands use only the text that the flow copied itself, never the device's clipboard.
 - One writer per store: a second `deja_run`, `deja_remember` or `deja_explore` while one is running is
-  refused at once with `error.code` `STORE_LOCKED`. `deja_list` and `deja_inspect` never take the lock.
+  refused at once with `error.code` `STORE_LOCKED`. `deja_list`, `deja_inspect` and `deja_graph` never take the lock.
   Run one `deja mcp --device <id> --store <id>` per device; `--store` alone does not change the device.
 - The server never edits app source, commits or opens a PR. The MCP request's abort signal is passed to
   the call; as in the facade, a Maestro flow that already started is not interrupted, so a cancelled
@@ -1114,7 +1171,7 @@ directory, so give an absolute `--config` path unless the client starts in the p
 | `0` | Successful `run`/`test`/`explore`/`remember`, `list`, `inspect` of a passing report, or help |
 | `1` | Product/unknown/runner failure (including a Maestro executable-launch failure), rejected candidate, rejected/failed bounded repair, or `deja doctor` not ready |
 | `2` | Usage, configuration, engine (not installed, checksum mismatch, untested version), report-inspection, or direct I/O error; also no command, or a `test` suite with no matching flow. Also `closure-error` (below) |
-| `3` | Cold exploration was rejected or failed to produce a verified reusable walk |
+| `3` | `explore` found no flow that passes on its own, or `run` has no remembered walk for the goal |
 | `4` | Invalid/corrupt local memory; quarantine it and recover through verified cold exploration |
 | `7` | Flaky (`--rerun-failed`): the replay failed, then passed or failed differently on a rerun of the same YAML. Not a pass; the first failure is recorded |
 | `6` | Manifest mode: `flow-changed`, `not-validated`, `needs-migration` or `assertions-changed`. Nothing was replayed or written. Run with `--verify`, or review the change and run `remember` |
@@ -1168,13 +1225,22 @@ belong in committed evidence.
 
 ## Models
 
-Only cold exploration uses a model. `remember`, `run`, `gate` and repair never call a model, and
+Only `deja explore` and the `deja_explore` tool can use a model, and both also work without one. `remember`, `run`, `gate` and repair never call a model, and
 replay never needs a provider key.
 
-Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71 to DEJA-72) and does not ship
-yet, so there is no model setting today. The design is not tied to one model, provider or agent
-framework: action choosers talk to any OpenAI-compatible chat API, and a scripted chooser needs no
-model at all. See [Exploration, AI testing and optimization](design/PATH_MEMORY_AND_EXPLORATION.md).
+Déjà is not tied to a model or provider. Bring your own key for any API that speaks the OpenAI chat
+completions protocol, and set it in the environment, never in `deja.config.json`:
+
+| Variable | Meaning |
+| --- | --- |
+| `DEJA_MODEL_BASE_URL` | What comes before `/chat/completions`, such as `https://api.example.com/v1`. Must be `https`, except on this machine |
+| `DEJA_MODEL_NAME` | The model to ask |
+| `DEJA_MODEL_API_KEY` | Sent as a bearer token. Not needed for most local models |
+
+Without these variables, or with `--deterministic`, no request leaves your machine. With them, each step sends
+the goal, the redacted texts and elements of the current screen, the last steps, the graph summary and the names
+of your variables to that endpoint. It never sends screenshots, source code or the values of variables. Texts that
+redaction does not know, such as names in your test data, are sent as they are. For the design, see [Exploration, AI testing and optimization](design/PATH_MEMORY_AND_EXPLORATION.md).
 
 The retired TypeScript prototype explored through OpenClaw with Kimi K3.1 Pro on Cerebras, set by
 `openClawModel` and `openClawBaseUrl`. That was the hackathon setup, not a requirement. The Rust CLI

@@ -41,6 +41,7 @@ use crate::js::{
     DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptError, ScriptHttpClient,
     ScriptInput, ScriptRuntime, ScriptValue,
 };
+use crate::observe::{StepObservationLog, StepRecorder};
 use crate::parser::{
     AppTargetStep, AssertNotVisibleStep, AssertTrueStep, AssertVisibleStep, Condition,
     CopyTextFromStep, EraseTextStep, EvalScriptStep, ExtendedWaitUntilStep, FlowParseError,
@@ -360,6 +361,12 @@ pub struct FlowExecutionConfig {
     pub random_seed: Option<u64>,
     /// Filled while flows run. Redact with these too when reporting anything about a run.
     pub runtime_secrets: RuntimeSecrets,
+    /// Filled while flows run with what each action did, for the UI graph. Reuses the hierarchies that
+    /// steps capture anyway, so it costs no driver calls. Not redacted.
+    pub step_observations: Option<StepObservationLog>,
+    /// Continue where the last flow on this driver stopped. Otherwise a flow starts with
+    /// [`PlatformDriver::ensure_session`], which on the web closes the page the last flow used.
+    pub continue_session: bool,
 }
 
 impl FlowExecutionConfig {
@@ -394,6 +401,8 @@ impl FlowExecutionConfig {
             allow_system_clipboard: true,
             random_seed: None,
             runtime_secrets: RuntimeSecrets::default(),
+            step_observations: None,
+            continue_session: false,
         }
     }
 
@@ -537,6 +546,50 @@ struct RuntimeState {
     scripts: ScriptRuntime,
     script_logs: Vec<String>,
     random: Random,
+    recorder: StepRecorder,
+}
+
+impl RuntimeState {
+    /// The current screen, if it was captured in full since the last action.
+    fn fresh_hierarchy(&self) -> Option<&UiHierarchy> {
+        self.last_hierarchy
+            .as_ref()
+            .filter(|h| self.last_hierarchy_is_fresh && !h.truncated && !h.unchanged)
+    }
+
+    fn record_action_start(&mut self) {
+        let mut recorder = std::mem::take(&mut self.recorder);
+        recorder.before_action(self.fresh_hierarchy());
+        self.recorder = recorder;
+    }
+
+    fn record_step_end(&mut self, step: &FlowStep, result: &StepResult, started: Instant) {
+        let failed = result.as_ref().err().map(|failed| {
+            !matches!(
+                failed.kind,
+                StepFailureKind::Cancelled
+                    | StepFailureKind::ParseOrConfinement
+                    | StepFailureKind::UnsupportedCapability
+                    | StepFailureKind::LimitExceeded
+            )
+        });
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let mut recorder = std::mem::take(&mut self.recorder);
+        recorder.finish_step(
+            step,
+            self.app_id.as_deref(),
+            self.fresh_hierarchy(),
+            failed,
+            duration_ms,
+        );
+        self.recorder = recorder;
+    }
+
+    fn record_run_end(&mut self) {
+        let mut recorder = std::mem::take(&mut self.recorder);
+        recorder.finish_run(self.fresh_hierarchy());
+        self.recorder = recorder;
+    }
 }
 
 impl FlowExecutor {
@@ -920,10 +973,16 @@ impl FlowExecutor {
             ),
             script_logs: Vec::new(),
             random: Random::new(self.config.random_seed),
+            recorder: StepRecorder::new(self.config.step_observations.clone()),
         };
 
         let exec_started = Instant::now();
-        let result = match driver.ensure_session(&child_cancel).await {
+        let session = if self.config.continue_session {
+            Ok(())
+        } else {
+            driver.ensure_session(&child_cancel).await
+        };
+        let result = match session {
             Ok(()) => {
                 self.execute_root_flow(driver, parsed, &flow_dir, &mut state, &child_cancel)
                     .await
@@ -956,6 +1015,9 @@ impl FlowExecutor {
         let did_time_out = timed_out.load(Ordering::SeqCst) && !parent_cancel.is_cancelled();
         let scrubbed_app_id = state.app_id.as_deref().map(|id| self.scrub(id));
 
+        if result.is_err() || did_time_out {
+            state.record_run_end();
+        }
         match result {
             Ok(()) if !did_time_out => {
                 let final_visible_context = if self.config.capture_final_visible_context {
@@ -1011,6 +1073,7 @@ impl FlowExecutor {
                 } else {
                     None
                 };
+                state.record_run_end();
 
                 let total_ms = started.elapsed().as_millis() as u64;
                 state.timing.total_ms = total_ms;
@@ -2417,6 +2480,7 @@ impl FlowExecutor {
             let started = Instant::now();
             let mut settled_early = false;
             let mut retries: u32 = 0;
+            state.recorder.start_step();
 
             let res = match step {
                 FlowStep::LaunchApp(s) => {
@@ -2581,6 +2645,7 @@ impl FlowExecutor {
                 }
                 res => res,
             };
+            state.record_step_end(step, &res, started);
 
             state.timing.steps.push(StepTiming {
                 step_index,
@@ -2759,6 +2824,7 @@ impl FlowExecutor {
             env: state.env.merged(),
         };
 
+        state.record_action_start();
         driver
             .launch_app(&app_id, &opts, cancel)
             .await
@@ -3508,6 +3574,7 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<bool, DriverError> {
+        state.record_action_start();
         if driver
             .capabilities()
             .supports(DriverCapability::CompoundAct)
@@ -3926,6 +3993,7 @@ impl FlowExecutor {
                 }
             };
 
+            state.recorder.set_target(&node);
             tap_dispatch_point(&selector, &node)
         } else if let Some(pt_spec) = selector.point {
             let viewport = if !pt_spec.uses_percent() {

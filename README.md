@@ -142,7 +142,8 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
 | Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
 | Android | In progress | `deja-driver-android` |
-| AI cold exploration and bounded repair | Planned | `deja-explore` |
+| UI graph and exploration | Available | `deja graph` and `deja explore`. A model is optional. |
+| Bounded repair | Planned | `deja-explore` |
 
 The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
 
@@ -157,6 +158,8 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja manifest check` | Check that flows still match `deja.walks.json`, without a device |
 | `deja list` | List remembered flows |
 | `deja stats` | Show pass and flake rates, durations and the steps that fail most |
+| `deja graph <show\|path\|diff\|clear>` | Show the screens and actions that runs recorded |
+| `deja explore <goal>` | Find a way to a goal and write it as a verified flow |
 | `deja inspect <target>` | Show a saved report or a goal's history |
 | `deja doctor` | Check the local toolchain and devices, read-only |
 | `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |
@@ -181,7 +184,7 @@ Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/work
 | `deja-mcp` | MCP server over stdio | Implemented |
 | `deja-cli` | The `deja` binary, warm daemon and `deja-repo-check` | Implemented |
 | `deja-driver-android` | Android driver over `adb` | In progress |
-| `deja-explore` | AI exploration and bounded repair | Planned |
+| `deja-explore` | UI graph recording, exploration with or without a model | Implemented; repair planned |
 
 <h2 id="docs">Documentation</h2>
 

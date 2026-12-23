@@ -430,6 +430,19 @@ struct CompiledPattern {
     regex: Option<Regex>,
 }
 
+/// A selector pattern that matches exactly `text`.
+#[must_use]
+pub fn literal_pattern(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if contains_regex_meta(c.encode_utf8(&mut [0; 4])) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl CompiledPattern {
     fn compile(field: &'static str, pattern: &str) -> Result<Self, SelectorError> {
         if pattern.len() > MAX_SELECTOR_PATTERN_BYTES {
@@ -928,7 +941,10 @@ fn volatile_chrome_node_ids(nodes: &[UiNode]) -> HashSet<usize> {
 }
 
 /// Indices of every node matching `is_root` plus all their descendants, in `O(n)` memoized time.
-fn subtree_node_ids(nodes: &[UiNode], is_root: impl Fn(&UiNode) -> bool) -> HashSet<usize> {
+pub(crate) fn subtree_node_ids(
+    nodes: &[UiNode],
+    is_root: impl Fn(&UiNode) -> bool,
+) -> HashSet<usize> {
     let mut parent_by_id = HashMap::with_capacity(nodes.len());
     let mut status: HashMap<usize, bool> = HashMap::with_capacity(nodes.len());
     for node in nodes {
@@ -1051,10 +1067,7 @@ pub fn build_visible_context_for_target(
     limit: usize,
 ) -> VisibleContext {
     let scrubber = Scrubber::new(redactor, provider_redactor);
-    let excluded = subtree_node_ids(nodes, |node| {
-        is_volatile_system_chrome(&node.source, &node.element_type, &node.identifier)
-            || element_type_leaf(&node.element_type).eq_ignore_ascii_case("Keyboard")
-    });
+    let excluded = chrome_and_keyboard_node_ids(nodes);
     let profile = TargetProfile::new(selector);
     // Scores read raw text, but only redacted text ever reaches the output.
     let eligible: Vec<(u32, Vec<String>)> = nodes
@@ -1086,13 +1099,29 @@ pub fn build_visible_context_for_target(
     )
 }
 
+/// On-screen nodes of the app itself, in document order: no system chrome and no keyboard.
+pub(crate) fn app_nodes(nodes: &[UiNode]) -> Vec<&UiNode> {
+    let excluded = chrome_and_keyboard_node_ids(nodes);
+    nodes
+        .iter()
+        .filter(|node| node.is_on_screen && !excluded.contains(&node.index))
+        .collect()
+}
+
+fn chrome_and_keyboard_node_ids(nodes: &[UiNode]) -> HashSet<usize> {
+    subtree_node_ids(nodes, |node| {
+        is_volatile_system_chrome(&node.source, &node.element_type, &node.identifier)
+            || element_type_leaf(&node.element_type).eq_ignore_ascii_case("Keyboard")
+    })
+}
+
 /// Last `.`-separated segment of an element type without the `XCUIElementType` prefix.
-fn element_type_leaf(element_type: &str) -> &str {
+pub(crate) fn element_type_leaf(element_type: &str) -> &str {
     let leaf = element_type.rsplit('.').next().unwrap_or(element_type);
     leaf.strip_prefix("XCUIElementType").unwrap_or(leaf)
 }
 
-fn is_interactive_type(element_type: &str) -> bool {
+pub(crate) fn is_interactive_type(element_type: &str) -> bool {
     const INTERACTIVE: &[&str] = &[
         "Button",
         "Link",

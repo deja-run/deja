@@ -109,7 +109,7 @@ pub struct McpServerConfig {
     pub forbidden_values: Vec<String>,
     /// Gates whether `deja_explore` is enabled by config (`mcp.explore`).
     pub mcp_explore: bool,
-    /// Indicates whether a concrete exploration backend is wired (remains `false` until `DEJA-71`).
+    /// Indicates whether a concrete exploration backend is wired (`deja mcp` always wires one).
     /// `deja_explore` is advertised in `tools/list` ONLY when BOTH `mcp_explore` AND
     /// `explore_backend_available` are `true`.
     pub explore_backend_available: bool,

@@ -1,0 +1,672 @@
+//! `explore_goal` against a scripted app: no device, no network, no model.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use deja_core::{UiTransitionGraph, create_redactor};
+use deja_explore::{
+    ChooseContext, Chooser, ChooserError, ChooserFuture, ExploreAction, ExploreError,
+    ExploreOptions, ExploreReport, GraphFrontierChooser, StopReason, explore_goal,
+};
+use deja_flow::{
+    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture,
+    FlowExecutionConfig, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
+};
+use deja_store::{SqliteStoreOptions, SqliteWalkStore};
+
+const APP: &str = "dev.deja.shop";
+
+/// `(type, id, label)`
+type Row = (&'static str, &'static str, String);
+
+/// Screens as `(name, rows)`. The first one is where the app starts.
+struct App {
+    screens: Vec<(&'static str, Vec<Row>)>,
+    /// `(screen, label or id) -> screen`.
+    taps: Vec<(&'static str, &'static str, &'static str)>,
+    /// Taps on this label work only until the app is launched a second time.
+    works_once: Option<&'static str>,
+    caps: DriverCapabilities,
+    state: Mutex<AppState>,
+}
+
+#[derive(Default)]
+struct AppState {
+    stack: Vec<&'static str>,
+    launches: usize,
+    cleared: usize,
+    typed: BTreeMap<String, String>,
+    focus: Option<String>,
+    log: Vec<String>,
+}
+
+fn row(kind: &'static str, id: &'static str, label: &str) -> Row {
+    (kind, id, label.to_string())
+}
+
+fn shop() -> App {
+    App {
+        screens: vec![
+            (
+                "home",
+                vec![
+                    row("Heading", "", "Shop"),
+                    row("Button", "delete_all", "Delete account"),
+                    row("Button", "", "Offers (3)"),
+                    row("Button", "menu_btn", "Menu"),
+                ],
+            ),
+            ("blank", vec![]),
+            ("offers", vec![row("Heading", "", "Offers")]),
+            (
+                "menu",
+                vec![
+                    row("Heading", "", "Menu"),
+                    row("Button", "", "Help + FAQ"),
+                    row("Button", "", "Settings"),
+                ],
+            ),
+            ("help", vec![row("Heading", "", "Answers")]),
+            (
+                "settings",
+                vec![
+                    row("Heading", "", "Settings"),
+                    row("Switch", "dark", "Dark mode"),
+                ],
+            ),
+        ],
+        taps: vec![
+            ("home", "Offers (3)", "offers"),
+            ("home", "Menu", "menu"),
+            ("menu", "Help + FAQ", "help"),
+            ("menu", "Settings", "settings"),
+        ],
+        works_once: None,
+        caps: DriverCapabilities::with([
+            DriverCapability::AccessibilityTree,
+            DriverCapability::SystemBack,
+            DriverCapability::ClearState,
+        ]),
+        state: Mutex::default(),
+    }
+}
+
+impl App {
+    fn rows(&self, screen: &str) -> &[Row] {
+        &self
+            .screens
+            .iter()
+            .find(|(name, _)| *name == screen)
+            .unwrap()
+            .1
+    }
+
+    fn frame(index: usize) -> UiRect {
+        UiRect::new(20.0, 50.0 * (index + 1) as f64, 200.0, 40.0)
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.state.lock().unwrap().log.clone()
+    }
+}
+
+fn done<'a, T: Send + 'a>(value: T) -> DriverFuture<'a, T> {
+    Box::pin(std::future::ready(Ok(value)))
+}
+
+impl PlatformDriver for App {
+    fn platform(&self) -> &'static str {
+        "android"
+    }
+
+    fn capabilities(&self) -> &DriverCapabilities {
+        &self.caps
+    }
+
+    /// Like the web driver, which opens an empty page for every new flow.
+    fn ensure_session<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.state.lock().unwrap().stack = vec!["blank"];
+        done(())
+    }
+
+    fn launch_app<'a>(
+        &'a self,
+        app_id: &'a str,
+        opts: &'a LaunchOptions,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        assert_eq!(app_id, APP);
+        let mut state = self.state.lock().unwrap();
+        state.stack = vec![self.screens[0].0];
+        state.launches += 1;
+        state.cleared += usize::from(opts.clear_state);
+        state.typed.clear();
+        state.focus = None;
+        state.log.push("launch".into());
+        done(())
+    }
+
+    fn hierarchy<'a>(
+        &'a self,
+        _: &'a str,
+        _: bool,
+        _: Option<&'a str>,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        let state = self.state.lock().unwrap();
+        let nodes = self
+            .rows(state.stack.last().unwrap())
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, id, label))| UiNode {
+                index,
+                element_type: (*kind).to_string(),
+                identifier: (*id).to_string(),
+                label: label.clone(),
+                value: state.typed.get(*id).cloned(),
+                has_focus: state.focus.as_deref() == Some(*id),
+                hittable: true,
+                frame: Self::frame(index),
+                ..UiNode::default()
+            })
+            .collect();
+        done(UiHierarchy {
+            app_id: APP.into(),
+            viewport: Some(UiSize::new(390.0, 844.0)),
+            nodes,
+            ..UiHierarchy::default()
+        })
+    }
+
+    fn tap_point<'a>(
+        &'a self,
+        _: &'a str,
+        point: UiPoint,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let mut state = self.state.lock().unwrap();
+        let screen = *state.stack.last().unwrap();
+        let (kind, id, label) = self
+            .rows(screen)
+            .iter()
+            .enumerate()
+            .find(|(index, _)| {
+                let frame = Self::frame(*index);
+                point.y >= frame.y && point.y <= frame.bottom()
+            })
+            .unwrap()
+            .1;
+        state.log.push(format!("tap {label}"));
+        let broken = self.works_once == Some(label.as_str()) && state.launches > 1;
+        if *kind == "TextField" {
+            state.focus = Some((*id).to_string());
+        } else if *kind == "Switch" {
+            state.typed.insert((*id).to_string(), "1".into());
+        } else if !broken
+            && let Some((_, _, next)) = self
+                .taps
+                .iter()
+                .find(|(from, name, _)| *from == screen && *name == label)
+        {
+            state.stack.push(next);
+        }
+        done(())
+    }
+
+    fn back<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        let mut state = self.state.lock().unwrap();
+        if state.stack.len() > 1 {
+            state.stack.pop();
+        }
+        state.log.push("back".into());
+        done(())
+    }
+
+    fn input_text<'a>(
+        &'a self,
+        _: &'a str,
+        text: &'a str,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let mut state = self.state.lock().unwrap();
+        let field = state.focus.clone().unwrap();
+        state.typed.insert(field, text.to_string());
+        state.log.push(format!("type {text}"));
+        done(())
+    }
+
+    fn swipe<'a>(&'a self, _: &'a SwipeParams, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.state.lock().unwrap().log.push("swipe".into());
+        done(())
+    }
+
+    fn stop_app<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn kill_app<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn clear_state<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn clear_keychain<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn open_link<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: &'a OpenLinkOptions,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn add_media<'a>(&'a self, _: &'a [PathBuf], _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn long_press_point<'a>(
+        &'a self,
+        _: &'a str,
+        _: UiPoint,
+        _: Option<u64>,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn double_tap_point<'a>(
+        &'a self,
+        _: &'a str,
+        _: UiPoint,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn erase_text<'a>(
+        &'a self,
+        _: &'a str,
+        _: u32,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn press_key<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a KeyPress,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn hide_keyboard<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        done(())
+    }
+    fn take_screenshot<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        done(Vec::new())
+    }
+    fn check_app_crash<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<DriverCrashSignal>> {
+        done(None)
+    }
+    fn shutdown<'a>(&'a self) -> DriverFuture<'a, ()> {
+        done(())
+    }
+}
+
+/// Stands in for a model: plays back answers and keeps what it was shown.
+#[derive(Default)]
+struct Scripted {
+    answers: Mutex<VecDeque<Result<ExploreAction, ChooserError>>>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    fn new(answers: impl IntoIterator<Item = ExploreAction>) -> Self {
+        Self {
+            answers: Mutex::new(answers.into_iter().map(Ok).collect()),
+            seen: Mutex::default(),
+        }
+    }
+}
+
+impl Chooser for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn choose<'a>(&'a self, context: &'a ChooseContext<'a>) -> ChooserFuture<'a> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.push(format!("{context:?}"));
+        let next = self.answers.lock().unwrap().pop_front();
+        Box::pin(std::future::ready(
+            next.unwrap_or(Err(ChooserError::NothingLeft)),
+        ))
+    }
+
+    fn model_calls(&self) -> u64 {
+        self.seen.lock().unwrap().len() as u64
+    }
+}
+
+fn tap(element: &str) -> ExploreAction {
+    ExploreAction::TapOn {
+        element: element.into(),
+    }
+}
+
+fn assert_text(text: &str) -> ExploreAction {
+    ExploreAction::AssertVisible { text: text.into() }
+}
+
+fn options(goal: &str) -> ExploreOptions {
+    let mut flow = FlowExecutionConfig::new(std::env::temp_dir());
+    flow.default_step_timeout = Duration::from_millis(50);
+    flow.redactor = create_redactor("/work/app", None, &["hunter22".to_string()]);
+    ExploreOptions {
+        goal: goal.into(),
+        app_id: APP.into(),
+        build_fingerprint: "b".repeat(64),
+        max_steps: 15,
+        max_depth: None,
+        flow,
+        verification_timeout: Duration::from_secs(5),
+        settle_interval: Duration::ZERO,
+    }
+}
+
+async fn explore(app: &App, chooser: &dyn Chooser, options: &ExploreOptions) -> ExploreReport {
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    explore_goal(
+        app,
+        chooser,
+        &mut graph,
+        None,
+        options,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn finds_a_goal_without_a_model_and_verifies_it_from_a_clean_state() {
+    let app = shop();
+    let report = explore(&app, &GraphFrontierChooser, &options("Open the settings")).await;
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(report.stop_reason, StopReason::Done);
+    assert_eq!((report.model_calls, report.assertions), (0, 2));
+    // The menu shows `Settings` too, so only `Dark mode` proves that the flow got there.
+    // `Offers` came first and was a detour, so the flow leaves it out.
+    assert_eq!(
+        report.yaml.as_deref().unwrap(),
+        "# Goal: Open the settings\nappId: \"dev.deja.shop\"\n---\n- launchApp:\n    clearState: true\n\
+         - tapOn:\n    id: \"menu_btn\"\n- tapOn:\n    text: \"Settings\"\n- assertVisible: \"Settings\"\n\
+         - assertVisible: \"Dark mode\"\n"
+    );
+    let log = app.log();
+    assert_eq!(
+        log[log.len() - 3..],
+        ["launch", "tap Menu", "tap Settings"],
+        "the verification is a run of its own"
+    );
+    assert_eq!(app.state.lock().unwrap().cleared, 2);
+    assert!(!log.contains(&"tap Delete account".to_string()));
+}
+
+#[tokio::test]
+async fn a_known_graph_leads_straight_to_the_goal() {
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let mut options = options("Open the settings");
+    let cancel = CancellationToken::new();
+    let mut taps = Vec::new();
+    for _ in 0..2 {
+        let app = shop();
+        let report = explore_goal(
+            &app,
+            &GraphFrontierChooser,
+            &mut graph,
+            None,
+            &options,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(report.passed);
+        taps.push((report.steps.len(), report.new_screens));
+    }
+    assert!(taps[1].0 < taps[0].0, "{taps:?}");
+    assert_eq!(taps[1], (4, 0), "menu, settings, assert, done");
+
+    options.max_steps = 0;
+    let err = explore_goal(
+        &shop(),
+        &GraphFrontierChooser,
+        &mut graph,
+        None,
+        &options,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(err, Err(ExploreError::InvalidOptions(_))));
+}
+
+#[tokio::test]
+async fn saves_the_graph_even_if_the_goal_is_not_found() {
+    let root = std::env::temp_dir().join(format!("deja-explore-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&root)).unwrap();
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let report = explore_goal(
+        &shop(),
+        &GraphFrontierChooser,
+        &mut graph,
+        Some(&store),
+        &options("Find the lottery"),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!report.passed);
+    assert_eq!(report.yaml, None);
+    let stored = store.load_graph(APP, "android", None).unwrap();
+    assert_eq!(stored.nodes.len(), 5, "{}", stored.to_agent_summary());
+    assert_eq!(stored.nodes.len(), graph.nodes.len());
+    let sum = |graph: &UiTransitionGraph| graph.nodes.iter().map(|n| n.visit_count).sum::<u64>();
+    assert_eq!(sum(&stored), sum(&graph));
+    assert_eq!(stored.edges.len(), graph.edges.len());
+    assert_eq!(
+        stored
+            .shortest_path("launch", "Settings")
+            .unwrap()
+            .steps
+            .len(),
+        3
+    );
+    store.close();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn fills_forms_with_variables_and_never_shows_their_values() {
+    let mut app = shop();
+    app.screens = vec![
+        (
+            "login",
+            vec![
+                row("Heading", "", "Welcome"),
+                row("TextField", "email", "Email"),
+                row("TextField", "password", "Password"),
+                row("Button", "", "Log in"),
+                row("Button", "", "Hint hunter22"),
+            ],
+        ),
+        ("feed", vec![row("Heading", "", "Your feed")]),
+    ];
+    app.taps = vec![("login", "Log in", "feed")];
+    let mut options = options("Log in and see the feed");
+    options.flow.env = BTreeMap::from([
+        ("TEST_EMAIL".to_string(), "user@example.com".to_string()),
+        ("TEST_PASSWORD".to_string(), "hunter22".to_string()),
+    ]);
+    let report = explore(&app, &GraphFrontierChooser, &options).await;
+    assert!(report.passed, "{report:#?}");
+    let yaml = report.yaml.as_deref().unwrap();
+    assert!(yaml.contains("- inputText: \"${TEST_PASSWORD}\""), "{yaml}");
+    assert!(app.log().contains(&"type hunter22".to_string()));
+    assert!(!format!("{report:?}").contains("hunter22"));
+
+    let model = Scripted::default();
+    let _ = explore(&app, &model, &options).await;
+    let seen = model.seen.lock().unwrap().join("\n");
+    assert!(seen.contains("TEST_PASSWORD"));
+    assert!(!seen.contains("hunter22") && !seen.contains("user@example.com"));
+}
+
+#[tokio::test]
+async fn a_model_must_assert_before_it_is_done() {
+    let app = shop();
+    let model = Scripted::new([
+        tap("id=menu_btn"),
+        ExploreAction::Done,
+        assert_text("Not on the screen"),
+        assert_text("Menu"),
+        ExploreAction::Done,
+    ]);
+    let report = explore(&app, &model, &options("Open the menu")).await;
+    assert!(report.passed, "{report:#?}");
+    let ok: Vec<bool> = report.steps.iter().map(|step| step.ok).collect();
+    assert_eq!(ok, [true, false, false, true, true]);
+    assert!(report.steps[1].note.contains("assert"));
+    assert_eq!(report.model_calls, 5);
+
+    // An action after the assertion makes it worthless.
+    let model = Scripted::new([assert_text("Shop"), tap("id=menu_btn"), ExploreAction::Done]);
+    let report = explore(&shop(), &model, &options("Open the menu")).await;
+    assert!(!report.passed);
+    assert_eq!(report.yaml, None);
+}
+
+#[tokio::test]
+async fn a_flow_that_fails_its_verification_does_not_pass() {
+    let mut app = shop();
+    app.works_once = Some("Settings");
+    let report = explore(&app, &GraphFrontierChooser, &options("Open the settings")).await;
+    assert_eq!(report.stop_reason, StopReason::Done);
+    assert!(!report.passed);
+    assert!(report.yaml.is_some(), "kept for review");
+    assert_eq!(report.failed_step.unwrap().command, "assertVisible");
+    assert!(report.errors[0].contains("verification"));
+}
+
+#[tokio::test]
+async fn stops_when_nothing_changes_or_the_model_goes_in_circles() {
+    // Three different actions without any effect.
+    let model = Scripted::new([
+        tap("id=delete_all"),
+        ExploreAction::Scroll,
+        ExploreAction::Back,
+        tap("id=menu_btn"),
+    ]);
+    let report = explore(&shop(), &model, &options("x")).await;
+    assert_eq!(report.stop_reason, StopReason::Loop);
+    assert_eq!(report.steps.len(), 3);
+
+    // Every action has an effect, but it is always the same one.
+    let model = Scripted::new((0..20).map(|step| match step % 2 {
+        0 => tap("id=menu_btn"),
+        _ => ExploreAction::Back,
+    }));
+    let report = explore(&shop(), &model, &options("x")).await;
+    assert_eq!(report.stop_reason, StopReason::Loop);
+    assert_eq!(report.steps.len(), 5);
+
+    let model = Scripted::new([tap("id=menu_btn"), tap("text=settings"), assert_text("x")]);
+    let mut bounded = options("x");
+    bounded.max_steps = 2;
+    let report = explore(&shop(), &model, &bounded).await;
+    assert_eq!(report.stop_reason, StopReason::MaxSteps);
+    assert_eq!(report.steps.len(), 2);
+
+    let model = Scripted::new([tap("id=menu_btn"), tap("text=settings"), assert_text("x")]);
+    bounded.max_steps = 9;
+    bounded.max_depth = Some(2);
+    let report = explore(&shop(), &model, &bounded).await;
+    assert_eq!(report.stop_reason, StopReason::MaxDepth);
+}
+
+#[tokio::test]
+async fn refuses_what_a_model_must_not_do() {
+    for (action, reason) in [
+        (tap("id=invented"), "no such element"),
+        (
+            ExploreAction::InputText {
+                element: None,
+                text: "${http.get('https://example.com').body}".into(),
+            },
+            "not configured",
+        ),
+        (
+            ExploreAction::InputText {
+                element: None,
+                text: "hunter22".into(),
+            },
+            "secret",
+        ),
+    ] {
+        let app = shop();
+        let report = explore(&app, &Scripted::new([action]), &options("x")).await;
+        assert!(!report.steps[0].ok);
+        assert!(report.steps[0].note.contains(reason), "{:?}", report.steps);
+        assert_eq!(app.log(), ["launch"]);
+    }
+}
+
+#[tokio::test]
+async fn a_failing_model_ends_the_exploration_and_bad_answers_are_bounded() {
+    let model = Scripted::default();
+    model
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ChooserError::Unavailable("HTTP status 401".into())));
+    let report = explore(&shop(), &model, &options("x")).await;
+    assert_eq!(report.stop_reason, StopReason::ModelFailed);
+    assert!(report.errors[0].contains("401"));
+
+    let model = Scripted::default();
+    model
+        .answers
+        .lock()
+        .unwrap()
+        .extend((0..9).map(|_| Err(ChooserError::InvalidAnswer("no JSON object".into()))));
+    let report = explore(&shop(), &model, &options("x")).await;
+    assert_eq!(report.stop_reason, StopReason::Loop);
+    assert_eq!(report.model_calls, 3);
+}
+
+#[tokio::test]
+async fn cancelling_is_an_error() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let result = explore_goal(
+        &shop(),
+        &GraphFrontierChooser,
+        &mut graph,
+        None,
+        &options("x"),
+        &cancel,
+    )
+    .await;
+    assert!(matches!(result, Err(ExploreError::Cancelled)), "{result:?}");
+}

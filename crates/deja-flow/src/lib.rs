@@ -10,6 +10,7 @@ pub mod driver;
 pub mod executor;
 pub mod js;
 pub mod junit;
+pub mod observe;
 pub mod parser;
 mod random;
 pub mod selector;
@@ -57,6 +58,11 @@ pub use junit::{
     strip_illegal_xml_chars, synthesized_attempts_junit, synthesized_batch_junit,
     synthesized_junit, write_errored_junit, write_redacted_junit,
 };
+pub use observe::{
+    GraphObservations, ObservationContext, ObservedScreen, RedactText, StepObservation,
+    StepObservationLog, element_text, find_element, find_text, graph_observations, observe_screen,
+    static_texts,
+};
 pub use parser::{
     AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertTrueStep,
     AssertVisibleStep, Condition, CopyTextFromStep, EraseTextStep, EvalScriptStep,
@@ -72,9 +78,11 @@ pub use parser::{
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, Selector, SelectorError, build_visible_context,
-    build_visible_context_for_target, wait_local,
+    build_visible_context_for_target, literal_pattern, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
+/// Every [`PlatformDriver`] call takes one, so dependents need no `tokio-util` of their own.
+pub use tokio_util::sync::CancellationToken;
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceHooks,

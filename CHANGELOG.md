@@ -6,6 +6,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- UI graph: every run now records the screens it saw and the actions between them in the local store, redacted and without extra device calls. `deja graph show`, `path`, `diff` and `clear` read it, and the `deja_graph` MCP tool gives it to agents.
+- `deja explore <goal>` finds a way to a goal, writes it as a `maestro/v1` flow with an assertion, and verifies that flow from a clean state. It works without a model, or with any OpenAI-compatible one set by `DEJA_MODEL_BASE_URL`, `DEJA_MODEL_NAME` and `DEJA_MODEL_API_KEY`.
+- The `deja_explore` MCP tool now works when `mcp.explore` is `true`.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
 

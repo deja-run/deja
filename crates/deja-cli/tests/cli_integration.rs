@@ -92,6 +92,7 @@ fn deja_bin() -> Command {
 
 type HierarchyScript = Arc<Mutex<Vec<UiHierarchy>>>;
 type OnLaunchHook = Arc<dyn Fn(usize) + Send + Sync>;
+type OnTapHook = Arc<dyn Fn(UiPoint) + Send + Sync>;
 type OnEnsureSessionHook = Arc<dyn Fn() + Send + Sync>;
 type OnCreateHook = Arc<dyn Fn(&DriverContext) + Send + Sync>;
 type CapturedMedia = Arc<Mutex<Vec<(PathBuf, Vec<u8>)>>>;
@@ -108,6 +109,7 @@ struct MockDriver {
     crash_probe_delay_first: Option<Duration>,
     crash_signal: Arc<Mutex<Option<DriverCrashSignal>>>,
     on_launch: Option<OnLaunchHook>,
+    on_tap: Option<OnTapHook>,
     on_ensure_session: Option<OnEnsureSessionHook>,
     no_keyboard_focus: bool,
     screenshot: MockScreenshot,
@@ -138,6 +140,7 @@ impl MockDriver {
             crash_probe_delay_first: None,
             crash_signal: Arc::new(Mutex::new(None)),
             on_launch: None,
+            on_tap: None,
             on_ensure_session: None,
             no_keyboard_focus: false,
             screenshot: MockScreenshot::Png,
@@ -320,10 +323,15 @@ impl PlatformDriver for MockDriver {
     fn tap_point<'a>(
         &'a self,
         _app_id: &'a str,
-        _point: UiPoint,
+        point: UiPoint,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(ref hook) = self.on_tap {
+                hook(point);
+            }
+            Ok(())
+        })
     }
 
     fn long_press_point<'a>(
@@ -13450,4 +13458,382 @@ async fn regression_deja80_r2_f2_symlink_target_edits_select_the_goal() {
     symlink("v2", ws.path.join("shared/current")).unwrap();
     let report = deja80_run_all_changed_from(&ws.path, &base).await;
     assert_skipped(&report, json!(["file link", "main link", "other"]));
+}
+
+// ===========================================================================
+// DEJA-71: UI graph and exploration
+// ===========================================================================
+
+/// A driver for an app whose home screen leads to `Offers` and `Settings`. `account` is shown on
+/// the settings screen.
+fn little_app(account: &str) -> MockDriver {
+    let screen = |rows: &[(&str, &str)]| {
+        let nodes = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, label))| UiNode {
+                index,
+                element_type: (*kind).to_string(),
+                frame: UiRect::new(10.0, 100.0 * (index + 1) as f64, 200.0, 40.0),
+                ..node_with_label("", label)
+            });
+        hierarchy_with_nodes(TEST_APP_ID, nodes.collect())
+    };
+    let home = screen(&[
+        ("StaticText", "Shop"),
+        ("Button", "Offers"),
+        ("Button", "Settings"),
+    ]);
+    let offers = screen(&[("StaticText", "Nothing on sale")]);
+    let settings = screen(&[
+        ("StaticText", "Settings"),
+        ("Switch", "Dark mode"),
+        ("StaticText", account),
+    ]);
+
+    let mut driver = MockDriver::new(vec![home.clone()]);
+    let current = Arc::clone(&driver.hierarchies);
+    let launched = home.clone();
+    driver.on_launch = Some(Arc::new(move |_| {
+        *current.lock().unwrap() = vec![launched.clone()];
+    }));
+    let current = Arc::clone(&driver.hierarchies);
+    driver.on_tap = Some(Arc::new(move |point| {
+        let mut current = current.lock().unwrap();
+        if current[0].hierarchy_hash == home.hierarchy_hash {
+            match point.y as u32 {
+                200..240 => *current = vec![offers.clone()],
+                300..340 => *current = vec![settings.clone()],
+                _ => {}
+            }
+        }
+    }));
+    driver
+}
+
+fn write_graph_config(ws: &TempWs, extra: Value) {
+    ws.write_build("build/App.bin", b"v1-bytes");
+    let mut config = json!({
+        "workspaceRoot": ".",
+        "platform": "ios",
+        "appId": TEST_APP_ID,
+        "adapter": "maestro-ios/v1",
+        "buildPath": "build/App.bin",
+        "device": TEST_UDID,
+        "env": { "LOGIN_PASSWORD": "hunter2-hunter2" },
+        "fixtureCredentials": [{ "label": "Account", "value": "shopper@example.com" }],
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    ws.write("deja.config.json", &config.to_string());
+}
+
+/// Runs `deja <args>` and returns its exit code, stdout, stderr, and how many drivers it created.
+async fn deja_with(ws: &TempWs, driver: MockDriver, args: &[&str]) -> (u8, String, String, usize) {
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let created = Arc::clone(&factory.create_calls);
+    let (deps, captured) = make_deps(
+        &ws.path,
+        factory,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let code = run_cli_from_args(["deja"].iter().chain(args), &deps).await;
+    let out = captured.lock().unwrap().clone();
+    (code, out.stdout, out.stderr, created.load(Ordering::SeqCst))
+}
+
+/// `deja_with` for commands that must not touch a device.
+async fn deja_graph(ws: &TempWs, args: &[&str]) -> (u8, String, String) {
+    let (code, stdout, stderr, created) = deja_with(ws, MockDriver::new(vec![]), args).await;
+    assert_eq!(created, 0, "{args:?} used a device");
+    (code, stdout, stderr)
+}
+
+#[tokio::test]
+async fn runs_record_a_redacted_graph_that_the_graph_commands_read() {
+    let ws = TempWs::new("graph");
+    write_graph_config(&ws, json!({}));
+    ws.write(
+        "flows/settings.yaml",
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn: Settings\n- assertVisible: Dark mode\n",
+    );
+
+    // Without a store there is an empty graph, and reading it creates nothing.
+    let (code, empty, _) = deja_graph(&ws, &["graph", "show"]).await;
+    assert_eq!(code, 0);
+    assert!(empty.contains("0 screens"), "{empty}");
+    assert!(!ws.path.join(".deja").exists());
+
+    let account = "shopper@example.com hunter2-hunter2";
+    let remember = ["remember", "open settings", "--flow", "flows/settings.yaml"];
+    let (code, _, stderr, _) = deja_with(&ws, little_app(account), &remember).await;
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, summary, _) = deja_graph(&ws, &["graph", "show"]).await;
+    assert_eq!(code, 0);
+    assert!(
+        summary.contains("Shop") && summary.contains("Settings"),
+        "{summary}"
+    );
+
+    let (_, shown, _) = deja_graph(&ws, &["graph", "show", "--format", "json"]).await;
+    let graph: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2, "{shown}");
+    let edges = graph["edges"].as_array().unwrap();
+    let kinds: Vec<&Value> = edges.iter().map(|edge| &edge["actionKind"]).collect();
+    assert_eq!(edges.len(), 2, "{shown}");
+    assert!(kinds.contains(&&json!("launch")) && kinds.contains(&&json!("tap")));
+    assert!(
+        shown.contains("text=settings"),
+        "element keys stay readable: {shown}"
+    );
+
+    let (_, mermaid, _) = deja_graph(&ws, &["graph", "show", "--format", "mermaid"]).await;
+    assert!(mermaid.contains("-->"), "{mermaid}");
+
+    // Neither the output nor the database holds the fixture value or the password.
+    let store = fs::read(ws.path.join(".deja/memory/walks.sqlite")).unwrap();
+    for secret in ["shopper@example.com", "hunter2-hunter2"] {
+        for text in [&summary, &shown, &mermaid] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        let leaked = store
+            .windows(secret.len())
+            .any(|part| part == secret.as_bytes());
+        assert!(!leaked, "the store holds {secret}");
+    }
+
+    // Another run counts up what is known instead of adding to it.
+    let (code, _, stderr, _) = deja_with(&ws, little_app(account), &["run", "open settings"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let (code, path, _) =
+        deja_graph(&ws, &["graph", "path", "launch", "dark mode", "--json"]).await;
+    assert_eq!(code, 0);
+    let path: Value = serde_json::from_str(&path).unwrap();
+    let steps = path["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{path}");
+    assert_eq!(steps[1]["actionKind"], "tap");
+    assert_eq!(steps[1]["successCount"], 2);
+    let (_, text, _) = deja_graph(&ws, &["graph", "path", "Shop", "Dark mode"]).await;
+    assert!(text.contains("1. tap \"Settings\""), "{text}");
+
+    for (query, why) in [
+        ("Checkout", "no known screen matches"),
+        ("Shop", "no known way"),
+    ] {
+        let (code, _, stderr) = deja_graph(&ws, &["graph", "path", "Dark mode", query]).await;
+        assert_eq!(code, 1);
+        assert!(stderr.contains(why), "{stderr}");
+    }
+
+    // The graph belongs to one app and platform.
+    let (code, other, _) =
+        deja_graph(&ws, &["graph", "show", "--platform", "android", "--json"]).await;
+    assert_eq!(code, 0);
+    let other: Value = serde_json::from_str(&other).unwrap();
+    assert_eq!(
+        (&other["nodes"], &other["platform"]),
+        (&json!([]), &json!("android"))
+    );
+
+    let (code, cleared, _) = deja_graph(&ws, &["graph", "clear", "--json"]).await;
+    assert_eq!(code, 0);
+    let cleared: Value = serde_json::from_str(&cleared).unwrap();
+    assert_eq!(cleared["deletedRows"], 4, "{cleared}");
+    let (_, shown, _) = deja_graph(&ws, &["graph", "show", "--json"]).await;
+    let graph: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(graph["nodes"], json!([]));
+    // Walks and their history stay.
+    let (code, _, stderr, _) = deja_with(&ws, little_app(account), &["run", "open settings"]).await;
+    assert_eq!(code, 0, "{stderr}");
+}
+
+#[tokio::test]
+async fn graph_diff_compares_the_screens_of_two_builds() {
+    let ws = TempWs::new("graph-diff");
+    write_graph_config(&ws, json!({}));
+    ws.write(
+        "flows/offers.yaml",
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn: Offers\n- assertVisible: Nothing on sale\n",
+    );
+    ws.write(
+        "flows/settings.yaml",
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn: Settings\n- assertVisible: Dark mode\n",
+    );
+    let mut builds = Vec::new();
+    for (bytes, flow) in [("v1", "flows/offers.yaml"), ("v2", "flows/settings.yaml")] {
+        let build = ws.write_build("build/App.bin", bytes.as_bytes());
+        builds.push(fingerprint_file(&ws.path, &build).unwrap());
+        let (code, _, stderr, _) =
+            deja_with(&ws, little_app(""), &["remember", flow, "--flow", flow]).await;
+        assert_eq!(code, 0, "{stderr}");
+    }
+
+    let diff = |from: String, to: String| {
+        let ws = &ws;
+        async move {
+            let args = [
+                "graph",
+                "diff",
+                "--from-build",
+                &from,
+                "--to-build",
+                &to,
+                "--json",
+            ];
+            let (code, stdout, _) = deja_graph(ws, &args).await;
+            (code, serde_json::from_str::<Value>(&stdout).unwrap())
+        }
+    };
+    let (code, changed) = diff(builds[0][..10].to_string(), builds[1].clone()).await;
+    assert_eq!(code, 0, "{changed}");
+    assert_eq!(changed["fromBuild"], json!(builds[0]));
+    assert_eq!(
+        changed["addedScreens"].as_array().unwrap().len(),
+        1,
+        "{changed}"
+    );
+    assert_eq!(
+        changed["missingScreens"].as_array().unwrap().len(),
+        1,
+        "{changed}"
+    );
+    assert_eq!(changed["brokenEdges"][0]["reason"], "missing", "{changed}");
+    let (_, same) = diff(builds[0].clone(), builds[0].clone()).await;
+    assert_eq!(same["addedScreens"], json!([]));
+    let (code, unknown) = diff("feedface".to_string(), builds[1].clone()).await;
+    assert_eq!((code, &unknown["code"]), (2, &json!("UNKNOWN_BUILD")));
+    let args = [
+        "graph",
+        "diff",
+        "--from-build",
+        &builds[0],
+        "--to-build",
+        &builds[1],
+    ];
+    let (_, text, _) = deja_graph(&ws, &args).await;
+    assert!(
+        text.contains("+ screen") && text.contains("- screen"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn explore_writes_verifies_and_remembers_a_flow() {
+    let ws = TempWs::new("explore");
+    write_graph_config(&ws, json!({}));
+    let account = "shopper@example.com";
+    let explore = ["explore", "open settings", "--deterministic", "--json"];
+
+    let args = [&explore[..], &["--out", "settings.yaml", "--remember"]].concat();
+    let (code, stdout, stderr, created) = deja_with(&ws, little_app(account), &args).await;
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(created, 1);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["passed"], true, "{report}");
+    assert_eq!(report["modelCalls"], 0);
+    assert_eq!(report["flowPath"], "settings.yaml");
+    assert_eq!(report["remembered"], true);
+    assert!(!stdout.contains(account), "{stdout}");
+    let flow = fs::read_to_string(ws.path.join("settings.yaml")).unwrap();
+    assert_eq!(report["yaml"], json!(flow));
+    assert!(
+        flow.contains("tapOn") && flow.contains("assertVisible"),
+        "{flow}"
+    );
+
+    // The walk replays without exploring, and the exploration filled the graph.
+    let (code, _, stderr, _) = deja_with(&ws, little_app(account), &["run", "open settings"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let (code, ..) = deja_graph(&ws, &["graph", "path", "launch", "Dark mode"]).await;
+    assert_eq!(code, 0);
+
+    // Without `--out` the flow is only printed, and nothing is left behind.
+    let goal = ["explore", "settings", "--deterministic", "--remember"];
+    let (code, stdout, stderr, _) = deja_with(&ws, little_app(account), &goal).await;
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("PASSED") && stdout.contains("- launchApp"),
+        "{stdout}"
+    );
+    let staged = fs::read_dir(ws.path.join(".deja/explore")).unwrap().count();
+    assert_eq!(staged, 0);
+
+    // An unreachable goal writes and remembers nothing.
+    let args = [
+        "explore",
+        "buy a bicycle",
+        "--deterministic",
+        "--json",
+        "--out",
+        "bike.yaml",
+        "--remember",
+    ];
+    let (code, stdout, _, _) = deja_with(&ws, little_app(account), &args).await;
+    assert_eq!(code, 3, "{stdout}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        (&report["passed"], &report["remembered"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(!ws.path.join("bike.yaml").exists());
+    let (code, ..) = deja_with(&ws, little_app(account), &["inspect", "buy a bicycle"]).await;
+    assert_ne!(code, 0);
+}
+
+#[tokio::test]
+async fn explore_refuses_bad_input_before_it_uses_a_device() {
+    let ws = TempWs::new("explore-refuse");
+    write_graph_config(&ws, json!({}));
+    ws.write("mine.yaml", "keep me");
+    let outside = format!("../{}.yaml", ws.path.file_name().unwrap().to_str().unwrap());
+    for out in [
+        "mine.yaml",
+        outside.as_str(),
+        ".deja/flow.yaml",
+        "flow.txt",
+        "missing/flow.yaml",
+    ] {
+        let args = ["explore", "open settings", "--out", out, "--json"];
+        let (code, stdout, _, created) = deja_with(&ws, little_app(""), &args).await;
+        assert_eq!((code, created), (2, 0), "{out}: {stdout}");
+        assert!(stdout.contains("OUTPUT_PATH_REFUSED"), "{out}: {stdout}");
+    }
+    assert_eq!(
+        fs::read_to_string(ws.path.join("mine.yaml")).unwrap(),
+        "keep me"
+    );
+    for args in [&["explore"][..], &["explore", "x", "--max-steps", "0"]] {
+        let (code, _, _, created) = deja_with(&ws, little_app(""), args).await;
+        assert_eq!((code, created), (2, 0), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn explore_remembers_in_a_manifest_only_as_an_owned_flow_file() {
+    let ws = TempWs::new("explore-manifest");
+    write_graph_config(&ws, json!({ "manifest": "deja.walks.json" }));
+    let args = ["explore", "open settings", "--deterministic", "--remember"];
+    let (code, _, stderr, created) = deja_with(&ws, little_app(""), &args).await;
+    assert_eq!((code, created), (2, 0), "{stderr}");
+    assert!(stderr.contains("--out"), "{stderr}");
+
+    let args = [&args[..], &["--out", "settings.yaml"]].concat();
+    let (code, stdout, stderr, _) = deja_with(&ws, little_app(""), &args).await;
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let manifest = fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["manifestVersion"], 1, "{manifest}");
+    let walk = &manifest["walks"][0];
+    let closure = collect_flow_closure(&ws.path, &ws.path.join("settings.yaml")).unwrap();
+    assert_eq!(walk["closureSha256"], json!(closure.sha256), "{manifest}");
+    assert_eq!(
+        walk["assertionsSha256"],
+        json!(assertions_sha256(&closure).unwrap())
+    );
+    let (code, _, stderr, _) = deja_with(&ws, little_app(""), &["run", "open settings"]).await;
+    assert_eq!(code, 0, "{stderr}");
 }

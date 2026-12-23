@@ -121,6 +121,7 @@ fn make_hierarchy(app_id: &str, nodes: Vec<UiNode>) -> UiHierarchy {
 }
 
 type OnLaunchHook = Arc<dyn Fn(usize) + Send + Sync>;
+type OnTapHook = Arc<dyn Fn(UiPoint) + Send + Sync>;
 
 #[derive(Clone)]
 struct MockDriver {
@@ -132,6 +133,7 @@ struct MockDriver {
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
+    on_tap: Option<OnTapHook>,
     daemon_backed: bool,
 }
 
@@ -149,6 +151,7 @@ impl MockDriver {
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
+            on_tap: None,
             daemon_backed: false,
         }
     }
@@ -309,10 +312,15 @@ impl PlatformDriver for MockDriver {
     fn tap_point<'a>(
         &'a self,
         _app_id: &'a str,
-        _point: UiPoint,
+        point: UiPoint,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(ref hook) = self.on_tap {
+                hook(point);
+            }
+            Ok(())
+        })
     }
 
     fn long_press_point<'a>(
@@ -782,7 +790,8 @@ async fn group2_handshake_tools_list_and_explore_gating() {
             "deja_inspect",
             "deja_run",
             "deja_remember",
-            "deja_exec_batch"
+            "deja_exec_batch",
+            "deja_graph"
         ]
     );
 
@@ -4093,4 +4102,236 @@ async fn deja100_failed_step_flow_file_is_redacted() {
     let latest = fs::read_to_string(ws.path.join(".deja/reports/latest.json")).unwrap();
     assert!(latest.contains("failedStep") && !latest.contains("hunter2"));
     client.close_and_join().await;
+}
+
+// ===========================================================================
+// DEJA-71: deja_graph and deja_explore
+// ===========================================================================
+
+/// A driver for an app whose home screen leads to `Offers` and `Settings`. `account` is shown on
+/// the settings screen.
+fn little_app(account: &str) -> MockDriver {
+    let screen = |rows: &[(&str, &str)]| {
+        let nodes = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, label))| UiNode {
+                index,
+                element_type: (*kind).to_string(),
+                frame: UiRect::new(10.0, 100.0 * (index + 1) as f64, 200.0, 40.0),
+                ..make_node(index, "", label)
+            });
+        make_hierarchy(TEST_APP_ID, nodes.collect())
+    };
+    let home = screen(&[
+        ("StaticText", "Shop"),
+        ("Button", "Offers"),
+        ("Button", "Settings"),
+    ]);
+    let offers = screen(&[("StaticText", "Nothing on sale")]);
+    let settings = screen(&[
+        ("StaticText", "Settings"),
+        ("Switch", "Dark mode"),
+        ("StaticText", account),
+    ]);
+
+    let mut driver = MockDriver::new(vec![home.clone()]);
+    let current = Arc::clone(&driver.hierarchies);
+    let launched = home.clone();
+    driver.on_launch = Some(Arc::new(move |_| {
+        *current.lock().unwrap() = vec![launched.clone()];
+    }));
+    let current = Arc::clone(&driver.hierarchies);
+    driver.on_tap = Some(Arc::new(move |point| {
+        let mut current = current.lock().unwrap();
+        if current[0].hierarchy_hash == home.hierarchy_hash {
+            match point.y as u32 {
+                200..240 => *current = vec![offers.clone()],
+                300..340 => *current = vec![settings.clone()],
+                _ => {}
+            }
+        }
+    }));
+    driver
+}
+
+#[tokio::test]
+async fn deja_explore_finds_a_flow_and_deja_graph_reads_what_it_and_runs_saw() {
+    let ws = TempWs::new("explore");
+    let build = ws.write_bytes("build/App.bin", b"v1");
+    let factory = Arc::new(MockFactory::new(
+        Some("ios-27.2"),
+        little_app("shopper@example.com hunter2-hunter2"),
+    ));
+    let mut config = default_config(&ws, Some(build));
+    config.mcp_explore = true;
+    config.explore_backend_available = true;
+    config.forbidden_values = vec!["shopper@example.com".to_string()];
+    config.env = BTreeMap::from([("LOGIN_PASSWORD".into(), "hunter2-hunter2".into())]);
+    let mut client = McpTestClient::spawn(
+        config,
+        factory.clone(),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let mut seen = String::new();
+    let mut id = 0;
+    let mut call = async |tool: &str, arguments: Value| {
+        id += 1;
+        let response = client.call_tool(json!(id), tool, arguments).await;
+        seen.push_str(&response.to_string());
+        let result = &response["result"];
+        (
+            result["isError"] == true,
+            result["structuredContent"].clone(),
+        )
+    };
+
+    // Reading the graph needs neither a device nor a store.
+    let (failed, empty) = call("deja_graph", json!({})).await;
+    assert!(!failed);
+    assert_eq!(empty["screens"], 0);
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 0);
+
+    for arguments in [
+        json!({}),
+        json!({"goal": " "}),
+        json!({"goal": "x", "maxSteps": 501}),
+        json!({"goal": "x", "maxDepth": 51}),
+        json!({"goal": "x", "deterministic": "yes"}),
+        json!({"goal": "x", "device": "other"}),
+    ] {
+        let (failed, error) = call("deja_explore", arguments.clone()).await;
+        assert!(failed);
+        assert_eq!(error["code"], "INVALID_INPUT", "{arguments}");
+    }
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 0);
+
+    let (failed, report) = call("deja_explore", json!({"goal": "open settings"})).await;
+    assert!(!failed, "{report}");
+    assert_eq!(
+        (&report["passed"], &report["modelCalls"]),
+        (&json!(true), &json!(0))
+    );
+    let yaml = report["yaml"].as_str().unwrap();
+
+    let (failed, report) = call(
+        "deja_explore",
+        json!({"goal": "buy a bicycle", "maxSteps": 4}),
+    )
+    .await;
+    assert!(failed);
+    assert_eq!(
+        (&report["passed"], &report["yaml"]),
+        (&json!(false), &Value::Null),
+        "{report}"
+    );
+
+    // The returned flow is one that `deja_remember` accepts and runs, which counts in the graph too.
+    ws.write("flows/settings.yaml", yaml);
+    let path = json!({"action": "path", "to": "Dark mode"});
+    let (failed, before) = call("deja_graph", path.clone()).await;
+    assert!(!failed, "{before}");
+    let steps = before["path"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{before}");
+    let remember = json!({"goal": "open settings", "flow": "flows/settings.yaml"});
+    let (failed, remembered) = call("deja_remember", remember).await;
+    assert!(!failed, "{remembered}");
+    let (failed, ran) = call("deja_run", json!({"goal": "open settings"})).await;
+    assert!(!failed, "{ran}");
+    let (_, after) = call("deja_graph", path).await;
+    let count = |path: &Value| path["path"]["steps"][1]["successCount"].as_u64().unwrap();
+    assert_eq!(count(&after), count(&before) + 2);
+
+    let (failed, summary) = call("deja_graph", json!({})).await;
+    assert!(!failed);
+    assert!(
+        summary["summary"].as_str().unwrap().contains("Shop"),
+        "{summary}"
+    );
+    let (_, graph) = call("deja_graph", json!({"action": "json"})).await;
+    assert_eq!(
+        graph["graph"]["nodes"].as_array().unwrap().len(),
+        3,
+        "{graph}"
+    );
+    let (_, mermaid) = call("deja_graph", json!({"action": "mermaid"})).await;
+    assert!(mermaid["mermaid"].as_str().unwrap().contains("-->"));
+    let (_, all) = call("deja_graph", json!({"action": "frontier"})).await;
+    assert_eq!(all["screens"].as_array().unwrap().len(), 3, "{all}");
+    let (_, one) = call(
+        "deja_graph",
+        json!({"action": "frontier", "screen": "dark mode"}),
+    )
+    .await;
+    assert_eq!(one["screens"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(
+        one["screens"][0]["unused"][0]["label"], "Dark mode",
+        "{one}"
+    );
+
+    for (arguments, code) in [
+        (json!({"action": "delete"}), "INVALID_INPUT"),
+        (json!({"action": "path"}), "INVALID_INPUT"),
+        (json!({"to": "Shop"}), "INVALID_INPUT"),
+        (json!({"appId": "com.other"}), "INVALID_INPUT"),
+        (
+            json!({"action": "path", "to": "Checkout"}),
+            "SCREEN_NOT_FOUND",
+        ),
+        (
+            json!({"action": "path", "from": "Dark mode", "to": "Nothing on sale"}),
+            "PATH_NOT_FOUND",
+        ),
+        (
+            json!({"action": "frontier", "screen": "Checkout"}),
+            "SCREEN_NOT_FOUND",
+        ),
+    ] {
+        let (failed, error) = call("deja_graph", arguments.clone()).await;
+        assert!(failed);
+        assert_eq!(error["code"], code, "{arguments}");
+    }
+
+    client.close_and_join().await;
+    for secret in ["shopper@example.com", "hunter2-hunter2"] {
+        assert!(!seen.contains(secret), "{secret} leaked");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_deja_explore_shuts_the_driver_down_and_frees_the_store() {
+    let ws = TempWs::new("explore-cancel");
+    let build = ws.write_bytes("build/App.bin", b"v1");
+    let started = Arc::new(Notify::new());
+    let driver = little_app("").with_blocking_launch(started.clone(), Arc::new(Notify::new()));
+    let shutdowns = Arc::clone(&driver.shutdown_count);
+    let mut config = default_config(&ws, Some(build));
+    config.mcp_explore = true;
+    config.explore_backend_available = true;
+    let mut client = McpTestClient::spawn(
+        config,
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "deja_explore", "arguments": {"goal": "open settings"}},
+        }))
+        .await;
+    started.notified().await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1},
+        }))
+        .await;
+    let response = client.recv().await;
+    assert_eq!(response["error"]["code"], -32800, "{response}");
+    client.close_and_join().await;
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path))
+        .unwrap()
+        .close();
 }

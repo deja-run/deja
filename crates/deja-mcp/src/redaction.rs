@@ -6,7 +6,7 @@ use std::path::Path;
 
 use deja_core::{
     ProviderKeyRedactor, Redactor, StoredWalk, create_redactor, normalize_goal,
-    provider_key_redactor, redact_combined, redact_json_combined,
+    provider_key_redactor, redact_combined, redact_json_combined, secret_floor,
 };
 use deja_flow::{RuntimeSecrets, VisibleContext};
 use serde_json::Value;
@@ -25,6 +25,21 @@ impl RedactionContext {
         Self {
             redactor: self.redactor.clone(),
             provider: secrets.add_to(&self.provider),
+        }
+    }
+
+    /// `self`, which also hides the values of `env` variables that look secret by their name.
+    #[must_use]
+    pub fn with_env_secrets(&self, env: &BTreeMap<String, String>) -> Self {
+        let secrets = env
+            .iter()
+            .filter(|(name, value)| {
+                secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
+            })
+            .map(|(_, value)| value.as_str());
+        Self {
+            redactor: self.redactor.clone(),
+            provider: self.provider.with_secrets(secrets),
         }
     }
 
