@@ -4,7 +4,7 @@
 //! Recording never asks the driver for anything: a [`StepObservation`] only shares the hierarchies
 //! that steps captured for themselves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use deja_core::{
@@ -184,9 +184,9 @@ impl StepRecorder {
 fn action_kind(step: &FlowStep) -> Option<GraphActionKind> {
     match step {
         FlowStep::LaunchApp(_) => Some(GraphActionKind::Launch),
-        FlowStep::TapOn(_) | FlowStep::LongPressOn(_) | FlowStep::DoubleTapOn(_) => {
-            Some(GraphActionKind::Tap)
-        }
+        FlowStep::TapOn(_) => Some(GraphActionKind::Tap),
+        FlowStep::LongPressOn(_) => Some(GraphActionKind::LongPress),
+        FlowStep::DoubleTapOn(_) => Some(GraphActionKind::DoubleTap),
         FlowStep::InputText(_)
         | FlowStep::InputRandom(_)
         | FlowStep::PasteText(_)
@@ -316,12 +316,22 @@ fn node_label(node: &UiNode) -> &str {
     .unwrap_or_default()
 }
 
-/// Redacts all of `text` before shortening it, so that no part of a secret stays at the end.
+/// `text` as one redacted line of at most `max` characters.
+///
+/// Redacts the raw text first, since a secret can hold the whitespace that this collapses, and again
+/// after that, since the app can break a secret into lines. Shortening comes last, so that no part of a
+/// secret stays at the end.
+#[must_use]
+pub fn redacted_line(text: &str, max: usize, redact: RedactText<'_>) -> String {
+    let line = redact(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    redact(&line).chars().take(max).collect()
+}
+
 fn clean(text: &str, redact: RedactText<'_>) -> String {
-    redact(&text.split_whitespace().collect::<Vec<_>>().join(" "))
-        .chars()
-        .take(MAX_TEXT_CHARS)
-        .collect()
+    redacted_line(text, MAX_TEXT_CHARS, redact)
 }
 
 fn bucket(node: &UiNode, viewport: UiSize) -> [u16; 4] {
@@ -453,13 +463,64 @@ fn target_element(
     )
 }
 
-/// The visible element that [`observe_screen`] lists with `key`, unredacted.
+/// Every visible control that a flow can tell apart from the others by id and name, in document order,
+/// with its unredacted node.
+///
+/// Keys leave out numbers, so `Order 1234` and `Order 5678` share one. Here `element_key` is a handle
+/// for this moment instead: such controls get `@1`, `@2`, and so on after their key.
+#[must_use]
+pub fn live_controls<'a>(
+    hierarchy: &'a UiHierarchy,
+    redact: RedactText<'_>,
+) -> Vec<(ObservedElement, &'a UiNode)> {
+    let name = |node: &'a UiNode| (node.identifier.trim(), node_label(node));
+    let visible = app_nodes(&hierarchy.nodes);
+    let shared = shared_ids(&visible);
+    let viewport = hierarchy.effective_viewport();
+    let mut named = HashSet::new();
+    let mut controls: Vec<(ObservedElement, &UiNode)> = visible
+        .into_iter()
+        .filter(|node| is_control(&node.element_type))
+        .map(|node| (observed_element(node, &shared, viewport, redact), node))
+        .filter(|(element, node)| named.insert((element.element_key.clone(), name(node))))
+        .collect();
+
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for (element, _) in &controls {
+        *uses.entry(element.element_key.clone()).or_default() += 1;
+    }
+    let mut last_number: HashMap<String, usize> = HashMap::new();
+    for (element, _) in &mut controls {
+        if uses[&element.element_key] < 2 {
+            continue;
+        }
+        let number = last_number.entry(element.element_key.clone()).or_default();
+        element.element_key = loop {
+            *number += 1;
+            let handle = format!("{}@{number}", element.element_key);
+            // An id can end like this too.
+            if !uses.contains_key(&handle) {
+                break handle;
+            }
+        };
+    }
+    controls
+}
+
+/// The control with this handle from [`live_controls`], or else the visible text or heading that
+/// [`observe_screen`] lists with this key. `None` if `key` fits several different elements.
 #[must_use]
 pub fn find_element<'a>(
     hierarchy: &'a UiHierarchy,
     key: &str,
     redact: RedactText<'_>,
 ) -> Option<&'a UiNode> {
+    let control = live_controls(hierarchy, redact)
+        .into_iter()
+        .find(|(element, _)| element.element_key == key);
+    if let Some((_, node)) = control {
+        return Some(node);
+    }
     let visible = app_nodes(&hierarchy.nodes);
     let shared = shared_ids(&visible);
     let viewport = hierarchy.effective_viewport();
@@ -467,15 +528,10 @@ pub fn find_element<'a>(
         .into_iter()
         .filter(|node| observed_element(node, &shared, viewport, redact).element_key == key);
     let first = found.next()?;
-    // A text can have the key of the control around it; the control is what a user means.
-    if is_control(&first.element_type) {
-        return Some(first);
-    }
-    Some(
-        found
-            .find(|node| is_control(&node.element_type))
-            .unwrap_or(first),
-    )
+    let is_same = |node: &UiNode| {
+        node.identifier == first.identifier && node_label(node) == node_label(first)
+    };
+    (!is_control(&first.element_type) && found.all(is_same)).then_some(first)
 }
 
 /// The name that a `text` selector can match, unredacted: label, title, or placeholder.

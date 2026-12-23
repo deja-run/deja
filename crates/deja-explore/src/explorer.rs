@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deja_core::{
-    GraphActionKind, UiTransitionGraph, find_flow_references, normalize_volatile_text,
-    redact_combined, trim_es_whitespace,
+    GraphActionKind, MAX_OBSERVED_ELEMENTS, UiTransitionGraph, find_flow_references,
+    normalize_volatile_text, redact_combined, trim_es_whitespace,
 };
 use deja_flow::{
     CancellationToken, DriverCapability, DriverError, FailedStepReport, FlowExecutionConfig,
     FlowExecutor, GraphObservations, ObservationContext, ObservedScreen, PlatformDriver,
     StepObservation, StepObservationLog, UiHierarchy, UiNode, count_assertions_in_flow_yaml,
-    element_text, find_element, find_text, graph_observations, literal_pattern, observe_screen,
-    parse_flow, static_texts, validate_flow_app_id_confinement,
+    element_text, find_element, find_text, graph_observations, literal_pattern, live_controls,
+    observe_screen, parse_flow, redacted_line, static_texts, validate_flow_app_id_confinement,
 };
 use deja_store::{SqliteWalkStore, now_iso8601};
 use serde::Serialize;
@@ -193,17 +193,15 @@ pub async fn explore_goal(
         cancel,
         new_screens: 0,
     };
+    // Earlier runs may not have known every secret of this one, and choosers see the graph.
+    let known = std::mem::replace(explorer.graph, UiTransitionGraph::new("", ""));
+    *explorer.graph = known.redacted(&|text| explorer.redact(text));
     explorer.run(chooser).await
 }
 
 /// `text` as a YAML string. JSON strings are YAML strings.
 fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
-}
-
-fn one_line(text: &str, max: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    line.chars().take(max).collect()
 }
 
 impl Explorer<'_> {
@@ -215,14 +213,20 @@ impl Explorer<'_> {
         )
     }
 
-    /// Whether `text` holds nothing that has to stay out of flows and prompts.
+    fn redacted_line(&self, text: &str, max: usize) -> String {
+        redacted_line(text, max, &|text| self.redact(text))
+    }
+
+    /// Whether `text` holds nothing that has to stay out of flows and prompts, also not in pieces on
+    /// several lines.
     fn is_public(&self, text: &str) -> bool {
-        self.redact(text) == text
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.redact(text) == text && self.redact(&line) == line
     }
 
     async fn run(&mut self, chooser: &dyn Chooser) -> Result<ExploreReport, ExploreError> {
         let started = Instant::now();
-        let goal = one_line(&self.redact(&self.options.goal), 500);
+        let goal = self.redacted_line(&self.options.goal, 500);
         let mut report = ExploreReport {
             goal: goal.clone(),
             passed: false,
@@ -504,15 +508,19 @@ impl Explorer<'_> {
         })
     }
 
-    /// The screen as choosers see it: without controls that are disabled or named by a secret.
+    /// The screen as choosers see it: without controls that are disabled or named by a secret, and with
+    /// keys that each mean one control.
     fn usable_screen(&self, shot: &Shot) -> ObservedScreen {
         let redact = |text: &str| self.redact(text);
         let mut screen = shot.screen.clone();
-        screen.elements.retain(|el| {
-            !el.interactive
-                || find_element(&shot.hierarchy, &el.element_key, &redact)
-                    .is_some_and(|node| node.enabled && self.selector(node, false).is_some())
-        });
+        screen.elements.retain(|el| !el.interactive);
+        screen.elements.extend(
+            live_controls(&shot.hierarchy, &redact)
+                .into_iter()
+                .filter(|(_, node)| node.enabled && self.selector(node, false).is_some())
+                .map(|(element, _)| element)
+                .take(MAX_OBSERVED_ELEMENTS),
+        );
         screen
     }
 
@@ -600,7 +608,7 @@ impl Explorer<'_> {
         let message = outcome
             .failed_step
             .map_or_else(|| "failed".to_string(), |step| step.message);
-        Ok(Err(one_line(&self.redact(&message), MAX_NOTE_CHARS)))
+        Ok(Err(self.redacted_line(&message, MAX_NOTE_CHARS)))
     }
 
     /// The configured way to run flows, without what belongs to flows from files.
@@ -635,7 +643,7 @@ impl Explorer<'_> {
         let redact = |text: &str| self.redact(text);
         let tap = |key: &str| {
             let node = find_element(&shot.hierarchy, key, &redact)
-                .ok_or("there is no such element on the screen")?;
+                .ok_or("there is no such element on the screen, or more than one")?;
             if !node.enabled {
                 return Err("the element is disabled");
             }

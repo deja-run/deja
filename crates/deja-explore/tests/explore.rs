@@ -670,3 +670,124 @@ async fn cancelling_is_an_error() {
     .await;
     assert!(matches!(result, Err(ExploreError::Cancelled)), "{result:?}");
 }
+
+async fn explore_with(
+    app: &App,
+    chooser: &dyn Chooser,
+    graph: &mut UiTransitionGraph,
+    goal: &str,
+) -> ExploreReport {
+    let cancel = CancellationToken::new();
+    explore_goal(app, chooser, graph, None, &options(goal), &cancel)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_known_way_over_a_destructive_button_is_not_taken() {
+    let app = || {
+        let mut app = shop();
+        app.screens
+            .push(("gone", vec![row("Heading", "", "Farewell")]));
+        app.taps.push(("home", "Delete account", "gone"));
+        app
+    };
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let model = Scripted::new([tap("id=delete_all")]);
+    explore_with(&app(), &model, &mut graph, "x").await;
+    let path = graph.shortest_path("Shop", "Farewell").unwrap();
+    assert_eq!(path.steps[0].edge.label, "Delete account");
+
+    let careful = app();
+    let report = explore_with(
+        &careful,
+        &GraphFrontierChooser,
+        &mut graph,
+        "Reach the farewell",
+    )
+    .await;
+    assert!(!report.passed);
+    let log = careful.log();
+    assert!(!log.contains(&"tap Delete account".to_string()), "{log:?}");
+
+    // A goal that names it allows it.
+    let goal = "Delete the account and see the farewell";
+    let report = explore_with(&app(), &GraphFrontierChooser, &mut graph, goal).await;
+    assert!(report.passed, "{report:#?}");
+}
+
+#[tokio::test]
+async fn controls_that_differ_only_in_a_number_are_not_mixed_up() {
+    let app = || {
+        let mut app = shop();
+        app.screens[0].1.push(row("Button", "", "Order 1234"));
+        app.screens[0].1.push(row("Button", "", "Order 5678"));
+        app.screens
+            .push(("old", vec![row("Heading", "", "Delivered")]));
+        app.screens
+            .push(("new", vec![row("Heading", "", "Packed")]));
+        app.taps.push(("home", "Order 1234", "old"));
+        app.taps.push(("home", "Order 5678", "new"));
+        app
+    };
+    let second = app();
+    let model = Scripted::new([
+        tap("text=order #"),
+        tap("text=order #@2"),
+        assert_text("Packed"),
+        ExploreAction::Done,
+    ]);
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let report = explore_with(&second, &model, &mut graph, "x").await;
+    assert!(
+        !report.steps[0].ok,
+        "the shared key names no single control"
+    );
+    assert!(report.steps[0].note.contains("more than one"));
+    assert!(report.passed, "{report:#?}");
+    assert!(report.yaml.unwrap().contains("text: \"Order 5678\""));
+    assert_eq!(second.log()[..2], ["launch", "tap Order 5678"]);
+
+    // The graph knows a way to `Packed`, but not over which order. Trying them is fine, and what the
+    // flow says then is what was tapped.
+    let app = app();
+    let report = explore_with(
+        &app,
+        &GraphFrontierChooser,
+        &mut graph,
+        "See what is packed",
+    )
+    .await;
+    if let Some(yaml) = &report.yaml {
+        assert!(
+            yaml.contains("Order 5678") && !yaml.contains("Order 1234"),
+            "{yaml}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn choosers_never_see_stored_text_that_is_secret_by_now() {
+    let secret = "hunter22";
+    let mut old = shop();
+    old.screens[0].1[0] = row("Heading", "", "Shop of hunter22");
+    old.screens[2].1.push(row("Button", "", "hunter22"));
+    old.taps.push(("menu", "hunter22", "help"));
+    let mut graph = UiTransitionGraph::new(APP, "android");
+    let mut before = options("x");
+    before.flow.redactor = create_redactor("/work/app", None, &[]);
+    let model = Scripted::new([tap("id=menu_btn"), tap("text=hunter#")]);
+    let cancel = CancellationToken::new();
+    explore_goal(&old, &model, &mut graph, None, &before, &cancel)
+        .await
+        .unwrap();
+    assert!(graph.to_agent_summary().contains(secret));
+
+    // Now the project lists the secret.
+    let model = Scripted::new([]);
+    explore_with(&shop(), &model, &mut graph, "x").await;
+    let seen = model.seen.lock().unwrap().join("\n") + &graph.to_agent_summary();
+    assert!(seen.contains("Shop of <redacted"), "{seen}");
+    // Keys leave out digits, so look for the letters.
+    assert!(!seen.contains("hunter"), "{seen}");
+}

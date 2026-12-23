@@ -372,7 +372,7 @@ workspaces.
 | --- | --- |
 | `workspaceRoot` | Canonical workspace boundary, relative to the config file. `.deja/` lives here. |
 | `appId`, `platform`, `buildPath`, `device` | App/platform identity, APK or static tree to fingerprint, and execution target. |
-| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Retired with the TypeScript prototype. The Rust CLI ignores them. No exploration backend ships yet, so there is no model setting; see [Models](#models). |
+| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Retired with the TypeScript prototype. The Rust CLI ignores them. `deja explore` takes its model from `DEJA_MODEL_*` environment variables; see [Models](#models). |
 | `verificationTimeoutMs`, `maestro.timeoutMs` | Independent verification and Maestro execution limits in milliseconds. |
 | `fixtureCredentials` | Explicit deterministic fixture values only; never real user credentials. Values are redacted from CLI output/reports. |
 | Optional `maestro.executable` | No longer supported: Déjà runs flows natively (see [Engine](#engine)). Setting it is an error. |
@@ -479,9 +479,11 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   `.deja/manifest.lock` (all stores of one workspace share it), and re-checks the entry it read.
 - **New-build replay** (`staleBuild: "replay-last-verified"`) runs your file at its manifest sha and
   records the new build in history. It never changes the manifest.
-- **Explore writes into your tree** (prototype behavior; native exploration is not shipped yet, see
-  [Models](#models)). A new goal (no manifest entry, no old walk) is explored cold. The verified flow is written as a **new** file under `flowsDir` (`<goal>.yaml`, or a
-  `<goal>/` folder with its layout kept when it runs subflows), and a manifest entry is added.
+- **Explore writes into your tree** only where you say: `deja explore <goal> --out <flow.yaml> --remember`
+  writes the verified flow as a **new** file and adds a manifest entry. See [Explore](#explore-deja-explore).
+  The rest of this point describes the retired prototype, which explored on its own when a new goal had no
+  manifest entry and no old walk, and wrote under `flowsDir` (`<goal>.yaml`, or a `<goal>/` folder with its
+  layout kept when it ran subflows).
   Nothing is ever overwritten: a different file at that path stops the save, a flow that holds a
   `fixtureCredentials` value is never written into your tree (the check reads the raw text in its
   plain, JSON-escaped, single-quoted, URL and base64 spellings, and every decoded YAML string, so
@@ -798,12 +800,15 @@ deja graph clear                                      # forget the graph; walks 
   numbers, field values, the keyboard and system bars do not make a new screen.
 - `path` takes a screen fingerprint, a title, or a part of a title or element. `launch` is the app launch. It
   avoids actions that often fail, and says so when there is no other way. Exit `1` when there is no known way.
+- Long presses and double taps are recorded apart from taps (`longPress`, `doubleTap`). `deja explore` does not
+  repeat them.
 - `diff` takes a build fingerprint or the start of one. It compares what runs saw, so a screen that no run
   visited on the new build is listed as missing too. Differences do not change the exit code.
 - `--app-id`, `--platform` and `--store` pick another graph than the configured one. `--json` works with
   every command.
 - The graph lives in the local store under `.deja/`. Titles, labels, ids and selectors are redacted
-  before they are written, and the values of secret-like `env` variables are hidden as well. The store keeps at most 2,000
+  before they are written, and again with the current config before they are shown or sent to a model. The values
+  of secret-like `env` variables are hidden as well. The store keeps at most 2,000
   screens and 10,000 actions per app and platform.
 
 ### Explore: `deja explore`

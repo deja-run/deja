@@ -4783,7 +4783,11 @@ fn graph_payload(ctx: &ToolContext, raw_args: &Value) -> Result<Value, (&'static
     let store = SqliteWalkStore::open_readonly(store_options(&ctx.config)).map_err(store_error)?;
     let graph = store.load_graph(&ctx.config.app_id, &ctx.config.platform, None);
     store.close();
-    let graph = graph.map_err(store_error)?;
+    // Before anything shortens a text: the project can have more secrets now than when it was recorded.
+    let redaction = ctx.redaction.with_env_secrets(&ctx.config.env);
+    let graph = graph
+        .map_err(store_error)?
+        .redacted(&|text| redaction.redact_str(text));
 
     let not_found = |query: &str| {
         (
@@ -4971,32 +4975,67 @@ async fn explore_on_warm_driver(
         None => &GraphFrontierChooser,
     };
 
-    let build_path = config.build_path.as_ref().expect("validated build_path");
-    let build_fingerprint = session
-        .fingerprint_build(
-            &config.canonical_workspace_root,
-            build_path,
-            &config.platform,
-        )
-        .map_err(|err| {
-            ExploreFailure::Error(
-                "FINGERPRINT_ERROR",
-                format!("failed to fingerprint build: {err}"),
+    // Like `deja_run`: whoever holds the store also has the device, so take the store lock before
+    // touching the driver or installing anything.
+    let store = SqliteWalkStore::open_writable(store_options(config))?;
+    let explored = async {
+        let build_path = config.build_path.as_ref().expect("validated build_path");
+        let build_fingerprint = session
+            .fingerprint_build(
+                &config.canonical_workspace_root,
+                build_path,
+                &config.platform,
             )
-        })?;
-    let driver_ctx = config
-        .driver_context_requiring_build(
-            config.verification_timeout_ms,
-            Some(build_fingerprint.clone()),
+            .map_err(|err| {
+                ExploreFailure::Error(
+                    "FINGERPRINT_ERROR",
+                    format!("failed to fingerprint build: {err}"),
+                )
+            })?;
+        let driver_ctx = config
+            .driver_context_requiring_build(
+                config.verification_timeout_ms,
+                Some(build_fingerprint.clone()),
+            )
+            .map_err(|(code, msg)| ExploreFailure::Error(code, msg))?;
+        explore_with_store(
+            ctx,
+            request,
+            redaction,
+            session,
+            cancel,
+            chooser,
+            &store,
+            &driver_ctx,
+            &build_fingerprint,
         )
-        .map_err(|(code, msg)| ExploreFailure::Error(code, msg))?;
-    let runtime = ctx.factory.resolve_runtime(&driver_ctx, cancel).await?;
+        .await
+    }
+    .await;
+    store.close();
+    explored
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn explore_with_store(
+    ctx: &ToolContext,
+    request: &ExploreRequest,
+    redaction: &RedactionContext,
+    session: &mut WarmSessionState,
+    cancel: &CancellationToken,
+    chooser: &dyn Chooser,
+    store: &SqliteWalkStore,
+    driver_ctx: &McpDriverContext,
+    build_fingerprint: &str,
+) -> Result<Value, ExploreFailure> {
+    let config = &ctx.config;
+    let runtime = ctx.factory.resolve_runtime(driver_ctx, cancel).await?;
     ensure_warm_driver_and_install(
         session,
         ctx.factory.as_ref(),
-        &driver_ctx,
+        driver_ctx,
         &runtime,
-        Some(build_fingerprint.as_str()),
+        Some(build_fingerprint),
         cancel,
     )
     .await
@@ -5015,7 +5054,7 @@ async fn explore_on_warm_driver(
     let options = ExploreOptions {
         goal: request.goal.text.clone(),
         app_id: config.app_id.clone(),
-        build_fingerprint: build_fingerprint.clone(),
+        build_fingerprint: build_fingerprint.to_string(),
         max_steps: request.max_steps,
         max_depth: request.max_depth,
         flow,
@@ -5023,22 +5062,17 @@ async fn explore_on_warm_driver(
         settle_interval: EXPLORE_SETTLE_INTERVAL,
     };
 
-    let store = SqliteWalkStore::open_writable(store_options(config))?;
-    let report = async {
-        let mut graph = store.load_graph(&config.app_id, &config.platform, None)?;
-        let driver = session.driver.as_deref().expect("warm driver present");
-        explore_goal(driver, chooser, &mut graph, Some(&store), &options, cancel)
-            .await
-            .map_err(|err| match err {
-                ExploreError::Cancelled => ExploreFailure::Cancelled,
-                ExploreError::Driver(err) => err.into(),
-                ExploreError::InvalidOptions(msg) => ExploreFailure::Error("INVALID_INPUT", msg),
-            })
-    }
-    .await;
-    store.close();
+    let mut graph = store.load_graph(&config.app_id, &config.platform, None)?;
+    let driver = session.driver.as_deref().expect("warm driver present");
+    let report = explore_goal(driver, chooser, &mut graph, Some(store), &options, cancel)
+        .await
+        .map_err(|err| match err {
+            ExploreError::Cancelled => ExploreFailure::Cancelled,
+            ExploreError::Driver(err) => err.into(),
+            ExploreError::InvalidOptions(msg) => ExploreFailure::Error("INVALID_INPUT", msg),
+        })?;
 
-    let mut payload = serde_json::to_value(report?).expect("explore report JSON");
+    let mut payload = serde_json::to_value(report).expect("explore report JSON");
     payload["buildFingerprint"] = json!(build_fingerprint);
     payload["runtime"] = json!(runtime);
     Ok(payload)

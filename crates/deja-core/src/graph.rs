@@ -56,6 +56,31 @@ pub fn element_key(role: &str, id: &str, label: &str, id_is_shared: bool) -> Str
     }
 }
 
+/// Applies `redact` to an [`element_key`]. The text in it is lowercase and without numbers, so a secret
+/// can only be found in the `label` that it was made from.
+fn redact_key(key: &str, label: &str, redact: &dyn Fn(&str) -> String) -> String {
+    let (id, text) = match (key.strip_prefix("id="), key.strip_prefix("text=")) {
+        (Some(rest), _) => match rest.split_once("&text=") {
+            Some((id, text)) => (Some(id), Some(text)),
+            None => (Some(rest), None),
+        },
+        (None, Some(text)) => (None, Some(text)),
+        (None, None) => return redact(key),
+    };
+    let text = text.map(|text| {
+        if normalize_volatile_text(label) == text {
+            normalize_volatile_text(&redact(label))
+        } else {
+            redact(text)
+        }
+    });
+    match (id.map(redact), text) {
+        (Some(id), Some(text)) => format!("id={id}&text={text}"),
+        (Some(id), None) => format!("id={id}"),
+        (None, text) => format!("text={}", text.unwrap_or_default()),
+    }
+}
+
 fn volatile_patterns() -> &'static [(Regex, &'static str)] {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -179,9 +204,12 @@ pub struct ScreenNode {
 
 /// What moved the app from one screen to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum GraphActionKind {
     Tap,
+    /// Kept apart from [`Self::Tap`]: a tap on the same element does something else.
+    LongPress,
+    DoubleTap,
     Input,
     Scroll,
     Back,
@@ -193,6 +221,8 @@ impl GraphActionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tap => "tap",
+            Self::LongPress => "longPress",
+            Self::DoubleTap => "doubleTap",
             Self::Input => "input",
             Self::Scroll => "scroll",
             Self::Back => "back",
@@ -204,6 +234,8 @@ impl GraphActionKind {
     pub fn parse(raw: &str) -> Option<Self> {
         [
             Self::Tap,
+            Self::LongPress,
+            Self::DoubleTap,
             Self::Input,
             Self::Scroll,
             Self::Back,
@@ -245,12 +277,49 @@ pub struct EdgeObservation {
 }
 
 type EdgeKey<'a> = (&'a str, &'a str, GraphActionKind, &'a str);
+/// An action on a screen, wherever it leads.
+type ActionKey<'a> = (&'a str, GraphActionKind, &'a str);
+
+/// How often each action worked. A failed action stays on its screen, so its failures are not on the
+/// edge that it takes when it works, but on one from the screen to itself.
+struct ActionStats<'a>(BTreeMap<ActionKey<'a>, (u64, u64)>);
+
+impl<'a> ActionStats<'a> {
+    fn new(edges: &'a [GraphEdge]) -> Self {
+        let mut stats: BTreeMap<ActionKey<'a>, (u64, u64)> = BTreeMap::new();
+        for edge in edges {
+            let (worked, failed) = stats.entry(edge.action()).or_default();
+            // An action that changed nothing did not get anywhere.
+            if !edge.is_loop() {
+                *worked = worked.saturating_add(edge.success_count);
+            }
+            *failed = failed.saturating_add(edge.failure_count);
+        }
+        Self(stats)
+    }
+
+    fn failures(&self, edge: &GraphEdge) -> u64 {
+        self.0
+            .get(&edge.action())
+            .map_or(edge.failure_count, |(_, failed)| *failed)
+    }
+
+    /// Whether the action of `edge` worked more often than it failed.
+    fn is_reliable(&self, edge: &GraphEdge) -> bool {
+        match self.0.get(&edge.action()) {
+            Some((worked, failed)) if !edge.is_loop() => worked > failed,
+            _ => edge.success_count > edge.failure_count,
+        }
+    }
+}
 
 impl GraphEdge {
-    /// More successes than failures.
-    #[must_use]
-    pub const fn is_reliable(&self) -> bool {
-        self.success_count > self.failure_count
+    fn is_loop(&self) -> bool {
+        self.from_screen == self.to_screen
+    }
+
+    fn action(&self) -> ActionKey<'_> {
+        (&self.from_screen, self.action_kind, &self.selector)
     }
 
     fn key(&self) -> EdgeKey<'_> {
@@ -273,6 +342,21 @@ impl GraphEdge {
             &mut self.failure_count
         };
         *count = count.saturating_add(1);
+    }
+
+    /// Adds the observations of `other`, which is the same edge.
+    fn merge(&mut self, other: &Self) {
+        let runs = |edge: &Self| u128::from(edge.success_count) + u128::from(edge.failure_count);
+        let time = |edge: &Self| u128::from(edge.avg_duration_ms) * runs(edge);
+        let average = (time(self) + time(other)) / (runs(self) + runs(other)).max(1);
+        self.avg_duration_ms = u64::try_from(average).unwrap_or(u64::MAX);
+        self.success_count = self.success_count.saturating_add(other.success_count);
+        self.failure_count = self.failure_count.saturating_add(other.failure_count);
+        if other.last_observed_at > self.last_observed_at {
+            self.last_observed_at.clone_from(&other.last_observed_at);
+            self.last_build_fingerprint
+                .clone_from(&other.last_build_fingerprint);
+        }
     }
 
     fn targets(&self, element: &ObservedElement) -> bool {
@@ -299,7 +383,8 @@ impl GraphEdge {
     }
 }
 
-/// One action of a [`GraphPath`].
+/// One action of a [`GraphPath`]. `failureCount` counts all failures of the action, also those that are
+/// recorded on another edge because the app stayed where it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphPathStep {
@@ -382,6 +467,38 @@ impl UiTransitionGraph {
             nodes: Vec::new(),
             edges: Vec::new(),
         }
+    }
+
+    /// The graph with `redact` applied to every title, label, id, element key, and selector.
+    ///
+    /// What is stored was redacted when it was recorded, but the project can have more secrets now.
+    #[must_use]
+    pub fn redacted(mut self, redact: &dyn Fn(&str) -> String) -> Self {
+        for node in &mut self.nodes {
+            node.title = redact(&node.title);
+            for el in &mut node.elements {
+                el.element_key = redact_key(&el.element_key, &el.label, redact);
+                el.id = redact(&el.id);
+                el.label = redact(&el.label);
+            }
+        }
+        let mut edges: Vec<GraphEdge> = Vec::with_capacity(self.edges.len());
+        let mut known: BTreeMap<(String, String, GraphActionKind, String), usize> = BTreeMap::new();
+        for mut edge in self.edges {
+            edge.selector = redact_key(&edge.selector, &edge.label, redact);
+            edge.label = redact(&edge.label);
+            let (from, to, kind, selector) = edge.key();
+            let key = (from.to_string(), to.to_string(), kind, selector.to_string());
+            // Selectors that differed only in a secret are the same now.
+            if let Some(&index) = known.get(&key) {
+                edges[index].merge(&edge);
+            } else {
+                known.insert(key, edges.len());
+                edges.push(edge);
+            }
+        }
+        self.edges = edges;
+        self
     }
 
     #[must_use]
@@ -477,10 +594,21 @@ impl UiTransitionGraph {
 
     /// The fewest known actions from a screen matching `from_query` to one matching `to_query`.
     ///
-    /// Unreliable edges are used only when there is no way without them, and edges that never
-    /// succeeded are never used.
+    /// Actions that fail at least as often as they work are used only when there is no way without
+    /// them, and edges that never succeeded are never used.
     #[must_use]
     pub fn shortest_path(&self, from_query: &str, to_query: &str) -> Option<GraphPath> {
+        self.shortest_path_where(from_query, to_query, |_| true)
+    }
+
+    /// [`Self::shortest_path`] over the edges that `usable` accepts.
+    #[must_use]
+    pub fn shortest_path_where(
+        &self,
+        from_query: &str,
+        to_query: &str,
+        usable: impl Fn(&GraphEdge) -> bool,
+    ) -> Option<GraphPath> {
         let sources = self.matching_screens(from_query);
         let mut targets = self.matching_screens(to_query);
         if sources.is_empty() || targets.is_empty() {
@@ -492,29 +620,35 @@ impl UiTransitionGraph {
             targets.retain(|target| !sources.contains(target));
         } else {
             let screen = *targets.first()?;
-            return Some(self.path_of(screen, screen, Vec::new()));
+            return Some(self.path_of(screen, screen, Vec::new(), &ActionStats::new(&[])));
         }
-        self.breadth_first(&sources, &targets, GraphEdge::is_reliable)
-            .or_else(|| self.breadth_first(&sources, &targets, |edge| edge.success_count > 0))
+        let stats = ActionStats::new(&self.edges);
+        let works = |edge: &GraphEdge| edge.success_count > 0 && usable(edge);
+        self.breadth_first(&sources, &targets, &stats, |edge| {
+            works(edge) && stats.is_reliable(edge)
+        })
+        .or_else(|| self.breadth_first(&sources, &targets, &stats, works))
     }
 
     fn breadth_first(
         &self,
         sources: &[&str],
         targets: &[&str],
+        stats: &ActionStats<'_>,
         usable: impl Fn(&GraphEdge) -> bool,
     ) -> Option<GraphPath> {
         let mut outgoing: BTreeMap<&str, Vec<&GraphEdge>> = BTreeMap::new();
         for edge in &self.edges {
-            if edge.from_screen != edge.to_screen && usable(edge) {
+            if !edge.is_loop() && usable(edge) {
                 outgoing.entry(&edge.from_screen).or_default().push(edge);
             }
         }
         for edges in outgoing.values_mut() {
             // The best-proven edge first; the key makes the order total.
             edges.sort_by(|a, b| {
-                a.failure_count
-                    .cmp(&b.failure_count)
+                stats
+                    .failures(a)
+                    .cmp(&stats.failures(b))
                     .then(b.success_count.cmp(&a.success_count))
                     .then(a.avg_duration_ms.cmp(&b.avg_duration_ms))
                     .then_with(|| a.key().cmp(&b.key()))
@@ -533,7 +667,7 @@ impl UiTransitionGraph {
                     start = &edge.from_screen;
                 }
                 steps.reverse();
-                return Some(self.path_of(start, screen, steps));
+                return Some(self.path_of(start, screen, steps, stats));
             }
             for edge in outgoing.get(screen).into_iter().flatten().copied() {
                 if !reached_by.contains_key(edge.to_screen.as_str()) {
@@ -545,19 +679,28 @@ impl UiTransitionGraph {
         None
     }
 
-    fn path_of(&self, from: &str, to: &str, edges: Vec<&GraphEdge>) -> GraphPath {
+    fn path_of(
+        &self,
+        from: &str,
+        to: &str,
+        edges: Vec<&GraphEdge>,
+        stats: &ActionStats<'_>,
+    ) -> GraphPath {
         GraphPath {
             from_screen: from.to_string(),
             to_screen: to.to_string(),
             from_title: self.title_of(from),
             to_title: self.title_of(to),
-            reliable: edges.iter().all(|edge| edge.is_reliable()),
+            reliable: edges.iter().all(|edge| stats.is_reliable(edge)),
             steps: edges
                 .into_iter()
                 .map(|edge| GraphPathStep {
                     from_title: self.title_of(&edge.from_screen),
                     to_title: self.title_of(&edge.to_screen),
-                    edge: edge.clone(),
+                    edge: GraphEdge {
+                        failure_count: stats.failures(edge),
+                        ..edge.clone()
+                    },
                 })
                 .collect(),
         }
@@ -571,7 +714,8 @@ impl UiTransitionGraph {
         }
     }
 
-    /// Interactive elements of a screen that no recorded action used yet, in screen order.
+    /// Interactive elements of a screen that no recorded action used yet, in screen order. A long press
+    /// or double tap does not count: it does not tell what a tap does.
     #[must_use]
     pub fn frontier_candidates(&self, screen_fingerprint: &str) -> Vec<ObservedElement> {
         let Some(node) = self.node(screen_fingerprint) else {
@@ -581,6 +725,12 @@ impl UiTransitionGraph {
             .edges
             .iter()
             .filter(|edge| edge.from_screen == screen_fingerprint)
+            .filter(|edge| {
+                !matches!(
+                    edge.action_kind,
+                    GraphActionKind::LongPress | GraphActionKind::DoubleTap
+                )
+            })
             .collect();
         let mut seen = BTreeSet::new();
         node.elements
@@ -619,8 +769,13 @@ impl UiTransitionGraph {
         }
         let mut edges: Vec<&GraphEdge> = self.edges.iter().collect();
         edges.sort_by_key(|edge| edge.key());
+        let stats = ActionStats::new(&self.edges);
         for edge in edges {
-            let arrow = if edge.is_reliable() { "-->" } else { "-.->" };
+            let arrow = if stats.is_reliable(edge) {
+                "-->"
+            } else {
+                "-.->"
+            };
             let _ = writeln!(
                 out,
                 "  {} {arrow}|\"{}\"| {}",
@@ -655,7 +810,8 @@ impl UiTransitionGraph {
             self.edges.len(),
             frontiers.iter().map(Vec::len).sum::<usize>(),
         );
-        let launches = self.summary_edges(LAUNCH_SCREEN);
+        let stats = ActionStats::new(&self.edges);
+        let launches = self.summary_edges(LAUNCH_SCREEN, &stats);
         if !launches.is_empty() {
             let _ = writeln!(out, "launch: {launches}");
         }
@@ -666,7 +822,7 @@ impl UiTransitionGraph {
                 clip(&self.title_of(&node.screen_fingerprint), 24),
                 node.visit_count
             );
-            let edges = self.summary_edges(&node.screen_fingerprint);
+            let edges = self.summary_edges(&node.screen_fingerprint, &stats);
             if !edges.is_empty() {
                 let _ = write!(line, " | {edges}");
             }
@@ -689,7 +845,7 @@ impl UiTransitionGraph {
         out
     }
 
-    fn summary_edges(&self, screen: &str) -> String {
+    fn summary_edges(&self, screen: &str, stats: &ActionStats<'_>) -> String {
         let mut edges: Vec<&GraphEdge> = self
             .edges
             .iter()
@@ -709,7 +865,7 @@ impl UiTransitionGraph {
                 } else {
                     clip(&edge.describe(), 22)
                 };
-                let mark = if edge.is_reliable() { "" } else { "!" };
+                let mark = if stats.is_reliable(edge) { "" } else { "!" };
                 format!("{action}>{}{mark}", short(&edge.to_screen))
             })
             .collect();
@@ -747,17 +903,21 @@ pub fn diff_graphs(baseline: &UiTransitionGraph, current: &UiTransitionGraph) ->
             .collect()
     };
     let (before, after) = (by_key(baseline), by_key(current));
+    let (stats_before, stats_after) = (
+        ActionStats::new(&baseline.edges),
+        ActionStats::new(&current.edges),
+    );
     GraphDiff {
         added_screens: only_in(current, baseline),
         missing_screens: only_in(baseline, current),
         broken_edges: before
             .iter()
             // An edge that did not work before cannot break.
-            .filter(|(_, edge)| edge.is_reliable())
+            .filter(|(_, edge)| stats_before.is_reliable(edge))
             .filter_map(|(key, edge)| {
                 let (reason, edge) = match after.get(key) {
                     None => (BrokenEdgeReason::Missing, edge),
-                    Some(now) if !now.is_reliable() => (BrokenEdgeReason::Failing, now),
+                    Some(now) if !stats_after.is_reliable(now) => (BrokenEdgeReason::Failing, now),
                     Some(_) => return None,
                 };
                 Some(BrokenEdge {

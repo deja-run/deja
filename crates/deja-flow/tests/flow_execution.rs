@@ -6134,3 +6134,104 @@ fn elements_that_share_an_id_have_different_keys() {
         ["text=list", "id=row&text=privacy", "id=row&text=about"]
     );
 }
+
+#[tokio::test]
+async fn long_presses_and_double_taps_are_recorded_as_what_they_are() {
+    let ws = TempDir::new("observe-gestures");
+    let (config, log) = observed_run_config(&ws);
+    let flow = "appId: dev.deja.checkout\n---\n- launchApp\n- longPressOn: Settings\n\
+        - assertVisible: Welcome\n- doubleTapOn: Settings\n- assertVisible: Welcome\n";
+    let outcome = FlowExecutor::new(config)
+        .execute_yaml(&observed_driver(), flow, &CancellationToken::new())
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    let graph = to_graph(&log.take());
+    let actions: Vec<(&str, &str)> = graph
+        .edges
+        .iter()
+        .map(|seen| (seen.edge.action_kind.as_str(), seen.edge.selector.as_str()))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("launch", ""),
+            ("longPress", "id=settings_btn"),
+            ("doubleTap", "id=settings_btn"),
+        ]
+    );
+}
+
+#[test]
+fn secrets_with_whitespace_are_redacted_before_it_is_collapsed() {
+    let secrets = ["open  sesame\tnow".to_string(), "two words".to_string()];
+    let redactor = deja_core::create_redactor("/work/app", None, &secrets);
+    let redact = |text: &str| redactor.redact(text);
+    let mut screen = graph_screen(
+        "Code open  sesame\tnow",
+        &[
+            ("open  sesame\tnow", "Use open  sesame\tnow"),
+            ("", "two\n words"),
+        ],
+    );
+    let mut text = node(
+        9,
+        None,
+        "",
+        "It is open  sesame\tnow",
+        screen.nodes[0].frame,
+    );
+    text.element_type = "StaticText".to_string();
+    screen.nodes.push(text);
+    let seen = format!(
+        "{:?} {:?}",
+        deja_flow::observe_screen(&screen, &redact),
+        deja_flow::static_texts(&screen, &redact)
+    );
+    for leak in ["sesame", "two words"] {
+        assert!(!seen.contains(leak), "{leak} in {seen}");
+    }
+    assert!(seen.contains("Use <redacted"), "{seen}");
+    // Nor does shortening leave the start of a secret behind.
+    let long = format!("{} open  sesame\tnow", "x".repeat(110));
+    assert!(!deja_flow::redacted_line(&long, 120, &redact).contains("open"));
+}
+
+#[test]
+fn controls_with_the_same_key_get_handles_of_their_own() {
+    let redact = |text: &str| text.to_string();
+    let rows = graph_screen(
+        "Orders",
+        &[
+            ("", "Order 1234"),
+            ("", "Order 5678"),
+            ("", "Order 5678"),
+            ("", "Help"),
+            ("order", "Total 1"),
+            ("order", "Total 2"),
+        ],
+    );
+    let controls = deja_flow::live_controls(&rows, &redact);
+    let handles: Vec<(&str, &str)> = controls
+        .iter()
+        .map(|(element, node)| (element.element_key.as_str(), node.label.as_str()))
+        .collect();
+    assert_eq!(
+        handles,
+        [
+            ("text=order #@1", "Order 1234"),
+            ("text=order #@2", "Order 5678"),
+            ("text=help", "Help"),
+            ("id=order&text=total #@1", "Total 1"),
+            ("id=order&text=total #@2", "Total 2"),
+        ]
+    );
+    for (handle, label) in handles {
+        let found = deja_flow::find_element(&rows, handle, &redact).unwrap();
+        assert_eq!(found.label, label);
+    }
+    assert!(deja_flow::find_element(&rows, "text=order #", &redact).is_none());
+    // The graph still knows them as one kind of row.
+    let screen = deja_flow::observe_screen(&rows, &redact);
+    assert_eq!(screen.elements[1].element_key, "text=order #");
+    assert_eq!(screen.elements[2].element_key, "text=order #");
+}

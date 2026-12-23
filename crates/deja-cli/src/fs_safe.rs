@@ -436,6 +436,40 @@ pub fn write_atomic_confined(canonical_root: &Path, target: &Path, bytes: &[u8])
     write_atomic_nofollow_excl(&confined_target, bytes)
 }
 
+/// Publishes `bytes` as the new file `target` strictly inside `canonical_root`. Fails with
+/// [`ErrorKind::AlreadyExists`] if there is anything at `target`, also if it appeared only just now.
+pub fn write_new_confined(canonical_root: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let canonical_parent = ensure_confined_parent_dir(canonical_root, target)?;
+    let file_name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("target path has no file name: {}", target.display()),
+        )
+    })?;
+    let target = canonical_parent.join(file_name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let (staged, _guard) = stage_temp_file(&target, bytes)?;
+    publish_new(&staged, &target, bytes)
+}
+
+/// Unlike a rename, a hard link never replaces what is at `target`.
+fn publish_new(staged: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::hard_link(staged, target) {
+        Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+            // Some file systems have no hard links.
+            let mut file = create_new_nofollow(target)?;
+            let mut guard = TempFileGuard::new(target.to_path_buf());
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            guard.disarm();
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Creates `dir` strictly inside `canonical_root`, readable only by the current user (`0700` on
 /// Unix), and returns its canonical path. An existing directory is tightened to the same mode.
 /// Missing parents get the default mode.
@@ -846,6 +880,36 @@ mod tests {
         write_atomic_confined(&dir, &file, br#"{"ok":true}"#).unwrap();
         let got = read_to_string_nofollow_bounded(&file, 1024).unwrap();
         assert_eq!(got, r#"{"ok":true}"#);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_new_never_replaces_a_file() {
+        let dir = make_temp_dir("write-new");
+        let file = dir.join("sub/flow.yaml");
+        write_new_confined(&dir, &file, b"first").unwrap();
+        let err = write_new_confined(&dir, &file, b"second").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+        // Someone creates the file after the check, while the new one is being staged.
+        let raced = dir.join("sub/raced.yaml");
+        let (staged, guard) = stage_temp_file(&raced, b"ours").unwrap();
+        fs::write(&raced, b"theirs").unwrap();
+        let err = publish_new(&staged, &raced, b"ours").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        drop(guard);
+
+        // Without hard links: a missing source makes linking fail in the same way.
+        let missing = dir.join("sub/missing.tmp");
+        let err = publish_new(&missing, &raced, b"ours").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let copied = dir.join("sub/copied.yaml");
+        publish_new(&missing, &copied, b"ours").unwrap();
+
+        for (path, content) in [(&file, "first"), (&raced, "theirs"), (&copied, "ours")] {
+            assert_eq!(fs::read_to_string(path).unwrap(), content);
+        }
+        assert_eq!(fs::read_dir(dir.join("sub")).unwrap().count(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

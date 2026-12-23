@@ -364,3 +364,114 @@ fn observing_counts_visits_and_averages_durations() {
         g
     );
 }
+
+#[test]
+fn failures_that_stay_on_the_screen_count_against_the_action() {
+    let nodes = || {
+        ["aaaa", "bbbb", "cccc"]
+            .map(|name| screen(name, name, vec![]))
+            .to_vec()
+    };
+    // `Fast` worked three times and has failed ever since, on the screen where it started.
+    let direct = edge("aaaa", "cccc", "Fast", 3, 0);
+    let broken = edge("aaaa", "aaaa", "Fast", 0, 4);
+    let detour = [
+        edge("aaaa", "bbbb", "Slow", 2, 0),
+        edge("bbbb", "cccc", "Next", 2, 0),
+    ];
+    let path_over = |edges: Vec<GraphEdge>| {
+        let path = graph(nodes(), edges).shortest_path("aaaa", "cccc").unwrap();
+        let labels: Vec<String> = path.steps.iter().map(|s| s.edge.label.clone()).collect();
+        (labels.join(" "), path.reliable, path)
+    };
+    let all = [vec![direct.clone(), broken.clone()], detour.to_vec()].concat();
+    let (labels, reliable, _) = path_over(all.clone());
+    assert_eq!((labels.as_str(), reliable), ("Slow Next", true));
+
+    // Without another way it is still offered, with what is known about it.
+    let (labels, reliable, path) = path_over(vec![direct.clone(), broken.clone()]);
+    assert_eq!((labels.as_str(), reliable), ("Fast", false));
+    assert_eq!(path.steps[0].edge.failure_count, 4);
+    let now = graph(nodes(), vec![direct.clone(), broken]);
+    assert!(now.to_agent_summary().contains("tap Fast>cccc!"));
+    assert!(now.to_mermaid().contains("-.->|\"tap Fast\"| s2"));
+    let diff = diff_graphs(&graph(nodes(), vec![direct.clone()]), &now);
+    assert_eq!(diff.broken_edges.len(), 1);
+    assert_eq!(diff.broken_edges[0].reason, BrokenEdgeReason::Failing);
+
+    // Failures of another element, or of another action on this one, do not count.
+    let other = edge("aaaa", "aaaa", "Other", 0, 9);
+    let mut held = edge("aaaa", "aaaa", "Fast", 0, 9);
+    held.action_kind = GraphActionKind::LongPress;
+    let (labels, reliable, _) = path_over([vec![direct, other, held], detour.to_vec()].concat());
+    assert_eq!((labels.as_str(), reliable), ("Fast", true));
+}
+
+#[test]
+fn a_long_press_or_double_tap_is_not_a_tap() {
+    for kind in [GraphActionKind::LongPress, GraphActionKind::DoubleTap] {
+        assert_eq!(GraphActionKind::parse(kind.as_str()), Some(kind));
+        assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        let row = el("cell", "", "Row", true);
+        let mut held = edge("aaaa", "bbbb", "Row", 3, 0);
+        held.action_kind = kind;
+        let graph = graph(
+            vec![
+                screen("aaaa", "List", vec![row.clone()]),
+                screen("bbbb", "Menu", vec![]),
+            ],
+            vec![held],
+        );
+        let path = graph.shortest_path("List", "Menu").unwrap();
+        assert_eq!(path.steps[0].edge.action_kind, kind);
+        let taps_only = |edge: &GraphEdge| edge.action_kind == GraphActionKind::Tap;
+        assert_eq!(graph.shortest_path_where("List", "Menu", taps_only), None);
+        assert_eq!(graph.frontier_candidates("aaaa"), [row]);
+    }
+}
+
+#[test]
+fn redacting_a_stored_graph_covers_keys_and_joins_what_became_equal() {
+    let shared = |label: &str| ObservedElement {
+        element_key: element_key("cell", "row", label, true),
+        ..el("cell", "row", label, true)
+    };
+    let stored = graph(
+        vec![
+            screen(
+                "aaaa",
+                "Hello Jane Doe7",
+                vec![
+                    el("button", "", "Jane Doe7", true),
+                    shared("Jane Doe7"),
+                    el("button", "of Jane Doe7", "", true),
+                ],
+            ),
+            screen("bbbb", "Profile", vec![]),
+        ],
+        vec![
+            edge("aaaa", "bbbb", "Jane Doe7", 1, 0),
+            edge("aaaa", "bbbb", "<x>", 2, 1),
+        ],
+    );
+    assert!(stored.to_agent_summary().contains("Jane"));
+    let clean = stored.redacted(&|text| text.replace("Jane Doe7", "<x>"));
+    for text in [
+        serde_json::to_string(&clean).unwrap(),
+        clean.to_agent_summary(),
+        clean.to_mermaid(),
+    ] {
+        assert!(!text.to_lowercase().contains("jane"), "{text}");
+    }
+    let keys: Vec<&str> = clean.nodes[0]
+        .elements
+        .iter()
+        .map(|el| el.element_key.as_str())
+        .collect();
+    assert_eq!(keys, ["text=<x>", "id=row&text=<x>", "id=of <x>"]);
+    let [edge] = clean.edges.as_slice() else {
+        panic!("{:?}", clean.edges);
+    };
+    assert_eq!((edge.success_count, edge.failure_count), (3, 1));
+    assert_eq!(edge.selector, "text=<x>");
+}

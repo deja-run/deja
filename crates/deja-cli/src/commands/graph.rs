@@ -4,7 +4,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use deja_core::{BrokenEdgeReason, GraphDiff, GraphEdge, GraphPath, diff_graphs};
+use deja_core::{
+    BrokenEdgeReason, GraphDiff, GraphEdge, GraphPath, UiTransitionGraph, diff_graphs,
+};
 use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError, validate_store_id};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -59,6 +61,18 @@ impl Target {
     fn read(&self) -> Result<SqliteWalkStore, StoreError> {
         SqliteWalkStore::open_readonly(self.options.clone())
     }
+
+    /// The stored graph, without secrets that the project did not know when it was recorded. Has to
+    /// happen before anything shortens a text.
+    fn graph(
+        &self,
+        store: &SqliteWalkStore,
+        build: Option<&str>,
+        redaction: &RedactionContext,
+    ) -> Result<UiTransitionGraph, StoreError> {
+        let graph = store.load_graph(&self.app_id, &self.platform, build)?;
+        Ok(graph.redacted(&|text| redaction.redact_str(text)))
+    }
 }
 
 pub fn run(
@@ -75,7 +89,7 @@ pub fn run(
         | GraphCommand::Clear { target } => target,
     };
     let result = resolve_target(target_args, explicit_config, deps, &mut redaction)
-        .and_then(|target| execute(&args.command, &target));
+        .and_then(|target| execute(&args.command, &target, &redaction));
     match result {
         Ok(output) => {
             let wants_json = json_mode
@@ -142,11 +156,12 @@ fn resolve_target(
     for warning in &config.warnings {
         deps.output.writeln_stderr(warning);
     }
-    *redaction = RedactionContext::new(
+    *redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
+        &config.env,
     );
     let mut options = SqliteStoreOptions::new(&config.workspace_root);
     if let Some(store) = &args.store {
@@ -159,11 +174,15 @@ fn resolve_target(
     })
 }
 
-fn execute(command: &GraphCommand, target: &Target) -> Result<Output, GraphError> {
+fn execute(
+    command: &GraphCommand,
+    target: &Target,
+    redaction: &RedactionContext,
+) -> Result<Output, GraphError> {
     let (app_id, platform) = (target.app_id.as_str(), target.platform.as_str());
     match command {
         GraphCommand::Show { format, .. } => {
-            let graph = target.read()?.load_graph(app_id, platform, None)?;
+            let graph = target.graph(&target.read()?, None, redaction)?;
             Ok(Output {
                 text: match format {
                     GraphFormat::Mermaid => graph.to_mermaid(),
@@ -173,7 +192,7 @@ fn execute(command: &GraphCommand, target: &Target) -> Result<Output, GraphError
             })
         }
         GraphCommand::Path { from, to, .. } => {
-            let graph = target.read()?.load_graph(app_id, platform, None)?;
+            let graph = target.graph(&target.read()?, None, redaction)?;
             let path = graph.shortest_path(from, to).ok_or_else(|| {
                 let unknown = [from, to]
                     .into_iter()
@@ -202,8 +221,8 @@ fn execute(command: &GraphCommand, target: &Target) -> Result<Output, GraphError
             let from = resolve_build(&builds, from_build)?;
             let to = resolve_build(&builds, to_build)?;
             let diff = diff_graphs(
-                &store.load_graph(app_id, platform, Some(from))?,
-                &store.load_graph(app_id, platform, Some(to))?,
+                &target.graph(&store, Some(from), redaction)?,
+                &target.graph(&store, Some(to), redaction)?,
             );
             let mut json = to_json(&diff);
             json["schemaVersion"] = json!(GRAPH_SCHEMA_VERSION);

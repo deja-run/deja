@@ -4335,3 +4335,76 @@ async fn cancelling_deja_explore_shuts_the_driver_down_and_frees_the_store() {
         .unwrap()
         .close();
 }
+
+#[tokio::test]
+async fn deja_explore_takes_the_store_lock_before_it_touches_the_device() {
+    let ws = TempWs::new("explore-locked");
+    let build = ws.write_bytes("build/App.bin", b"v1");
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), little_app("")));
+    let mut config = default_config(&ws, Some(build));
+    config.mcp_explore = true;
+    config.explore_backend_available = true;
+    let mut client = McpTestClient::spawn(
+        config,
+        factory.clone(),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+    let goal = json!({"goal": "open settings"});
+    let used = || {
+        [&factory.create_count, &factory.install_count].map(|count| count.load(Ordering::SeqCst))
+    };
+
+    let other_run = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path)).unwrap();
+    let locked = client
+        .call_tool(json!(1), "deja_explore", goal.clone())
+        .await;
+    assert_eq!(locked["result"]["isError"], true);
+    assert_eq!(
+        locked["result"]["structuredContent"]["code"], "STORE_LOCKED",
+        "{locked}"
+    );
+    assert_eq!(used(), [0, 0], "another run is using the device");
+    other_run.close();
+
+    let explored = client.call_tool(json!(2), "deja_explore", goal).await;
+    assert_eq!(explored["result"]["isError"], false, "{explored}");
+    assert_eq!(used(), [1, 1]);
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn deja_graph_hides_secrets_added_after_recording() {
+    let ws = TempWs::new("graph-late-secret");
+    let build = ws.write_bytes("build/App.bin", b"v1");
+    let mut config = default_config(&ws, Some(build));
+    config.mcp_explore = true;
+    config.explore_backend_available = true;
+    let mut outputs = Vec::new();
+    for secrets in [vec![], vec!["Dark mode".to_string()]] {
+        config.forbidden_values = secrets;
+        let factory = Arc::new(MockFactory::new(Some("ios-27.2"), little_app("")));
+        let mut client = McpTestClient::spawn(
+            config.clone(),
+            factory,
+            FramingMode::NewlineDelimited,
+            CancellationToken::new(),
+        );
+        if config.forbidden_values.is_empty() {
+            let goal = json!({"goal": "open settings"});
+            client.call_tool(json!(0), "deja_explore", goal).await;
+        }
+        let mut all = String::new();
+        for action in ["summary", "json", "mermaid", "frontier"] {
+            let response = client
+                .call_tool(json!(action), "deja_graph", json!({ "action": action }))
+                .await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            all += &response.to_string().to_lowercase();
+        }
+        outputs.push(all);
+        client.close_and_join().await;
+    }
+    assert!(outputs[0].contains("dark mode"));
+    assert!(outputs[1].contains("settings") && !outputs[1].contains("dark"));
+}

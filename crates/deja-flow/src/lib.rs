@@ -60,8 +60,8 @@ pub use junit::{
 };
 pub use observe::{
     GraphObservations, ObservationContext, ObservedScreen, RedactText, StepObservation,
-    StepObservationLog, element_text, find_element, find_text, graph_observations, observe_screen,
-    static_texts,
+    StepObservationLog, element_text, find_element, find_text, graph_observations, live_controls,
+    observe_screen, redacted_line, static_texts,
 };
 pub use parser::{
     AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertTrueStep,

@@ -31,7 +31,7 @@ use crate::exit_codes::{
     EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG,
     exit_code_for_cancel_signal, exit_code_for_store_error,
 };
-use crate::fs_safe::{lexical_normalize, path_inside, write_atomic_confined};
+use crate::fs_safe::{lexical_normalize, path_inside, write_new_confined};
 use crate::output::{RedactionContext, workspace_relative_display};
 
 const EXPLORE_SCHEMA_VERSION: u32 = 1;
@@ -371,13 +371,7 @@ fn check_out_path(
 }
 
 fn write_new_flow(config: &LoadedConfig, path: &Path, yaml: &str) -> Result<(), CommandError> {
-    let write = || {
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-        }
-        write_atomic_confined(&config.workspace_root, path, yaml.as_bytes())
-    };
-    write().map_err(|err| {
+    write_new_confined(&config.workspace_root, path, yaml.as_bytes()).map_err(|err| {
         CommandError::usage(
             "OUTPUT_ERROR",
             format!("cannot write {}: {err}", path.display()),

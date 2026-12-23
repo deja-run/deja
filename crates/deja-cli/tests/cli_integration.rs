@@ -13837,3 +13837,68 @@ async fn explore_remembers_in_a_manifest_only_as_an_owned_flow_file() {
     let (code, _, stderr, _) = deja_with(&ws, little_app(""), &["run", "open settings"]).await;
     assert_eq!(code, 0, "{stderr}");
 }
+
+#[tokio::test]
+async fn graph_output_hides_secrets_added_after_recording() {
+    let ws = TempWs::new("graph-late-secret");
+    write_graph_config(&ws, json!({}));
+    ws.write(
+        "flows/late.yaml",
+        "appId: dev.deja.test.app\n---\n- launchApp\n- tapOn: Settings\n- assertVisible: Dark mode\n",
+    );
+    let remember = ["remember", "late", "--flow", "flows/late.yaml"];
+    let (code, _, stderr, _) = deja_with(&ws, little_app(""), &remember).await;
+    assert_eq!(code, 0, "{stderr}");
+    let outputs = async || {
+        let mut all = String::new();
+        for args in [
+            &["graph", "show"][..],
+            &["graph", "show", "--json"],
+            &["graph", "show", "--format", "mermaid"],
+            &["graph", "path", "launch", "Offers", "--json"],
+        ] {
+            all += &deja_graph(&ws, args).await.1;
+        }
+        all.to_lowercase()
+    };
+    assert!(outputs().await.contains("dark mode"));
+
+    write_graph_config(
+        &ws,
+        json!({ "secrets": ["Dark mode"], "env": { "UI_TOKEN": "Settings" } }),
+    );
+    let hidden = outputs().await;
+    assert!(hidden.contains("shop"), "{hidden}");
+    for secret in ["dark", "settings"] {
+        assert!(!hidden.contains(secret), "{secret} in {hidden}");
+    }
+}
+
+#[tokio::test]
+async fn explore_never_replaces_a_file_that_appears_while_it_runs() {
+    let ws = TempWs::new("explore-race");
+    write_graph_config(&ws, json!({}));
+    let target = ws.path.join("settings.yaml");
+    let mut driver = little_app("");
+    let launched = driver.on_launch.take().unwrap();
+    let raced = target.clone();
+    let driver = driver.with_on_launch(Arc::new(move |count| {
+        fs::write(&raced, "mine").unwrap();
+        launched(count);
+    }));
+    let args = [
+        "explore",
+        "open settings",
+        "--deterministic",
+        "--out",
+        "settings.yaml",
+        "--remember",
+        "--json",
+    ];
+    let (code, stdout, _, created) = deja_with(&ws, driver, &args).await;
+    assert_eq!((code, created), (2, 1), "{stdout}");
+    assert!(stdout.contains("OUTPUT_ERROR"), "{stdout}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    let (code, ..) = deja_with(&ws, little_app(""), &["run", "open settings"]).await;
+    assert_eq!(code, 3, "nothing was remembered");
+}

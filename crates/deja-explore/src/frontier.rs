@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use deja_core::{
-    GraphActionKind, GraphPath, ObservedElement, canonical_goal_tokens, normalize_volatile_text,
+    GraphActionKind, GraphEdge, GraphPath, ObservedElement, canonical_goal_tokens, element_key,
+    normalize_volatile_text,
 };
 
 use crate::{ChooseContext, Chooser, ChooserError, ChooserFuture, ExploreAction};
@@ -152,6 +153,28 @@ fn is_destructive(words: &BTreeSet<String>, goal: &BTreeSet<String>) -> bool {
         .any(|word| words.contains(*word) && !goal.contains(*word))
 }
 
+/// The key that the graph knows an element of the current screen by. Its own key can be a handle, see
+/// [`deja_flow::live_controls`].
+fn graph_key(element: &ObservedElement) -> String {
+    let id_is_shared = element.element_key.contains("&text=");
+    element_key(&element.role, &element.id, &element.label, id_is_shared)
+}
+
+/// Whether this chooser may do what `edge` did: no gestures that it cannot repeat, and no taps that it
+/// would not do on its own.
+fn is_replayable(context: &ChooseContext<'_>, goal: &BTreeSet<String>, edge: &GraphEdge) -> bool {
+    match edge.action_kind {
+        GraphActionKind::Tap => {
+            let mut words = keywords(&edge.label);
+            words.extend(keywords(&edge.selector));
+            !is_destructive(&words, goal)
+        }
+        GraphActionKind::LongPress | GraphActionKind::DoubleTap => false,
+        GraphActionKind::Back => context.can_go_back,
+        GraphActionKind::Input | GraphActionKind::Scroll | GraphActionKind::Launch => true,
+    }
+}
+
 fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
     if context
         .history
@@ -218,8 +241,13 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         return Ok(tap(element));
     }
 
+    let route = |to: &str| {
+        context
+            .graph
+            .shortest_path_where(here, to, |edge| is_replayable(context, &goal, edge))
+    };
     let first_step =
-        |path: Option<GraphPath>| step_on_screen(context, &path?).filter(|action| !tried(action));
+        |path: &GraphPath| step_on_screen(context, &goal, path).filter(|action| !tried(action));
     let mut known: Vec<(usize, &str)> = context
         .graph
         .nodes
@@ -234,7 +262,7 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
     known.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
     if let Some(action) = known
         .iter()
-        .find_map(|(_, screen)| first_step(context.graph.shortest_path(here, screen)))
+        .find_map(|(_, screen)| first_step(&route(screen)?))
     {
         return Ok(action);
     }
@@ -247,7 +275,7 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
         .collect();
     if let Some((element, _)) = buttons
         .iter()
-        .find(|(el, _)| frontier.contains(&el.element_key))
+        .find(|(el, _)| frontier.contains(&graph_key(el)))
     {
         return Ok(tap(element));
     }
@@ -263,7 +291,7 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
                 .frontier_candidates(&node.screen_fingerprint)
                 .is_empty()
         })
-        .filter_map(|node| context.graph.shortest_path(here, &node.screen_fingerprint))
+        .filter_map(|node| route(&node.screen_fingerprint))
         .collect();
     unexplored.sort_by(|a, b| {
         a.steps
@@ -271,10 +299,7 @@ fn choose(context: &ChooseContext<'_>) -> Result<ExploreAction, ChooserError> {
             .cmp(&b.steps.len())
             .then_with(|| a.to_screen.cmp(&b.to_screen))
     });
-    if let Some(action) = unexplored
-        .into_iter()
-        .find_map(|path| first_step(Some(path)))
-    {
+    if let Some(action) = unexplored.iter().find_map(first_step) {
         return Ok(action);
     }
 
@@ -345,17 +370,30 @@ fn text_for(field: &ObservedElement, context: &ChooseContext<'_>) -> Option<Stri
     (!quoted.is_empty() && !quoted.contains("${")).then(|| quoted.to_string())
 }
 
-fn step_on_screen(context: &ChooseContext<'_>, path: &GraphPath) -> Option<ExploreAction> {
+/// The first action of `path`, if the current screen offers it.
+fn step_on_screen(
+    context: &ChooseContext<'_>,
+    goal: &BTreeSet<String>,
+    path: &GraphPath,
+) -> Option<ExploreAction> {
     let edge = &path.steps.first()?.edge;
+    if !is_replayable(context, goal, edge) {
+        return None;
+    }
     match edge.action_kind {
-        GraphActionKind::Tap => context
-            .screen
-            .elements
-            .iter()
-            .find(|el| el.element_key == edge.selector)
-            .map(|el| ExploreAction::TapOn {
-                element: el.element_key.clone(),
-            }),
+        GraphActionKind::Tap => {
+            let elements = &context.screen.elements;
+            let mut found = elements.iter().filter(|el| graph_key(el) == edge.selector);
+            let element = found.next()?;
+            // The graph does not know which of several rows the action used. What the element is called
+            // now counts too: a key without a name can stay while the label becomes `Delete`.
+            let is_clear = found.all(|other| other.element_key == element.element_key);
+            (is_clear && !is_destructive(&element_words(element), goal)).then(|| {
+                ExploreAction::TapOn {
+                    element: element.element_key.clone(),
+                }
+            })
+        }
         GraphActionKind::Scroll => Some(ExploreAction::Scroll),
         GraphActionKind::Back if context.can_go_back => Some(ExploreAction::Back),
         _ => None,
