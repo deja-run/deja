@@ -628,8 +628,22 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         ),
     };
 
+    // `--installed-app` overrides `buildPath`, so then not even its type matters.
+    let installed_app_flag = matches!(
+        opts.capability,
+        CommandCapability::Test {
+            installed_app: true
+        }
+    );
+    if installed_app_flag && platform != "ios" {
+        return Err(ConfigError(format!(
+            "`--installed-app` is only supported on platform \"ios\" (the config is for {platform:?})"
+        )));
+    }
+
     // `buildPath` (capability-scoped!)
     let config_build_raw = match obj.get("buildPath") {
+        _ if installed_app_flag => None,
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(_) => {
@@ -675,17 +689,10 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
     let device = resolve_device(opts.device_override, opts.env, config_device.as_deref())?;
 
     // Only `deja test` stores nothing that is bound to a build, so only it can go without one.
-    let installed_app = match opts.capability {
-        CommandCapability::Test { installed_app } => {
-            if installed_app && platform != "ios" {
-                return Err(ConfigError(format!(
-                    "`--installed-app` is only supported on platform \"ios\" (the config is for {platform:?})"
-                )));
-            }
-            installed_app || (platform == "ios" && build_path.is_none())
-        }
-        _ => false,
-    };
+    let installed_app = installed_app_flag
+        || (matches!(opts.capability, CommandCapability::Test { .. })
+            && platform == "ios"
+            && build_path.is_none());
     let build_path = if installed_app { None } else { build_path };
 
     // Capability-scoped requirements (`DEJA-47`):
@@ -1126,7 +1133,7 @@ mod tests {
     #[test]
     fn only_the_test_capability_may_go_without_a_build() {
         let ws = temp_ws("installed-app");
-        let load = |platform: &str, build: Option<&str>, capability| {
+        let load_raw = |platform: &str, build: Option<Value>, capability| {
             let mut config = serde_json::json!({
                 "platform": platform,
                 "appId": if platform == "web" { "http://127.0.0.1:4174" } else { "dev.deja.app" },
@@ -1135,7 +1142,7 @@ mod tests {
                 "device": if platform == "web" { "chromium" } else { "11111111-2222-3333-4444-555555555555" },
             });
             if let Some(build) = build {
-                config["buildPath"] = build.into();
+                config["buildPath"] = build;
             }
             fs::write(ws.join("deja.config.json"), config.to_string()).unwrap();
             load_config(&LoadConfigOptions {
@@ -1147,6 +1154,9 @@ mod tests {
                 env: &BTreeMap::new(),
             })
         };
+        let load = |platform: &str, build: Option<&str>, capability| {
+            load_raw(platform, build.map(Value::from), capability)
+        };
         let test = |installed_app| CommandCapability::Test { installed_app };
         fs::write(ws.join("App.bin"), "app").unwrap();
 
@@ -1157,6 +1167,19 @@ mod tests {
                 config.installed_app && config.build_path.is_none(),
                 "{build:?}"
             );
+        }
+        for invalid in [Value::from(""), Value::from("  "), Value::from(7)] {
+            let config = load_raw("ios", Some(invalid.clone()), test(true)).unwrap();
+            assert!(config.installed_app && config.build_path.is_none());
+            // Without the flag it is a mistake, not a missing build.
+            for capability in [
+                test(false),
+                CommandCapability::Execute,
+                CommandCapability::Gate,
+            ] {
+                let err = load_raw("ios", Some(invalid.clone()), capability).unwrap_err();
+                assert!(err.to_string().contains("non-empty string"), "{err}");
+            }
         }
         assert!(load("ios", None, test(false)).unwrap().installed_app);
         let config = load("ios", Some("App.bin"), test(false)).unwrap();

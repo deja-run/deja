@@ -11312,3 +11312,48 @@ async fn real_factory_checks_an_installed_app_and_never_installs() {
         assert_eq!(err.exit_code(), 2);
     }
 }
+
+#[tokio::test]
+async fn test_installed_app_redacts_the_app_id_and_ignores_an_invalid_build_path() {
+    let ws = TempWs::new("installed-app-redact");
+    let app_id = "dev.codename-falcon.app";
+    write_suite_config(
+        &ws,
+        json!({"appId": app_id, "buildPath": "", "redact": ["codename-falcon"]}),
+    );
+    ws.write(
+        "suite/a.yaml",
+        &format!("appId: {app_id}\n---\n- launchApp\n- inputText: a\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let base = ["deja", "test", "suite", "--installed-app"];
+
+    let (code, out) = run_deja(&ws, &factory, &base).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+    assert!(
+        out.stderr.contains("driving the installed app dev."),
+        "{}",
+        out.stderr
+    );
+    let ctx = factory.created_with.lock().unwrap().pop().unwrap();
+    assert_eq!(ctx.app_id, app_id);
+    let printed = format!("{}{}", out.stdout, out.stderr);
+    assert!(!printed.contains("codename-falcon"), "{printed}");
+
+    // The error for an invalid id quotes the id.
+    let argv: Vec<&str> = base
+        .into_iter()
+        .chain(["--app-id", "codename-falcon"])
+        .collect();
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("bundle identifier"), "{}", out.stderr);
+    let printed = format!("{}{}", out.stdout, out.stderr);
+    assert!(!printed.contains("codename-falcon"), "{printed}");
+
+    // Without the flag, the invalid `buildPath` is refused.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("non-empty string"), "{}", out.stderr);
+}

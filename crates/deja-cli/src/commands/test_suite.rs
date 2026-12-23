@@ -289,18 +289,6 @@ fn plan(
     if args.no_checkpoints {
         config.checkpoints_requested = false;
     }
-    if config.installed_app {
-        validate_bundle_id(&config.app_id).map_err(|err| usage(err.to_string()))?;
-        deps.output.writeln_stderr(&format!(
-            "deja note: driving the installed app {}; no build is installed or fingerprinted",
-            config.app_id
-        ));
-        if args.checkpoints || config.checkpoints_requested {
-            deps.output.writeln_stderr(
-                "deja note: checkpoints need a build fingerprint, so every flow is replayed in full",
-            );
-        }
-    }
 
     let suite_error = |err: WorkspaceConfigError| {
         let code = match err {
@@ -334,6 +322,19 @@ fn plan(
         inputs.env.iter().map(|(name, value)| (name, value)),
     ));
     reporting.redaction = Arc::clone(&redaction);
+    // Only now: the app id may hold a `redact` value, also in the error for an invalid one.
+    if config.installed_app {
+        validate_bundle_id(&config.app_id).map_err(|err| usage(err.to_string()))?;
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja note: driving the installed app {}; no build is installed or fingerprinted",
+            config.app_id
+        )));
+        if args.checkpoints || config.checkpoints_requested {
+            deps.output.writeln_stderr(
+                "deja note: checkpoints need a build fingerprint, so every flow is replayed in full",
+            );
+        }
+    }
     check_outputs(
         outputs,
         &config,
