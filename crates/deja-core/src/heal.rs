@@ -544,16 +544,22 @@ fn first_header_change(
 /// segment, and add or remove steps.
 ///
 /// Two steps of one kind that trade places leave these counts alone, so the same rule applies to steps
-/// that do the same thing ([`step_action`]). Only this second check looks at what a step says: a spelling
-/// that it does not know can hide such a trade, but never a step that moved alone.
+/// that are written the same, and to steps that do the same thing ([`step_action`]). Each of the two sees
+/// trades that the other does not. A spelling that neither knows can hide a trade, but never a step that
+/// moved alone.
 fn check_steps_stay_between_assertions(
     original: &[FlatStep],
     candidate: &[FlatStep],
     asserting_files: Option<&BTreeSet<String>>,
 ) -> Result<(), HealGuardError> {
-    let kind = |step: &FlatStep| step.command.clone();
-    let moved = moved_between_segments(original, candidate, asserting_files, step_action)
-        .or_else(|| moved_between_segments(original, candidate, asserting_files, kind));
+    let keys: [fn(&FlatStep) -> String; 3] = [
+        |step| step.canonical.clone(),
+        step_action,
+        |step| step.command.clone(),
+    ];
+    let moved = keys
+        .into_iter()
+        .find_map(|key| moved_between_segments(original, candidate, asserting_files, key));
     match moved {
         Some(step) => Err(HealGuardError::MovedAcrossAssertion {
             step: shorten(&step, 80),
@@ -565,45 +571,62 @@ fn check_steps_stay_between_assertions(
 /// `step` as JSON in its long form: `tapOn: Save` is `{"tapOn":{"text":"Save"}}`. Without its name, and
 /// without how long it waits and whether it may fail, because the action stays the same with other ones.
 fn step_action(step: &FlatStep) -> String {
-    const NOT_THE_ACTION: &[&str] = &["label", "optional", "timeout", "delay"];
-    let fields = match step.parameters() {
-        None | Some(YamlValue::Null) => Vec::new(),
-        Some(YamlValue::Map(entries)) => entries
-            .iter()
-            .filter(|(key, _)| !NOT_THE_ACTION.contains(&key.as_str()))
-            .cloned()
-            .collect(),
-        Some(value) => {
-            let main = match step.command.as_str() {
-                "launchApp" | "stopApp" | "killApp" | "clearState" => "appId",
-                "openLink" => "link",
-                "eraseText" => "charactersToErase",
-                "pressKey" => "key",
-                "takeScreenshot" => "path",
-                "addMedia" => "files",
-                "runFlow" | "runScript" => "file",
-                "evalScript" => "script",
-                "setOrientation" => "orientation",
-                "openBrowser" => "url",
-                "setAirplaneMode" => "value",
-                // Taps, `inputText`, `copyTextFrom` and `setClipboard`.
-                _ => "text",
-            };
-            vec![(main.to_string(), value.clone())]
-        }
+    let main = match step.command.as_str() {
+        "launchApp" | "stopApp" | "killApp" | "clearState" => "appId",
+        "openLink" => "link",
+        "eraseText" => "charactersToErase",
+        "pressKey" => "key",
+        "takeScreenshot" => "path",
+        "addMedia" => "files",
+        "runFlow" | "runScript" => "file",
+        "evalScript" => "script",
+        "setOrientation" => "orientation",
+        "openBrowser" => "url",
+        "setAirplaneMode" => "value",
+        // Taps, `inputText`, `copyTextFrom` and `setClipboard`.
+        _ => "text",
     };
-    // The parser reads `5` and `"5"` as the same text.
-    let fields = fields
-        .into_iter()
+    let action = match step.parameters() {
+        None | Some(YamlValue::Null) => YamlValue::Map(Vec::new()),
+        // Here, how long it waits is the action.
+        Some(YamlValue::Map(entries)) if step.command == "waitForAnimationToEnd" => {
+            let timeout = entries.iter().filter(|(key, _)| key == "timeout");
+            YamlValue::Map(timeout.map(|(key, v)| (key.clone(), as_text(v))).collect())
+        }
+        Some(value) => long_form(value, main),
+    };
+    canonical_json(&YamlValue::Map(vec![(step.command.clone(), action)]))
+}
+
+/// `value` as a mapping, where a plain value stands for the field `main`, and so for every selector in it.
+fn long_form(value: &YamlValue, main: &str) -> YamlValue {
+    const NOT_THE_ACTION: &[&str] = &["label", "optional", "timeout", "delay"];
+    let YamlValue::Map(entries) = value else {
+        return YamlValue::Map(vec![(main.to_string(), as_text(value))]);
+    };
+    let fields = entries
+        .iter()
+        .filter(|(key, _)| !NOT_THE_ACTION.contains(&key.as_str()))
         .map(|(key, value)| {
-            let text = scalar_text(&value).map(YamlValue::String);
-            (key, text.unwrap_or(value))
-        })
-        .collect();
-    canonical_json(&YamlValue::Map(vec![(
-        step.command.clone(),
-        YamlValue::Map(fields),
-    )]))
+            let value = match (key.as_str(), value) {
+                (
+                    "element" | "from" | "above" | "below" | "leftOf" | "rightOf" | "childOf"
+                    | "containsChild",
+                    selector,
+                ) => long_form(selector, "text"),
+                ("containsDescendants", YamlValue::Seq(selectors)) => {
+                    YamlValue::Seq(selectors.iter().map(|s| long_form(s, "text")).collect())
+                }
+                (_, value) => as_text(value),
+            };
+            (key.clone(), value)
+        });
+    YamlValue::Map(fields.collect())
+}
+
+/// The parser reads `5` and `"5"` as the same text.
+fn as_text(value: &YamlValue) -> YamlValue {
+    scalar_text(value).map_or_else(|| value.clone(), YamlValue::String)
 }
 
 /// The first `key` that fewer steps of one segment have in `candidate`, and more steps of another.
@@ -2139,13 +2162,85 @@ appId: com.example.notes
                 "eraseText: {charactersToErase: 3}",
             ],
         ];
+        // Selectors inside selectors, in both directions.
+        let nested = [
+            ("tapOn: {id: a, KEY: First}", "tapOn: {id: a, KEY: Second}"),
+            (
+                "tapOn: {id: a, childOf: {id: b, KEY: First}}",
+                "tapOn: {id: a, childOf: {id: b, KEY: Second}}",
+            ),
+            (
+                "scrollUntilVisible: {element: {id: a, KEY: First}}",
+                "scrollUntilVisible: {element: {id: a, KEY: Second}}",
+            ),
+        ];
+        let long = |step: &str| {
+            step.replace("First", "{text: First}")
+                .replace("Second", "{text: Second}")
+        };
+        let mut nested: Vec<[String; 4]> = [
+            "above",
+            "below",
+            "leftOf",
+            "rightOf",
+            "childOf",
+            "containsChild",
+        ]
+        .iter()
+        .flat_map(|key| nested.map(|(a, b)| (a.replace("KEY", key), b.replace("KEY", key))))
+        .chain(
+            [
+                (
+                    "tapOn: {id: a, containsDescendants: [First, Other]}",
+                    "tapOn: {id: a, containsDescendants: [Second, Other]}",
+                ),
+                (
+                    "scrollUntilVisible: {element: First}",
+                    "scrollUntilVisible: {element: Second}",
+                ),
+                (
+                    "swipe: {direction: UP, from: First}",
+                    "swipe: {direction: UP, from: Second}",
+                ),
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string())),
+        )
+        .flat_map(|(a, b)| {
+            [
+                [a.clone(), b.clone(), long(&b), long(&a)],
+                [long(&a), long(&b), b, a],
+            ]
+        })
+        .collect();
+        // For this command, the timeout is all there is to trade.
+        for [first, second] in [["500", "9000"], ["'500'", "'9000'"]] {
+            nested.push(
+                ["500", "9000", second, first]
+                    .map(|ms| format!("waitForAnimationToEnd: {{timeout: {ms}}}")),
+            );
+        }
+        let trades = trades
+            .map(|trade| trade.map(str::to_string))
+            .into_iter()
+            .chain(nested);
         for [first, second, new_first, new_second] in trades {
-            let result = check(first, second, new_first, new_second);
+            let result = check(&first, &second, &new_first, &new_second);
             assert!(
                 matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
                 "{first} / {second}: {result:?}"
             );
         }
+        // Only the exact comparison sees this one: the action is the same without the timeouts.
+        let result = check(
+            "tapOn: {text: Save, timeout: 1}",
+            "tapOn: {text: Save, timeout: 9}",
+            "tapOn: {text: Save, timeout: 9}",
+            "tapOn: {text: Save, timeout: 1}",
+        );
+        assert!(
+            matches!(result, Err(HealGuardError::MovedAcrossAssertion { .. })),
+            "{result:?}"
+        );
         let edited = check(
             "tapOn: Save",
             "tapOn: Back",
