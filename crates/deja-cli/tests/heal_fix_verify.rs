@@ -272,6 +272,68 @@ async fn heal_of_a_goal_updates_the_flow_and_its_manifest_entry() {
 }
 
 #[tokio::test]
+async fn heal_never_shows_or_saves_secret_variables() {
+    // Close enough to the repaired step to be in the diff.
+    let flow = "appId: com.example.notes
+env:
+  PIN_PASSWORD: flow-literal
+---
+- launchApp
+- inputText: config-literal
+- inputText: flow-literal
+- tapOn: Save # cli-literal
+- assertVisible: Saved
+";
+    let ws = Ws::new();
+    ws.write("flows/save.yaml", flow);
+    ws.config(json!({
+        "manifest": "deja.walks.json", "adapter": "ios-native",
+        "env": {"PASSWORD": "config-literal"},
+    }));
+    ws.pin(&[("save a note", "flows/save.yaml")]);
+
+    let secrets = ["config-literal", "flow-literal", "cli-literal"];
+    for target in ["save a note", "flows/save.yaml"] {
+        for format in [&["--json"][..], &[]] {
+            // `-e` replaces the configured value, which the flow still holds.
+            let env = ["-e", "PASSWORD=cli-literal"];
+            let args = [&["heal", target][..], &env, format].concat();
+            let ran = ws.deja(&App::renamed(), &args).await;
+            assert_eq!(ran.code, 0, "{ran:?}");
+            assert!(ran.out.contains("tapOn: Save note"), "{ran:?}");
+            for secret in secrets {
+                assert!(
+                    !ran.out.contains(secret),
+                    "{args:?} shows {secret}: {ran:?}"
+                );
+                assert!(
+                    !ran.err.contains(secret),
+                    "{args:?} shows {secret}: {ran:?}"
+                );
+            }
+        }
+    }
+
+    // A run with `-e` cannot change a goal, so this one hides only what the files set.
+    let args = ["heal", "save a note", "--apply", "--json"];
+    let ran = ws.deja(&App::renamed(), &args).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let applied = ran.json()["applied"].clone();
+    let patch = ws.read(applied["patchPath"].as_str().unwrap());
+    assert!(patch.contains("tapOn: Save note"), "{patch}");
+    for secret in &secrets[..2] {
+        assert!(!ran.out.contains(secret), "{ran:?}");
+        assert!(!patch.contains(secret), "{patch}");
+    }
+    let healed = flow.replace("Save #", "Save note #");
+    assert_eq!(
+        ws.read("flows/save.yaml"),
+        healed,
+        "the flow keeps its text"
+    );
+}
+
+#[tokio::test]
 async fn heal_refuses_changed_checks_product_failures_and_crashes() {
     let ws = Ws::new();
     ws.write("weaker.yaml", &FLOW.replace("Saved", "Save note"));
@@ -429,6 +491,49 @@ async fn verify_writes_a_receipt_that_check_accepts_until_something_changes() {
     assert_eq!(
         (rerun.code, rerun.json()["allPassed"].clone()),
         (10, json!(false))
+    );
+}
+
+#[tokio::test]
+async fn verify_records_the_browser_on_web() {
+    const URL: &str = "http://127.0.0.1:4174";
+    let ws = Ws::new();
+    ws.write("flows/save.yaml", &FLOW.replace(APP, URL));
+    ws.config(json!({
+        "appId": URL, "platform": "web", "adapter": "maestro-web@2.12.0",
+        "browser": "chromium", "device": "chromium", "manifest": "deja.walks.json",
+    }));
+    ws.pin(&[("save a note", "flows/save.yaml")]);
+    let mut manifest: Value = serde_json::from_str(&ws.read("deja.walks.json")).unwrap();
+    for (key, value) in [
+        ("appId", URL),
+        ("platform", "web"),
+        ("adapter", "maestro-web@2.12.0"),
+        ("browser", "chromium"),
+    ] {
+        manifest["walks"][0][key] = value.into();
+    }
+    ws.write("deja.walks.json", &manifest.to_string());
+
+    let ran = ws.deja(&working(), &["verify", "--json"]).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.json()["browser"], "chromium");
+    let check = ["verify", "--check", ".deja/receipts/latest.json", "--json"];
+    assert_eq!(ws.deja(&working(), &check).await.code, 0);
+
+    // Correctly sealed, but for another browser.
+    let mut firefox = VerificationReceipt::parse(&ran.out).unwrap();
+    firefox.browser = Some("firefox".to_string());
+    firefox.receipt_sha256 = deja_core::compute_receipt_sha256(&firefox).unwrap();
+    ws.write(
+        ".deja/receipts/latest.json",
+        &serde_json::to_string(&firefox).unwrap(),
+    );
+    let refused = ws.deja(&working(), &check).await;
+    assert_eq!(refused.code, 10, "{refused:?}");
+    assert_eq!(
+        refused.json()["problems"],
+        json!(["the receipt is for browser firefox, not chromium"])
     );
 }
 

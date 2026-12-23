@@ -1480,11 +1480,11 @@ A goal passes only if the flow is exactly the remembered one and passes. A flow 
 does not run: review it and use `deja run <goal> --verify` first. A flaky goal does not pass. `--installed-app` is refused, since
 there is no build to verify. If the manifest changes during the run, no receipt is written.
 
-The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `runtime`, `buildFingerprint`, `manifestSha256`, the sorted
+The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `browser` (Web only), `runtime`, `buildFingerprint`, `manifestSha256`, the sorted
 `goals` (`goal`, `outcome`, `closureSha256`, `assertionsSha256`, `durationMs`, `attempts`, `healed`), `allPassed`, `passedCount`, `failedCount`,
 `healedCount`, `generatedAt` and `receiptSha256`, the SHA-256 of all other fields.
 
-`--check` fails if the digest is wrong, a goal did not pass, a goal of `--goals` is missing, or a flow or its assertions
+`--check` fails if the digest is wrong, the receipt is for another app, platform, adapter or browser, a goal did not pass, a goal of `--goals` is missing, or a flow or its assertions
 differ from the files or the manifest now. It does not look at the build, so compare `buildFingerprint` yourself if you need that.
 **The digest is not a signature.** It shows that a receipt was damaged or edited by accident, but anyone can compute a new one. Only trust
 a receipt from a place you trust, such as your own CI job.

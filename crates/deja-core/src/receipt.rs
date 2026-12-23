@@ -65,6 +65,9 @@ pub struct VerificationReceipt {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    /// Only on Web. Left out elsewhere, so it does not change the digest there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     pub build_fingerprint: String,
@@ -88,6 +91,7 @@ pub struct ReceiptSubject {
     pub app_id: String,
     pub platform: String,
     pub adapter: Option<String>,
+    pub browser: Option<String>,
     pub runtime: Option<String>,
     pub build_fingerprint: String,
     pub manifest_sha256: Option<String>,
@@ -108,6 +112,7 @@ impl VerificationReceipt {
             app_id: subject.app_id,
             platform: subject.platform,
             adapter: subject.adapter,
+            browser: subject.browser,
             runtime: subject.runtime,
             build_fingerprint: subject.build_fingerprint,
             manifest_sha256: subject.manifest_sha256,
@@ -361,6 +366,7 @@ mod tests {
             app_id: "com.example.notes".to_string(),
             platform: "ios".to_string(),
             adapter: Some("simulator".to_string()),
+            browser: None,
             runtime: Some("iOS 26.0".to_string()),
             build_fingerprint: "c".repeat(64),
             manifest_sha256: None,
@@ -393,6 +399,37 @@ mod tests {
         // Key order and white space do not matter.
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(VerificationReceipt::parse(&value.to_string()).unwrap(), one);
+    }
+
+    #[test]
+    fn the_digest_covers_the_browser() {
+        let mut chromium = receipt(vec![goal("a", "passed", false)]);
+        let without = chromium.receipt_sha256.clone();
+        assert!(
+            !serde_json::to_string(&chromium)
+                .unwrap()
+                .contains("browser")
+        );
+        chromium.browser = Some("chromium".to_string());
+        chromium.receipt_sha256 = compute_receipt_sha256(&chromium).unwrap();
+        assert_ne!(chromium.receipt_sha256, without);
+
+        let json = serde_json::to_value(&chromium).unwrap();
+        assert_eq!(json["browser"], "chromium");
+        assert_eq!(
+            VerificationReceipt::parse(&json.to_string()).unwrap(),
+            chromium
+        );
+        let mut firefox = json.clone();
+        firefox["browser"] = "firefox".into();
+        let mut dropped = json;
+        dropped.as_object_mut().unwrap().remove("browser");
+        for changed in [firefox, dropped] {
+            assert!(matches!(
+                VerificationReceipt::parse(&changed.to_string()),
+                Err(ReceiptError::DigestMismatch { .. })
+            ));
+        }
     }
 
     #[test]

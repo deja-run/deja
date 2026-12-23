@@ -701,6 +701,7 @@ async fn verify(
         app_id: redaction.redact_str(&config.app_id),
         platform: config.platform.clone(),
         adapter: config.adapter.clone(),
+        browser: config.browser.clone(),
         runtime,
         build_fingerprint,
         manifest_sha256: manifest,

@@ -71,6 +71,11 @@ pub fn check_receipt(
             receipt.adapter.as_ref(),
             identity.adapter.as_ref(),
         ),
+        (
+            "browser",
+            receipt.browser.as_ref(),
+            identity.browser.as_ref(),
+        ),
     ] {
         if recorded != configured {
             let show = |value: Option<&String>| value.map_or("none", String::as_str).to_string();

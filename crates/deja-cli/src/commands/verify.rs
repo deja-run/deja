@@ -434,6 +434,7 @@ fn build_receipt(
         app_id: redaction.redact_str(&report.app_id),
         platform: report.platform.clone(),
         adapter: report.adapter.clone(),
+        browser: config.browser.clone(),
         runtime: report
             .shards
             .first()

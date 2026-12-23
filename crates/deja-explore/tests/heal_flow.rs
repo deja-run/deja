@@ -663,6 +663,7 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
             app_id: APP.to_string(),
             platform: "ios".to_string(),
             adapter: Some("ios-native".to_string()),
+            browser: None,
             runtime: None,
             build_fingerprint: "c".repeat(64),
             manifest_sha256,
@@ -704,6 +705,83 @@ async fn applies_to_the_manifest_and_a_receipt_notices_later_drift() {
     ws.write("flows/save.yaml", HEALED);
     consumer.write_manifest(&empty_walk_manifest()).unwrap();
     assert_eq!(check(&good, None).problems.len(), 2);
+}
+
+#[test]
+fn a_receipt_of_one_browser_never_passes_for_another() {
+    let ws = Workspace::with_flow("browser", FLOW);
+    let closure = ws.closure("flows/save.yaml");
+    let manifest_for = |browser: Option<&str>| {
+        let mut manifest = manifest_for(&ws);
+        let walk = &mut manifest.walks[0];
+        walk.platform = "web".to_string();
+        walk.browser = browser.map(str::to_string);
+        manifest
+    };
+    let check = |recorded: Option<&str>, configured: Option<&str>| {
+        let options = ConsumerFlowsOptions::new(&ws.0, "deja.walks.json");
+        let consumer = ConsumerFlows::new(options).unwrap();
+        // The manifest has the goal for the configured browser, so only the receipt can be wrong.
+        consumer.write_manifest(&manifest_for(configured)).unwrap();
+        let entry = consumer.load().unwrap().walks.remove(0);
+        let subject = ReceiptSubject {
+            app_id: APP.to_string(),
+            platform: "web".to_string(),
+            adapter: Some(entry.adapter.clone()),
+            browser: recorded.map(str::to_string),
+            runtime: None,
+            build_fingerprint: "c".repeat(64),
+            manifest_sha256: manifest_sha256(&consumer).unwrap(),
+            generated_at: "2026-10-01T12:00:00Z".to_string(),
+        };
+        let goal = ReceiptGoalEntry {
+            goal: entry.goal.clone(),
+            outcome: "passed".to_string(),
+            closure_sha256: Some(closure.sha256.clone()),
+            assertions_sha256: Some(entry.assertions_sha256.clone()),
+            duration_ms: 1,
+            attempts: 1,
+            healed: false,
+        };
+        let id = WalkIdentity {
+            platform: "web".to_string(),
+            adapter: Some(entry.adapter),
+            browser: configured.map(str::to_string),
+            ..identity("unused")
+        };
+        let context = ReceiptCheckContext {
+            workspace_root: &ws.0,
+            identity: &id,
+            store: None,
+            consumer: Some(&consumer),
+            required_goals: None,
+        };
+        let receipt = VerificationReceipt::seal(subject, vec![goal]).unwrap();
+        check_receipt(&receipt, &context).problems
+    };
+    let (chromium, firefox) = (Some("chromium"), Some("firefox"));
+    for same in [chromium, firefox] {
+        assert_eq!(check(same, same), Vec::<String>::new());
+    }
+    for (recorded, configured, problem) in [
+        (
+            chromium,
+            firefox,
+            "the receipt is for browser chromium, not firefox",
+        ),
+        (
+            firefox,
+            chromium,
+            "the receipt is for browser firefox, not chromium",
+        ),
+        (
+            None,
+            chromium,
+            "the receipt is for browser none, not chromium",
+        ),
+    ] {
+        assert_eq!(check(recorded, configured), [problem]);
+    }
 }
 
 #[tokio::test]

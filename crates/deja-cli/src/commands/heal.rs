@@ -1,6 +1,7 @@
 //! `deja heal <flow-or-goal>`: repairs a flow whose element moved, and shares its pieces with
 //! `deja test --heal`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use deja_explore::{
     HealReport, HealRequest, HealStatus, ModelChooser, ResolvedFlow, apply_heal,
     check_added_forbidden_values, heal_flow, resolve_flow,
 };
-use deja_flow::PlatformDriver;
+use deja_flow::{PlatformDriver, closure_env};
 use deja_store::{ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -280,7 +281,8 @@ struct Healed {
 struct Command<'a> {
     deps: &'a CliDeps,
     config: &'a LoadedConfig,
-    redaction: &'a RedactionContext,
+    /// Also hides the variables of the flow, once the flow is known.
+    redaction: RedactionContext,
     target: Target,
     limits: HealLimits,
     candidate_yaml: Option<String>,
@@ -317,7 +319,7 @@ pub async fn run(
         Ok(prepared) => prepared,
         Err(stopped) => return stop(stopped, &early_redaction),
     };
-    let command = match command(args, deps, &config, &redaction, target) {
+    let mut command = match command(args, deps, &config, &redaction, target) {
         Ok(command) => command,
         Err(stopped) => return stop(stopped, &redaction),
     };
@@ -334,12 +336,36 @@ pub async fn run(
                     print(&command, &healed, json_mode);
                     exit
                 }
-                _ => stop(Stopped(exit, "CANCELLED".to_string(), message), &redaction),
+                _ => stop(
+                    Stopped(exit, "CANCELLED".to_string(), message),
+                    &command.redaction,
+                ),
             }
         }
         Ok(healed) => print(&command, &healed, json_mode),
-        Err(stopped) => stop(stopped, &redaction),
+        Err(stopped) => stop(stopped, &command.redaction),
     }
+}
+
+/// Hides the secret-like variables of the configuration and of `-e`, and those in `flow_env`.
+fn heal_redaction(
+    config: &LoadedConfig,
+    deps: &CliDeps,
+    flow_env: &BTreeSet<(String, String)>,
+) -> RedactionContext {
+    let flow_env = flow_env.iter().map(|(name, value)| (name, value));
+    RedactionContext::with_flow_env(
+        &config.workspace_root,
+        deps.home_dir.as_deref(),
+        &config.forbidden_values,
+        &deps.env,
+        // Both, because a flow can still hold a value that `-e` replaces.
+        config
+            .env
+            .iter()
+            .chain(&config.env_overrides)
+            .chain(flow_env),
+    )
 }
 
 fn prepare(
@@ -375,17 +401,11 @@ fn prepare(
         env: &deps.env,
     })
     .map_err(|err| Stopped::usage("CONFIG_ERROR", err.to_string()))?;
-    for warning in &config.warnings {
-        deps.output.writeln_stderr(warning);
-    }
     config.env_overrides = env_overrides;
-    let redaction = RedactionContext::with_flow_env(
-        &config.workspace_root,
-        deps.home_dir.as_deref(),
-        &config.forbidden_values,
-        &deps.env,
-        &config.env_overrides,
-    );
+    let redaction = heal_redaction(&config, deps, &BTreeSet::new());
+    for warning in &config.warnings {
+        deps.output.writeln_stderr(&redaction.redact_str(warning));
+    }
     Ok((config, redaction, Target::Goal(raw_target.to_string())))
 }
 
@@ -393,7 +413,7 @@ fn command<'a>(
     args: &HealArgs,
     deps: &'a CliDeps,
     config: &'a LoadedConfig,
-    redaction: &'a RedactionContext,
+    redaction: &RedactionContext,
     target: Target,
 ) -> Result<Command<'a>, Stopped> {
     let candidate_yaml = match args.candidate {
@@ -419,7 +439,7 @@ fn command<'a>(
     Ok(Command {
         deps,
         config,
-        redaction,
+        redaction: redaction.clone(),
         target,
         limits: HealLimits {
             max_changed_steps: args.max_changed_steps as usize,
@@ -432,7 +452,7 @@ fn command<'a>(
 }
 
 impl Command<'_> {
-    async fn execute(&self) -> Result<Healed, Stopped> {
+    async fn execute(&mut self) -> Result<Healed, Stopped> {
         let store =
             SqliteWalkStore::open_writable(SqliteStoreOptions::new(&self.config.workspace_root))?;
         let result = self.with_store(&store).await;
@@ -440,7 +460,7 @@ impl Command<'_> {
         result
     }
 
-    async fn with_store(&self, store: &SqliteWalkStore) -> Result<Healed, Stopped> {
+    async fn with_store(&mut self, store: &SqliteWalkStore) -> Result<Healed, Stopped> {
         let (config, deps) = (self.config, self.deps);
         let consumer =
             build_consumer_flows(config).map_err(|msg| Stopped::usage("INVALID_MANIFEST", msg))?;
@@ -473,6 +493,11 @@ impl Command<'_> {
             Some(store),
             consumer.as_ref(),
         )?;
+        // From here on, texts can quote the flow, which can set variables of its own.
+        if matches!(self.target, Target::Goal(_)) {
+            let flow_env = closure_env(&flow.closure, &config.env, &config.env_overrides);
+            self.redaction = heal_redaction(config, deps, &flow_env);
+        }
         validate_run_app_id_confinement(&flow.closure, config)
             .map_err(|msg| Stopped::usage("APP_ID_CONFINEMENT", msg))?;
         if consumer.is_some() {
@@ -501,7 +526,7 @@ impl Command<'_> {
             Ok(_) => Ok(heal_on_driver(&HealOnDriver {
                 driver: &*driver,
                 config,
-                redaction: self.redaction,
+                redaction: &self.redaction,
                 closure: &flow.closure,
                 owner: &flow.owner,
                 limits: self.limits,
@@ -520,7 +545,7 @@ impl Command<'_> {
         let applied = should_apply.then(|| {
             apply_report(
                 config,
-                self.redaction,
+                &self.redaction,
                 &flow,
                 &report,
                 &identity,
@@ -545,7 +570,7 @@ fn print(command: &Command<'_>, healed: &Healed, json_mode: bool) -> u8 {
         applied,
     } = healed;
     let out = &command.deps.output;
-    let redaction = command.redaction;
+    let redaction = &command.redaction;
     let exit = match (report.status, applied) {
         (_, Some(Err((code, _)))) => *code,
         (HealStatus::Healed | HealStatus::NotNeeded, _) => EXIT_OK,
@@ -617,8 +642,6 @@ fn print(command: &Command<'_>, healed: &Healed, json_mode: bool) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     #[test]
