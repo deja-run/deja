@@ -1,6 +1,7 @@
 //! `maestro/v1` flow execution engine ([`FlowExecutor`]), scoped [`EnvStack`] interpolation,
 //! workspace-confined subflow/media/screenshot path resolution, lifecycle hooks, and telemetry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -4916,13 +4917,10 @@ impl FlowExecutor {
                 cancel,
             )
             .await?;
-        let label = format!("Take screenshot \"{}\"", self.scrub(&raw_path));
-
-        let with_ext = if Path::new(&raw_path).extension().is_none() {
-            format!("{raw_path}.png")
-        } else {
-            raw_path
-        };
+        // Resolved before any check, so confinement, symlink and no-clobber checks all see the file
+        // that is written.
+        let with_ext = screenshot_file_path(&raw_path).into_owned();
+        let label = format!("Take screenshot \"{}\"", self.scrub(&with_ext));
 
         let target_path = if let Some(ref dir) = self.config.screenshot_dir_override {
             let override_resolved = if dir.is_absolute() {
@@ -6309,6 +6307,18 @@ fn resolve_with_nearest_existing_ancestor(path: &Path) -> Result<PathBuf, FlowEx
         resolved.push(comp);
     }
     Ok(resolved)
+}
+
+/// The file a `takeScreenshot` path names: `.png` is appended, as in Maestro, unless the path already
+/// ends in it (in any case). Another extension is part of the name: `home.v2` writes `home.v2.png`.
+#[must_use]
+pub fn screenshot_file_path(path: &str) -> Cow<'_, str> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".png") {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(format!("{path}.png"))
+    }
 }
 
 fn confine_write_path(

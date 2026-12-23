@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod driver_factory;
 pub mod exit_codes;
 pub mod fs_safe;
+pub mod glob;
 pub mod markdown_summary;
 pub mod output;
 pub mod repo_check;

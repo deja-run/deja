@@ -32,10 +32,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
+use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
-    AttemptOutput, ExecutedAttempt, GoalTargetFilter, RunEvidence, allocate_batch_id,
-    allocate_batch_report_rel_path_for_id, allocate_report_rel_path, build_base_report,
-    build_consumer_flows, build_driver_context, check_closure_forbidden_values,
+    AttemptOutput, ExecutedAttempt, GoalTargetFilter, INSTALLED_APP_FINGERPRINT, RunEvidence,
+    allocate_batch_id, allocate_batch_report_rel_path_for_id, allocate_report_rel_path,
+    build_base_report, build_consumer_flows, build_driver_context, check_closure_forbidden_values,
     checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
     execute_single_attempt, failure_run_outcome, make_walk_identity, note_ad_hoc_run,
     parse_env_args, parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
@@ -55,12 +56,14 @@ use crate::exit_codes::{
     exit_code_for_outcome, exit_code_for_store_error,
 };
 use crate::fs_safe::write_atomic_nofollow_excl;
+use crate::glob::compile_glob;
 use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
-    BatchCounts, BatchGoalResult, BatchShardSummary, CliBatchRunReport, CliRunReport,
-    RedactionContext, SuiteReport, emit_summary, failure_category_wire,
-    format_batch_status_summary_line, format_summary_line, outcome_wire_name, prepare_safe_junit,
-    print_human_batch_report, workspace_relative_display, write_batch_junit,
+    BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
+    CliRunReport, RedactionContext, SelectionReason, SuiteReport, emit_summary,
+    failure_category_wire, format_batch_status_summary_line_with_selection,
+    format_cli_summary_line, outcome_wire_name, prepare_safe_junit, print_human_batch_report,
+    workspace_relative_display, write_batch_junit,
 };
 
 #[derive(Debug, Clone)]
@@ -85,6 +88,8 @@ struct BatchGoal {
     index: usize,
     goal: Goal,
     historical_median_ms: Option<u64>,
+    /// Selection reason when `--changed-from` is active (`None` for full unselected batches).
+    selection_reason: Option<SelectionReason>,
     /// Strict non-empty subset of shard indices eligible to execute this goal (`None` means all
     /// shards are eligible, or no shard is eligible so any shard may emit the refusal/error).
     eligible_shards: Option<BTreeSet<usize>>,
@@ -850,15 +855,17 @@ async fn run_batch_inner(
 
     // Compute `build_fingerprint` ONCE via `stores[0]` inside a cancellable `spawn_blocking` task
     // and broadcast read-only (`Arc<String>`).
-    let build_path = config
-        .build_path
-        .as_ref()
-        .expect("Execute capability requires build_path");
     let fp_t0 = Instant::now();
     let mut cancelled_during_setup = deps.cancel.is_cancelled();
     let build_fingerprint = if cancelled_during_setup {
         Arc::new(String::new())
+    } else if config.installed_app {
+        Arc::new(INSTALLED_APP_FINGERPRINT.to_string())
     } else {
+        let build_path = config
+            .build_path
+            .as_ref()
+            .expect("a run without `installed_app` requires build_path");
         let fp_store = Arc::clone(&opened_stores[0]);
         let fp_ws = config.workspace_root.clone();
         let fp_build_path = build_path.clone();
@@ -921,6 +928,61 @@ async fn run_batch_inner(
     };
     let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
 
+    // Affected-flow closure selection (`--changed-from <git-ref>`, `DEJA-80`).
+    // Runs BEFORE duration scanning, runtime lookup, build staging, and driver attach so a
+    // zero-selected batch closes shard stores immediately and performs zero device/driver work.
+    // A value that is no valid glob can only be a goal name. Say so when it names no goal here, so a
+    // mistyped glob does not silently drop a flow that must always run.
+    for raw in &args.always_include {
+        if let Err(err) = compile_glob(raw)
+            && !normalize_goal(raw).is_ok_and(|g| normalized_goals.iter().any(|n| n.key == g.key))
+        {
+            deps.output.writeln_stderr(&redaction.redact_str(&format!(
+                "deja warning: `--always-include` {raw:?} matches no goal in this batch and is not a valid glob: {err}"
+            )));
+        }
+    }
+    let mut selection_summary: Option<BatchSelectionSummary> = None;
+    let selected_goals_with_reasons: Vec<(Goal, Option<SelectionReason>)> =
+        if !cancelled_during_setup && let Some(ref base_ref) = args.changed_from {
+            match resolve_and_select_goals(
+                base_ref,
+                &args.always_include,
+                &args.fallback_all_on,
+                &config,
+                consumer.as_deref(),
+                &opened_stores,
+                &build_fingerprint,
+                &normalized_goals,
+                &deps.env,
+                &deps.cancel,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    selection_summary = Some(outcome.summary);
+                    outcome
+                        .selected
+                        .into_iter()
+                        .map(|(g, reason)| (g, Some(reason)))
+                        .collect()
+                }
+                Err(ChangedFromError::Cancelled) => {
+                    cancelled_during_setup = true;
+                    normalized_goals.into_iter().map(|g| (g, None)).collect()
+                }
+            }
+        } else {
+            normalized_goals.into_iter().map(|g| (g, None)).collect()
+        };
+
+    let zero_selected = !cancelled_during_setup
+        && selection_summary.is_some()
+        && selected_goals_with_reasons.is_empty();
+    if zero_selected {
+        close_all_stores(&opened_stores);
+    }
+
     // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
     let config = match checkpoint_settings_for(&config, deps, args.checkpoints, &build_fingerprint)
         .filter(|_| !args.verify)
@@ -938,7 +1000,7 @@ async fn run_batch_inner(
     // promptly interruptible on cancellation.
     // A suite keeps the order its author gave it.
     let mut aggregated_medians: BTreeMap<String, u64> = BTreeMap::new();
-    if !cancelled_during_setup && suite.is_none() {
+    if !cancelled_during_setup && !zero_selected && suite.is_none() {
         match scan_duration_medians_cancellable(&opened_stores, &deps.cancel).await {
             Ok(medians) => aggregated_medians = medians,
             Err(None) => {
@@ -964,15 +1026,16 @@ async fn run_batch_inner(
     }
 
     // Build ordered input goals + LPT work queue: `(Reverse(historical_median_ms), index)`.
-    let mut input_goals: Vec<BatchGoal> = normalized_goals
+    let mut input_goals: Vec<BatchGoal> = selected_goals_with_reasons
         .into_iter()
         .enumerate()
-        .map(|(index, goal)| {
+        .map(|(index, (goal, selection_reason))| {
             let historical_median_ms = aggregated_medians.get(&goal.key).copied();
             BatchGoal {
                 index,
                 goal,
                 historical_median_ms,
+                selection_reason,
                 eligible_shards: None,
             }
         })
@@ -1077,7 +1140,7 @@ async fn run_batch_inner(
     let shard_attach_errors: Arc<AsyncMutex<BTreeMap<usize, (u8, String)>>> =
         Arc::new(AsyncMutex::new(BTreeMap::new()));
 
-    if cancelled_during_setup || opened_shards.is_empty() {
+    if cancelled_during_setup || zero_selected || opened_shards.is_empty() {
         close_all_stores(&opened_stores);
     } else {
         let queue_state = Arc::new(AsyncMutex::new(SharedQueueState {
@@ -1244,6 +1307,7 @@ async fn run_batch_inner(
 
     let mut counts = BatchCounts {
         total: final_records.len(),
+        skipped_by_selection: selection_summary.as_ref().map(|s| s.skipped_count),
         ..BatchCounts::default()
     };
     let mut goal_exit_codes: Vec<u8> = Vec::with_capacity(final_records.len());
@@ -1340,6 +1404,7 @@ async fn run_batch_inner(
         devices: shard_specs.iter().map(|s| s.device.clone()).collect(),
         shards: shard_summaries,
         scheduled_order,
+        selection: selection_summary,
         counts,
         goals: goal_results,
         suite: suite.as_ref().map(|suite| suite.report.clone()),
@@ -1434,16 +1499,17 @@ async fn run_batch_inner(
     if args.summary {
         for entry in &batch_report.goals {
             let line = if let Some(ref rep) = entry.report {
-                format_summary_line(&rep.core, &redaction)
+                format_cli_summary_line(rep, &redaction)
             } else {
                 // Keep `deja-summary v=1` strictly compatible with the v1 summary grammar
                 // (`outcome=error`, `failure=error`) while preserving `"cancelled"`/`"skipped"`
                 // in `CliBatchRunReport` JSON and merged JUnit XML.
-                format_batch_status_summary_line(
+                format_batch_status_summary_line_with_selection(
                     &entry.goal,
                     "error",
                     "error",
                     &batch_report.build_fingerprint,
+                    entry.selection_reason,
                     &redaction,
                 )
             };
@@ -1753,6 +1819,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                     total_ms,
                     ..RunTimingBreakdown::default()
                 });
+                report.selection_reason = bg.selection_reason;
                 persist_per_goal_internal_report(
                     &ctx.config.workspace_root,
                     shard.store_id.as_deref(),
@@ -2215,6 +2282,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 steps: attempts_raw[0].timing.steps.clone(),
                 ..RunTimingBreakdown::default()
             });
+            report.selection_reason = bg.selection_reason;
             persist_per_goal_internal_report(
                 &ctx.config.workspace_root,
                 shard.store_id.as_deref(),
@@ -2502,6 +2570,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
                 .push(ctx.redaction.redact_str(&err.to_string()));
             report.core.artifacts = run_artifacts(&attempts_raw);
             report.timing = Some(timing);
+            report.selection_reason = bg.selection_reason;
             persist_per_goal_internal_report(
                 &ctx.config.workspace_root,
                 shard.store_id.as_deref(),
@@ -2595,6 +2664,7 @@ async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContext) {
         } else {
             first.visible_context.clone()
         };
+        report.selection_reason = bg.selection_reason;
         report.failed_step = if final_passed {
             None
         } else {
@@ -2729,6 +2799,7 @@ fn make_report_goal_record(
             runtime: runtime.map(ToString::to_string),
             report_path,
             historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
             report: Some(report),
             errors,
         },
@@ -2761,6 +2832,7 @@ fn make_cancelled_goal_record(
             runtime: runtime.map(ToString::to_string),
             report_path: None,
             historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
             report: None,
             errors: vec![safe_detail.clone()],
         },
@@ -2798,6 +2870,7 @@ fn make_skipped_goal_record(
             runtime: None,
             report_path: None,
             historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
             report: None,
             errors: vec![reason.clone()],
         },
@@ -2841,6 +2914,7 @@ fn make_error_goal_record(
             runtime,
             report_path: None,
             historical_median_ms: bg.historical_median_ms,
+            selection_reason: bg.selection_reason,
             report: None,
             errors: vec![safe_detail.clone()],
         },
@@ -3280,6 +3354,9 @@ mod tests {
             goals: None,
             all: true,
             devices: Vec::new(),
+            changed_from: None,
+            always_include: Vec::new(),
+            fallback_all_on: Vec::new(),
             verify: true,
             checkpoints: false,
             include_tags: Vec::new(),

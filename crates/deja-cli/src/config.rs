@@ -14,7 +14,9 @@ use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
+use crate::glob::compile_glob;
 
 /// Maximum `deja.config.json` file size (1 MiB).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -47,6 +49,9 @@ pub enum CommandCapability {
     Gate,
     /// Live device execution (`run`, `remember`): requires `buildPath` on disk and resolved `device`.
     Execute,
+    /// Ad-hoc flows (`deja test`): like `Execute`, but on iOS a missing `buildPath`, or
+    /// `--installed-app`, means the app that is already on the simulator.
+    Test { installed_app: bool },
 }
 
 /// Deterministic fixture credential entry configured in `deja.config.json`.
@@ -95,6 +100,8 @@ pub struct LoadedConfig {
     pub browser: Option<String>,
     /// Optional resolved build path (`.app`, `.apk`, static dir).
     pub build_path: Option<PathBuf>,
+    /// `true` when `deja test` drives the app already on the simulator. `build_path` is then `None`.
+    pub installed_app: bool,
     /// Resolved target device (`--device` > `DEJA_DEVICE` > `config.device`).
     pub device: Option<String>,
     /// Default flow execution timeout in milliseconds.
@@ -134,6 +141,8 @@ pub struct LoadedConfig {
     pub semantic: Option<SemanticConfig>,
     /// Optional MCP settings.
     pub mcp: Option<McpConfig>,
+    /// Source-to-goal / flow / tag glob mappings used by `--changed-from` (`DEJA-80`).
+    pub affected_sources: BTreeMap<String, Vec<String>>,
     /// Non-fatal deprecation warnings to emit to stderr.
     pub warnings: Vec<String>,
     /// `true` when `DEJA_CHECKPOINTS` opts in to verified app-state checkpoints.
@@ -624,9 +633,24 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
                 .map_err(|err| ConfigError(format!("invalid `mcp` config: {err}")))?,
         ),
     };
+    let affected_sources = parse_affected_sources(obj.get("affectedSources"))?;
+
+    // `--installed-app` overrides `buildPath`, so then not even its type matters.
+    let installed_app_flag = matches!(
+        opts.capability,
+        CommandCapability::Test {
+            installed_app: true
+        }
+    );
+    if installed_app_flag && platform != "ios" {
+        return Err(ConfigError(format!(
+            "`--installed-app` is only supported on platform \"ios\" (the config is for {platform:?})"
+        )));
+    }
 
     // `buildPath` (capability-scoped!)
     let config_build_raw = match obj.get("buildPath") {
+        _ if installed_app_flag => None,
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(_) => {
@@ -671,6 +695,13 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
     };
     let device = resolve_device(opts.device_override, opts.env, config_device.as_deref())?;
 
+    // Only `deja test` stores nothing that is bound to a build, so only it can go without one.
+    let installed_app = installed_app_flag
+        || (matches!(opts.capability, CommandCapability::Test { .. })
+            && platform == "ios"
+            && build_path.is_none());
+    let build_path = if installed_app { None } else { build_path };
+
     // Capability-scoped requirements (`DEJA-47`):
     match opts.capability {
         CommandCapability::Standalone | CommandCapability::Doctor | CommandCapability::Static => {
@@ -710,18 +741,21 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
                 ));
             }
         }
-        CommandCapability::Execute => {
-            let Some(ref bp) = build_path else {
-                return Err(ConfigError(
-                    "`buildPath` is required in deja.config.json for `run` and `remember`"
-                        .to_string(),
-                ));
-            };
-            if !bp.exists() {
-                return Err(ConfigError(format!(
-                    "`buildPath` does not exist on disk: {}",
-                    bp.display()
-                )));
+        CommandCapability::Execute | CommandCapability::Test { .. } => {
+            match build_path {
+                Some(ref bp) if !bp.exists() => {
+                    return Err(ConfigError(format!(
+                        "`buildPath` does not exist on disk: {}",
+                        bp.display()
+                    )));
+                }
+                None if !installed_app => {
+                    return Err(ConfigError(
+                        "`buildPath` is required in deja.config.json for `run` and `remember`, and for `test` on Android and Web"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
             }
             let Some(ref dev) = device else {
                 return Err(ConfigError(
@@ -766,6 +800,7 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         adapter,
         browser,
         build_path,
+        installed_app,
         device,
         timeout_ms,
         verification_timeout_ms,
@@ -785,6 +820,7 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         screen_size,
         semantic,
         mcp,
+        affected_sources,
         warnings,
         checkpoints_requested: is_truthy_env(opts.env, "DEJA_CHECKPOINTS"),
         checkpoints: None,
@@ -830,6 +866,64 @@ pub fn resolve_device(
         return Ok(Some(trimmed.to_string()));
     }
     Ok(config_device.map(ToString::to_string))
+}
+
+fn parse_affected_sources(
+    raw: Option<&Value>,
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    let mut out = BTreeMap::new();
+    let Some(val) = raw else {
+        return Ok(out);
+    };
+    if val.is_null() {
+        return Ok(out);
+    }
+    let Some(map) = val.as_object() else {
+        return Err(ConfigError(
+            "`affectedSources` must be a JSON object mapping goal/flow/tag keys to glob arrays"
+                .to_string(),
+        ));
+    };
+    for (key, value) in map {
+        if key.trim().is_empty() {
+            return Err(ConfigError(
+                "`affectedSources` keys must be non-empty strings".to_string(),
+            ));
+        }
+        if key.contains('\0') || has_unsafe_control_or_bidi_char(key) {
+            return Err(ConfigError(format!(
+                "`affectedSources` key {key:?} contains unsafe control, line-break, bidi, or zero-width characters"
+            )));
+        }
+        if let Some(tag) = key.strip_prefix("tag:")
+            && tag.trim().is_empty()
+        {
+            return Err(ConfigError(
+                "`affectedSources` `tag:` key must include a non-empty tag name".to_string(),
+            ));
+        }
+        let Some(arr) = value.as_array() else {
+            return Err(ConfigError(format!(
+                "`affectedSources.{key}` must be an array of glob strings"
+            )));
+        };
+        let mut globs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(pattern) = item.as_str() else {
+                return Err(ConfigError(format!(
+                    "each entry in `affectedSources.{key}` must be a glob string"
+                )));
+            };
+            compile_glob(pattern).map_err(|err| {
+                ConfigError(format!(
+                    "invalid glob {pattern:?} in `affectedSources.{key}`: {err}"
+                ))
+            })?;
+            globs.push(pattern.to_string());
+        }
+        out.insert(key.clone(), globs);
+    }
+    Ok(out)
 }
 
 fn req_non_empty_string(
@@ -1117,6 +1211,78 @@ mod tests {
     }
 
     #[test]
+    fn only_the_test_capability_may_go_without_a_build() {
+        let ws = temp_ws("installed-app");
+        let load_raw = |platform: &str, build: Option<Value>, capability| {
+            let mut config = serde_json::json!({
+                "platform": platform,
+                "appId": if platform == "web" { "http://127.0.0.1:4174" } else { "dev.deja.app" },
+                "adapter": "a",
+                "browser": "chromium",
+                "device": if platform == "web" { "chromium" } else { "11111111-2222-3333-4444-555555555555" },
+            });
+            if let Some(build) = build {
+                config["buildPath"] = build;
+            }
+            fs::write(ws.join("deja.config.json"), config.to_string()).unwrap();
+            load_config(&LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: None,
+                capability,
+                device_override: None,
+                build_override: None,
+                env: &BTreeMap::new(),
+            })
+        };
+        let load = |platform: &str, build: Option<&str>, capability| {
+            load_raw(platform, build.map(Value::from), capability)
+        };
+        let test = |installed_app| CommandCapability::Test { installed_app };
+        fs::write(ws.join("App.bin"), "app").unwrap();
+
+        // The flag wins over a `buildPath`, whether or not the build exists.
+        for build in [None, Some("App.bin"), Some("gone.app")] {
+            let config = load("ios", build, test(true)).unwrap();
+            assert!(
+                config.installed_app && config.build_path.is_none(),
+                "{build:?}"
+            );
+        }
+        for invalid in [Value::from(""), Value::from("  "), Value::from(7)] {
+            let config = load_raw("ios", Some(invalid.clone()), test(true)).unwrap();
+            assert!(config.installed_app && config.build_path.is_none());
+            // Without the flag it is a mistake, not a missing build.
+            for capability in [
+                test(false),
+                CommandCapability::Execute,
+                CommandCapability::Gate,
+            ] {
+                let err = load_raw("ios", Some(invalid.clone()), capability).unwrap_err();
+                assert!(err.to_string().contains("non-empty string"), "{err}");
+            }
+        }
+        assert!(load("ios", None, test(false)).unwrap().installed_app);
+        let config = load("ios", Some("App.bin"), test(false)).unwrap();
+        assert!(!config.installed_app && config.build_path.is_some());
+        let err = load("ios", Some("gone.app"), test(false)).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        for platform in ["android", "web"] {
+            let err = load(platform, Some("App.bin"), test(true)).unwrap_err();
+            assert!(err.to_string().contains("--installed-app"), "{err}");
+            let err = load(platform, None, test(false)).unwrap_err();
+            assert!(err.to_string().contains("`buildPath` is required"), "{err}");
+        }
+        for capability in [CommandCapability::Execute, CommandCapability::Gate] {
+            let err = load("ios", None, capability).unwrap_err();
+            assert!(err.to_string().contains("`buildPath`"), "{err}");
+            let config = load("ios", Some("App.bin"), capability).unwrap();
+            assert!(!config.installed_app);
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn device_precedence_and_empty_override_fail_closed() {
         let mut env = BTreeMap::new();
         env.insert(
@@ -1346,6 +1512,74 @@ mod tests {
         })
         .expect_err("web must reject crashReportGraceMs");
         assert!(err.to_string().contains("crashReportGraceMs"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn affected_sources_validates_keys_tags_and_globs() {
+        let ws = temp_ws("affected-sources");
+        let cfg = ws.join("deja.config.json");
+        let empty = BTreeMap::new();
+
+        fs::write(
+            &cfg,
+            r#"{
+                "workspaceRoot": ".",
+                "platform": "ios",
+                "appId": "dev.deja.app",
+                "affectedSources": {
+                    "checkout": ["src/checkout/**", "src/shared/{cart,pay}.swift"],
+                    "Checkout [guest": ["src/guest/**"],
+                    "flows/auth/*.yaml": ["ios/Auth/**"],
+                    "tag:payments": ["src/billing/**"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_config(&LoadConfigOptions {
+            cwd: &ws,
+            explicit_config: Some(&cfg),
+            capability: CommandCapability::Static,
+            device_override: None,
+            build_override: None,
+            env: &empty,
+        })
+        .expect("valid affectedSources must load");
+        assert_eq!(loaded.affected_sources.len(), 4);
+        assert_eq!(
+            loaded.affected_sources.get("tag:payments").unwrap(),
+            &vec!["src/billing/**".to_string()]
+        );
+        assert_eq!(
+            loaded.affected_sources.get("Checkout [guest").unwrap(),
+            &vec!["src/guest/**".to_string()]
+        );
+
+        // Invalid shapes / unsafe keys / invalid value globs must fail closed.
+        for bad_json in [
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":[]}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"":"src/**"}}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"bad\nkey":["src/**"]}}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"checkout":"src/**"}}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"checkout":["../escape/**"]}}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"checkout":["src/[unclosed"]}}"#,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app","affectedSources":{"tag:":["src/**"]}}"#,
+        ] {
+            fs::write(&cfg, bad_json).unwrap();
+            assert!(
+                load_config(&LoadConfigOptions {
+                    cwd: &ws,
+                    explicit_config: Some(&cfg),
+                    capability: CommandCapability::Static,
+                    device_override: None,
+                    build_override: None,
+                    env: &empty,
+                })
+                .is_err(),
+                "expected invalid affectedSources config to fail: {bad_json}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&ws);
     }

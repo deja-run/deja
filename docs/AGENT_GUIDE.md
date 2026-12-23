@@ -23,12 +23,14 @@ deja test .maestro                               # a suite directory or one flow
 deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
+deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 
 # Remember, replay and gate
 deja remember <goal> --flow <path.yaml>          # run a reviewed flow, save it only on a full pass
 deja run <goal> [--device <id>]                  # replay a remembered goal
 deja run <goal> --verify                         # re-verify after the flow file changed
 deja run --all [--devices <d1,d2>]               # replay every goal in the manifest
+deja run --all --changed-from origin/main        # only goals affected by changes since a git ref
 deja manifest check                              # do flows still match deja.walks.json? (no device)
 deja gate --goals deja.walks.json                # did every goal pass on this exact build?
 

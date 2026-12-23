@@ -199,6 +199,8 @@ pub struct WireDriverContext {
     pub device: String,
     pub app_id: String,
     pub build_path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installed_app: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_build_fingerprint: Option<String>,
     pub workspace_root: PathBuf,
@@ -272,6 +274,7 @@ impl WireDriverContext {
                 .staged_build
                 .as_ref()
                 .map_or_else(|| ctx.build_path.clone(), |s| s.app_path().to_path_buf()),
+            installed_app: ctx.installed_app,
             expected_build_fingerprint: ctx.expected_build_fingerprint.clone(),
             workspace_root: ctx.workspace_root.clone(),
             disable_animations: ctx.disable_animations,
@@ -296,6 +299,7 @@ impl WireDriverContext {
             device: self.device,
             app_id: self.app_id,
             build_path: self.build_path,
+            installed_app: self.installed_app,
             expected_build_fingerprint: self.expected_build_fingerprint,
             workspace_root: self.workspace_root,
             disable_animations: self.disable_animations,
@@ -966,6 +970,7 @@ mod tests {
             device: "11111111-2222-3333-4444-555555555555".to_string(),
             app_id: "dev.deja.app".to_string(),
             build_path: PathBuf::from("/tmp/App.app"),
+            installed_app: false,
             expected_build_fingerprint: None,
             workspace_root: PathBuf::from("/tmp/ws"),
             disable_animations: true,
@@ -1242,6 +1247,7 @@ mod tests {
             device: "chromium".to_string(),
             app_id: "http://127.0.0.1:4174".to_string(),
             build_path: PathBuf::from("/tmp/app"),
+            installed_app: false,
             expected_build_fingerprint: None,
             workspace_root: PathBuf::from("/tmp/ws"),
             disable_animations: true,
@@ -1318,6 +1324,7 @@ mod tests {
             device: "emulator-5554".to_string(),
             app_id: "com.example.app".to_string(),
             build_path: PathBuf::from("/tmp/app.apk"),
+            installed_app: false,
             expected_build_fingerprint: None,
             workspace_root: PathBuf::from("/tmp/ws"),
             disable_animations: true,

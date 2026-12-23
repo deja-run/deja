@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deja_core::{CoreError, FlowClosure, collect_flow_closure};
-use deja_driver_ios::validate_udid;
+use deja_driver_ios::{validate_bundle_id, validate_udid};
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
     EnvStack, Suite, SuiteOptions, WorkspaceConfigError, closure_env,
@@ -242,7 +242,9 @@ fn plan(
     let mut config = load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
-        capability: CommandCapability::Execute,
+        capability: CommandCapability::Test {
+            installed_app: args.installed_app,
+        },
         device_override: args.devices.first().map(|device| device.trim()),
         build_override: None,
         env: &deps.env,
@@ -251,7 +253,7 @@ fn plan(
         let mut msg = err.to_string();
         if msg.contains("configuration file not found") {
             msg.push_str(
-                "; `deja test` needs one with at least `workspaceRoot`, `platform`, `appId` and `buildPath`",
+                "; `deja test` needs one with at least `workspaceRoot`, `platform`, `appId` and `buildPath` (optional on iOS, for an app that is already installed)",
             );
         }
         ("CONFIG_ERROR", msg)
@@ -320,6 +322,19 @@ fn plan(
         inputs.env.iter().map(|(name, value)| (name, value)),
     ));
     reporting.redaction = Arc::clone(&redaction);
+    // Only now: the app id may hold a `redact` value, also in the error for an invalid one.
+    if config.installed_app {
+        validate_bundle_id(&config.app_id).map_err(|err| usage(err.to_string()))?;
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja note: driving the installed app {}; no build is installed or fingerprinted",
+            config.app_id
+        )));
+        if args.checkpoints || config.checkpoints_requested {
+            deps.output.writeln_stderr(
+                "deja note: checkpoints need a build fingerprint, so every flow is replayed in full",
+            );
+        }
+    }
     check_outputs(
         outputs,
         &config,
@@ -401,6 +416,9 @@ fn plan(
         } else {
             Vec::new()
         },
+        changed_from: None,
+        always_include: Vec::new(),
+        fallback_all_on: Vec::new(),
         verify: false,
         checkpoints: args.checkpoints,
         include_tags: Vec::new(),

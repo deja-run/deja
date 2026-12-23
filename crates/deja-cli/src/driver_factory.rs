@@ -23,7 +23,7 @@ use deja_driver_android::{
 use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
 use deja_driver_ios::{
     IosDriver, IosDriverConfig, IosRunnerCacheKey, Simctl, SimctlEnv, default_crash_report_dir,
-    find_device_runtime_version, ios_runner_cache_dir,
+    find_device_runtime_version, ios_runner_cache_dir, validate_bundle_id,
 };
 use deja_driver_web::{
     ScreenSize, WebDriver, WebDriverConfig, WebDriverError, discover_working_chromium,
@@ -163,6 +163,9 @@ pub struct DriverContext {
     pub device: String,
     pub app_id: String,
     pub build_path: PathBuf,
+    /// iOS `deja test` only: drive `app_id` as it is on the simulator. `build_path` is ignored, and
+    /// nothing may expect a fingerprint.
+    pub installed_app: bool,
     pub expected_build_fingerprint: Option<String>,
     pub workspace_root: PathBuf,
     pub disable_animations: bool,
@@ -246,9 +249,30 @@ impl dyn DriverFactory + 'static {
     }
 }
 
+/// An installed app has no verified build, so any caller that expects one is refused.
+fn validate_installed_app_context(ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+    if ctx.platform != "ios" {
+        return Err(DriverFactoryError::UnsupportedOrConfig(format!(
+            "running an installed app is only supported on platform \"ios\" (got {:?})",
+            ctx.platform
+        )));
+    }
+    if ctx.expected_build_fingerprint.is_some() || ctx.staged_build.is_some() {
+        return Err(DriverFactoryError::UnsupportedOrConfig(
+            "an installed app cannot be verified against a build fingerprint".to_string(),
+        ));
+    }
+    validate_bundle_id(&ctx.app_id)
+        .map(|_| ())
+        .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))
+}
+
 /// Validate platform/device/build configuration fields for [`RealDriverFactory`] without spawning
 /// a simulator runner or Chromium process.
 pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+    if ctx.installed_app {
+        return validate_installed_app_context(ctx);
+    }
     match ctx.platform.as_str() {
         // A batch that already staged an immutable, fingerprint-verified copy keeps using it even
         // if the source `.app` is rebuilt or briefly removed, matching `create_driver`.
@@ -450,6 +474,9 @@ impl DriverFactory for RealDriverFactory {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
             }
+            if ctx.installed_app {
+                return Ok(None);
+            }
             if ctx.platform == "ios" {
                 let staged = run_cancellable_ios_bundle_staging(
                     ctx.build_path.clone(),
@@ -485,7 +512,9 @@ impl DriverFactory for RealDriverFactory {
             }
             match ctx.platform.as_str() {
                 "ios" => {
-                    if let Some(ref staged) = ctx.staged_build
+                    if ctx.installed_app {
+                        validate_installed_app_context(ctx)?;
+                    } else if let Some(ref staged) = ctx.staged_build
                         && staged.is_platform("ios")
                     {
                         if let Some(ref expected) = ctx.expected_build_fingerprint
@@ -600,6 +629,26 @@ impl DriverFactory for RealDriverFactory {
             }
             if ctx.platform == "ios" {
                 let simctl = Simctl::with_env(simctl_env_from_map(&ctx.env));
+                if ctx.installed_app {
+                    validate_installed_app_context(ctx)?;
+                    let installed = tokio::select! {
+                        _ = cancel.cancelled() => return Err(DriverFactoryError::Cancelled),
+                        res = simctl.is_app_installed(&ctx.device, &ctx.app_id) => res,
+                    }
+                    .map_err(|err| {
+                        DriverFactoryError::Runtime(format!(
+                            "failed to look up {} on simulator {}: {err}",
+                            ctx.app_id, ctx.device
+                        ))
+                    })?;
+                    if !installed {
+                        return Err(DriverFactoryError::UnsupportedOrConfig(format!(
+                            "{} is not installed on simulator {}; install it, or run with a `buildPath` and without `--installed-app`",
+                            ctx.app_id, ctx.device
+                        )));
+                    }
+                    return Ok(());
+                }
                 if let Some(ref staged) = ctx.staged_build
                     && staged.is_platform("ios")
                 {
@@ -2126,6 +2175,7 @@ esac
             device: "emulator-5554".to_string(),
             app_id: "dev.deja.agent".to_string(),
             build_path: apk.clone(),
+            installed_app: false,
             expected_build_fingerprint: Some(fp.clone()),
             workspace_root: dir.clone(),
             disable_animations: true,
@@ -2374,6 +2424,7 @@ mod tests {
             app_id: "com.example.demo".to_string(),
             device: "00000000-0000-4000-8000-000000000001".to_string(),
             build_path: app_dir.clone(),
+            installed_app: false,
             expected_build_fingerprint: Some(fingerprint),
             workspace_root: root.clone(),
             staged_build: Some(staged.clone()),
@@ -2437,6 +2488,7 @@ mod tests {
             app_id: "com.example.demo".to_string(),
             device: "00000000-0000-4000-8000-000000000001".to_string(),
             build_path: app_dir.clone(),
+            installed_app: false,
             expected_build_fingerprint: None,
             workspace_root: root.clone(),
             staged_build: None,
