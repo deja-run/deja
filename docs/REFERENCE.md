@@ -25,6 +25,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | Command | Behavior |
 | --- | --- |
 | `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
+| `init` | Detect the platform, app and Maestro flows, and write `deja.config.json`. See [Set up a project](#set-up-a-project-deja-init). |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: the prototype explored on a miss, and native exploration is DEJA-71; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. `--changed-from <git-ref>` runs only the goals a change affects: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
@@ -53,6 +54,68 @@ as one shell argument.
 and in the flows. Such a run is ad hoc: it tests other values than your project's own, so neither a pass
 nor a failure is recorded as a validation. It cannot open or close `deja gate`, and with `--verify` it does
 not update the manifest. A note on stderr says so. `deja stats` still counts the run.
+
+### Set up a project: `deja init`
+
+```sh
+deja init                             # detect everything
+deja init --dry-run --json            # show the plan, write nothing
+deja init --from-maestro e2e/flows --platform android --app-id com.example.app --ci
+```
+
+Run it in the project folder. It needs no flags and writes:
+
+| File | When |
+| --- | --- |
+| `deja.config.json` | Always. It has no `buildPath`, and no `device` on iOS and Android: add them, or pass `--device`. |
+| `flows/smoke.yaml` | Only if the project has no flows |
+| `deja.walks.json` | Only if it has flows. Lists each flow Déjà can run. |
+| `.github/workflows/deja.yml` | With `--ci`. It uses [`setup-deja`](#github-action-setup-deja) and `deja run --all --verify`, so every flow runs. A comment in it explains how to add `--changed-from` once `affectedSources` is set. Its build step fails until you fill it in. |
+| `.gitignore` | With `--update-gitignore`, if `.deja/` is not in it. Without the flag you only get a note. |
+
+- **Flows** come from `.maestro/`, `maestro/` or `flows/`, the first that has any, or from `--from-maestro <dir>`.
+  `--from-maestro` without a folder fails if there are none. Flows without a header count too.
+- **The suite's `config.yaml`:** its `flows` patterns apply, and its `env` is copied to `deja.config.json`. `deja run`
+  does not run its `onFlowStart` and `onFlowComplete`, so with those no flow is listed: move the steps into each flow's
+  header first.
+- **Platform:** project files in the root, `ios/` and `android/` (`*.xcodeproj`, `*.xcworkspace` or `Package.swift`;
+  `build.gradle`, `build.gradle.kts` or `gradlew`; `package.json`). If several match, the order is iOS, Android, Web.
+  A bundle ID in the flows rules out Web, and a URL rules out iOS and Android. If nothing matches, it is iOS.
+- **`appId`:** the most common one in the flow headers that is valid on the platform, or else a placeholder.
+- **Flows with problems** are not in `deja.walks.json`. The report gives the first problem of each, as `flows[].issue.code`:
+  `unsupported-command`, `invalid-flow`, `other-app`, `workspace-hooks`, `invalid-suite-config`, `unreadable` or `not-allowed-in-manifest`.
+
+The entries in `deja.walks.json` have real checksums, but no pass is recorded, so `deja gate` stays closed until
+the flows have passed. `deja run --all --verify` runs them.
+
+If a file already exists, nothing is written and the exit code is `2`. `--force` overwrites, and that includes
+reviewed entries and `ownerRules` in `deja.walks.json`. Overwritten files keep their
+permissions. If one write fails, the others are undone. A link anywhere in an output path is refused, also by `--dry-run`, and nothing outside the project folder is changed.
+
+### GitHub Action: `setup-deja`
+
+```yaml
+- uses: deja-run/deja/.github/actions/setup-deja@main
+  with:
+    version: v0.4.0
+- run: deja --version
+```
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | `latest` | A release such as `v0.4.0`, or `latest` |
+| `github-token` | `${{ github.token }}` | Used only to look up `latest` without hitting GitHub's rate limit |
+| `cache-runner` | `true` | On macOS with Xcode, cache the iOS runner under `deja runner cache-key` |
+
+Outputs: `deja-path`, `version` (without `v`) and `runner-cache-key` (empty if nothing is cached).
+
+The action downloads the binary for the runner and compares it with the release's `SHA256SUMS`. If the
+checksum is missing or different, the step fails and the binary never runs. Releases have binaries for macOS arm64
+and Linux x64 (glibc 2.35 or newer); other runners fail with a clear error. `SHA256SUMS` comes from the same release,
+so it does not protect against a replaced release. To pin a checksum yourself, use
+[`install-deja.sh`](examples/install-deja.sh).
+
+Run `deja runner warmup` after this action to build the runner in its own step. The cache is saved when the job passes.
 
 ### Run only affected goals: `--changed-from`
 

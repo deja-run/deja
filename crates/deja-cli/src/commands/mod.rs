@@ -10,6 +10,7 @@ pub mod exec_common;
 pub mod failure_evidence;
 pub mod gate;
 pub mod guide;
+pub mod init;
 pub mod inspect;
 pub mod list;
 pub mod manifest;

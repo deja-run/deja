@@ -31,6 +31,9 @@ pub struct Cli {
 /// Top-level `deja` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Set up Déjà in this project: detect the app and flows, and write `deja.config.json`.
+    Init(InitArgs),
+
     /// Replay a remembered walk on the current build with zero model calls.
     Run(RunArgs),
 
@@ -202,6 +205,39 @@ pub struct CheckpointsPruneArgs {
     /// Remove checkpoints that were not used for N days (default: `DEJA_CHECKPOINTS_TTL_DAYS` or 7).
     #[arg(long, value_name = "N")]
     pub max_age_days: Option<u64>,
+}
+
+/// Arguments for `deja init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Use existing Maestro flows. Without DIR, looks in `.maestro/`, `maestro/` and `flows/`, and
+    /// fails if there are none.
+    #[arg(long, value_name = "DIR", num_args = 0..=1)]
+    pub from_maestro: Option<Option<PathBuf>>,
+
+    /// Platform to configure (default: detected from the project files and flows).
+    #[arg(long, value_enum, value_name = "PLATFORM")]
+    pub platform: Option<Platform>,
+
+    /// Bundle ID, package ID or loopback URL (default: the most common `appId` of the flows).
+    #[arg(long, value_name = "ID")]
+    pub app_id: Option<String>,
+
+    /// Also write a GitHub Actions workflow, `.github/workflows/deja.yml`.
+    #[arg(long)]
+    pub ci: bool,
+
+    /// Add `.deja/` to `.gitignore` if it is not ignored yet.
+    #[arg(long)]
+    pub update_gitignore: bool,
+
+    /// Overwrite files that already exist, including `deja.walks.json`.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Show what would be written, and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `deja completions <shell>`.
