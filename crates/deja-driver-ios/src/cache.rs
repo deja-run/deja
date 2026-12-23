@@ -335,6 +335,56 @@ fn find_xctestrun_in_products(products_dir: &Path) -> Result<PathBuf> {
         })
 }
 
+/// Identifies the runner build for this Mac's Xcode, whether or not it has been built yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IosRunnerCacheKey {
+    pub cache_key: String,
+    pub arch: &'static str,
+    pub toolchain: ToolchainInfo,
+    pub source_sha256: String,
+}
+
+impl IosRunnerCacheKey {
+    /// The key for `toolchain`, this machine's simulator architecture and the embedded runner source.
+    #[must_use]
+    pub fn new(toolchain: ToolchainInfo) -> Self {
+        let source_sha256 = embed::source_sha256();
+        let arch = native_simulator_arch();
+        Self {
+            cache_key: build_cache_key(
+                &toolchain.xcode_build,
+                &toolchain.ios_sdk,
+                arch,
+                &source_sha256,
+            ),
+            arch,
+            toolchain,
+            source_sha256,
+        }
+    }
+}
+
+/// Detects the active Xcode and returns the key of its runner build. Fails without Xcode.
+pub async fn ios_runner_cache_key(
+    env: &SimctlEnv,
+    cancel: &CancellationToken,
+) -> Result<IosRunnerCacheKey> {
+    if cancel.is_cancelled() {
+        return Err(IosDriverError::Cancelled);
+    }
+    let toolchain = tokio::select! {
+        _ = cancel.cancelled() => return Err(IosDriverError::Cancelled),
+        res = detect_toolchain(env) => res?,
+    };
+    Ok(IosRunnerCacheKey::new(toolchain))
+}
+
+/// Directory that holds the finished runner build for `cache_key`.
+#[must_use]
+pub fn ios_runner_cache_dir(deja_home: &Path, cache_key: &str) -> PathBuf {
+    deja_home.join("ios-runner").join("builds").join(cache_key)
+}
+
 fn check_cached_build(
     cache_key: &str,
     cache_dir: &Path,
@@ -418,28 +468,30 @@ pub async fn ensure_runner_built(
     env: &SimctlEnv,
     cancel: &CancellationToken,
 ) -> Result<RunnerBuildArtifact> {
-    if cancel.is_cancelled() {
-        return Err(IosDriverError::Cancelled);
-    }
-    let toolchain = tokio::select! {
-        _ = cancel.cancelled() => return Err(IosDriverError::Cancelled),
-        res = detect_toolchain(env) => res?,
-    };
-    let source_sha256 = embed::source_sha256();
-    let arch = native_simulator_arch();
-    let cache_key = build_cache_key(
-        &toolchain.xcode_build,
-        &toolchain.ios_sdk,
+    let key = ios_runner_cache_key(env, cancel).await?;
+    warmup_ios_runner(deja_home, &key, env, cancel).await
+}
+
+/// [`ensure_runner_built`] for a key that was already computed with [`ios_runner_cache_key`].
+pub async fn warmup_ios_runner(
+    deja_home: &Path,
+    key: &IosRunnerCacheKey,
+    env: &SimctlEnv,
+    cancel: &CancellationToken,
+) -> Result<RunnerBuildArtifact> {
+    let IosRunnerCacheKey {
+        cache_key,
         arch,
-        &source_sha256,
-    );
+        toolchain,
+        source_sha256,
+    } = key;
 
     let runner_root = deja_home.join("ios-runner");
     let builds_dir = runner_root.join("builds");
     let locks_dir = runner_root.join("locks");
-    let cache_dir = builds_dir.join(&cache_key);
+    let cache_dir = ios_runner_cache_dir(deja_home, cache_key);
 
-    if let Some(hit) = check_cached_build(&cache_key, &cache_dir, &toolchain, &source_sha256) {
+    if let Some(hit) = check_cached_build(cache_key, &cache_dir, toolchain, source_sha256) {
         debug!(cache_key = %cache_key, "DejaXCTestRunner cache hit");
         return Ok(hit);
     }
@@ -460,7 +512,7 @@ pub async fn ensure_runner_built(
     let _lock_file = acquire_advisory_lock_cancellable(&lock_path, cancel).await?;
 
     // Re-check under the exclusive lock so concurrent builders reuse the freshly completed build.
-    if let Some(hit) = check_cached_build(&cache_key, &cache_dir, &toolchain, &source_sha256) {
+    if let Some(hit) = check_cached_build(cache_key, &cache_dir, toolchain, source_sha256) {
         debug!(cache_key = %cache_key, "DejaXCTestRunner cache hit after acquiring lock");
         return Ok(hit);
     }
@@ -480,10 +532,10 @@ pub async fn ensure_runner_built(
         res = build_into_staging(
             &staging_dir,
             &cache_dir,
-            &cache_key,
+            cache_key,
             arch,
-            &toolchain,
-            &source_sha256,
+            toolchain,
+            source_sha256,
             env,
         ) => res,
     }
@@ -759,10 +811,12 @@ fn tail_str(input: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BuildGuard, acquire_advisory_lock_cancellable, build_cache_key, parse_sdk_version,
-        parse_xcodebuild_version, resolve_deja_home, rewrite_xctestrun_xml,
+        BuildGuard, IosRunnerCacheKey, ToolchainInfo, acquire_advisory_lock_cancellable,
+        build_cache_key, ios_runner_cache_dir, parse_sdk_version, parse_xcodebuild_version,
+        resolve_deja_home, rewrite_xctestrun_xml, warmup_ios_runner,
     };
     use crate::error::IosDriverError;
+    use crate::simctl::SimctlEnv;
     use std::fs::OpenOptions;
     use std::path::Path;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -822,6 +876,45 @@ mod tests {
         assert_eq!(arm64, "27B52-27.2-arm64-abcdef0123456789");
         assert_eq!(x86_64, "27B52-27.2-x86_64-abcdef0123456789");
         assert_ne!(arm64, x86_64);
+    }
+
+    /// Runs without Xcode: a finished build in the cache is used as is.
+    #[tokio::test]
+    async fn warmup_reuses_a_finished_build_and_honors_cancellation() {
+        let home = std::env::temp_dir().join(format!("deja-warmup-hit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let key = IosRunnerCacheKey::new(ToolchainInfo {
+            xcode_version: "27.2".to_string(),
+            xcode_build: "27B52".to_string(),
+            ios_sdk: "27.2".to_string(),
+        });
+        assert!(key.cache_key.starts_with("27B52-27.2-"));
+        assert!(key.cache_key.ends_with(&key.source_sha256));
+
+        let dir = ios_runner_cache_dir(&home, &key.cache_key);
+        assert_eq!(
+            dir,
+            home.join("ios-runner").join("builds").join(&key.cache_key)
+        );
+        let products = dir.join("derived/Build/Products");
+        std::fs::create_dir_all(&products).expect("create products");
+        std::fs::write(products.join("Runner.xctestrun"), SAMPLE_XCTESTRUN).expect("write");
+        std::fs::write(dir.join("ready.marker"), "{}").expect("write marker");
+
+        let env = SimctlEnv::default();
+        let hit = warmup_ios_runner(&home, &key, &env, &CancellationToken::new())
+            .await
+            .expect("cache hit");
+        assert!(hit.was_cache_hit);
+        assert_eq!(hit.cache_dir, dir);
+
+        // An unfinished build has no marker, so it is not a hit; here the rebuild is cancelled.
+        std::fs::remove_file(dir.join("ready.marker")).expect("remove marker");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = warmup_ios_runner(&home, &key, &env, &cancel).await;
+        assert!(matches!(res, Err(IosDriverError::Cancelled)), "{res:?}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

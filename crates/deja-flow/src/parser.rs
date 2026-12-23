@@ -1,20 +1,24 @@
-//! `maestro/v1` YAML flow parser built on `deja_core::parse_yaml_documents`.
+//! `maestro/v1` YAML flow parser built on `deja_core::parse_yaml_documents_located`.
 //!
-//! Enforces strict fail-closed rejection of unsupported script/AI/screenshot commands,
-//! JavaScript expression conditions (`assertTrue`, `when.true`, `while.true`), and unknown
-//! commands so unsupported flows never silently succeed.
+//! Enforces strict fail-closed rejection of unsupported AI/recording/reference-image commands and
+//! unknown commands so unsupported flows never silently succeed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use deja_core::{
-    CoreError, FlowClosure, FlowReferenceKind, LaunchArgumentValue, YamlValue, js_number_to_string,
-    parse_yaml_documents, trim_es_whitespace,
+    CoreError, FlowClosure, FlowReferenceKind, LaunchArgumentValue, YamlCursor, YamlValue,
+    js_number_to_string, parse_yaml_documents, parse_yaml_documents_located, trim_es_whitespace,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::driver::{DeviceOrientation, GeoPoint};
+use crate::executor::EnvStack;
 use crate::selector::{PointSpec, Selector, SelectorError};
+use crate::template::strip_wrapper;
+use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum AST nesting depth for inline control-flow blocks (`runFlow`/`repeat`/`retry`).
 const MAX_PARSE_DEPTH: usize = 64;
@@ -37,19 +41,24 @@ pub const DEFAULT_SWIPE_DURATION_MS: u64 = 400;
 /// Default timeout for `extendedWaitUntil` in milliseconds.
 pub const DEFAULT_EXTENDED_WAIT_TIMEOUT_MS: u64 = 5_000;
 
+/// Default `length` of `inputRandomText` and `inputRandomNumber`.
+pub const DEFAULT_RANDOM_LENGTH: u32 = 8;
+
+/// Longest `length` of `inputRandomText` and `inputRandomNumber`.
+pub const MAX_RANDOM_LENGTH: u32 = 4_096;
+
+/// Default speed of `travel`: 4 m/s, like Maestro.
+pub const DEFAULT_TRAVEL_SPEED_KMH: f64 = 14.4;
+
 /// Commands explicitly rejected by the native Rust interpreter (fail closed).
 const EXPLICIT_UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
     (
-        "runScript",
-        "JavaScript execution via `runScript` is not supported by the native interpreter",
-    ),
-    (
-        "evalScript",
-        "inline JavaScript execution via `evalScript` is not supported by the native interpreter",
-    ),
-    (
         "assertScreenshot",
         "reference-image comparison via `assertScreenshot` is not supported",
+    ),
+    (
+        "assertWithAI",
+        "AI assertions via `assertWithAI` are not supported",
     ),
     (
         "assertNoDefectsWithAi",
@@ -62,10 +71,6 @@ const EXPLICIT_UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
     (
         "stopRecording",
         "video recording via `stopRecording` is not supported",
-    ),
-    (
-        "assertTrue",
-        "JavaScript expression assertions via `assertTrue` are not supported",
     ),
 ];
 
@@ -142,6 +147,26 @@ pub struct FlowHeader {
 pub struct ParsedFlow {
     pub header: FlowHeader,
     pub steps: Vec<FlowStep>,
+    /// Source lines parallel to the steps. Kept out of [`FlowStep`] and never serialized, so
+    /// moving a step to another line cannot change a checkpoint key.
+    #[serde(skip)]
+    pub lines: FlowLines,
+}
+
+/// Source line of one step, and of the steps in its inline `commands` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepLines {
+    /// 1-based line, or `None` when the step arrived through a `<<` merge or is synthetic.
+    pub line: Option<u32>,
+    pub children: Vec<StepLines>,
+}
+
+/// Source lines of every step in a [`ParsedFlow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowLines {
+    pub on_flow_start: Vec<StepLines>,
+    pub on_flow_complete: Vec<StepLines>,
+    pub steps: Vec<StepLines>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +261,9 @@ pub struct ScrollUntilVisibleStep {
     pub speed: u8,
     pub visibility_percentage: u8,
     pub center_element: bool,
+    /// Go on with the next step if the element does not show up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -297,11 +325,137 @@ pub struct ExtendedWaitUntilStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_visible: Option<Selector>,
     pub timeout_ms: u64,
+    /// Go on with the next step if the wait times out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// Declarative guard condition for `runFlow.when` and `repeat.while`.
+/// `label` and `optional`, which the script, clipboard, and device commands share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A failure of the step is ignored, unless it means that the flow cannot run properly.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalScriptStep {
+    /// JavaScript, without a `${...}` around it.
+    pub script: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScriptStep {
+    /// Path relative to the flow file.
+    pub file: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Condition>,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssertTrueStep {
+    /// JavaScript, without a `${...}` around it.
+    pub condition: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyTextFromStep {
+    pub selector: Selector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetClipboardStep {
+    pub text: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+/// What an `inputRandom*` command types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RandomInput {
+    Text { length: u32 },
+    Number { length: u32 },
+    Email,
+    PersonName,
+    CityName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputRandomStep {
+    pub input: RandomInput,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLocationStep {
+    pub latitude: String,
+    pub longitude: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetOrientationStep {
+    /// Name of a [`DeviceOrientation`], or text with `${...}`.
+    pub orientation: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenBrowserStep {
+    pub url: String,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TravelStep {
+    /// `latitude,longitude`
+    pub points: Vec<String>,
+    pub speed_kmh: f64,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AirplaneModeStep {
+    /// `None` switches to the other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
+/// Declarative guard condition for `runFlow.when`, `runScript.when`, and `repeat.while`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
@@ -311,6 +465,9 @@ pub struct Condition {
     pub not_visible: Option<Selector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The JavaScript of a `true:` condition, without a `${...}` around it.
+    #[serde(default, rename = "true", skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 /// Subflow body referenced by `runFlow` or `retry`.
@@ -388,6 +545,21 @@ pub enum FlowStep {
     AssertVisible(AssertVisibleStep),
     AssertNotVisible(AssertNotVisibleStep),
     ExtendedWaitUntil(ExtendedWaitUntilStep),
+    AssertTrue(AssertTrueStep),
+    // Scripts
+    EvalScript(EvalScriptStep),
+    RunScript(RunScriptStep),
+    // Clipboard and generated input
+    CopyTextFrom(CopyTextFromStep),
+    SetClipboard(SetClipboardStep),
+    PasteText(StepOptions),
+    InputRandom(InputRandomStep),
+    // Device
+    SetLocation(SetLocationStep),
+    SetOrientation(SetOrientationStep),
+    OpenBrowser(OpenBrowserStep),
+    Travel(TravelStep),
+    AirplaneMode(AirplaneModeStep),
     // Control flow
     RunFlow(RunFlowStep),
     Repeat(RepeatStep),
@@ -421,9 +593,52 @@ impl FlowStep {
             Self::AssertVisible(_) => "assertVisible",
             Self::AssertNotVisible(_) => "assertNotVisible",
             Self::ExtendedWaitUntil(_) => "extendedWaitUntil",
+            Self::AssertTrue(_) => "assertTrue",
+            Self::EvalScript(_) => "evalScript",
+            Self::RunScript(_) => "runScript",
+            Self::CopyTextFrom(_) => "copyTextFrom",
+            Self::SetClipboard(_) => "setClipboard",
+            Self::PasteText(_) => "pasteText",
+            Self::InputRandom(s) => match s.input {
+                RandomInput::Text { .. } => "inputRandomText",
+                RandomInput::Number { .. } => "inputRandomNumber",
+                RandomInput::Email => "inputRandomEmail",
+                RandomInput::PersonName => "inputRandomPersonName",
+                RandomInput::CityName => "inputRandomCityName",
+            },
+            Self::SetLocation(_) => "setLocation",
+            Self::SetOrientation(_) => "setOrientation",
+            Self::OpenBrowser(_) => "openBrowser",
+            Self::Travel(_) => "travel",
+            Self::AirplaneMode(s) => match s.enabled {
+                Some(_) => "setAirplaneMode",
+                None => "toggleAirplaneMode",
+            },
             Self::RunFlow(_) => "runFlow",
             Self::Repeat(_) => "repeat",
             Self::Retry(_) => "retry",
+        }
+    }
+
+    /// Whether ordinary failures of this step are ignored. Other commands with `optional`, such as
+    /// `tapOn`, handle it themselves.
+    pub(crate) fn is_optional(&self) -> bool {
+        match self {
+            Self::ScrollUntilVisible(s) => s.optional || s.element.optional,
+            Self::ExtendedWaitUntil(s) => s.optional,
+            Self::AssertTrue(s) => s.options.optional,
+            Self::EvalScript(s) => s.options.optional,
+            Self::RunScript(s) => s.options.optional,
+            Self::CopyTextFrom(s) => s.selector.optional,
+            Self::SetClipboard(s) => s.options.optional,
+            Self::PasteText(options) => options.optional,
+            Self::InputRandom(s) => s.options.optional,
+            Self::SetLocation(s) => s.options.optional,
+            Self::SetOrientation(s) => s.options.optional,
+            Self::OpenBrowser(s) => s.options.optional,
+            Self::Travel(s) => s.options.optional,
+            Self::AirplaneMode(s) => s.options.optional,
+            _ => false,
         }
     }
 
@@ -491,6 +706,47 @@ impl FlowStep {
                     "Extended wait until".to_string()
                 }
             }),
+            Self::AssertTrue(s) => s
+                .options
+                .label_or(|| format!("Assert that {} is true", shorten(&s.condition))),
+            Self::EvalScript(s) => s.options.label_or(|| "Run inline script".to_string()),
+            Self::RunScript(s) => s.options.label_or(|| format!("Run script \"{}\"", s.file)),
+            Self::CopyTextFrom(s) => s
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Copy text from {}", s.selector.describe())),
+            Self::SetClipboard(s) => s.options.label_or(|| "Set clipboard".to_string()),
+            Self::PasteText(options) => options.label_or(|| "Paste text".to_string()),
+            Self::InputRandom(s) => s.options.label_or(|| {
+                match s.input {
+                    RandomInput::Text { .. } => "Input random text",
+                    RandomInput::Number { .. } => "Input random number",
+                    RandomInput::Email => "Input random email address",
+                    RandomInput::PersonName => "Input random person name",
+                    RandomInput::CityName => "Input random city name",
+                }
+                .to_string()
+            }),
+            Self::SetLocation(s) => s
+                .options
+                .label_or(|| format!("Set location to {}, {}", s.latitude, s.longitude)),
+            Self::SetOrientation(s) => s
+                .options
+                .label_or(|| format!("Set orientation to {}", s.orientation)),
+            Self::OpenBrowser(s) => s
+                .options
+                .label_or(|| format!("Open \"{}\" in the browser", s.url)),
+            Self::Travel(s) => s
+                .options
+                .label_or(|| format!("Travel along {} point(s)", s.points.len())),
+            Self::AirplaneMode(s) => s.options.label_or(|| {
+                match s.enabled {
+                    Some(true) => "Turn airplane mode on",
+                    Some(false) => "Turn airplane mode off",
+                    None => "Toggle airplane mode",
+                }
+                .to_string()
+            }),
             Self::RunFlow(s) => s.label.clone().unwrap_or_else(|| match &s.target {
                 RunFlowTarget::File(path) => format!("Run flow \"{path}\""),
                 RunFlowTarget::Commands(_) => "Run inline flow".to_string(),
@@ -504,23 +760,40 @@ impl FlowStep {
     }
 }
 
+impl StepOptions {
+    fn label_or(&self, default: impl FnOnce() -> String) -> String {
+        self.label.clone().unwrap_or_else(default)
+    }
+}
+
+/// The first line of a script, for labels.
+fn shorten(script: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let line = script.trim().lines().next().unwrap_or_default();
+    let mut short: String = line.chars().take(MAX_CHARS).collect();
+    if short.len() < script.trim().len() {
+        short.push('…');
+    }
+    short
+}
+
 /// Parses a `maestro/v1` YAML flow document stream (1-doc commands or 2-doc header + commands).
 pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
-    let docs = parse_yaml_documents(yaml)?;
-    match docs.as_slice() {
+    let docs = parse_yaml_documents_located(yaml)?;
+    let mut flow = match docs.as_slice() {
         [] => Ok(ParsedFlow::default()),
-        [doc] => match doc {
+        [doc] => match &doc.value {
             YamlValue::Null => Ok(ParsedFlow::default()),
             YamlValue::Seq(items) => Ok(ParsedFlow {
-                header: FlowHeader::default(),
                 steps: parse_steps(items, 0)?,
+                ..ParsedFlow::default()
             }),
             _ => Err(FlowParseError::InvalidStructure(
                 "single-document flow must be a sequence of commands".to_string(),
             )),
         },
         [header_doc, commands_doc] => {
-            let header = match header_doc {
+            let header = match &header_doc.value {
                 YamlValue::Null => FlowHeader::default(),
                 YamlValue::Map(entries) => parse_header(entries)?,
                 _ => {
@@ -529,7 +802,7 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
                     ));
                 }
             };
-            let steps = match commands_doc {
+            let steps = match &commands_doc.value {
                 YamlValue::Null => Vec::new(),
                 YamlValue::Seq(items) => parse_steps(items, 0)?,
                 _ => {
@@ -538,9 +811,58 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
                     ));
                 }
             };
-            Ok(ParsedFlow { header, steps })
+            Ok(ParsedFlow {
+                header,
+                steps,
+                ..ParsedFlow::default()
+            })
         }
         many => Err(FlowParseError::TooManyDocuments(many.len())),
+    }?;
+
+    let header = match docs.as_slice() {
+        [header, _] => Some(header.cursor()),
+        _ => None,
+    };
+    let hook = |key: &str| header.and_then(|h| h.get(key));
+    flow.lines = FlowLines {
+        on_flow_start: locate_steps(&flow.header.on_flow_start, hook("onFlowStart")),
+        on_flow_complete: locate_steps(&flow.header.on_flow_complete, hook("onFlowComplete")),
+        steps: locate_steps(&flow.steps, docs.last().map(|doc| doc.cursor())),
+    };
+    Ok(flow)
+}
+
+/// Builds the line table for `steps`, which were parsed one-to-one from the sequence at `seq`.
+fn locate_steps(steps: &[FlowStep], seq: Option<YamlCursor<'_>>) -> Vec<StepLines> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| StepLines {
+            line: seq.and_then(|s| s.item_line(i)),
+            children: inline_commands(step).map_or_else(Vec::new, |commands| {
+                let block = seq
+                    .and_then(|s| s.item(i))
+                    .and_then(|s| s.get(step.command_name()))
+                    .and_then(|s| s.get("commands"));
+                locate_steps(commands, block)
+            }),
+        })
+        .collect()
+}
+
+fn inline_commands(step: &FlowStep) -> Option<&[FlowStep]> {
+    match step {
+        FlowStep::RunFlow(RunFlowStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        })
+        | FlowStep::Retry(RetryStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        })
+        | FlowStep::Repeat(RepeatStep { commands, .. }) => Some(commands),
+        _ => None,
     }
 }
 
@@ -631,6 +953,13 @@ fn parse_step(value: &YamlValue, depth: usize) -> Result<FlowStep, FlowParseErro
                     WaitForAnimationToEndStep::default(),
                 )),
                 "back" => Ok(FlowStep::Back),
+                "pasteText"
+                | "inputRandomText"
+                | "inputRandomNumber"
+                | "inputRandomEmail"
+                | "inputRandomPersonName"
+                | "inputRandomCityName"
+                | "toggleAirplaneMode" => parse_extended_command(cmd, &YamlValue::Null),
                 other => Err(FlowParseError::UnsupportedCommand {
                     command: other.to_string(),
                     reason: format!("unknown or bare command `{other}` is not supported"),
@@ -701,6 +1030,23 @@ fn parse_step(value: &YamlValue, depth: usize) -> Result<FlowStep, FlowParseErro
                 "extendedWaitUntil" => {
                     Ok(FlowStep::ExtendedWaitUntil(parse_extended_wait(payload)?))
                 }
+                "assertTrue"
+                | "evalScript"
+                | "runScript"
+                | "copyTextFrom"
+                | "setClipboard"
+                | "pasteText"
+                | "inputRandomText"
+                | "inputRandomNumber"
+                | "inputRandomEmail"
+                | "inputRandomPersonName"
+                | "inputRandomCityName"
+                | "setLocation"
+                | "setOrientation"
+                | "openBrowser"
+                | "travel"
+                | "setAirplaneMode"
+                | "toggleAirplaneMode" => parse_extended_command(command, payload),
                 "runFlow" => Ok(FlowStep::RunFlow(parse_run_flow(payload, depth + 1)?)),
                 "repeat" => Ok(FlowStep::Repeat(parse_repeat(payload, depth + 1)?)),
                 "retry" => Ok(FlowStep::Retry(parse_retry(payload, depth + 1)?)),
@@ -758,7 +1104,7 @@ fn yaml_scalar_to_string(value: &YamlValue, context: &str) -> Result<String, Flo
     }
 }
 
-fn optional_non_empty_string(
+pub(crate) fn optional_non_empty_string(
     value: &YamlValue,
     context: &str,
 ) -> Result<Option<String>, FlowParseError> {
@@ -775,7 +1121,11 @@ fn optional_non_empty_string(
     }
 }
 
-fn yaml_to_bool(value: &YamlValue, command: &str, field: &str) -> Result<bool, FlowParseError> {
+pub(crate) fn yaml_to_bool(
+    value: &YamlValue,
+    command: &str,
+    field: &str,
+) -> Result<bool, FlowParseError> {
     match value {
         YamlValue::Bool(b) => Ok(*b),
         _ => Err(FlowParseError::InvalidStep {
@@ -852,7 +1202,10 @@ fn yaml_to_launch_arg(
     }
 }
 
-fn parse_string_list(value: &YamlValue, context: &str) -> Result<Vec<String>, FlowParseError> {
+pub(crate) fn parse_string_list(
+    value: &YamlValue,
+    context: &str,
+) -> Result<Vec<String>, FlowParseError> {
     let Some(items) = value.as_seq() else {
         return Err(FlowParseError::InvalidStructure(format!(
             "`{context}` must be a sequence"
@@ -865,7 +1218,7 @@ fn parse_string_list(value: &YamlValue, context: &str) -> Result<Vec<String>, Fl
     Ok(out)
 }
 
-fn parse_env_map(
+pub(crate) fn parse_env_map(
     value: &YamlValue,
     context: &str,
 ) -> Result<BTreeMap<String, String>, FlowParseError> {
@@ -1341,6 +1694,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
     let mut visibility_percentage = DEFAULT_VISIBILITY_PERCENTAGE;
     let mut center_element = false;
     let mut label = None;
+    let mut optional = false;
 
     for (k, v) in entries {
         match k.as_str() {
@@ -1364,6 +1718,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
                 center_element = yaml_to_bool(v, "scrollUntilVisible", "centerElement")?;
             }
             "label" => label = optional_non_empty_string(v, "scrollUntilVisible")?,
+            "optional" => optional = yaml_to_bool(v, "scrollUntilVisible", "optional")?,
             other => {
                 return Err(FlowParseError::InvalidStep {
                     command: "scrollUntilVisible".to_string(),
@@ -1387,6 +1742,7 @@ fn parse_scroll_until_visible(value: &YamlValue) -> Result<ScrollUntilVisibleSte
         speed,
         visibility_percentage,
         center_element,
+        optional,
         label,
     })
 }
@@ -1563,6 +1919,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
     let mut not_visible = None;
     let mut timeout_ms = DEFAULT_EXTENDED_WAIT_TIMEOUT_MS;
     let mut label = None;
+    let mut optional = false;
 
     for (k, v) in entries {
         match k.as_str() {
@@ -1574,6 +1931,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
             }
             "timeout" => timeout_ms = yaml_to_u64(v, "extendedWaitUntil", "timeout")?,
             "label" => label = optional_non_empty_string(v, "extendedWaitUntil")?,
+            "optional" => optional = yaml_to_bool(v, "extendedWaitUntil", "optional")?,
             other => {
                 return Err(FlowParseError::InvalidStep {
                     command: "extendedWaitUntil".to_string(),
@@ -1588,6 +1946,7 @@ fn parse_extended_wait(value: &YamlValue) -> Result<ExtendedWaitUntilStep, FlowP
             visible,
             not_visible,
             timeout_ms,
+            optional,
             label,
         }),
         (None, None) => Err(FlowParseError::InvalidStep {
@@ -1612,11 +1971,8 @@ fn parse_condition(value: &YamlValue, context: &str) -> Result<Condition, FlowPa
     for (k, v) in entries {
         match k.as_str() {
             "true" => {
-                return Err(FlowParseError::UnsupportedCommand {
-                    command: format!("{context}.true"),
-                    reason: "JavaScript expression conditions (`when.true` / `while.true`) are not supported"
-                        .to_string(),
-                });
+                let script = yaml_scalar_to_string(v, context)?;
+                cond.script = Some(strip_wrapper(&script).to_string());
             }
             "visible" => {
                 cond.visible = Some(parse_selector(v, context, false, 0)?.selector);
@@ -1642,28 +1998,268 @@ fn parse_condition(value: &YamlValue, context: &str) -> Result<Condition, FlowPa
             }
         }
     }
-    if cond.visible.is_none() && cond.not_visible.is_none() && cond.platform.is_none() {
+    if cond == Condition::default() {
         return Err(FlowParseError::InvalidStep {
             command: context.to_string(),
-            detail: "condition must specify at least one of `visible`, `notVisible`, or `platform`"
+            detail: "condition must specify at least one of `visible`, `notVisible`, `platform`, or `true`"
                 .to_string(),
         });
     }
     Ok(cond)
 }
 
+/// The fields of a command, which can also be written as only its main value.
+struct CommandFields<'a> {
+    command: &'a str,
+    fields: Vec<(&'a str, &'a YamlValue)>,
+    options: StepOptions,
+}
+
+impl<'a> CommandFields<'a> {
+    /// `main` is the field that a plain value stands for.
+    fn new(
+        command: &'a str,
+        payload: &'a YamlValue,
+        main: Option<&'a str>,
+    ) -> Result<Self, FlowParseError> {
+        let mut parsed = Self {
+            command,
+            fields: Vec::new(),
+            options: StepOptions::default(),
+        };
+        match (payload, main) {
+            (YamlValue::Null, _) => {}
+            (YamlValue::Map(entries), _) => {
+                for (key, value) in entries {
+                    match key.as_str() {
+                        "label" => {
+                            parsed.options.label = optional_non_empty_string(value, command)?
+                        }
+                        "optional" => {
+                            parsed.options.optional = yaml_to_bool(value, command, "optional")?;
+                        }
+                        other => parsed.fields.push((other, value)),
+                    }
+                }
+            }
+            (YamlValue::Seq(_), _) | (_, None) => {
+                return Err(parsed.error("expected a mapping".to_string()));
+            }
+            (_, Some(main)) => parsed.fields.push((main, payload)),
+        }
+        Ok(parsed)
+    }
+
+    fn error(&self, detail: String) -> FlowParseError {
+        FlowParseError::InvalidStep {
+            command: self.command.to_string(),
+            detail,
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<&'a YamlValue> {
+        let index = self.fields.iter().position(|(key, _)| *key == name)?;
+        Some(self.fields.swap_remove(index).1)
+    }
+
+    /// A field that must be there and not be blank.
+    fn take_text(&mut self, name: &str) -> Result<String, FlowParseError> {
+        let text = match self.take(name) {
+            Some(value) => optional_non_empty_string(value, self.command)?,
+            None => None,
+        };
+        text.ok_or_else(|| self.error(format!("missing required `{name}`")))
+    }
+
+    /// The common options, once all other fields are taken.
+    fn finish(self) -> Result<StepOptions, FlowParseError> {
+        match self.fields.first() {
+            Some((unknown, _)) => Err(self.error(format!("unknown field `{unknown}`"))),
+            None => Ok(self.options),
+        }
+    }
+}
+
+/// Parses the script, clipboard, random input, and device commands.
+fn parse_extended_command(command: &str, payload: &YamlValue) -> Result<FlowStep, FlowParseError> {
+    if command == "copyTextFrom" {
+        let parsed = parse_selector(payload, command, false, 0)?;
+        return Ok(FlowStep::CopyTextFrom(CopyTextFromStep {
+            selector: parsed.selector,
+            label: parsed.label,
+        }));
+    }
+    let main = match command {
+        "assertTrue" => Some("condition"),
+        "evalScript" => Some("script"),
+        "runScript" => Some("file"),
+        "setClipboard" => Some("text"),
+        "setOrientation" => Some("orientation"),
+        "openBrowser" => Some("url"),
+        "setAirplaneMode" => Some("value"),
+        _ => None,
+    };
+    let mut fields = CommandFields::new(command, payload, main)?;
+    Ok(match command {
+        "assertTrue" => FlowStep::AssertTrue(AssertTrueStep {
+            condition: strip_wrapper(&fields.take_text("condition")?).to_string(),
+            options: fields.finish()?,
+        }),
+        "evalScript" => FlowStep::EvalScript(EvalScriptStep {
+            script: strip_wrapper(&fields.take_text("script")?).to_string(),
+            options: fields.finish()?,
+        }),
+        "runScript" => {
+            let Some(file) = fields.take("file") else {
+                return Err(fields.error("missing required `file`".to_string()));
+            };
+            FlowStep::RunScript(RunScriptStep {
+                file: parse_reference_file_path(file, command)?,
+                env: match fields.take("env") {
+                    Some(env) => parse_env_map(env, "runScript.env")?,
+                    None => BTreeMap::new(),
+                },
+                when: match fields.take("when") {
+                    Some(when) => Some(parse_condition(when, "when")?),
+                    None => None,
+                },
+                options: fields.finish()?,
+            })
+        }
+        "setClipboard" => {
+            // An empty text is fine: it clears the clipboard.
+            let Some(text) = fields.take("text") else {
+                return Err(fields.error("missing required `text`".to_string()));
+            };
+            FlowStep::SetClipboard(SetClipboardStep {
+                text: yaml_scalar_to_string(text, command)?,
+                options: fields.finish()?,
+            })
+        }
+        "pasteText" => FlowStep::PasteText(fields.finish()?),
+        "inputRandomText" | "inputRandomNumber" => {
+            let length = match fields.take("length") {
+                Some(length) => yaml_to_u32(length, command, "length")?,
+                None => DEFAULT_RANDOM_LENGTH,
+            };
+            if length > MAX_RANDOM_LENGTH {
+                return Err(fields.error(format!("`length` must be at most {MAX_RANDOM_LENGTH}")));
+            }
+            // Like Maestro, 0 means the default.
+            let length = if length == 0 {
+                DEFAULT_RANDOM_LENGTH
+            } else {
+                length
+            };
+            FlowStep::InputRandom(InputRandomStep {
+                input: if command == "inputRandomText" {
+                    RandomInput::Text { length }
+                } else {
+                    RandomInput::Number { length }
+                },
+                options: fields.finish()?,
+            })
+        }
+        "inputRandomEmail" | "inputRandomPersonName" | "inputRandomCityName" => {
+            FlowStep::InputRandom(InputRandomStep {
+                input: match command {
+                    "inputRandomEmail" => RandomInput::Email,
+                    "inputRandomPersonName" => RandomInput::PersonName,
+                    _ => RandomInput::CityName,
+                },
+                options: fields.finish()?,
+            })
+        }
+        "setLocation" => {
+            let latitude = fields.take_text("latitude")?;
+            let longitude = fields.take_text("longitude")?;
+            if !latitude.contains("${") && !longitude.contains("${") {
+                GeoPoint::parse(&latitude, &longitude).map_err(|err| fields.error(err))?;
+            }
+            FlowStep::SetLocation(SetLocationStep {
+                latitude,
+                longitude,
+                options: fields.finish()?,
+            })
+        }
+        "setOrientation" => {
+            let orientation = fields.take_text("orientation")?;
+            if !orientation.contains("${") {
+                DeviceOrientation::parse(&orientation).map_err(|err| fields.error(err))?;
+            }
+            FlowStep::SetOrientation(SetOrientationStep {
+                orientation,
+                options: fields.finish()?,
+            })
+        }
+        "openBrowser" => FlowStep::OpenBrowser(OpenBrowserStep {
+            url: fields.take_text("url")?,
+            options: fields.finish()?,
+        }),
+        "travel" => {
+            let points = match fields.take("points") {
+                Some(points) => parse_string_list(points, "travel.points")?,
+                None => Vec::new(),
+            };
+            if points.is_empty() {
+                return Err(fields.error("`points` must have at least one point".to_string()));
+            }
+            for point in points.iter().filter(|point| !point.contains("${")) {
+                GeoPoint::parse_pair(point).map_err(|err| fields.error(err))?;
+            }
+            let speed_kmh = match fields.take("speed") {
+                None => DEFAULT_TRAVEL_SPEED_KMH,
+                Some(YamlValue::Number(speed)) => *speed,
+                Some(value) => yaml_scalar_to_string(value, command)?
+                    .trim()
+                    .parse()
+                    .unwrap_or(f64::NAN),
+            };
+            if !(speed_kmh.is_finite() && speed_kmh > 0.0) {
+                return Err(fields.error("`speed` must be a number above 0".to_string()));
+            }
+            FlowStep::Travel(TravelStep {
+                points,
+                speed_kmh,
+                options: fields.finish()?,
+            })
+        }
+        "setAirplaneMode" => {
+            let value = fields.take_text("value")?;
+            FlowStep::AirplaneMode(AirplaneModeStep {
+                enabled: match value.trim().to_ascii_lowercase().as_str() {
+                    "enabled" => Some(true),
+                    "disabled" => Some(false),
+                    _ => return Err(fields.error("expected `enabled` or `disabled`".to_string())),
+                },
+                options: fields.finish()?,
+            })
+        }
+        "toggleAirplaneMode" => FlowStep::AirplaneMode(AirplaneModeStep {
+            enabled: None,
+            options: fields.finish()?,
+        }),
+        other => {
+            return Err(FlowParseError::UnsupportedCommand {
+                command: other.to_string(),
+                reason: format!("unknown Maestro command `{other}`"),
+            });
+        }
+    })
+}
+
 fn parse_reference_file_path(value: &YamlValue, command: &str) -> Result<String, FlowParseError> {
     let YamlValue::String(raw) = value else {
         return Err(FlowParseError::InvalidStep {
             command: command.to_string(),
-            detail: "subflow file path must be a string".to_string(),
+            detail: "file path must be a string".to_string(),
         });
     };
     let trimmed = trim_es_whitespace(raw);
     if trimmed.is_empty() {
         return Err(FlowParseError::InvalidStep {
             command: command.to_string(),
-            detail: "subflow file path must not be empty".to_string(),
+            detail: "file path must not be empty".to_string(),
         });
     }
     Ok(trimmed.to_string())
@@ -1877,7 +2473,16 @@ pub fn validate_flow_app_id_confinement(
     expected_app_id: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let mut env_stack = crate::executor::EnvStack::new(env.clone());
+    check_flow_app_id_confinement(flow, expected_app_id, env, &BTreeMap::new())
+}
+
+fn check_flow_app_id_confinement(
+    flow: &ParsedFlow,
+    expected_app_id: &str,
+    env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut env_stack = EnvStack::with_overrides(env.clone(), overrides.clone());
 
     let mut header_frame = BTreeMap::new();
     for (k, v) in &flow.header.env {
@@ -1928,11 +2533,7 @@ pub fn validate_flow_app_id_confinement(
     result
 }
 
-fn resolve_static_app_id(
-    raw: &str,
-    env: &crate::executor::EnvStack,
-    location: &str,
-) -> Result<String, String> {
+fn resolve_static_app_id(raw: &str, env: &EnvStack, location: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -1988,7 +2589,7 @@ fn resolve_static_app_id(
 fn check_confined_app_id(
     raw: &str,
     expected_app_id: &str,
-    env: &crate::executor::EnvStack,
+    env: &EnvStack,
     location: &str,
 ) -> Result<(), String> {
     let resolved = resolve_static_app_id(raw, env, location)?;
@@ -2003,7 +2604,7 @@ fn check_confined_app_id(
 fn check_steps_app_id_confinement(
     steps: &[FlowStep],
     expected_app_id: &str,
-    env: &mut crate::executor::EnvStack,
+    env: &mut EnvStack,
     depth: usize,
     scope: &str,
 ) -> Result<(), String> {
@@ -2136,9 +2737,57 @@ pub fn validate_closure_app_id_confinement(
     expected_app_id: &str,
     base_env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    validate_closure_app_id_confinement_with_overrides(
+        closure,
+        expected_app_id,
+        base_env,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`validate_closure_app_id_confinement`] for a run whose `env_overrides` win over every flow `env`.
+pub fn validate_closure_app_id_confinement_with_overrides(
+    closure: &FlowClosure,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_parsed_closure(closure, None, expected_app_id, base_env, env_overrides)
+}
+
+/// [`validate_closure_app_id_confinement_with_overrides`] for the hooks of a workspace `config.yaml`.
+pub fn validate_workspace_hooks_app_id_confinement(
+    hooks: &WorkspaceHooks,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    validate_parsed_closure(
+        &hooks.closure,
+        Some(&hooks.flow),
+        expected_app_id,
+        base_env,
+        env_overrides,
+    )
+}
+
+/// `parsed_main` stands in for a main file that is not itself a flow.
+fn validate_parsed_closure(
+    closure: &FlowClosure,
+    parsed_main: Option<&ParsedFlow>,
+    expected_app_id: &str,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut parsed_by_path: BTreeMap<&str, ParsedFlow> = BTreeMap::new();
     for file in &closure.files {
         if file.kind != FlowReferenceKind::Flow {
+            continue;
+        }
+        if file.path == closure.main
+            && let Some(parsed) = parsed_main
+        {
+            parsed_by_path.insert(file.path.as_str(), parsed.clone());
             continue;
         }
         let text = std::str::from_utf8(&file.bytes)
@@ -2159,6 +2808,7 @@ pub fn validate_closure_app_id_confinement(
             &parsed_by_path,
             expected_app_id,
             base_env,
+            env_overrides,
             &mut validated,
             &mut visited_states,
             &mut visits,
@@ -2169,11 +2819,171 @@ pub fn validate_closure_app_id_confinement(
     // Belt-and-suspenders: ensure every YAML flow file in the closure was validated.
     for (path, parsed) in &parsed_by_path {
         if !validated.contains(*path) {
-            validate_flow_app_id_confinement(parsed, expected_app_id, base_env)
+            check_flow_app_id_confinement(parsed, expected_app_id, base_env, env_overrides)
                 .map_err(|err| format!("flow `{path}` violates appId confinement: {err}"))?;
         }
     }
     Ok(())
+}
+
+/// Every variable that an `env` block of `closure` sets, as `(name, value)`: as written, and as it is at
+/// runtime, for each scope the block runs in. `base_env` and `env_overrides` are those of the run.
+#[must_use]
+pub fn closure_env(
+    closure: &FlowClosure,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    parsed_closure_env(closure, None, base_env, env_overrides)
+}
+
+/// [`closure_env`] for the hooks of a workspace `config.yaml`.
+#[must_use]
+pub fn workspace_hooks_env(
+    hooks: &WorkspaceHooks,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    parsed_closure_env(&hooks.closure, Some(&hooks.flow), base_env, env_overrides)
+}
+
+/// `parsed_main` stands in for a main file that is not itself a flow.
+fn parsed_closure_env(
+    closure: &FlowClosure,
+    parsed_main: Option<&ParsedFlow>,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: &BTreeMap<String, String>,
+) -> BTreeSet<(String, String)> {
+    let mut walk = EnvWalk::default();
+    for file in &closure.files {
+        if file.kind != FlowReferenceKind::Flow {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&file.bytes) else {
+            continue;
+        };
+        if let Ok(docs) = parse_yaml_documents(text) {
+            docs.iter()
+                .for_each(|doc| written_env(doc, &mut walk.found));
+        }
+        // A flow that does not parse never runs, so it has no runtime values.
+        let parsed = match parsed_main {
+            Some(parsed) if file.path == closure.main => Some(parsed.clone()),
+            _ => parse_flow(text).ok(),
+        };
+        if let Some(parsed) = parsed {
+            walk.flows.insert(file.path.clone(), Rc::new(parsed));
+        }
+    }
+    let base = || EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
+    walk.flow(&closure.main, &mut base());
+    // Like the confinement check, also look at a flow file that no step seems to reach.
+    let paths: Vec<String> = walk.flows.keys().cloned().collect();
+    for path in paths {
+        if !walk.reached.contains(&path) {
+            walk.flow(&path, &mut base());
+        }
+    }
+    walk.found
+}
+
+/// Adds the values of all `env` blocks in `value` as they are written.
+fn written_env(value: &YamlValue, found: &mut BTreeSet<(String, String)>) {
+    match value {
+        YamlValue::Seq(items) => items.iter().for_each(|item| written_env(item, found)),
+        YamlValue::Map(entries) => {
+            for (key, value) in entries {
+                if key == "env"
+                    && let YamlValue::Map(vars) = value
+                {
+                    found.extend(vars.iter().filter_map(|(name, value)| {
+                        Some((name.clone(), yaml_scalar_to_string(value, "env").ok()?))
+                    }));
+                }
+                written_env(value, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Follows the flows of a closure with the scopes of [`crate::executor::FlowExecutor`]: the values of an
+/// `env` block are resolved in the scope around it, and only then become visible, all at once.
+#[derive(Default)]
+struct EnvWalk {
+    flows: BTreeMap<String, Rc<ParsedFlow>>,
+    found: BTreeSet<(String, String)>,
+    reached: HashSet<String>,
+    visited: HashSet<(String, BTreeMap<String, String>)>,
+    call_stack: Vec<String>,
+}
+
+impl EnvWalk {
+    fn flow(&mut self, path: &str, scope: &mut EnvStack) {
+        // The confinement check has the same limits, and refuses to run a closure that exceeds them.
+        if self.call_stack.iter().any(|caller| caller == path)
+            || self.visited.len() >= MAX_PREFLIGHT_VISITS
+            || !self.visited.insert((path.to_string(), scope.merged()))
+        {
+            return;
+        }
+        let Some(flow) = self.flows.get(path).map(Rc::clone) else {
+            return;
+        };
+        self.reached.insert(path.to_string());
+        self.call_stack.push(path.to_string());
+        let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+        self.in_child_scope(&flow.header.env, scope, |walk, scope| {
+            for steps in [
+                &flow.header.on_flow_start,
+                &flow.steps,
+                &flow.header.on_flow_complete,
+            ] {
+                walk.steps(dir, steps, scope);
+            }
+        });
+        self.call_stack.pop();
+    }
+
+    fn steps(&mut self, dir: &Path, steps: &[FlowStep], scope: &mut EnvStack) {
+        for step in steps {
+            let (env, target) = match step {
+                FlowStep::RunFlow(step) => (&step.env, &step.target),
+                FlowStep::Retry(step) => (&step.env, &step.target),
+                FlowStep::Repeat(step) => {
+                    self.steps(dir, &step.commands, scope);
+                    continue;
+                }
+                FlowStep::RunScript(step) => {
+                    self.in_child_scope(&step.env, scope, |_, _| {});
+                    continue;
+                }
+                _ => continue,
+            };
+            self.in_child_scope(env, scope, |walk, scope| match target {
+                RunFlowTarget::File(file) => {
+                    walk.flow(&resolve_closure_rel_path(dir, file), scope);
+                }
+                RunFlowTarget::Commands(commands) => walk.steps(dir, commands, scope),
+            });
+        }
+    }
+
+    fn in_child_scope(
+        &mut self,
+        env: &BTreeMap<String, String>,
+        scope: &mut EnvStack,
+        run: impl FnOnce(&mut Self, &mut EnvStack),
+    ) {
+        let frame: BTreeMap<String, String> = env
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), scope.interpolate(value).ok()?)))
+            .collect();
+        self.found.extend(frame.clone());
+        scope.push(frame);
+        run(self, scope);
+        scope.pop();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2182,6 +2992,7 @@ fn validate_flow_tree(
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
     env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
@@ -2203,11 +3014,11 @@ fn validate_flow_tree(
     let Some(parsed) = parsed_by_path.get(rel_path) else {
         return Ok(());
     };
-    validate_flow_app_id_confinement(parsed, expected_app_id, env)
+    check_flow_app_id_confinement(parsed, expected_app_id, env, overrides)
         .map_err(|err| format!("flow `{rel_path}` violates appId confinement: {err}"))?;
     validated.insert(rel_path.to_string());
 
-    let mut stack = crate::executor::EnvStack::new(env.clone());
+    let mut stack = EnvStack::with_overrides(env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = stack
@@ -2233,6 +3044,7 @@ fn validate_flow_tree(
             steps,
             parsed_by_path,
             expected_app_id,
+            overrides,
             &mut stack,
             validated,
             visited_states,
@@ -2250,7 +3062,8 @@ fn validate_referenced_subflows(
     steps: &[FlowStep],
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
-    stack: &mut crate::executor::EnvStack,
+    overrides: &BTreeMap<String, String>,
+    stack: &mut EnvStack,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
@@ -2279,6 +3092,7 @@ fn validate_referenced_subflows(
                             parsed_by_path,
                             expected_app_id,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -2290,6 +3104,7 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
+                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -2323,6 +3138,7 @@ fn validate_referenced_subflows(
                             parsed_by_path,
                             expected_app_id,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -2334,6 +3150,7 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
+                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -2352,6 +3169,7 @@ fn validate_referenced_subflows(
                     &rep.commands,
                     parsed_by_path,
                     expected_app_id,
+                    overrides,
                     stack,
                     validated,
                     visited_states,

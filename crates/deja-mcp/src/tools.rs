@@ -16,14 +16,15 @@ use deja_core::{
     RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, StaleBuildPolicy, StoredWalk,
     WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity, WalkOrigin, assertions_sha256,
     bytes_hold_forbidden_value, check_manifest_flow_path, check_owner_rules, closure_assertions,
-    collect_flow_closure, holds_forbidden_value, manifest_walk_key, normalize_goal,
+    collect_flow_closure, failure_signature, holds_forbidden_value, manifest_walk_key,
+    normalize_goal,
 };
 use deja_flow::{
-    ClassificationInput, DriverCapability, DriverError, EnvStack, FailureClassifier,
-    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep, MAX_PREFLIGHT_VISITS,
-    ParsedFlow, PlatformDriver, RunFlowTarget, RunTimingBreakdown, VisibleContext,
-    count_assertions_in_closure, parse_flow, validate_closure_app_id_confinement,
-    validate_flow_app_id_confinement,
+    ClassificationInput, DriverCapability, DriverError, EnvStack, FailedStepReport,
+    FailureClassifier, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, FlowStep,
+    MAX_PREFLIGHT_VISITS, OpenBrowserStep, OpenLinkStep, ParsedFlow, PlatformDriver, RunFlowTarget,
+    RunTimingBreakdown, VisibleContext, count_assertions_in_closure, parse_flow,
+    validate_closure_app_id_confinement, validate_flow_app_id_confinement,
 };
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, ConsumerRunPlan, ConsumerRunRequest,
@@ -104,6 +105,23 @@ impl WarmSessionState {
         self.installed_build_fingerprint = None;
         self.installed_runtime = None;
         if let Some(driver) = self.driver.take() {
+            let _ = tokio::time::timeout(DRIVER_SHUTDOWN_TIMEOUT, driver.shutdown()).await;
+        }
+    }
+
+    /// Release any held daemon-backed driver lease (`driver.shutdown()` -> `LeaseRelease`) so
+    /// other clients and the daemon idle TTL are not blocked between tool calls.
+    ///
+    /// Also forgets the installed build and runtime: once the lease is released, another client
+    /// (for example `deja run` from a different worktree with the same app ID) can lease the same
+    /// warm simulator and install a different build. The next tool call must reinstall rather than
+    /// trust a fingerprint it no longer owns, or it would verify one build and record another.
+    pub async fn release_daemon_lease_if_any(&mut self) {
+        if self.driver.as_ref().is_some_and(|d| d.is_daemon_backed())
+            && let Some(driver) = self.driver.take()
+        {
+            self.installed_build_fingerprint = None;
+            self.installed_runtime = None;
             let _ = tokio::time::timeout(DRIVER_SHUTDOWN_TIMEOUT, driver.shutdown()).await;
         }
     }
@@ -344,6 +362,8 @@ pub async fn dispatch_tool_call(
     match name {
         "deja_list" => handle_deja_list(&ctx, raw_arguments, &cancel),
         "deja_inspect" => handle_deja_inspect(&ctx, raw_arguments, &cancel),
+        // Each execution handler releases any daemon lease itself while still holding
+        // `exec_mutex`, so queued requests that are cancelled never wait on it.
         "deja_run" => handle_deja_run(&ctx, raw_arguments, &cancel).await,
         "deja_remember" => handle_deja_remember(&ctx, raw_arguments, &cancel).await,
         "deja_exec_batch" | "deja_run_steps" => {
@@ -677,13 +697,6 @@ fn failure_run_outcome(failure: Option<&WalkFailure>) -> RunOutcome {
     }
 }
 
-fn failure_signature(failure: Option<&WalkFailure>) -> (Option<FailureCategory>, Option<String>) {
-    match failure {
-        Some(f) => (Some(f.category), f.failing_step.clone()),
-        None => (None, None),
-    }
-}
-
 fn native_engine_report() -> EngineReport {
     EngineReport {
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -752,9 +765,15 @@ async fn ensure_warm_driver_and_install(
 
     let t0 = Instant::now();
 
-    // If the runtime changed since the warm driver was created, tear down and re-create.
-    if state.driver.is_some() && state.installed_runtime != *runtime {
+    // If the runtime changed since the warm driver was created (or since a daemon lease was
+    // released), clear cached install tracking and tear down any held driver before re-creating.
+    if state.installed_runtime != *runtime {
         state.teardown_driver().await;
+    }
+
+    let mut effective_ctx = driver_ctx.clone();
+    if effective_ctx.resolved_runtime.is_none() {
+        effective_ctx.resolved_runtime = runtime.clone();
     }
 
     // Reuse warm driver when available; if its session dropped, recreate cleanly.
@@ -778,7 +797,7 @@ async fn ensure_warm_driver_and_install(
                 state.teardown_driver().await;
                 return Err(WarmAcquireError::Cancelled);
             }
-            res = factory.create_driver(driver_ctx) => res,
+            res = factory.create_driver(&effective_ctx) => res,
         };
         let driver = match created {
             Ok(d) => d,
@@ -844,6 +863,7 @@ struct ExecutedAttempt {
     assertions_executed: u64,
     failure: Option<WalkFailure>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     timing: RunTimingBreakdown,
     errors: Vec<String>,
     artifacts: Vec<RunArtifact>,
@@ -889,6 +909,7 @@ async fn execute_single_closure_attempt(
                 crash: None,
             }),
             visible_context: None,
+            failed_step: None,
             timing: RunTimingBreakdown::default(),
             errors: vec![msg],
             artifacts: Vec::new(),
@@ -900,11 +921,15 @@ async fn execute_single_closure_attempt(
     exec_cfg.app_id_override = Some(config.app_id.clone());
     exec_cfg.env = config.env.clone();
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    apply_action_fail_fast_min_wait(&mut exec_cfg, config.action_fail_fast_min_wait_ms);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
     exec_cfg.screenshot_confine_to_dir = true;
     exec_cfg.screenshot_no_clobber = true;
+    exec_cfg.script_http = Arc::clone(&config.script_http);
+    exec_cfg.allow_system_clipboard = false;
+    let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
         .files
@@ -916,6 +941,7 @@ async fn execute_single_closure_attempt(
 
     let executor = FlowExecutor::new(exec_cfg);
     let mut outcome: FlowExecutionOutcome = executor.execute_file(driver, &main_path, cancel).await;
+    let redaction = &redaction.with_runtime_secrets(&runtime_secrets);
 
     if !outcome.passed
         && !outcome.crash_probe_completed
@@ -967,6 +993,7 @@ async fn execute_single_closure_attempt(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.canonical_workspace_root, shot),
             sha256: None,
+            attempt: None,
         });
     }
 
@@ -978,6 +1005,7 @@ async fn execute_single_closure_attempt(
         assertions_executed: outcome.assertions_executed,
         failure: outcome.failure,
         visible_context,
+        failed_step: outcome.failed_step.as_ref().map(|fs| fs.to_report()),
         timing: outcome.timing,
         errors,
         artifacts,
@@ -1337,575 +1365,28 @@ async fn handle_deja_run(
         session.teardown_driver().await;
         return ToolDispatchResult::Cancelled;
     }
+    // Every `return` below exits only this block, so the lease is always released before
+    // `exec_mutex` is dropped.
+    let res: ToolDispatchResult = async {
+        let cmd_started_at = now_iso8601();
+        let cmd_t0 = Instant::now();
+        let immutable_report_rel =
+            allocate_report_rel_path(RunCommand::Run, ctx.config.store_id.as_deref());
 
-    let cmd_started_at = now_iso8601();
-    let cmd_t0 = Instant::now();
-    let immutable_report_rel =
-        allocate_report_rel_path(RunCommand::Run, ctx.config.store_id.as_deref());
-
-    let consumer = match build_consumer_flows(&ctx.config) {
-        Ok(c) => c,
-        Err(msg) => {
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "INVALID_MANIFEST",
-                &msg,
-            ));
-        }
-    };
-
-    let store = match SqliteWalkStore::open_writable(store_options(&ctx.config)) {
-        Ok(s) => s,
-        Err(err) => {
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                err.code(),
-                &err.to_string(),
-            ));
-        }
-    };
-
-    let build_path = ctx
-        .config
-        .build_path
-        .as_ref()
-        .expect("validated build_path");
-
-    let fp_t0 = Instant::now();
-    let build_fp = match session.fingerprint_build(
-        &ctx.config.canonical_workspace_root,
-        build_path,
-        &ctx.config.platform,
-    ) {
-        Ok(fp) => fp,
-        Err(err) => {
-            store.close();
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "FINGERPRINT_ERROR",
-                &format!("failed to fingerprint build: {err}"),
-            ));
-        }
-    };
-    let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
-    let identity = make_walk_identity(&ctx.config, &goal, build_fp.clone());
-
-    let driver_ctx = match ctx
-        .config
-        .driver_context_requiring_build(timeout_ms, Some(build_fp.clone()))
-    {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            store.close();
-            return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
-        }
-    };
-
-    let runtime = match ctx.factory.resolve_runtime(&driver_ctx, cancel).await {
-        Ok(rt) => rt,
-        Err(DriverError::Cancelled) => {
-            session.teardown_driver().await;
-            store.close();
-            return ToolDispatchResult::Cancelled;
-        }
-        Err(err) => {
-            store.close();
-            if cancel.is_cancelled() {
-                session.teardown_driver().await;
-                return ToolDispatchResult::Cancelled;
-            }
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "DRIVER_ERROR",
-                &err.to_string(),
-            ));
-        }
-    };
-
-    if cancel.is_cancelled() {
-        session.teardown_driver().await;
-        store.close();
-        return ToolDispatchResult::Cancelled;
-    }
-
-    let plan = match plan_run_execution(
-        &ctx.config,
-        consumer.as_ref(),
-        &store,
-        &identity,
-        runtime.as_deref(),
-        verify,
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            store.close();
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                err.code(),
-                &err.to_string(),
-            ));
-        }
-    };
-
-    let exec_plan = match plan {
-        RunPlan::Refuse {
-            cache_status,
-            miss_reason,
-            outcome,
-            detail,
-            yaml_path,
-        } => {
-            store.close();
-            let total_ms = cmd_t0.elapsed().as_millis() as u64;
-            let timing = RunTimingBreakdown {
-                build_fingerprint_ms,
-                total_ms,
-                ..RunTimingBreakdown::default()
-            };
-            let payload = build_run_tool_payload(
-                ctx,
-                RunCommand::Run,
-                &identity,
-                cache_status,
-                Some(miss_reason),
-                outcome,
-                false,
-                cmd_started_at,
-                now_iso8601(),
-                runtime,
-                yaml_path,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                vec![ctx.redaction.redact_str(&detail)],
-                timing,
-                &immutable_report_rel,
-                None,
-            );
-            return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
-        }
-        RunPlan::Execute(ep) => *ep,
-    };
-
-    let closure = exec_plan.closure;
-    if let Err(msg) = verify_closure_files_nofollow(&ctx.config.canonical_workspace_root, &closure)
-    {
-        store.close();
-        return ToolDispatchResult::Response(tool_error(&ctx.redaction, "PATH_CONFINEMENT", &msg));
-    }
-    if let Err(msg) =
-        validate_closure_app_id_confinement(&closure, &ctx.config.app_id, &ctx.config.env)
-    {
-        store.close();
-        return ToolDispatchResult::Response(tool_error(
-            &ctx.redaction,
-            "APP_ID_CONFINEMENT",
-            &msg,
-        ));
-    }
-    if let Err((code, msg)) = validate_closure_mcp_policy(
-        &closure,
-        &ctx.config.platform,
-        &ctx.config.app_id,
-        &mcp_screenshots_dir(&ctx.config),
-        &ctx.config.canonical_workspace_root,
-        &ctx.config.env,
-    ) {
-        store.close();
-        return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
-    }
-    if consumer.is_some()
-        && let Err(msg) = check_closure_forbidden_values(&closure, &ctx.config.forbidden_values)
-    {
-        store.close();
-        return ToolDispatchResult::Response(tool_error(&ctx.redaction, "FORBIDDEN_SECRET", &msg));
-    }
-
-    let main_sha256 = closure
-        .files
-        .iter()
-        .find(|f| f.path == closure.main)
-        .map(|f| f.sha256.clone())
-        .unwrap_or_default();
-    let expected_closure_sha256 = closure.sha256.clone();
-    let expected_assertions_sha256 = match assertions_sha256(&closure) {
-        Ok(h) => h,
-        Err(err) => {
-            store.close();
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "CLOSURE_ERROR",
-                &err.to_string(),
-            ));
-        }
-    };
-    let assertion_count = count_assertions_in_closure(&closure).ok();
-
-    let driver_attach_ms = match ensure_warm_driver_and_install(
-        &mut session,
-        ctx.factory.as_ref(),
-        &driver_ctx,
-        &runtime,
-        Some(build_fp.as_str()),
-        cancel,
-    )
-    .await
-    {
-        Ok(ms) => ms,
-        Err(WarmAcquireError::Cancelled) => {
-            store.close();
-            return ToolDispatchResult::Cancelled;
-        }
-        Err(WarmAcquireError::Driver(msg)) => {
-            store.close();
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "DRIVER_ATTACH_FAILED",
-                &msg,
-            ));
-        }
-    };
-
-    let max_extra_retries = retries_opt
-        .map(usize::from)
-        .or(if rerun_failed { Some(1) } else { None })
-        .unwrap_or_else(|| usize::from(ctx.config.retries).min(usize::from(MAX_MCP_RETRIES)));
-
-    let exec_t0 = Instant::now();
-    let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
-    let mut mid_retry_drift: Option<String> = None;
-
-    let first_attempt = {
-        let driver = session.driver.as_deref().expect("warm driver present");
-        execute_single_closure_attempt(
-            driver,
-            &ctx.config,
-            &closure,
-            timeout_ms,
-            &ctx.redaction,
-            cancel,
-        )
-        .await
-    };
-    if cancel.is_cancelled() {
-        session.teardown_driver().await;
-        store.close();
-        return ToolDispatchResult::Cancelled;
-    }
-    let first_passed = first_attempt.passed;
-    attempts_raw.push(first_attempt);
-
-    if !first_passed && max_extra_retries > 0 && !cancel.is_cancelled() {
-        let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-        for _ in 0..max_extra_retries {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if let Err(drift_msg) = verify_unchanged_closure(
-                &ctx.config.canonical_workspace_root,
-                &exec_plan.flow_abs_path,
-                &expected_closure_sha256,
-                &expected_assertions_sha256,
-            ) {
-                mid_retry_drift = Some(drift_msg);
-                break;
-            }
-            let retry_attempt = {
-                let driver = session.driver.as_deref().expect("warm driver present");
-                execute_single_closure_attempt(
-                    driver,
-                    &ctx.config,
-                    &closure,
-                    timeout_ms,
+        let consumer = match build_consumer_flows(&ctx.config) {
+            Ok(c) => c,
+            Err(msg) => {
+                return ToolDispatchResult::Response(tool_error(
                     &ctx.redaction,
-                    cancel,
-                )
-                .await
-            };
-            if cancel.is_cancelled() {
-                break;
+                    "INVALID_MANIFEST",
+                    &msg,
+                ));
             }
-            let retry_passed = retry_attempt.passed;
-            let retry_sig = failure_signature(retry_attempt.failure.as_ref());
-            attempts_raw.push(retry_attempt);
-            if retry_passed || retry_sig != first_sig {
-                break;
-            }
-        }
-    }
-
-    if cancel.is_cancelled() {
-        session.teardown_driver().await;
-        store.close();
-        return ToolDispatchResult::Cancelled;
-    }
-
-    let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
-
-    if let Some(drift_msg) = mid_retry_drift {
-        store.close();
-        let total_ms = cmd_t0.elapsed().as_millis() as u64;
-        let timing = RunTimingBreakdown {
-            build_fingerprint_ms,
-            driver_attach_ms,
-            flow_exec_ms,
-            total_ms,
-            steps: attempts_raw[0].timing.steps.clone(),
-            ..RunTimingBreakdown::default()
         };
-        let payload = build_run_tool_payload(
-            ctx,
-            RunCommand::Run,
-            &identity,
-            exec_plan.cache_status,
-            Some(CacheMissReason::FlowChanged),
-            RunOutcome::FlowChanged,
-            false,
-            cmd_started_at,
-            now_iso8601(),
-            runtime,
-            Some(exec_plan.display_flow_path),
-            Some(main_sha256),
-            assertion_count,
-            None,
-            None,
-            None,
-            None,
-            vec![ctx.redaction.redact_str(&drift_msg)],
-            timing,
-            &immutable_report_rel,
-            None,
-        );
-        return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
-    }
 
-    let first = &attempts_raw[0];
-    let (final_outcome, final_passed, is_flaky) = if first.passed {
-        (RunOutcome::Passed, true, false)
-    } else if attempts_raw.len() >= 2 {
-        let first_sig = failure_signature(first.failure.as_ref());
-        let differed = attempts_raw
-            .iter()
-            .skip(1)
-            .any(|a| a.passed || failure_signature(a.failure.as_ref()) != first_sig);
-        if differed {
-            (RunOutcome::Flaky, false, true)
-        } else {
-            (failure_run_outcome(first.failure.as_ref()), false, false)
-        }
-    } else {
-        (failure_run_outcome(first.failure.as_ref()), false, false)
-    };
-
-    let mut timing = RunTimingBreakdown {
-        build_fingerprint_ms,
-        driver_attach_ms,
-        warmup_ms: first.timing.warmup_ms,
-        flow_exec_ms,
-        store_ms: 0,
-        total_ms: cmd_t0.elapsed().as_millis() as u64,
-        steps: first.timing.steps.clone(),
-    };
-    let phase_timings_json = serde_json::to_string(&timing).ok();
-
-    let attempts_report = if attempts_raw.len() >= 2 {
-        Some(
-            attempts_raw
-                .iter()
-                .enumerate()
-                .map(|(i, a)| RunAttempt {
-                    attempt: (i + 1) as u8,
-                    passed: a.passed,
-                    started_at: a.started_at.clone(),
-                    ended_at: a.ended_at.clone(),
-                    duration_ms: a.duration_ms,
-                    failure: a.failure.clone(),
-                    artifacts: a.artifacts.clone(),
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
-
-    let visible_context = if final_passed {
-        None
-    } else {
-        first.visible_context.clone()
-    };
-
-    // Write the immutable report file FIRST (without updating `latest.json` yet) so SQLite
-    // records `report_path` ONLY when that immutable report file already exists on disk, while
-    // `latest.json` is published ONLY after persistence succeeds.
-    let pre_core_result = build_core_run_result(
-        ctx,
-        RunCommand::Run,
-        &identity,
-        exec_plan.cache_status,
-        exec_plan.miss_reason,
-        final_outcome,
-        final_passed,
-        cmd_started_at.clone(),
-        now_iso8601(),
-        Some(exec_plan.display_flow_path.clone()),
-        Some(main_sha256.clone()),
-        assertion_count,
-        if final_passed {
-            None
-        } else {
-            first.failure.clone()
-        },
-        Some(to_execution_result(first, Some(&closure))),
-        attempts_report.clone(),
-        first.errors.clone(),
-        &timing,
-        exec_plan.new_build_replay.clone(),
-    );
-    let (written_immutable_path, mut report_write_warning) = write_immutable_run_report(
-        ctx,
-        &pre_core_result,
-        runtime.as_deref(),
-        visible_context.as_ref(),
-        &timing,
-        &immutable_report_rel,
-    );
-
-    let store_t0 = Instant::now();
-    let validation_at = first.ended_at.clone();
-    let mut validation_input = RecordValidationInput::new(final_passed, validation_at)
-        .with_flaky(is_flaky)
-        .with_duration_ms(cmd_t0.elapsed().as_millis() as u64);
-    if let Some(ref rep_path) = written_immutable_path {
-        validation_input = validation_input.with_report_path(rep_path.clone());
-    }
-    if let Some(ref rt) = runtime {
-        validation_input = validation_input.with_runtime(rt.clone());
-    }
-    if let Some(origin) = exec_plan.validation_origin {
-        validation_input = validation_input.with_origin(origin);
-    }
-    if !final_passed && let Some(ref fail) = first.failure {
-        validation_input =
-            validation_input.with_failure_category(failure_category_wire(fail.category));
-    }
-    if let Some(ref pt_json) = phase_timings_json {
-        validation_input = validation_input.with_phase_timings_json(pt_json.clone());
-    }
-
-    let mut recorded_for_new_build = false;
-    let persist_res: Result<(), StoreError> = (|| match &exec_plan.mode {
-        ExecMode::ManifestVerify { flow_rel } => {
-            if final_passed {
-                let cf = consumer.as_ref().expect("manifest mode");
-                let _ = cf.save_verified_manifest_walk(
-                    &store,
-                    &SaveManifestWalkOptions {
-                        identity: identity.clone(),
-                        flow_path: flow_rel.clone(),
-                        expected_closure_sha256: expected_closure_sha256.clone(),
-                        expected_assertions_sha256: Some(expected_assertions_sha256.clone()),
-                        validation: validation_input,
-                        accept_assertion_change: false,
-                    },
-                )?;
-            } else if exec_plan.closure_matches_manifest {
-                let cf = consumer.as_ref().expect("manifest mode");
-                let _ = cf.record_post_run_validation(
-                    &store,
-                    &PostRunValidationOptions {
-                        identity: identity.clone(),
-                        expected_closure_sha256: expected_closure_sha256.clone(),
-                        expected_assertions_sha256: expected_assertions_sha256.clone(),
-                        validation: validation_input,
-                    },
-                )?;
-            }
-            Ok(())
-        }
-        ExecMode::ManifestHit => {
-            let cf = consumer.as_ref().expect("manifest mode");
-            let _ = cf.record_post_run_validation(
-                &store,
-                &PostRunValidationOptions {
-                    identity: identity.clone(),
-                    expected_closure_sha256: expected_closure_sha256.clone(),
-                    expected_assertions_sha256: expected_assertions_sha256.clone(),
-                    validation: validation_input,
-                },
-            )?;
-            Ok(())
-        }
-        ExecMode::ManifestReplayInPlace { miss_reason } => {
-            let cf = consumer.as_ref().expect("manifest mode");
-            if final_passed || *miss_reason == CacheMissReason::FailedValidation || is_flaky {
-                let _ = cf.record_post_run_validation(
-                    &store,
-                    &PostRunValidationOptions {
-                        identity: identity.clone(),
-                        expected_closure_sha256: expected_closure_sha256.clone(),
-                        expected_assertions_sha256: expected_assertions_sha256.clone(),
-                        validation: validation_input,
-                    },
-                )?;
-                recorded_for_new_build = final_passed;
-            }
-            Ok(())
-        }
-        ExecMode::ClassicHit => {
-            let _ = store.record_validation(&identity, &validation_input)?;
-            Ok(())
-        }
-        ExecMode::ClassicStaleBuildReplay {
-            stored_flow_path,
-            stored_flow_sha256,
-            stored_subflow_files,
-        } => {
-            if final_passed {
-                verify_unchanged_closure(
-                    &ctx.config.canonical_workspace_root,
-                    &exec_plan.flow_abs_path,
-                    &expected_closure_sha256,
-                    &expected_assertions_sha256,
-                )
-                .map_err(StoreError::ManifestChanged)?;
-                let _ = store.upsert_walk(&UpsertWalkInput {
-                    identity: identity.clone(),
-                    flow_path: stored_flow_path.clone(),
-                    flow_sha256: stored_flow_sha256.clone(),
-                    subflow_files: stored_subflow_files.clone(),
-                    legacy_closure: false,
-                    closure_sha256: None,
-                    validation: validation_input,
-                    exploration: None,
-                    repair_history: None,
-                })?;
-                recorded_for_new_build = true;
-            }
-            Ok(())
-        }
-    })();
-    let store_ms = store_t0.elapsed().as_millis() as u64;
-    store.close();
-
-    timing.store_ms = store_ms;
-    timing.total_ms = cmd_t0.elapsed().as_millis() as u64;
-
-    if let Err(err) = persist_res {
-        if let Some(ref rel) = written_immutable_path {
-            let _ = fs::remove_file(ctx.config.canonical_workspace_root.join(rel));
-        }
-        let (outcome, miss) = match &err {
-            StoreError::ManifestChanged(_) | StoreError::Core(CoreError::FlowChanged { .. }) => {
-                (RunOutcome::FlowChanged, Some(CacheMissReason::FlowChanged))
-            }
-            StoreError::Core(CoreError::AssertionHashChanged { .. }) => (
-                RunOutcome::AssertionsChanged,
-                Some(CacheMissReason::FlowChanged),
-            ),
-            _ => {
+        let store = match SqliteWalkStore::open_writable(store_options(&ctx.config)) {
+            Ok(s) => s,
+            Err(err) => {
                 return ToolDispatchResult::Response(tool_error(
                     &ctx.redaction,
                     err.code(),
@@ -1913,87 +1394,663 @@ async fn handle_deja_run(
                 ));
             }
         };
-        let payload = build_run_tool_payload(
+
+        let build_path = ctx
+            .config
+            .build_path
+            .as_ref()
+            .expect("validated build_path");
+
+        let fp_t0 = Instant::now();
+        let build_fp = match session.fingerprint_build(
+            &ctx.config.canonical_workspace_root,
+            build_path,
+            &ctx.config.platform,
+        ) {
+            Ok(fp) => fp,
+            Err(err) => {
+                store.close();
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "FINGERPRINT_ERROR",
+                    &format!("failed to fingerprint build: {err}"),
+                ));
+            }
+        };
+        let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
+        let identity = make_walk_identity(&ctx.config, &goal, build_fp.clone());
+
+        let driver_ctx = match ctx
+            .config
+            .driver_context_requiring_build(timeout_ms, Some(build_fp.clone()))
+        {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                store.close();
+                return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
+            }
+        };
+
+        let runtime = match ctx.factory.resolve_runtime(&driver_ctx, cancel).await {
+            Ok(rt) => rt,
+            Err(DriverError::Cancelled) => {
+                session.teardown_driver().await;
+                store.close();
+                return ToolDispatchResult::Cancelled;
+            }
+            Err(err) => {
+                store.close();
+                if cancel.is_cancelled() {
+                    session.teardown_driver().await;
+                    return ToolDispatchResult::Cancelled;
+                }
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "DRIVER_ERROR",
+                    &err.to_string(),
+                ));
+            }
+        };
+
+        if cancel.is_cancelled() {
+            session.teardown_driver().await;
+            store.close();
+            return ToolDispatchResult::Cancelled;
+        }
+
+        let plan = match plan_run_execution(
+            &ctx.config,
+            consumer.as_ref(),
+            &store,
+            &identity,
+            runtime.as_deref(),
+            verify,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                store.close();
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    err.code(),
+                    &err.to_string(),
+                ));
+            }
+        };
+
+        let exec_plan = match plan {
+            RunPlan::Refuse {
+                cache_status,
+                miss_reason,
+                outcome,
+                detail,
+                yaml_path,
+            } => {
+                store.close();
+                let total_ms = cmd_t0.elapsed().as_millis() as u64;
+                let timing = RunTimingBreakdown {
+                    build_fingerprint_ms,
+                    total_ms,
+                    ..RunTimingBreakdown::default()
+                };
+                let payload = build_run_tool_payload(
+                    ctx,
+                    RunCommand::Run,
+                    &identity,
+                    cache_status,
+                    Some(miss_reason),
+                    outcome,
+                    false,
+                    cmd_started_at,
+                    now_iso8601(),
+                    runtime,
+                    yaml_path,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![ctx.redaction.redact_str(&detail)],
+                    timing,
+                    &immutable_report_rel,
+                    None,
+                );
+                return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
+            }
+            RunPlan::Execute(ep) => *ep,
+        };
+
+        let closure = exec_plan.closure;
+        if let Err(msg) =
+            verify_closure_files_nofollow(&ctx.config.canonical_workspace_root, &closure)
+        {
+            store.close();
+            return ToolDispatchResult::Response(tool_error(
+                &ctx.redaction,
+                "PATH_CONFINEMENT",
+                &msg,
+            ));
+        }
+        if let Err(msg) =
+            validate_closure_app_id_confinement(&closure, &ctx.config.app_id, &ctx.config.env)
+        {
+            store.close();
+            return ToolDispatchResult::Response(tool_error(
+                &ctx.redaction,
+                "APP_ID_CONFINEMENT",
+                &msg,
+            ));
+        }
+        if let Err((code, msg)) = validate_closure_mcp_policy(
+            &closure,
+            &ctx.config.platform,
+            &ctx.config.app_id,
+            &mcp_screenshots_dir(&ctx.config),
+            &ctx.config.canonical_workspace_root,
+            &ctx.config.env,
+        ) {
+            store.close();
+            return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
+        }
+        if consumer.is_some()
+            && let Err(msg) = check_closure_forbidden_values(&closure, &ctx.config.forbidden_values)
+        {
+            store.close();
+            return ToolDispatchResult::Response(tool_error(
+                &ctx.redaction,
+                "FORBIDDEN_SECRET",
+                &msg,
+            ));
+        }
+
+        let main_sha256 = closure
+            .files
+            .iter()
+            .find(|f| f.path == closure.main)
+            .map(|f| f.sha256.clone())
+            .unwrap_or_default();
+        let expected_closure_sha256 = closure.sha256.clone();
+        let expected_assertions_sha256 = match assertions_sha256(&closure) {
+            Ok(h) => h,
+            Err(err) => {
+                store.close();
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "CLOSURE_ERROR",
+                    &err.to_string(),
+                ));
+            }
+        };
+        let assertion_count = count_assertions_in_closure(&closure).ok();
+
+        let driver_attach_ms = match ensure_warm_driver_and_install(
+            &mut session,
+            ctx.factory.as_ref(),
+            &driver_ctx,
+            &runtime,
+            Some(build_fp.as_str()),
+            cancel,
+        )
+        .await
+        {
+            Ok(ms) => ms,
+            Err(WarmAcquireError::Cancelled) => {
+                store.close();
+                return ToolDispatchResult::Cancelled;
+            }
+            Err(WarmAcquireError::Driver(msg)) => {
+                store.close();
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "DRIVER_ATTACH_FAILED",
+                    &msg,
+                ));
+            }
+        };
+
+        let max_extra_retries = retries_opt
+            .map(usize::from)
+            .or(if rerun_failed { Some(1) } else { None })
+            .unwrap_or_else(|| usize::from(ctx.config.retries).min(usize::from(MAX_MCP_RETRIES)));
+
+        let exec_t0 = Instant::now();
+        let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
+        let mut mid_retry_drift: Option<String> = None;
+
+        let first_attempt = {
+            let driver = session.driver.as_deref().expect("warm driver present");
+            execute_single_closure_attempt(
+                driver,
+                &ctx.config,
+                &closure,
+                timeout_ms,
+                &ctx.redaction,
+                cancel,
+            )
+            .await
+        };
+        if cancel.is_cancelled() {
+            session.teardown_driver().await;
+            store.close();
+            return ToolDispatchResult::Cancelled;
+        }
+        let first_passed = first_attempt.passed;
+        attempts_raw.push(first_attempt);
+
+        if !first_passed && max_extra_retries > 0 && !cancel.is_cancelled() {
+            let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
+            for _ in 0..max_extra_retries {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if let Err(drift_msg) = verify_unchanged_closure(
+                    &ctx.config.canonical_workspace_root,
+                    &exec_plan.flow_abs_path,
+                    &expected_closure_sha256,
+                    &expected_assertions_sha256,
+                ) {
+                    mid_retry_drift = Some(drift_msg);
+                    break;
+                }
+                let retry_attempt = {
+                    let driver = session.driver.as_deref().expect("warm driver present");
+                    execute_single_closure_attempt(
+                        driver,
+                        &ctx.config,
+                        &closure,
+                        timeout_ms,
+                        &ctx.redaction,
+                        cancel,
+                    )
+                    .await
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let retry_passed = retry_attempt.passed;
+                let retry_sig = failure_signature(retry_attempt.failure.as_ref());
+                attempts_raw.push(retry_attempt);
+                if retry_passed || retry_sig != first_sig {
+                    break;
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            session.teardown_driver().await;
+            store.close();
+            return ToolDispatchResult::Cancelled;
+        }
+
+        let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
+
+        if let Some(drift_msg) = mid_retry_drift {
+            store.close();
+            let total_ms = cmd_t0.elapsed().as_millis() as u64;
+            let timing = RunTimingBreakdown {
+                build_fingerprint_ms,
+                driver_attach_ms,
+                flow_exec_ms,
+                total_ms,
+                steps: attempts_raw[0].timing.steps.clone(),
+                ..RunTimingBreakdown::default()
+            };
+            let payload = build_run_tool_payload(
+                ctx,
+                RunCommand::Run,
+                &identity,
+                exec_plan.cache_status,
+                Some(CacheMissReason::FlowChanged),
+                RunOutcome::FlowChanged,
+                false,
+                cmd_started_at,
+                now_iso8601(),
+                runtime,
+                Some(exec_plan.display_flow_path),
+                Some(main_sha256),
+                assertion_count,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![ctx.redaction.redact_str(&drift_msg)],
+                timing,
+                &immutable_report_rel,
+                None,
+            );
+            return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
+        }
+
+        let first = &attempts_raw[0];
+        let (final_outcome, final_passed, is_flaky) = if first.passed {
+            (RunOutcome::Passed, true, false)
+        } else if attempts_raw.len() >= 2 {
+            let first_sig = failure_signature(first.failure.as_ref());
+            let differed = attempts_raw
+                .iter()
+                .skip(1)
+                .any(|a| a.passed || failure_signature(a.failure.as_ref()) != first_sig);
+            if differed {
+                (RunOutcome::Flaky, false, true)
+            } else {
+                (failure_run_outcome(first.failure.as_ref()), false, false)
+            }
+        } else {
+            (failure_run_outcome(first.failure.as_ref()), false, false)
+        };
+
+        let mut timing = RunTimingBreakdown {
+            build_fingerprint_ms,
+            driver_attach_ms,
+            warmup_ms: first.timing.warmup_ms,
+            flow_exec_ms,
+            store_ms: 0,
+            total_ms: cmd_t0.elapsed().as_millis() as u64,
+            steps: first.timing.steps.clone(),
+        };
+        let phase_timings_json = serde_json::to_string(&timing).ok();
+
+        let attempts_report = if attempts_raw.len() >= 2 {
+            Some(
+                attempts_raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| RunAttempt {
+                        attempt: (i + 1) as u8,
+                        passed: a.passed,
+                        started_at: a.started_at.clone(),
+                        ended_at: a.ended_at.clone(),
+                        duration_ms: a.duration_ms,
+                        failure: a.failure.clone(),
+                        artifacts: a.artifacts.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+
+        let visible_context = if final_passed {
+            None
+        } else {
+            first.visible_context.clone()
+        };
+        let failed_step = if final_passed {
+            None
+        } else {
+            first.failed_step.clone()
+        };
+
+        // Write the immutable report file FIRST (without updating `latest.json` yet) so SQLite
+        // records `report_path` ONLY when that immutable report file already exists on disk, while
+        // `latest.json` is published ONLY after persistence succeeds.
+        let pre_core_result = build_core_run_result(
             ctx,
             RunCommand::Run,
             &identity,
             exec_plan.cache_status,
-            miss,
-            outcome,
-            false,
+            exec_plan.miss_reason,
+            final_outcome,
+            final_passed,
+            cmd_started_at.clone(),
+            now_iso8601(),
+            Some(exec_plan.display_flow_path.clone()),
+            Some(main_sha256.clone()),
+            assertion_count,
+            if final_passed {
+                None
+            } else {
+                first.failure.clone()
+            },
+            Some(to_execution_result(first, Some(&closure))),
+            attempts_report.clone(),
+            first.errors.clone(),
+            &timing,
+            exec_plan.new_build_replay.clone(),
+        );
+        let (written_immutable_path, mut report_write_warning) = write_immutable_run_report(
+            ctx,
+            &pre_core_result,
+            runtime.as_deref(),
+            visible_context.as_ref(),
+            failed_step.as_ref(),
+            &timing,
+            &immutable_report_rel,
+        );
+
+        let store_t0 = Instant::now();
+        let validation_at = first.ended_at.clone();
+        let mut validation_input = RecordValidationInput::new(final_passed, validation_at)
+            .with_flaky(is_flaky)
+            .with_duration_ms(cmd_t0.elapsed().as_millis() as u64);
+        if let Some(ref rep_path) = written_immutable_path {
+            validation_input = validation_input.with_report_path(rep_path.clone());
+        }
+        if let Some(ref rt) = runtime {
+            validation_input = validation_input.with_runtime(rt.clone());
+        }
+        if let Some(origin) = exec_plan.validation_origin {
+            validation_input = validation_input.with_origin(origin);
+        }
+        if !final_passed && let Some(ref fail) = first.failure {
+            validation_input =
+                validation_input.with_failure_category(failure_category_wire(fail.category));
+        }
+        if let Some(ref pt_json) = phase_timings_json {
+            validation_input = validation_input.with_phase_timings_json(pt_json.clone());
+        }
+
+        let mut recorded_for_new_build = false;
+        let persist_res: Result<(), StoreError> = (|| match &exec_plan.mode {
+            ExecMode::ManifestVerify { flow_rel } => {
+                if final_passed {
+                    let cf = consumer.as_ref().expect("manifest mode");
+                    let _ = cf.save_verified_manifest_walk(
+                        &store,
+                        &SaveManifestWalkOptions {
+                            identity: identity.clone(),
+                            flow_path: flow_rel.clone(),
+                            expected_closure_sha256: expected_closure_sha256.clone(),
+                            expected_assertions_sha256: Some(expected_assertions_sha256.clone()),
+                            validation: validation_input,
+                            accept_assertion_change: false,
+                        },
+                    )?;
+                } else if exec_plan.closure_matches_manifest {
+                    let cf = consumer.as_ref().expect("manifest mode");
+                    let _ = cf.record_post_run_validation(
+                        &store,
+                        &PostRunValidationOptions {
+                            identity: identity.clone(),
+                            expected_closure_sha256: expected_closure_sha256.clone(),
+                            expected_assertions_sha256: expected_assertions_sha256.clone(),
+                            validation: validation_input,
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+            ExecMode::ManifestHit => {
+                let cf = consumer.as_ref().expect("manifest mode");
+                let _ = cf.record_post_run_validation(
+                    &store,
+                    &PostRunValidationOptions {
+                        identity: identity.clone(),
+                        expected_closure_sha256: expected_closure_sha256.clone(),
+                        expected_assertions_sha256: expected_assertions_sha256.clone(),
+                        validation: validation_input,
+                    },
+                )?;
+                Ok(())
+            }
+            ExecMode::ManifestReplayInPlace { miss_reason } => {
+                let cf = consumer.as_ref().expect("manifest mode");
+                if final_passed || *miss_reason == CacheMissReason::FailedValidation || is_flaky {
+                    let _ = cf.record_post_run_validation(
+                        &store,
+                        &PostRunValidationOptions {
+                            identity: identity.clone(),
+                            expected_closure_sha256: expected_closure_sha256.clone(),
+                            expected_assertions_sha256: expected_assertions_sha256.clone(),
+                            validation: validation_input,
+                        },
+                    )?;
+                    recorded_for_new_build = final_passed;
+                }
+                Ok(())
+            }
+            ExecMode::ClassicHit => {
+                let _ = store.record_validation(&identity, &validation_input)?;
+                Ok(())
+            }
+            ExecMode::ClassicStaleBuildReplay {
+                stored_flow_path,
+                stored_flow_sha256,
+                stored_subflow_files,
+            } => {
+                if final_passed {
+                    verify_unchanged_closure(
+                        &ctx.config.canonical_workspace_root,
+                        &exec_plan.flow_abs_path,
+                        &expected_closure_sha256,
+                        &expected_assertions_sha256,
+                    )
+                    .map_err(StoreError::ManifestChanged)?;
+                    let _ = store.upsert_walk(&UpsertWalkInput {
+                        identity: identity.clone(),
+                        flow_path: stored_flow_path.clone(),
+                        flow_sha256: stored_flow_sha256.clone(),
+                        subflow_files: stored_subflow_files.clone(),
+                        legacy_closure: false,
+                        closure_sha256: None,
+                        validation: validation_input,
+                        exploration: None,
+                        repair_history: None,
+                    })?;
+                    recorded_for_new_build = true;
+                }
+                Ok(())
+            }
+        })();
+        let store_ms = store_t0.elapsed().as_millis() as u64;
+        store.close();
+
+        timing.store_ms = store_ms;
+        timing.total_ms = cmd_t0.elapsed().as_millis() as u64;
+
+        if let Err(err) = persist_res {
+            if let Some(ref rel) = written_immutable_path {
+                let _ = fs::remove_file(ctx.config.canonical_workspace_root.join(rel));
+            }
+            let (outcome, miss) = match &err {
+                StoreError::ManifestChanged(_)
+                | StoreError::Core(CoreError::FlowChanged { .. }) => {
+                    (RunOutcome::FlowChanged, Some(CacheMissReason::FlowChanged))
+                }
+                StoreError::Core(CoreError::AssertionHashChanged { .. }) => (
+                    RunOutcome::AssertionsChanged,
+                    Some(CacheMissReason::FlowChanged),
+                ),
+                _ => {
+                    return ToolDispatchResult::Response(tool_error(
+                        &ctx.redaction,
+                        err.code(),
+                        &err.to_string(),
+                    ));
+                }
+            };
+            let payload = build_run_tool_payload(
+                ctx,
+                RunCommand::Run,
+                &identity,
+                exec_plan.cache_status,
+                miss,
+                outcome,
+                false,
+                cmd_started_at,
+                now_iso8601(),
+                runtime,
+                Some(exec_plan.display_flow_path),
+                Some(main_sha256),
+                assertion_count,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![ctx.redaction.redact_str(&err.to_string())],
+                timing,
+                &immutable_report_rel,
+                None,
+            );
+            return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
+        }
+
+        let new_build_replay = exec_plan.new_build_replay.map(|mut nb| {
+            nb.recorded_for_new_build = recorded_for_new_build;
+            nb
+        });
+
+        let core_result = build_core_run_result(
+            ctx,
+            RunCommand::Run,
+            &identity,
+            exec_plan.cache_status,
+            exec_plan.miss_reason,
+            final_outcome,
+            final_passed,
             cmd_started_at,
             now_iso8601(),
-            runtime,
             Some(exec_plan.display_flow_path),
             Some(main_sha256),
             assertion_count,
-            None,
-            None,
-            None,
-            None,
-            vec![ctx.redaction.redact_str(&err.to_string())],
-            timing,
-            &immutable_report_rel,
-            None,
-        );
-        return ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false));
-    }
-
-    let new_build_replay = exec_plan.new_build_replay.map(|mut nb| {
-        nb.recorded_for_new_build = recorded_for_new_build;
-        nb
-    });
-
-    let core_result = build_core_run_result(
-        ctx,
-        RunCommand::Run,
-        &identity,
-        exec_plan.cache_status,
-        exec_plan.miss_reason,
-        final_outcome,
-        final_passed,
-        cmd_started_at,
-        now_iso8601(),
-        Some(exec_plan.display_flow_path),
-        Some(main_sha256),
-        assertion_count,
-        if final_passed {
-            None
-        } else {
-            first.failure.clone()
-        },
-        Some(to_execution_result(first, Some(&closure))),
-        attempts_report,
-        first.errors.clone(),
-        &timing,
-        new_build_replay,
-    );
-
-    if written_immutable_path.is_some()
-        && let Some(warn) = publish_final_run_report(
-            ctx,
-            &core_result,
-            runtime.as_deref(),
-            visible_context.as_ref(),
+            if final_passed {
+                None
+            } else {
+                first.failure.clone()
+            },
+            Some(to_execution_result(first, Some(&closure))),
+            attempts_report,
+            first.errors.clone(),
             &timing,
-            &immutable_report_rel,
-        )
-    {
-        report_write_warning = Some(warn);
+            new_build_replay,
+        );
+
+        if written_immutable_path.is_some()
+            && let Some(warn) = publish_final_run_report(
+                ctx,
+                &core_result,
+                runtime.as_deref(),
+                visible_context.as_ref(),
+                failed_step.as_ref(),
+                &timing,
+                &immutable_report_rel,
+            )
+        {
+            report_write_warning = Some(warn);
+        }
+
+        let payload = assemble_run_tool_payload(
+            core_result,
+            runtime,
+            visible_context,
+            failed_step,
+            report_write_warning.into_iter().collect(),
+            timing,
+            written_immutable_path,
+        );
+
+        // Valid schema-1 `RunResult` payloads (including failed or flaky replays) return `isError: false`;
+        // `isError: true` is reserved strictly for tool-level errors preventing a replay result.
+        ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false))
     }
-
-    let payload = assemble_run_tool_payload(
-        core_result,
-        runtime,
-        visible_context,
-        report_write_warning.into_iter().collect(),
-        timing,
-        written_immutable_path,
-    );
-
-    // Valid schema-1 `RunResult` payloads (including failed or flaky replays) return `isError: false`;
-    // `isError: true` is reserved strictly for tool-level errors preventing a replay result.
-    ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false))
+    .await;
+    // Release the daemon lease while this request still holds `exec_mutex` (DEJA-78), so
+    // a queued request that is cancelled before taking the lock never waits on cleanup.
+    session.release_daemon_lease_if_any().await;
+    res
 }
 
 fn plan_run_execution(
@@ -2340,6 +2397,9 @@ struct McpRunPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime: Option<String>,
     timing: RunTimingBreakdown,
+    /// Failing step of the same attempt that supplies `failure`; absent when the run passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_step: Option<FailedStepReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visible_elements: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2350,6 +2410,14 @@ struct McpRunPayload {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remembered: Option<bool>,
+}
+
+/// Redact the flow path of a [`FailedStepReport`]; its other fields never hold user text.
+fn redact_failed_step(redaction: &RedactionContext, step: &FailedStepReport) -> FailedStepReport {
+    FailedStepReport {
+        flow_file: step.flow_file.as_deref().map(|f| redaction.redact_str(f)),
+        ..step.clone()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2381,6 +2449,7 @@ fn build_core_run_result(
                 kind: ArtifactKind::Yaml,
                 path: p.clone(),
                 sha256: yaml_sha256.clone(),
+                attempt: None,
             }]
         })
         .unwrap_or_default();
@@ -2422,6 +2491,7 @@ fn serialize_redacted_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
 ) -> Result<Value, String> {
     let mut report_val = serde_json::to_value(core_report).map_err(|err| {
@@ -2440,6 +2510,11 @@ fn serialize_redacted_run_report(
         {
             obj.insert("visibleContext".to_string(), vc_val);
         }
+        if let Some(step) = failed_step
+            && let Ok(step_val) = serde_json::to_value(redact_failed_step(&ctx.redaction, step))
+        {
+            obj.insert("failedStep".to_string(), step_val);
+        }
     }
     Ok(ctx.redaction.redact_json(&report_val))
 }
@@ -2449,14 +2524,21 @@ fn write_immutable_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> (Option<String>, Option<String>) {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return (None, Some(warn)),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return (None, Some(warn)),
+    };
     match write_immutable_report_only(
         &ctx.config.canonical_workspace_root,
         immutable_report_rel,
@@ -2478,14 +2560,21 @@ fn publish_final_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> Option<String> {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return Some(warn),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return Some(warn),
+    };
     if let Err(err) = write_internal_reports(
         &ctx.config.canonical_workspace_root,
         ctx.config.store_id.as_deref(),
@@ -2504,14 +2593,21 @@ fn write_run_report(
     core_report: &RunResult,
     runtime: Option<&str>,
     visible_context: Option<&VisibleContext>,
+    failed_step: Option<&FailedStepReport>,
     timing: &RunTimingBreakdown,
     immutable_report_rel: &str,
 ) -> (Option<String>, Option<String>) {
-    let redacted_report =
-        match serialize_redacted_run_report(ctx, core_report, runtime, visible_context, timing) {
-            Ok(val) => val,
-            Err(warn) => return (None, Some(warn)),
-        };
+    let redacted_report = match serialize_redacted_run_report(
+        ctx,
+        core_report,
+        runtime,
+        visible_context,
+        failed_step,
+        timing,
+    ) {
+        Ok(val) => val,
+        Err(warn) => return (None, Some(warn)),
+    };
     match write_internal_reports(
         &ctx.config.canonical_workspace_root,
         ctx.config.store_id.as_deref(),
@@ -2533,6 +2629,7 @@ fn assemble_run_tool_payload(
     core_result: RunResult,
     runtime: Option<String>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     warnings: Vec<String>,
     timing: RunTimingBreakdown,
     written_report_path: Option<String>,
@@ -2551,6 +2648,7 @@ fn assemble_run_tool_payload(
         result: core_result,
         runtime,
         timing,
+        failed_step,
         visible_elements,
         visible_elements_truncated,
         report_path: written_report_path,
@@ -2577,6 +2675,7 @@ fn build_run_tool_payload(
     assertions: Option<u64>,
     failure: Option<WalkFailure>,
     visible_context: Option<VisibleContext>,
+    failed_step: Option<FailedStepReport>,
     execution: Option<ExecutionResult>,
     attempts: Option<Vec<RunAttempt>>,
     errors: Vec<String>,
@@ -2610,6 +2709,7 @@ fn build_run_tool_payload(
         &core_result,
         runtime.as_deref(),
         visible_context.as_ref(),
+        failed_step.as_ref(),
         &timing,
         immutable_report_rel,
     );
@@ -2618,6 +2718,7 @@ fn build_run_tool_payload(
         core_result,
         runtime,
         visible_context,
+        failed_step,
         report_write_warning.into_iter().collect(),
         timing,
         written_report_path,
@@ -2691,6 +2792,9 @@ async fn handle_deja_remember(
         session.teardown_driver().await;
         return ToolDispatchResult::Cancelled;
     }
+    // Every `return` below exits only this block, so the lease is always released before
+    // `exec_mutex` is dropped.
+    let res: ToolDispatchResult = async {
 
     let cmd_started_at = now_iso8601();
     let cmd_t0 = Instant::now();
@@ -2924,6 +3028,7 @@ async fn handle_deja_remember(
                 None,
                 None,
                 None,
+                None,
                 vec![format!(
                     "the flow's assertions changed (manifest {}, now {}); review and run `deja remember --accept-assertion-change` from the CLI",
                     ex.assertions_sha256, expected_assertions_sha256
@@ -3078,6 +3183,7 @@ async fn handle_deja_remember(
             None,
             None,
             None,
+            None,
             vec![ctx.redaction.redact_str(&drift_msg)],
             timing,
             &immutable_report_rel,
@@ -3125,6 +3231,7 @@ async fn handle_deja_remember(
             assertion_count,
             last_attempt.failure.clone(),
             last_attempt.visible_context.clone(),
+            last_attempt.failed_step.clone(),
             Some(to_execution_result(last_attempt, Some(&closure))),
             attempts_report,
             last_attempt.errors.clone(),
@@ -3162,6 +3269,7 @@ async fn handle_deja_remember(
             Some(candidate_rel),
             Some(main_sha256),
             assertion_count,
+            None,
             None,
             None,
             Some(to_execution_result(last_attempt, Some(&closure))),
@@ -3202,6 +3310,7 @@ async fn handle_deja_remember(
         ctx,
         &pre_core_result,
         runtime.as_deref(),
+        None,
         None,
         &timing,
         &immutable_report_rel,
@@ -3292,6 +3401,7 @@ async fn handle_deja_remember(
                     assertion_count,
                     None,
                     None,
+                    None,
                     Some(to_execution_result(last_attempt, Some(&closure))),
                     None,
                     vec![ctx.redaction.redact_str(&err.to_string())],
@@ -3336,6 +3446,7 @@ async fn handle_deja_remember(
             &core_result,
             runtime.as_deref(),
             None,
+            None,
             &timing,
             &immutable_report_rel,
         )
@@ -3347,12 +3458,19 @@ async fn handle_deja_remember(
         core_result,
         runtime,
         None,
+        None,
         report_write_warning.into_iter().collect(),
         timing,
         written_immutable_path,
     );
 
     ToolDispatchResult::Response(tool_response(&ctx.redaction, payload, false))
+    }
+    .await;
+    // Release the daemon lease while this request still holds `exec_mutex` (DEJA-78), so
+    // a queued request that is cancelled before taking the lock never waits on cleanup.
+    session.release_daemon_lease_if_any().await;
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -3511,206 +3629,235 @@ async fn handle_deja_exec_batch(
         session.teardown_driver().await;
         return ToolDispatchResult::Cancelled;
     }
+    // Every `return` below exits only this block, so the lease is always released before
+    // `exec_mutex` is dropped.
+    let res: ToolDispatchResult = async {
+        let build_path = ctx
+            .config
+            .build_path
+            .as_ref()
+            .expect("validated build_path");
 
-    let build_path = ctx
-        .config
-        .build_path
-        .as_ref()
-        .expect("validated build_path");
+        let t0 = Instant::now();
+        let fp_t0 = Instant::now();
+        let current_fp = match session.fingerprint_build(
+            &ctx.config.canonical_workspace_root,
+            build_path,
+            &ctx.config.platform,
+        ) {
+            Ok(fp) => fp,
+            Err(err) => {
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "FINGERPRINT_ERROR",
+                    &format!("failed to fingerprint build: {err}"),
+                ));
+            }
+        };
+        let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
 
-    let t0 = Instant::now();
-    let fp_t0 = Instant::now();
-    let current_fp = match session.fingerprint_build(
-        &ctx.config.canonical_workspace_root,
-        build_path,
-        &ctx.config.platform,
-    ) {
-        Ok(fp) => fp,
-        Err(err) => {
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "FINGERPRINT_ERROR",
-                &format!("failed to fingerprint build: {err}"),
-            ));
-        }
-    };
-    let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
+        let driver_ctx = match ctx
+            .config
+            .driver_context_for_batch(timeout_ms, Some(current_fp.clone()))
+        {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
+            }
+        };
 
-    let driver_ctx = match ctx
-        .config
-        .driver_context_for_batch(timeout_ms, Some(current_fp.clone()))
-    {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            return ToolDispatchResult::Response(tool_error(&ctx.redaction, code, &msg));
-        }
-    };
-
-    let runtime = match ctx.factory.resolve_runtime(&driver_ctx, cancel).await {
-        Ok(rt) => rt,
-        Err(DriverError::Cancelled) => {
-            session.teardown_driver().await;
-            return ToolDispatchResult::Cancelled;
-        }
-        Err(err) => {
-            if cancel.is_cancelled() {
+        let runtime = match ctx.factory.resolve_runtime(&driver_ctx, cancel).await {
+            Ok(rt) => rt,
+            Err(DriverError::Cancelled) => {
                 session.teardown_driver().await;
                 return ToolDispatchResult::Cancelled;
             }
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "DRIVER_ERROR",
-                &err.to_string(),
-            ));
-        }
-    };
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    session.teardown_driver().await;
+                    return ToolDispatchResult::Cancelled;
+                }
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "DRIVER_ERROR",
+                    &err.to_string(),
+                ));
+            }
+        };
 
-    let driver_attach_ms = match ensure_warm_driver_and_install(
-        &mut session,
-        ctx.factory.as_ref(),
-        &driver_ctx,
-        &runtime,
-        Some(current_fp.as_str()),
-        cancel,
-    )
-    .await
-    {
-        Ok(ms) => ms,
-        Err(WarmAcquireError::Cancelled) => return ToolDispatchResult::Cancelled,
-        Err(WarmAcquireError::Driver(msg)) => {
-            return ToolDispatchResult::Response(tool_error(
-                &ctx.redaction,
-                "DRIVER_ATTACH_FAILED",
-                &msg,
-            ));
-        }
-    };
-
-    let attempt_screenshots_dir = allocate_mcp_attempt_screenshots_dir(&ctx.config);
-    if parsed_flow_has_take_screenshot(&parsed)
-        && let Err(err) = create_confined_private_dir(
-            &ctx.config.canonical_workspace_root,
-            &attempt_screenshots_dir,
+        let driver_attach_ms = match ensure_warm_driver_and_install(
+            &mut session,
+            ctx.factory.as_ref(),
+            &driver_ctx,
+            &runtime,
+            Some(current_fp.as_str()),
+            cancel,
         )
-    {
-        return ToolDispatchResult::Response(tool_error(
-            &ctx.redaction,
-            "PATH_CONFINEMENT",
-            &format!("failed to create confined screenshot directory: {err}"),
-        ));
-    }
+        .await
+        {
+            Ok(ms) => ms,
+            Err(WarmAcquireError::Cancelled) => return ToolDispatchResult::Cancelled,
+            Err(WarmAcquireError::Driver(msg)) => {
+                return ToolDispatchResult::Response(tool_error(
+                    &ctx.redaction,
+                    "DRIVER_ATTACH_FAILED",
+                    &msg,
+                ));
+            }
+        };
 
-    let mut exec_cfg = FlowExecutionConfig::new(ctx.config.canonical_workspace_root.clone());
-    exec_cfg.app_id_override = Some(ctx.config.app_id.clone());
-    exec_cfg.env = ctx.config.env.clone();
-    exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
-    exec_cfg.redactor = ctx.redaction.redactor.clone();
-    exec_cfg.provider_redactor = ctx.redaction.provider.clone();
-    exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
-    exec_cfg.screenshot_confine_to_dir = true;
-    exec_cfg.screenshot_no_clobber = true;
-    exec_cfg.capture_final_visible_context = observe_final;
-
-    let exec_t0 = Instant::now();
-    let outcome = {
-        let driver = session.driver.as_deref().expect("warm driver present");
-        FlowExecutor::new(exec_cfg)
-            .execute_yaml(driver, &yaml_source, cancel)
-            .await
-    };
-    if cancel.is_cancelled() {
-        session.teardown_driver().await;
-        return ToolDispatchResult::Cancelled;
-    }
-
-    let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
-    let total_ms = t0.elapsed().as_millis() as u64;
-    let timing = RunTimingBreakdown {
-        build_fingerprint_ms,
-        driver_attach_ms,
-        warmup_ms: outcome.timing.warmup_ms,
-        flow_exec_ms,
-        store_ms: 0,
-        total_ms,
-        steps: outcome.timing.steps.clone(),
-    };
-
-    let visible_context = if outcome.passed {
-        outcome
-            .final_visible_context
-            .as_ref()
-            .map(|vc| ctx.redaction.redact_visible_context(vc))
-    } else {
-        outcome
-            .failed_step
-            .as_ref()
-            .and_then(|s| s.visible_context.as_ref())
-            .map(|vc| ctx.redaction.redact_visible_context(vc))
-    };
-
-    let mut errors: Vec<String> = Vec::new();
-    if let Some(ref step) = outcome.failed_step
-        && !step.message.is_empty()
-    {
-        errors.push(truncate_chars(
-            &ctx.redaction.redact_str(&step.message),
-            MAX_OUTPUT_TAIL_CHARS,
-        ));
-    }
-    for hook_err in outcome.hook_errors.iter().take(MAX_OUTPUT_TAIL_ITEMS) {
-        if errors.len() >= MAX_OUTPUT_TAIL_ITEMS {
-            break;
+        let attempt_screenshots_dir = allocate_mcp_attempt_screenshots_dir(&ctx.config);
+        if parsed_flow_has_take_screenshot(&parsed)
+            && let Err(err) = create_confined_private_dir(
+                &ctx.config.canonical_workspace_root,
+                &attempt_screenshots_dir,
+            )
+        {
+            return ToolDispatchResult::Response(tool_error(
+                &ctx.redaction,
+                "PATH_CONFINEMENT",
+                &format!("failed to create confined screenshot directory: {err}"),
+            ));
         }
-        errors.push(truncate_chars(
-            &ctx.redaction.redact_str(hook_err),
-            MAX_OUTPUT_TAIL_CHARS,
-        ));
-    }
 
-    let screenshots: Vec<String> = outcome
-        .screenshots
-        .iter()
-        .map(|p| workspace_relative_display(&ctx.config.canonical_workspace_root, p))
-        .collect();
+        let mut exec_cfg = FlowExecutionConfig::new(ctx.config.canonical_workspace_root.clone());
+        exec_cfg.app_id_override = Some(ctx.config.app_id.clone());
+        exec_cfg.env = ctx.config.env.clone();
+        exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+        apply_action_fail_fast_min_wait(&mut exec_cfg, ctx.config.action_fail_fast_min_wait_ms);
+        exec_cfg.redactor = ctx.redaction.redactor.clone();
+        exec_cfg.provider_redactor = ctx.redaction.provider.clone();
+        exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
+        exec_cfg.screenshot_confine_to_dir = true;
+        exec_cfg.screenshot_no_clobber = true;
+        exec_cfg.capture_final_visible_context = observe_final;
+        exec_cfg.allow_system_clipboard = false;
+        let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
-    let mut out = Map::new();
-    out.insert("passed".to_string(), Value::Bool(outcome.passed));
-    out.insert(
-        "stepsExecuted".to_string(),
-        json!(outcome.timing.steps.len()),
-    );
-    out.insert(
-        "assertionsExecuted".to_string(),
-        json!(outcome.assertions_executed),
-    );
-    out.insert("durationMs".to_string(), json!(total_ms));
-    out.insert("steps".to_string(), json!(outcome.timing.steps));
-    out.insert("timing".to_string(), json!(timing));
-    if let Some(rt) = runtime {
-        out.insert("runtime".to_string(), Value::String(rt));
-    }
-    if let Some(vc) = visible_context {
-        out.insert("visibleElements".to_string(), json!(vc.items()));
+        let exec_t0 = Instant::now();
+        let outcome = {
+            let driver = session.driver.as_deref().expect("warm driver present");
+            FlowExecutor::new(exec_cfg)
+                .execute_yaml(driver, &yaml_source, cancel)
+                .await
+        };
+        if cancel.is_cancelled() {
+            session.teardown_driver().await;
+            return ToolDispatchResult::Cancelled;
+        }
+
+        let redaction = ctx.redaction.with_runtime_secrets(&runtime_secrets);
+        let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
+        let total_ms = t0.elapsed().as_millis() as u64;
+        let timing = RunTimingBreakdown {
+            build_fingerprint_ms,
+            driver_attach_ms,
+            warmup_ms: outcome.timing.warmup_ms,
+            flow_exec_ms,
+            store_ms: 0,
+            total_ms,
+            steps: outcome.timing.steps.clone(),
+        };
+
+        let visible_context = if outcome.passed {
+            outcome
+                .final_visible_context
+                .as_ref()
+                .map(|vc| redaction.redact_visible_context(vc))
+        } else {
+            outcome
+                .failed_step
+                .as_ref()
+                .and_then(|s| s.visible_context.as_ref())
+                .map(|vc| redaction.redact_visible_context(vc))
+        };
+
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(ref step) = outcome.failed_step
+            && !step.message.is_empty()
+        {
+            errors.push(truncate_chars(
+                &redaction.redact_str(&step.message),
+                MAX_OUTPUT_TAIL_CHARS,
+            ));
+        }
+        for hook_err in outcome.hook_errors.iter().take(MAX_OUTPUT_TAIL_ITEMS) {
+            if errors.len() >= MAX_OUTPUT_TAIL_ITEMS {
+                break;
+            }
+            errors.push(truncate_chars(
+                &redaction.redact_str(hook_err),
+                MAX_OUTPUT_TAIL_CHARS,
+            ));
+        }
+
+        let screenshots: Vec<String> = outcome
+            .screenshots
+            .iter()
+            .map(|p| workspace_relative_display(&ctx.config.canonical_workspace_root, p))
+            .collect();
+
+        let mut out = Map::new();
+        out.insert("passed".to_string(), Value::Bool(outcome.passed));
         out.insert(
-            "visibleElementsTruncated".to_string(),
-            Value::Bool(vc.is_truncated()),
+            "stepsExecuted".to_string(),
+            json!(outcome.timing.steps.len()),
         );
-    }
-    if let Some(failure) = outcome.failure {
-        out.insert("failure".to_string(), json!(failure));
-    }
-    if !errors.is_empty() {
-        out.insert("errors".to_string(), json!(errors));
-    }
-    if !screenshots.is_empty() {
-        out.insert("screenshots".to_string(), json!(screenshots));
-    }
+        out.insert(
+            "assertionsExecuted".to_string(),
+            json!(outcome.assertions_executed),
+        );
+        out.insert("durationMs".to_string(), json!(total_ms));
+        out.insert("steps".to_string(), json!(outcome.timing.steps));
+        out.insert("timing".to_string(), json!(timing));
+        if let Some(rt) = runtime {
+            out.insert("runtime".to_string(), Value::String(rt));
+        }
+        if let Some(vc) = visible_context {
+            out.insert("visibleElements".to_string(), json!(vc.items()));
+            out.insert(
+                "visibleElementsTruncated".to_string(),
+                Value::Bool(vc.is_truncated()),
+            );
+        }
+        if let Some(failure) = outcome.failure {
+            out.insert("failure".to_string(), json!(failure));
+        }
+        if let Some(ref step) = outcome.failed_step {
+            let mut step = redact_failed_step(&redaction, &step.to_report());
+            if steps_val.is_array() {
+                // Array steps are re-serialized onto one line, so a line number means nothing.
+                step.flow_line = None;
+            }
+            out.insert("failedStep".to_string(), json!(step));
+        }
+        if !errors.is_empty() {
+            out.insert("errors".to_string(), json!(errors));
+        }
+        if !outcome.script_logs.is_empty() {
+            let logs: Vec<String> = outcome
+                .script_logs
+                .iter()
+                .take(MAX_OUTPUT_TAIL_ITEMS)
+                .map(|line| truncate_chars(&redaction.redact_str(line), MAX_OUTPUT_TAIL_CHARS))
+                .collect();
+            out.insert("scriptLogs".to_string(), json!(logs));
+        }
+        if !screenshots.is_empty() {
+            out.insert("screenshots".to_string(), json!(screenshots));
+        }
 
-    ToolDispatchResult::Response(tool_response(
-        &ctx.redaction,
-        Value::Object(out),
-        !outcome.passed,
-    ))
+        ToolDispatchResult::Response(tool_response(
+            &redaction,
+            Value::Object(out),
+            !outcome.passed,
+        ))
+    }
+    .await;
+    // Release the daemon lease while this request still holds `exec_mutex` (DEJA-78), so
+    // a queued request that is cancelled before taking the lock never waits on cleanup.
+    session.release_daemon_lease_if_any().await;
+    res
 }
 
 fn validate_remember_entry_header(
@@ -4195,16 +4342,34 @@ fn check_mcp_steps_recursive(
                         .to_string(),
                 ));
             }
-            FlowStep::OpenLink(ol) => {
+            FlowStep::AirplaneMode(_) => {
+                return Err((
+                    "DEVICE_WIDE_COMMAND_FORBIDDEN",
+                    format!(
+                        "device-wide `{}` is forbidden in app-confined MCP flows",
+                        step.command_name()
+                    ),
+                ));
+            }
+            FlowStep::RunScript(_) if !allow_file_and_media => {
+                return Err((
+                    "CONFINEMENT_ERROR",
+                    "`runScript` is not allowed in `deja_exec_batch`; use `evalScript`, or `deja_remember` with a workspace flow"
+                        .to_string(),
+                ));
+            }
+            FlowStep::OpenLink(OpenLinkStep { link: url, .. })
+            | FlowStep::OpenBrowser(OpenBrowserStep { url, .. }) => {
+                let command = step.command_name();
                 if platform != "web" {
                     return Err((
                         "DEVICE_WIDE_COMMAND_FORBIDDEN",
                         format!(
-                            "`openLink` is forbidden in app-confined MCP flows on `{platform}` because it can open external apps outside `{expected_app_id}`"
+                            "`{command}` is forbidden in app-confined MCP flows on `{platform}` because it can open external apps outside `{expected_app_id}`"
                         ),
                     ));
                 }
-                validate_web_open_link_origin(&ol.link, expected_app_id, env_stack)?;
+                validate_web_open_link_origin(command, url, expected_app_id, env_stack)?;
             }
             FlowStep::RunFlow(rf) => {
                 let mut child_frame = BTreeMap::new();
@@ -4370,11 +4535,12 @@ fn check_mcp_steps_recursive(
 }
 
 fn validate_web_open_link_origin(
+    command: &str,
     raw_link: &str,
     expected_app_id: &str,
     env_stack: &EnvStack,
 ) -> Result<(), (&'static str, String)> {
-    let resolved = resolve_static_template(raw_link, env_stack, "openLink")
+    let resolved = resolve_static_template(raw_link, env_stack, command)
         .map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
 
     let Some(expected_origin) = parse_loopback_origin(expected_app_id) else {
@@ -4389,7 +4555,7 @@ fn validate_web_open_link_origin(
         return Err((
             "APP_ID_CONFINEMENT",
             format!(
-                "openLink target `{resolved}` must be a loopback http:// or https:// URL matching `{expected_app_id}`"
+                "{command} target `{resolved}` must be a loopback http:// or https:// URL matching `{expected_app_id}`"
             ),
         ));
     };
@@ -4397,7 +4563,7 @@ fn validate_web_open_link_origin(
         return Err((
             "APP_ID_CONFINEMENT",
             format!(
-                "openLink target `{resolved}` escapes configured web origin `{expected_app_id}`"
+                "{command} target `{resolved}` escapes configured web origin `{expected_app_id}`"
             ),
         ));
     }
@@ -4548,4 +4714,29 @@ fn handle_deja_explore(ctx: &ToolContext, raw_args: Value) -> ToolDispatchResult
         "UNSUPPORTED_PHASE",
         "Graph exploration lands in DEJA-71",
     ))
+}
+
+/// Applies the CLI-validated `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` override (DEJA-88) so MCP flow
+/// runs wait for late action targets exactly like `deja run`.
+fn apply_action_fail_fast_min_wait(exec_cfg: &mut FlowExecutionConfig, override_ms: Option<u64>) {
+    if let Some(ms) = override_ms {
+        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms.min(30_000));
+    }
+}
+
+#[cfg(test)]
+mod deja88_tests {
+    use super::*;
+
+    #[test]
+    fn action_fail_fast_min_wait_override_applies_to_flow_config() {
+        let mut cfg = FlowExecutionConfig::new(std::path::PathBuf::from("."));
+        let default = cfg.action_fail_fast_min_wait;
+        apply_action_fail_fast_min_wait(&mut cfg, None);
+        assert_eq!(cfg.action_fail_fast_min_wait, default);
+        apply_action_fail_fast_min_wait(&mut cfg, Some(5_000));
+        assert_eq!(cfg.action_fail_fast_min_wait, Duration::from_millis(5_000));
+        apply_action_fail_fast_min_wait(&mut cfg, Some(0));
+        assert_eq!(cfg.action_fail_fast_min_wait, Duration::ZERO);
+    }
 }

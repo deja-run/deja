@@ -1,9 +1,12 @@
 //! Déjà CLI subcommand implementations.
 
 pub mod changed_from;
+pub mod completions;
+pub mod daemon;
 pub mod doctor;
 pub mod engine;
 pub mod exec_common;
+pub mod failure_evidence;
 pub mod gate;
 pub mod guide;
 pub mod inspect;
@@ -14,3 +17,6 @@ pub mod migrate;
 pub mod remember;
 pub mod run;
 pub mod run_batch;
+pub mod runner;
+pub mod stats;
+pub mod test_suite;

@@ -12,10 +12,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use deja_core::{
-    Goal, ManifestWalk, StaleBuildPolicy, StoredWalk, YamlValue, collect_flow_closure,
-    normalize_goal, parse_yaml_documents, spelling_key,
+    Goal, ManifestWalk, StaleBuildPolicy, StoredWalk, collect_flow_closure, normalize_goal,
+    spelling_key,
 };
-use deja_store::{ConsumerFlows, SqliteWalkStore, ValidationRunRecord};
+use deja_flow::FlowFrontmatter;
+use deja_store::{ConsumerFlows, SqliteWalkStore, ValidationRunRecord, parse_rfc3339_utc};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +67,27 @@ pub fn validate_git_ref_syntax(git_ref: &str) -> Result<&str, String> {
     Ok(git_ref)
 }
 
+/// Shared arguments of every selection diff, immune to user and repository git config:
+/// `diff.relative` must not strip the workspace prefix, and neither `diff.ignoreSubmodules` nor
+/// `submodule.<name>.ignore` (which `.gitmodules` can set) may hide a changed gitlink.
+const RAW_DIFF_ARGS: [&str; 9] = [
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "diff.renames=false",
+    "diff",
+    "--raw",
+    "--no-renames",
+    "--no-relative",
+    "--ignore-submodules=none",
+];
+
+fn raw_diff_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args: Vec<&'a str> = RAW_DIFF_ARGS.to_vec();
+    args.extend_from_slice(extra);
+    args
+}
+
 #[derive(Debug)]
 enum GitRunError {
     Cancelled,
@@ -108,7 +130,8 @@ struct ClassicWalkEntry {
 #[derive(Debug)]
 struct GoalClosureInfo {
     closure_files: Vec<String>,
-    header_tags: Vec<String>,
+    /// Front-matter `tags`, or `None` when a header cannot be read (then any tag might match).
+    header_tags: Option<Vec<String>>,
 }
 
 /// Resolve git diff state against `base_ref` and select affected candidate goals.
@@ -390,11 +413,12 @@ fn affected_source_rule_matches_goal(
     {
         return true;
     }
+    // Unreadable tags fail closed: the flow counts as carrying the tag.
     !rule.tag_key.is_empty()
         && info
             .header_tags
-            .iter()
-            .any(|tag| tag.trim() == rule.tag_key)
+            .as_ref()
+            .is_none_or(|tags| tags.iter().any(|tag| tag.trim() == rule.tag_key))
 }
 
 fn resolve_goal_closure_info(
@@ -450,44 +474,10 @@ fn resolve_goal_closure_info(
                 continue;
             }
 
-            // 1. Every passing run recorded on the current build fingerprint across ALL runtimes.
-            for run in &entry.runs {
-                if run.passed && run.build_fingerprint == build_fingerprint {
-                    candidate_flow_paths.insert(run.flow_path.clone());
-                    if let Some(ref subflows) = run.subflow_files {
-                        for sf in subflows {
-                            recorded_subflow_paths.insert(sf.path.clone());
-                        }
-                    }
-                }
-            }
-
-            // 2. When `staleBuild: "replay-last-verified"` is active, include the latest passing
-            //    run per distinct runtime (plus the overall latest passing run) across prior builds.
-            if allow_stale_replay {
-                let mut latest_by_runtime: BTreeMap<Option<&str>, &ValidationRunRecord> =
-                    BTreeMap::new();
-                for run in &entry.runs {
-                    if !run.passed {
-                        continue;
-                    }
-                    let rt_key = run.runtime.as_deref();
-                    latest_by_runtime
-                        .entry(rt_key)
-                        .and_modify(|existing| {
-                            if run.validated_at > existing.validated_at {
-                                *existing = run;
-                            }
-                        })
-                        .or_insert(run);
-                }
-                for run in latest_by_runtime.into_values() {
-                    candidate_flow_paths.insert(run.flow_path.clone());
-                    if let Some(ref subflows) = run.subflow_files {
-                        for sf in subflows {
-                            recorded_subflow_paths.insert(sf.path.clone());
-                        }
-                    }
+            for run in replayable_runs(&entry.runs, build_fingerprint, allow_stale_replay) {
+                candidate_flow_paths.insert(run.flow_path.clone());
+                for sf in run.subflow_files.iter().flatten() {
+                    recorded_subflow_paths.insert(sf.path.clone());
                 }
             }
         }
@@ -499,7 +489,7 @@ fn resolve_goal_closure_info(
         }
 
         let mut closure_files_set = BTreeSet::new();
-        let mut header_tags_set = BTreeSet::new();
+        let mut header_tags: Option<Vec<String>> = Some(Vec::new());
         for flow_path in &candidate_flow_paths {
             let flow_abs = config.workspace_root.join(flow_path);
             let closure = collect_flow_closure(&config.workspace_root, &flow_abs).ok()?;
@@ -508,9 +498,12 @@ fn resolve_goal_closure_info(
                 closure_files_set.insert(file.source.clone());
             }
             if let Some(main_file) = closure.files.iter().find(|f| f.path == closure.main) {
-                for tag in extract_flow_header_tags(&main_file.bytes) {
-                    header_tags_set.insert(tag);
-                }
+                header_tags = header_tags
+                    .zip(extract_flow_header_tags(&main_file.bytes))
+                    .map(|(mut all, tags)| {
+                        all.extend(tags);
+                        all
+                    });
             }
         }
         for sf_path in recorded_subflow_paths {
@@ -521,47 +514,43 @@ fn resolve_goal_closure_info(
         }
         Some(GoalClosureInfo {
             closure_files: closure_files_set.into_iter().collect(),
-            header_tags: header_tags_set.into_iter().collect(),
+            header_tags,
         })
     }
 }
 
-/// Extract YAML front-matter `tags` from doc 0 of a `maestro/v1` flow file.
-fn extract_flow_header_tags(yaml_bytes: &[u8]) -> Vec<String> {
-    let Ok(text) = std::str::from_utf8(yaml_bytes) else {
-        return Vec::new();
-    };
-    let Ok(docs) = parse_yaml_documents(text) else {
-        return Vec::new();
-    };
-    let Some(doc0) = docs.first() else {
-        return Vec::new();
-    };
-    // Only multi-doc flows (or a header mapping in doc 0) carry Maestro front-matter `tags`.
-    if docs.len() < 2 && doc0.as_map().is_none() {
-        return Vec::new();
-    }
-    let Some(tags_val) = doc0.get("tags") else {
-        return Vec::new();
-    };
-    match tags_val {
-        YamlValue::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                vec![trimmed.to_string()]
+/// Every run that `run` could replay for a walk. The runtime is not known yet at selection time, so
+/// this covers all of them: passing runs on this build and, with `staleBuild:
+/// "replay-last-verified"`, the latest passing run of each runtime.
+///
+/// `runs` must be in store order (by row ID). Like the store, a later row wins a timestamp tie.
+fn replayable_runs<'a>(
+    runs: &'a [ValidationRunRecord],
+    build_fingerprint: &str,
+    allow_stale_replay: bool,
+) -> Vec<&'a ValidationRunRecord> {
+    let passing = || runs.iter().filter(|run| run.passed);
+    let mut out: Vec<&ValidationRunRecord> = passing()
+        .filter(|run| run.build_fingerprint == build_fingerprint)
+        .collect();
+    if allow_stale_replay {
+        let mut latest: BTreeMap<Option<&str>, &ValidationRunRecord> = BTreeMap::new();
+        for run in passing() {
+            let newest = latest.entry(run.runtime.as_deref()).or_insert(run);
+            if parse_rfc3339_utc(&run.validated_at) >= parse_rfc3339_utc(&newest.validated_at) {
+                *newest = run;
             }
         }
-        YamlValue::Seq(items) => items
-            .iter()
-            .filter_map(YamlValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        _ => Vec::new(),
+        out.extend(latest.into_values());
     }
+    out
+}
+
+/// Front-matter `tags` of a `maestro/v1` flow, read like `--include-tags` reads them. `None` when the
+/// header cannot be read.
+fn extract_flow_header_tags(yaml_bytes: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(yaml_bytes).ok()?;
+    FlowFrontmatter::parse(text).ok().map(|header| header.tags)
 }
 
 fn matches_path_set(target: &str, exact: &BTreeSet<String>, spelling: &HashSet<String>) -> bool {
@@ -813,19 +802,7 @@ async fn collect_git_changes(
     let triple_dot = format!("{base_sha}...HEAD");
     let committed_out = match run_git_bytes(
         &repo_toplevel,
-        &[
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.renames=false",
-            "diff",
-            "--raw",
-            "--no-renames",
-            "--no-relative",
-            "-z",
-            &triple_dot,
-            "--",
-        ],
+        &raw_diff_args(&["-z", &triple_dot, "--"]),
         env,
         cancel,
     )
@@ -836,19 +813,7 @@ async fn collect_git_changes(
             let double_dot = format!("{base_sha}..HEAD");
             match run_git_bytes(
                 &repo_toplevel,
-                &[
-                    "-c",
-                    "diff.relative=false",
-                    "-c",
-                    "diff.renames=false",
-                    "diff",
-                    "--raw",
-                    "--no-renames",
-                    "--no-relative",
-                    "-z",
-                    &double_dot,
-                    "--",
-                ],
+                &raw_diff_args(&["-z", &double_dot, "--"]),
                 env,
                 cancel,
             )
@@ -879,34 +844,17 @@ async fn collect_git_changes(
     }
 
     // 3b. Unstaged working-tree changes (`git -C <toplevel> diff --raw --no-renames --no-relative -z --`).
-    let unstaged_out = match run_git_bytes(
-        &repo_toplevel,
-        &[
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.renames=false",
-            "diff",
-            "--raw",
-            "--no-renames",
-            "--no-relative",
-            "-z",
-            "--",
-        ],
-        env,
-        cancel,
-    )
-    .await
-    {
-        Ok(out) if out.status.success() => out,
-        Ok(_) => {
-            return Ok(Err(
-                "git diff for unstaged working-tree changes failed".to_string()
-            ));
-        }
-        Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
-        Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
-    };
+    let unstaged_out =
+        match run_git_bytes(&repo_toplevel, &raw_diff_args(&["-z", "--"]), env, cancel).await {
+            Ok(out) if out.status.success() => out,
+            Ok(_) => {
+                return Ok(Err(
+                    "git diff for unstaged working-tree changes failed".to_string()
+                ));
+            }
+            Err(GitRunError::Cancelled) => return Err(ChangedFromError::Cancelled),
+            Err(GitRunError::Failed(msg)) => return Ok(Err(msg)),
+        };
     if let Err(reason) = ingest_raw_diff_nul_records(
         &unstaged_out.stdout,
         &repo_prefix,
@@ -920,19 +868,7 @@ async fn collect_git_changes(
     // 3c. Staged index changes (`git -C <toplevel> diff --cached --raw --no-renames --no-relative -z --`).
     let staged_out = match run_git_bytes(
         &repo_toplevel,
-        &[
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "diff.renames=false",
-            "diff",
-            "--cached",
-            "--raw",
-            "--no-renames",
-            "--no-relative",
-            "-z",
-            "--",
-        ],
+        &raw_diff_args(&["--cached", "-z", "--"]),
         env,
         cancel,
     )
@@ -1152,19 +1088,77 @@ mod tests {
     }
 
     #[test]
-    fn extract_flow_header_tags_reads_seq_and_scalar_forms() {
-        let seq_yaml =
-            b"appId: com.example.app\ntags:\n  - smoke\n  - payments\n---\n- launchApp\n";
+    fn header_tags_are_read_like_include_tags_and_fail_closed_when_unreadable() {
+        let tags = |yaml: &str| extract_flow_header_tags(yaml.as_bytes());
         assert_eq!(
-            extract_flow_header_tags(seq_yaml),
-            vec!["smoke", "payments"]
+            tags("appId: com.example.app\ntags:\n  - smoke\n  - 2024\n---\n- launchApp\n"),
+            Some(vec!["smoke".to_string(), "2024".to_string()])
         );
+        assert_eq!(
+            tags("- launchApp\n- assertVisible: Done\n"),
+            Some(Vec::new())
+        );
+        // `tags` must be a list; anything else is unreadable rather than "no tags".
+        assert_eq!(tags("tags: critical\n---\n- launchApp\n"), None);
+        assert_eq!(extract_flow_header_tags(b"\xff\xfe"), None);
 
-        let scalar_yaml = b"appId: com.example.app\ntags: critical\n---\n- launchApp\n";
-        assert_eq!(extract_flow_header_tags(scalar_yaml), vec!["critical"]);
+        let rules = compile_affected_source_rules(&BTreeMap::from([(
+            "tag:payments".to_string(),
+            vec!["src/**".to_string()],
+        )]));
+        let goal = normalize_goal("checkout").unwrap();
+        let info = |header_tags| GoalClosureInfo {
+            closure_files: vec!["flows/a.yaml".to_string()],
+            header_tags,
+        };
+        let matches = |tags| affected_source_rule_matches_goal(&rules[0], &goal, &info(tags));
+        assert!(matches(None));
+        assert!(matches(Some(vec!["payments".to_string()])));
+        assert!(!matches(Some(vec!["smoke".to_string()])));
+    }
 
-        let no_header = b"- launchApp\n- assertVisible: Done\n";
-        assert!(extract_flow_header_tags(no_header).is_empty());
+    #[test]
+    fn replayable_runs_cover_every_runtime_and_pick_the_latest_like_the_store() {
+        let run =
+            |build: &str, runtime: &str, flow: &str, passed: bool, at: &str| ValidationRunRecord {
+                walk_id: 1,
+                build_fingerprint: build.to_string(),
+                runtime: Some(runtime.to_string()),
+                flow_path: flow.to_string(),
+                flow_sha256: String::new(),
+                closure_sha256: None,
+                subflow_files: None,
+                passed,
+                flaky: false,
+                validated_at: at.to_string(),
+                origin: None,
+                failure_category: None,
+                report_path: None,
+                duration_ms: None,
+                phase_timings_json: None,
+            };
+        let runs = [
+            run("new", "r1", "new-r1", true, "2026-01-01T00:00:00Z"),
+            run("new", "r2", "new-r2-failed", false, "2026-01-09T00:00:00Z"),
+            run("old", "r2", "old-r2", true, "2026-01-02T00:00:00Z"),
+            // Later instant, though it sorts first as text.
+            run("old2", "r2", "old2-r2", true, "2026-01-02T00:00:00.500Z"),
+            // Same instant as the row above: the later row wins.
+            run("old3", "r2", "old3-r2", true, "2026-01-02T00:00:00.500Z"),
+        ];
+        let flows = |build: &str, stale: bool| -> BTreeSet<String> {
+            replayable_runs(&runs, build, stale)
+                .into_iter()
+                .map(|r| r.flow_path.clone())
+                .collect()
+        };
+        let set = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(flows("new", false), set(&["new-r1"]));
+        assert_eq!(flows("new", true), set(&["new-r1", "old3-r2"]));
+        assert_eq!(flows("unseen", false), set(&[]));
+        assert_eq!(flows("unseen", true), set(&["new-r1", "old3-r2"]));
     }
 
     #[test]

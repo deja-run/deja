@@ -1,19 +1,38 @@
 # Déjà Performance Architecture
 
-This document tracks **Déjà**'s latency baselines, Amdahl's Law bottlenecks, architectural optimization levers, and crate boundary rules as Déjà completes its migration to a standalone pure-Rust runner across iOS, Android, and Web.
+This document tracks **Déjà**'s latency baselines, Amdahl's Law bottlenecks, architectural optimization levers, and crate boundary rules for its native drivers.
 
 ## Measured Baselines
 
-All baseline figures below come directly from recorded run reports and spike evidence in this repository.
+The figures below come from the benchmark data, recorded run reports and spike evidence in this repository and its history.
 
-### Legacy Bun/TypeScript + Maestro 2.12 (`demo/live-evidence/` & `spikes/`)
+### Déjà 0.3.0 vs plain Maestro
+
+Seven passing end-to-end flows of a production SwiftUI app, averaged over three clean runs with the same app build and simulators (Apple Silicon, `iPhone 17` Simulator, iOS `27.2`). The data is in [ios-maestro-vs-deja.json](benchmarks/ios-maestro-vs-deja.json).
+
+| Flow | Plain Maestro | Déjà 0.3.0 | Speedup |
+| --- | ---: | ---: | ---: |
+| `update-required` | `18.4 s` | `11.5 s` | 1.6× |
+| `smoke` | `19.8 s` | `12.7 s` | 1.6× |
+| `onboarding` | `25.8 s` | `14.2 s` | 1.8× |
+| `today` | `53.7 s` | `30.8 s` | 1.7× |
+| `delete-account` | `93.4 s` | `57.7 s` | 1.6× |
+| `sign-in` | `91.4 s` | `43.7 s` | 2.1× |
+| `reveal` | `244.2 s` | `161.7 s` | 1.5× |
+| **Total** | **`546.7 s`** | **`332.3 s`** | **1.6×** |
+
+Split over two shards, the suite's wall time averaged 3m 40s with Déjà and 6m 50s with plain Maestro (its slower shard): 1.86× faster.
+
+### Legacy Bun/TypeScript + Maestro 2.12
+
+These runs come from the retired prototype. Its `demo/` evidence is no longer on `main`; the links point to the `v0.3.0` tag.
 
 | Run | Total duration | Model calls | Source |
 | --- | ---: | ---: | --- |
-| Android cold explore (OpenClaw + Kimi + MCP + verify) | `97.9 s` | `13` | [cold-run-report.json](../demo/live-evidence/android/cold-run-report.json) |
-| Android warm replay | `26.1 s` | `0` | [warm-run-report.json](../demo/live-evidence/android/warm-run-report.json) |
-| Android stale selector repair (diagnosis + clean + verify) | `66.9 s` | `0` | [stale-repair-run-report.json](../demo/live-evidence/android/stale-repair-run-report.json) |
-| Chromium warm replay | `36.6 s` | `0` | [run-run-report.json](../demo/live-evidence/chromium/run-run-report.json) |
+| Android cold explore (OpenClaw + Kimi + MCP + verify) | `97.9 s` | `13` | [cold-run-report.json](https://github.com/deja-run/deja/blob/v0.3.0/demo/live-evidence/android/cold-run-report.json) |
+| Android warm replay | `26.1 s` | `0` | [warm-run-report.json](https://github.com/deja-run/deja/blob/v0.3.0/demo/live-evidence/android/warm-run-report.json) |
+| Android stale selector repair (diagnosis + clean + verify) | `66.9 s` | `0` | [stale-repair-run-report.json](https://github.com/deja-run/deja/blob/v0.3.0/demo/live-evidence/android/stale-repair-run-report.json) |
+| Chromium warm replay | `36.6 s` | `0` | [run-run-report.json](https://github.com/deja-run/deja/blob/v0.3.0/demo/live-evidence/chromium/run-run-report.json) |
 | iOS warm replay (`WALK-011`, Maestro 2.12) | `31.3 s` | `0` | [walk011-warm-report.json](../spikes/003-ios-deja/evidence/walk011-warm-report.json) |
 
 In the legacy architecture, Déjà's own orchestration overhead was ~3–19 ms; >99% of wall-clock time lived in JVM/Maestro startup, driver attach, polling sleeps, and unbatched model/MCP loops.

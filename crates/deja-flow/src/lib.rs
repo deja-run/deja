@@ -4,13 +4,18 @@
 
 pub mod backoff;
 pub mod capabilities;
+pub mod checkpoint;
 pub mod classifier;
 pub mod driver;
 pub mod executor;
+pub mod js;
 pub mod junit;
 pub mod parser;
+mod random;
 pub mod selector;
+mod template;
 pub mod timing;
+pub mod workspace_config;
 
 /// Canonical crate identifier used by workspace smoke checks.
 pub const CRATE_NAME: &str = "deja-flow";
@@ -25,19 +30,25 @@ pub use backoff::{
 pub use capabilities::{
     DriverCapabilities, DriverCapability, ObservationSource, UnsupportedCapability, VisibleContext,
 };
+pub use checkpoint::{CheckpointReport, CheckpointSettings, CheckpointStatus};
 pub use classifier::{
-    ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
-    count_assertions_in_closure, count_assertions_in_flow_yaml,
+    ClassificationInput, FailedStepContext, FailedStepReport, FailureClassifier, StepFailureKind,
+    StepSource, count_assertions_in_closure, count_assertions_in_flow_yaml,
 };
 pub use driver::{
-    ActAction, ActOutcome, ActPayload, DriverCrashSignal, DriverError, DriverFuture, KeyPress,
-    LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
-    UiRect, UiSize, WaitSelectorOutcome, WaitSelectorRequest,
+    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCrashSignal, DriverError,
+    DriverFuture, GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize, WaitSelectorOutcome, WaitSelectorRequest,
 };
 pub use executor::{
-    DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS, DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig,
-    FlowExecutionError, FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
+    DEFAULT_ACTION_FAIL_FAST_MIN_WAIT, DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS,
+    DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig, FlowExecutionError,
+    FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
     MAX_REPEAT_ITERATIONS, MAX_RETRIES,
+};
+pub use js::{
+    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptHttpClient, ScriptHttpRequest,
+    ScriptHttpResponse,
 };
 pub use junit::{
     BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, SynthesizedAttemptsJunitInput,
@@ -47,19 +58,27 @@ pub use junit::{
     synthesized_junit, write_errored_junit, write_redacted_junit,
 };
 pub use parser::{
-    AddMediaStep, AppTargetStep, AssertNotVisibleStep, AssertVisibleStep, Condition, EraseTextStep,
-    ExtendedWaitUntilStep, FlowHeader, FlowParseError, FlowStep, InputTextStep, LaunchAppStep,
-    MAX_PREFLIGHT_VISITS, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep, RetryStep,
-    RunFlowStep, RunFlowTarget, ScrollDirection, ScrollUntilVisibleStep, SwipeStep,
-    TakeScreenshotStep, TapStep, WaitForAnimationToEndStep, parse_flow,
-    validate_closure_app_id_confinement, validate_flow_app_id_confinement,
+    AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertTrueStep,
+    AssertVisibleStep, Condition, CopyTextFromStep, EraseTextStep, EvalScriptStep,
+    ExtendedWaitUntilStep, FlowHeader, FlowLines, FlowParseError, FlowStep, InputRandomStep,
+    InputTextStep, LaunchAppStep, MAX_PREFLIGHT_VISITS, OpenBrowserStep, OpenLinkStep, ParsedFlow,
+    PressKeyStep, RandomInput, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, RunScriptStep,
+    ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep, SetLocationStep, SetOrientationStep,
+    StepLines, StepOptions, SwipeStep, TakeScreenshotStep, TapStep, TravelStep,
+    WaitForAnimationToEndStep, closure_env, parse_flow, validate_closure_app_id_confinement,
+    validate_closure_app_id_confinement_with_overrides, validate_flow_app_id_confinement,
+    validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
 };
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, Selector, SelectorError, build_visible_context,
-    wait_local,
+    build_visible_context_for_target, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
+pub use workspace_config::{
+    ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
+    WorkspaceConfigError, WorkspaceHooks,
+};
 
 #[cfg(test)]
 mod tests {

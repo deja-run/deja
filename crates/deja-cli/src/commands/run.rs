@@ -7,27 +7,30 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use deja_core::{
-    ArtifactKind, CacheMissReason, CacheStatus, CoreError, FailureCategory, FlowClosure,
-    LookupResult, NewBuildReplayReport, RunArtifact, RunAttempt, RunCommand, RunOutcome,
-    StaleBuildPolicy, StoredWalk, WalkOrigin, assertions_sha256, check_owner_rules,
-    closure_assertions, collect_flow_closure,
+    ArtifactKind, CacheMissReason, CacheStatus, CoreError, FlowClosure, LookupResult,
+    NewBuildReplayReport, RunArtifact, RunAttempt, RunCommand, RunOutcome, StaleBuildPolicy,
+    StoredWalk, WalkOrigin, assertions_sha256, check_owner_rules, closure_assertions,
+    collect_flow_closure, failure_signature,
 };
 use deja_flow::{RunTimingBreakdown, count_assertions_in_closure};
 use deja_store::{
     ConsumerFlows, ConsumerRunPlan, ConsumerRunRequest, InspectedConsumerEntry,
-    PostRunValidationOptions, RecordValidationInput, SaveManifestWalkOptions, SqliteStoreOptions,
-    SqliteWalkStore, StoreError, UpsertWalkInput, now_iso8601, validate_store_id,
+    PostRunValidationOptions, RecordValidationInput, RunEventStatus, SaveManifestWalkOptions,
+    SqliteStoreOptions, SqliteWalkStore, StoreError, UpsertWalkInput, now_iso8601,
+    validate_store_id,
 };
 
 use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::changed_from::validate_git_ref_syntax;
 use crate::commands::exec_common::{
-    ExecutedAttempt, allocate_report_rel_path, build_base_report, build_consumer_flows,
-    build_driver_context, check_closure_forbidden_values, emit_early_exec_error,
-    execute_single_attempt, failure_run_outcome, finalize_run_report, make_walk_identity,
-    parse_goal_tokens, to_execution_result, validate_closure_app_id_confinement,
+    AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
+    build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
+    checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
+    finalize_run_report, make_walk_identity, note_ad_hoc_run, parse_env_args, parse_goal_tokens,
+    parse_tag_filter, record_run_event, run_artifacts, to_execution_result,
     validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
+    validate_run_app_id_confinement,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -168,6 +171,29 @@ pub async fn run(
             &early_redaction,
             "USAGE_ERROR",
             "`--flow` is only valid with `deja remember`",
+            EXIT_USAGE_OR_CONFIG,
+        );
+    }
+
+    let mut flag_error = parse_env_args(&args.env).err();
+    if flag_error.is_none() && !(args.include_tags.is_empty() && args.exclude_tags.is_empty()) {
+        flag_error = if args.all {
+            parse_tag_filter(&args.include_tags, &args.exclude_tags).err()
+        } else {
+            Some("`--include-tags` and `--exclude-tags` are only valid with `--all`".to_string())
+        };
+    }
+    if let Some(msg) = flag_error {
+        return emit_early_exec_error(
+            deps,
+            "run",
+            &raw_goal_fallback,
+            cli_junit.as_deref(),
+            json_mode,
+            args.summary,
+            &early_redaction,
+            "USAGE_ERROR",
+            &msg,
             EXIT_USAGE_OR_CONFIG,
         );
     }
@@ -451,7 +477,7 @@ pub async fn run(
         }
     };
 
-    let config = match load_config(&LoadConfigOptions {
+    let mut config = match load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
         capability: CommandCapability::Execute,
@@ -480,11 +506,14 @@ pub async fn run(
         deps.output.writeln_stderr(w);
     }
 
-    let redaction = RedactionContext::new(
+    config.env_overrides = parse_env_args(&args.env).unwrap_or_default();
+    note_ad_hoc_run(&config, deps);
+    let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
+        &config.env_overrides,
     );
 
     let effective_junit: Option<PathBuf> = cli_junit.clone().or_else(|| config.junit.clone());
@@ -642,9 +671,13 @@ pub async fn run(
         };
     let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
     let identity = make_walk_identity(&config, &goal, fp_res.digest);
+    // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
+    config.checkpoints =
+        checkpoint_settings_for(&config, deps, args.checkpoints, &identity.build_fingerprint)
+            .filter(|_| !args.verify);
 
     // Resolve runtime (e.g. "ios-27.2") via driver factory.
-    let driver_ctx = build_driver_context(
+    let mut driver_ctx = build_driver_context(
         &config,
         deps,
         config.timeout_ms,
@@ -673,6 +706,7 @@ pub async fn run(
             );
         }
     };
+    driver_ctx.resolved_runtime = runtime.clone();
 
     // Plan what to run (manifest mode vs classic mode).
     let plan = match plan_execution(
@@ -790,7 +824,7 @@ pub async fn run(
         );
     }
 
-    if let Err(msg) = validate_closure_app_id_confinement(&closure, &config.app_id, &config.env) {
+    if let Err(msg) = validate_run_app_id_confinement(&closure, &config) {
         store.close();
         return emit_early_exec_error(
             deps,
@@ -921,21 +955,31 @@ pub async fn run(
     let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
     let mut mid_retry_drift: Option<String> = None;
 
+    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel);
+
     let first_attempt = execute_single_attempt(
         driver.as_ref(),
         &config,
         &closure,
         timeout_ms,
+        AttemptOutput {
+            attempt: 1,
+            evidence: &evidence,
+            screenshot_dir: None,
+        },
         &redaction,
         &deps.cancel,
     )
     .await;
+    if !json_mode && let Some(report) = first_attempt.checkpoint.as_ref() {
+        deps.output.writeln_stderr(&checkpoint_note(report));
+    }
     let first_passed = first_attempt.passed;
     attempts_raw.push(first_attempt);
 
     if !first_passed && max_extra_retries > 0 && !deps.cancel.is_cancelled() {
         let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-        for _ in 0..max_extra_retries {
+        for attempt in (2u32..).take(max_extra_retries) {
             if deps.cancel.is_cancelled() {
                 break;
             }
@@ -957,6 +1001,11 @@ pub async fn run(
                 &config,
                 &closure,
                 timeout_ms,
+                AttemptOutput {
+                    attempt,
+                    evidence: &evidence,
+                    screenshot_dir: None,
+                },
                 &redaction,
                 &deps.cancel,
             )
@@ -977,6 +1026,7 @@ pub async fn run(
 
     // If files drifted between retry attempts, refuse with `flow-changed` (exit 6), zero writes.
     if let Some(drift_msg) = mid_retry_drift {
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         store.close();
         let total_ms = cmd_t0.elapsed().as_millis() as u64;
         let mut report = build_base_report(
@@ -996,6 +1046,7 @@ pub async fn run(
         report.core.yaml_sha256 = Some(main_sha256);
         report.core.assertions = assertion_count;
         report.core.errors.push(redaction.redact_str(&drift_msg));
+        report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(RunTimingBreakdown {
             build_fingerprint_ms,
             driver_attach_ms,
@@ -1073,6 +1124,8 @@ pub async fn run(
     let mut manifest_written = false;
     let mut recorded_for_new_build = false;
     let persist_res: Result<(), StoreError> = (|| match &exec_plan.mode {
+        // Neither a pass nor a failure: `deja gate` and the manifest only know the default values.
+        _ if config.is_ad_hoc() => Ok(()),
         ExecMode::ManifestVerify { flow_rel } => {
             if final_passed {
                 let cf = consumer.as_ref().expect("manifest mode");
@@ -1131,6 +1184,8 @@ pub async fn run(
             }
             Ok(())
         }
+        // Only `deja test` plans these, and it runs them through the batch engine.
+        ExecMode::Suite => Ok(()),
         ExecMode::ClassicHit => {
             let _ = store.record_validation(&identity, &validation_input)?;
             Ok(())
@@ -1165,6 +1220,24 @@ pub async fn run(
             Ok(())
         }
     })();
+    if persist_res.is_ok() && !deps.cancel.is_cancelled() {
+        record_run_event(
+            &store,
+            &identity,
+            if final_passed {
+                RunEventStatus::Passed
+            } else if is_flaky {
+                RunEventStatus::Flaky
+            } else {
+                RunEventStatus::Failed
+            },
+            &attempts_raw,
+            runtime.as_deref(),
+            cmd_t0.elapsed().as_millis() as u64,
+            &redaction,
+            deps,
+        );
+    }
     let store_ms = store_t0.elapsed().as_millis() as u64;
     store.close();
 
@@ -1196,6 +1269,7 @@ pub async fn run(
                 );
             }
         };
+        evidence.settle(&mut attempts_raw, &deps.cancel);
         let mut report = build_base_report(
             RunCommand::Run,
             identity,
@@ -1216,6 +1290,7 @@ pub async fn run(
             .core
             .errors
             .push(redaction.redact_str(&err.to_string()));
+        report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(timing);
         return finalize_run_report(
             deps,
@@ -1230,6 +1305,9 @@ pub async fn run(
             &mut report,
         );
     }
+
+    evidence.settle(&mut attempts_raw, &deps.cancel);
+    let first = &attempts_raw[0];
 
     // Build full schema-1 report.
     let mut report = build_base_report(
@@ -1259,15 +1337,17 @@ pub async fn run(
         kind: ArtifactKind::Yaml,
         path: exec_plan.display_flow_path,
         sha256: Some(main_sha256),
+        attempt: None,
     });
     if manifest_written && let Some(ref manifest_rel) = config.manifest {
         report.core.artifacts.push(RunArtifact {
             kind: ArtifactKind::Manifest,
             path: manifest_rel.clone(),
             sha256: None,
+            attempt: None,
         });
     }
-    report.core.artifacts.extend(first.artifacts.clone());
+    report.core.artifacts.extend(run_artifacts(&attempts_raw));
 
     if attempts_raw.len() >= 2 {
         report.core.attempts = Some(
@@ -1297,6 +1377,11 @@ pub async fn run(
         None
     } else {
         first.visible_context.clone()
+    };
+    report.failed_step = if final_passed {
+        None
+    } else {
+        first.failed_step.clone()
     };
 
     finalize_run_report(
@@ -1338,6 +1423,8 @@ pub(crate) enum ExecMode {
         stored_flow_sha256: String,
         stored_subflow_files: Option<Vec<deja_core::StoredFlowFile>>,
     },
+    /// A flow file run by `deja test`. It has no walk, so no validation is recorded.
+    Suite,
 }
 
 pub(crate) struct ExecutionPlan {
@@ -1684,15 +1771,6 @@ fn collect_and_verify_classic_closure(
         }
     }
     Ok(closure)
-}
-
-pub(crate) fn failure_signature(
-    failure: Option<&deja_core::WalkFailure>,
-) -> (Option<FailureCategory>, Option<String>) {
-    match failure {
-        Some(f) => (Some(f.category), f.failing_step.clone()),
-        None => (None, None),
-    }
 }
 
 pub(crate) fn verify_unchanged_closure(

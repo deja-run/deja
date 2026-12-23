@@ -239,6 +239,33 @@ fn live_ios_cli_end_to_end_lifecycle_without_maestro_or_java() {
         run_stderr.trim()
     );
 
+    assert!(run_json.get("failedStep").is_none());
+
+    // A failing candidate names the exact file and line, and is never saved.
+    fs::write(
+        ws.path().join("flows/missing.yaml"),
+        "appId: dev.deja.ios.checkout\n---\n- launchApp\n- assertVisible:\n    id: deja.no.such.element\n    timeout: 1000\n",
+    )
+    .unwrap();
+    let miss = run_deja(
+        ws.path(),
+        &[
+            "remember",
+            "missing element",
+            "--flow",
+            "flows/missing.yaml",
+            "--store",
+            &udid,
+            "--json",
+        ],
+    );
+    assert_eq!(miss.status.code(), Some(1));
+    let miss_json: Value = serde_json::from_slice(&miss.stdout).expect("failed remember JSON");
+    assert_eq!(miss_json["failedStep"]["command"], "assertVisible");
+    assert_eq!(miss_json["failedStep"]["stepIndex"], 1);
+    assert_eq!(miss_json["failedStep"]["flowFile"], "flows/missing.yaml");
+    assert_eq!(miss_json["failedStep"]["flowLine"], 4);
+
     // 4. `deja list`
     let list_out = run_deja(ws.path(), &["list", "--store", &udid, "--json"]);
     assert_eq!(list_out.status.code(), Some(0));

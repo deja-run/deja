@@ -1,9 +1,10 @@
 //! Shared flow validation, live execution, crash-check fallback, timing, and reporting helpers
 //! used by `deja remember` and `deja run`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,15 +16,21 @@ use deja_core::{
 };
 pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
-    ClassificationInput, DriverCapability, FailureClassifier, FlowExecutionConfig,
-    FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown, VisibleContext,
-    count_assertions_in_closure,
+    ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
+    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, RunTimingBreakdown,
+    TagFilter, VisibleContext, count_assertions_in_closure,
+    validate_closure_app_id_confinement_with_overrides,
 };
-use deja_store::{ConsumerFlows, ConsumerFlowsOptions, now_iso8601};
+use deja_store::{
+    ConsumerFlows, ConsumerFlowsOptions, FailedStepEvent, RunEvent, RunEventStatus,
+    SqliteWalkStore, now_iso8601,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
+use crate::commands::failure_evidence::FailureEvidence;
+pub use crate::commands::failure_evidence::RunEvidence;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{DEFAULT_CONFIG_PATH, LoadedConfig};
 use crate::driver_factory::DriverContext;
@@ -33,10 +40,11 @@ use crate::fs_safe::{
     write_atomic_confined, write_atomic_nofollow_excl,
 };
 use crate::output::{
-    CliRunReport, RedactionContext, emit_summary, format_cli_summary_line,
+    CliRunReport, RedactionContext, emit_summary, failure_category_wire, format_cli_summary_line,
     format_error_summary_line, native_engine_report, print_human_run_report,
     workspace_relative_display, write_early_error_junit, write_report_junit,
 };
+use crate::script_http::ReqwestScriptHttpClient;
 
 const MAX_GOALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static PREALLOC_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -289,7 +297,15 @@ pub fn validate_non_overlapping_outputs(
     junit_path: Option<&Path>,
     report_path: Option<&Path>,
 ) -> Result<(), String> {
-    let (Some(jpath), Some(rpath)) = (junit_path, report_path) else {
+    validate_distinct_outputs(("--junit", junit_path), ("--report", report_path))
+}
+
+/// [`validate_non_overlapping_outputs`] for any two output flags.
+pub fn validate_distinct_outputs(
+    (first_flag, first): (&str, Option<&Path>),
+    (second_flag, second): (&str, Option<&Path>),
+) -> Result<(), String> {
+    let (Some(jpath), Some(rpath)) = (first, second) else {
         return Ok(());
     };
     let norm_j = lexical_normalize(jpath);
@@ -298,7 +314,7 @@ pub fn validate_non_overlapping_outputs(
     let res_r = resolve_with_nearest_ancestor(&norm_r).unwrap_or_else(|_| norm_r.clone());
     if norm_j == norm_r || res_j == norm_r || norm_j == res_r || res_j == res_r {
         return Err(format!(
-            "refusing to write --report and --junit to the same path: {}",
+            "refusing to write {second_flag} and {first_flag} to the same path: {}",
             rpath.display()
         ));
     }
@@ -591,6 +607,55 @@ pub fn build_consumer_flows(config: &LoadedConfig) -> Result<Option<ConsumerFlow
         .map_err(|err| err.to_string())
 }
 
+/// Checkpoint settings for a run of `config` on the build with `build_fingerprint`, or `None`
+/// when checkpoints were not requested or `DEJA_HOME` cannot be resolved (replay cold).
+///
+/// Checkpoints live in `$DEJA_HOME/checkpoints`. The salt ties every key to this engine
+/// version, platform, app, and build, so any of those changing replays cold.
+#[must_use]
+pub fn checkpoint_settings_for(
+    config: &LoadedConfig,
+    deps: &CliDeps,
+    requested: bool,
+    build_fingerprint: &str,
+) -> Option<deja_flow::CheckpointSettings> {
+    if !(requested || config.checkpoints_requested) {
+        return None;
+    }
+    let home_override = deps
+        .env
+        .get("DEJA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(Path::new);
+    let home = deja_driver_ios::resolve_deja_home(home_override).ok()?;
+    Some(deja_flow::CheckpointSettings::new(
+        home.join("checkpoints"),
+        format!(
+            "{}\n{}\n{}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            config.platform,
+            config.app_id,
+            build_fingerprint
+        ),
+    ))
+}
+
+/// One-line human summary of how a run used checkpoints, for stderr.
+#[must_use]
+pub fn checkpoint_note(report: &deja_flow::CheckpointReport) -> String {
+    let status = match report.status {
+        deja_flow::CheckpointStatus::Hit => "restored (prefix skipped)",
+        deja_flow::CheckpointStatus::Created => "created",
+        deja_flow::CheckpointStatus::Replayed => "not used (prefix replayed)",
+        deja_flow::CheckpointStatus::Ineligible => "not applicable",
+        deja_flow::CheckpointStatus::Unsupported => "unsupported",
+    };
+    match report.reason.as_deref() {
+        Some(reason) => format!("Checkpoint {status}: {reason}"),
+        None => format!("Checkpoint {status}"),
+    }
+}
+
 /// Build a [`DriverContext`] from validated [`LoadedConfig`] and [`CliDeps`].
 pub fn build_driver_context(
     config: &LoadedConfig,
@@ -618,6 +683,7 @@ pub fn build_driver_context(
         timeout_ms,
         env: deps.env.clone(),
         staged_build: None,
+        resolved_runtime: None,
     }
 }
 
@@ -647,6 +713,71 @@ pub fn check_closure_forbidden_values(
     Ok(())
 }
 
+/// Checks that nothing in `closure` targets another app, given the variables of this run.
+pub fn validate_run_app_id_confinement(
+    closure: &FlowClosure,
+    config: &LoadedConfig,
+) -> Result<(), String> {
+    validate_closure_app_id_confinement_with_overrides(
+        closure,
+        &config.app_id,
+        &config.env,
+        &config.env_overrides,
+    )
+}
+
+/// Parses repeated `-e KEY=VAL`; the last value of a key wins. Errors never show a value, since it may
+/// be a secret.
+pub fn parse_env_args(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for (i, entry) in raw.iter().enumerate() {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("`-e` value {} has no `=`; use `-e KEY=VAL`", i + 1));
+        };
+        if key.is_empty() {
+            return Err(format!(
+                "`-e` value {} has an empty key; use `-e KEY=VAL`",
+                i + 1
+            ));
+        }
+        if key.starts_with(|c: char| c.is_ascii_digit())
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "`-e` value {} has an invalid key; use letters, digits and `_`, not starting with a digit",
+                i + 1
+            ));
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    Ok(env)
+}
+
+/// Says that a `deja run` with `-e` is not recorded as a validation.
+pub fn note_ad_hoc_run(config: &LoadedConfig, deps: &CliDeps) {
+    if config.is_ad_hoc() {
+        deps.output.writeln_stderr(
+            "deja note: a run with `-e` does not count for `deja gate` and does not update the manifest",
+        );
+    }
+}
+
+/// Builds the tag filter of `--include-tags` and `--exclude-tags`.
+pub fn parse_tag_filter(include: &[String], exclude: &[String]) -> Result<TagFilter, String> {
+    let parse = |flag: &str, raw: &[String]| {
+        raw.iter()
+            .map(|tag| match tag.trim() {
+                "" => Err(format!("`{flag}` must not contain an empty tag")),
+                tag => Ok(tag.to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(TagFilter {
+        include: parse("--include-tags", include)?,
+        exclude: parse("--exclude-tags", exclude)?,
+    })
+}
+
 /// Result of one executed flow attempt including timestamps, redacted visible context, and
 /// post-executor crash-check fallback.
 #[derive(Debug, Clone)]
@@ -658,37 +789,38 @@ pub struct ExecutedAttempt {
     pub assertions_executed: u64,
     pub failure: Option<WalkFailure>,
     pub visible_context: Option<VisibleContext>,
+    /// Location of the failing step behind `failure` (`None` when the attempt passed).
+    pub failed_step: Option<FailedStepReport>,
     pub timing: RunTimingBreakdown,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
+    /// How the attempt used app-state checkpoints (`None` when disabled).
+    pub checkpoint: Option<deja_flow::CheckpointReport>,
+}
+
+/// Where one attempt writes its files.
+#[derive(Clone, Copy)]
+pub struct AttemptOutput<'a> {
+    /// 1-based.
+    pub attempt: u32,
+    pub evidence: &'a RunEvidence,
+    /// Isolates `takeScreenshot` paths per goal and attempt in batch runs, via
+    /// [`FlowExecutionConfig::screenshot_dir_override`].
+    pub screenshot_dir: Option<&'a Path>,
 }
 
 /// Execute a single flow closure on an already-attached `driver` exclusively from the
 /// preflight-validated in-memory `closure` bytes (never reopening flow/subflow files from disk),
 /// and run the post-executor `.ips` crash-report fallback ONLY when [`FlowExecutor`] did not
 /// already complete a full crash probe (`DEJA-46`, `DEJA-52`).
+///
+/// A failed attempt also saves [`FailureEvidence`], unless `cancel` fired.
 pub async fn execute_single_attempt(
     driver: &dyn PlatformDriver,
     config: &LoadedConfig,
     closure: &FlowClosure,
     timeout_ms: u64,
-    redaction: &RedactionContext,
-    cancel: &CancellationToken,
-) -> ExecutedAttempt {
-    execute_single_attempt_with_screenshot_dir(
-        driver, config, closure, timeout_ms, None, redaction, cancel,
-    )
-    .await
-}
-
-/// Variant of [`execute_single_attempt`] allowing batch runs to isolate `takeScreenshot` paths
-/// per goal and attempt via [`FlowExecutionConfig::screenshot_dir_override`].
-pub async fn execute_single_attempt_with_screenshot_dir(
-    driver: &dyn PlatformDriver,
-    config: &LoadedConfig,
-    closure: &FlowClosure,
-    timeout_ms: u64,
-    screenshot_dir_override: Option<&Path>,
+    output: AttemptOutput<'_>,
     redaction: &RedactionContext,
     cancel: &CancellationToken,
 ) -> ExecutedAttempt {
@@ -703,10 +835,23 @@ pub async fn execute_single_attempt_with_screenshot_dir(
         FlowExecutionConfig::new(config.workspace_root.clone()).with_closure_snapshot(closure);
     exec_cfg.app_id_override = Some(config.app_id.clone());
     exec_cfg.env = config.env.clone();
+    exec_cfg.env_overrides = config.env_overrides.clone();
+    if let Some(ref hooks) = config.workspace_hooks {
+        exec_cfg = exec_cfg.with_workspace_hooks(Arc::clone(hooks));
+    }
+    if let Some(ms) = config.step_timeout_ms {
+        exec_cfg.default_step_timeout = Duration::from_millis(ms);
+    }
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
-    exec_cfg.screenshot_dir_override = screenshot_dir_override.map(Path::to_path_buf);
+    if let Some(ms) = config.action_fail_fast_min_wait_ms {
+        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
+    }
+    exec_cfg.screenshot_dir_override = output.screenshot_dir.map(Path::to_path_buf);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
+    exec_cfg.checkpoints = config.checkpoints.clone();
+    exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::default());
+    let runtime_secrets = exec_cfg.runtime_secrets.clone();
 
     let main_source = closure
         .files
@@ -718,6 +863,11 @@ pub async fn execute_single_attempt_with_screenshot_dir(
 
     let executor = FlowExecutor::new(exec_cfg);
     let mut outcome: FlowExecutionOutcome = executor.execute_file(driver, &main_path, cancel).await;
+    // Scripts can have fetched or computed secrets that nobody knew before the run.
+    let redaction = &RedactionContext {
+        redactor: redaction.redactor.clone(),
+        provider: runtime_secrets.add_to(&redaction.provider),
+    };
 
     // Post-executor crash check fallback: ONLY run when `FlowExecutor` did not already finish
     // a full `driver.check_app_crash` probe (e.g., if `flow_timeout` truncated the in-flow probe).
@@ -771,7 +921,18 @@ pub async fn execute_single_attempt_with_screenshot_dir(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.workspace_root, shot),
             sha256: None,
+            attempt: None,
         });
+    }
+    if !outcome.passed && !cancel.is_cancelled() {
+        let evidence = FailureEvidence {
+            config,
+            redaction,
+            run: output.evidence,
+            attempt: output.attempt,
+            cancel,
+        };
+        artifacts.extend(evidence.save(driver, &mut outcome, duration_ms).await);
     }
 
     ExecutedAttempt {
@@ -782,9 +943,77 @@ pub async fn execute_single_attempt_with_screenshot_dir(
         assertions_executed: outcome.assertions_executed,
         failure: outcome.failure,
         visible_context,
+        failed_step: outcome.failed_step.as_ref().map(|fs| fs.to_report()),
         timing: outcome.timing,
         errors,
         artifacts,
+        checkpoint: outcome.checkpoint.clone(),
+    }
+}
+
+/// Artifacts of a whole run: everything from the first attempt, whose failure the run reports, plus
+/// the failure evidence of any later attempt. A flaky run therefore keeps attempt 1's evidence.
+#[must_use]
+pub fn run_artifacts(attempts: &[ExecutedAttempt]) -> Vec<RunArtifact> {
+    attempts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, attempt)| {
+            attempt
+                .artifacts
+                .iter()
+                .filter(move |artifact| i == 0 || artifact.attempt.is_some())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Records a finished run and its failed attempts for `deja stats`. A failure here only warns: it must
+/// not change the result of the run.
+#[allow(clippy::too_many_arguments)]
+pub fn record_run_event(
+    store: &SqliteWalkStore,
+    identity: &WalkIdentity,
+    status: RunEventStatus,
+    attempts: &[ExecutedAttempt],
+    runtime: Option<&str>,
+    duration_ms: u64,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) {
+    let category = |attempt: &ExecutedAttempt| {
+        attempt
+            .failure
+            .as_ref()
+            .map(|failure| failure_category_wire(failure.category).to_string())
+    };
+    let failed_steps = (1u32..)
+        .zip(attempts)
+        .filter_map(|(number, attempt)| {
+            let step = redaction.redact_failed_step(attempt.failed_step.as_ref()?);
+            Some(FailedStepEvent {
+                attempt: number,
+                failure_category: category(attempt),
+                flow_file: step.flow_file,
+                flow_line: step.flow_line,
+                step_index: u32::try_from(step.step_index).unwrap_or(u32::MAX),
+                command: step.command,
+                duration_ms: attempt.duration_ms,
+            })
+        })
+        .collect();
+    let event = RunEvent {
+        status,
+        failure_category: attempts.first().and_then(category),
+        runtime: runtime.map(str::to_string),
+        duration_ms,
+        created_at: now_iso8601(),
+        failed_steps,
+    };
+    if let Err(err) = store.record_run_event(identity, &event) {
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja warning: could not record this run for `deja stats`: {err}"
+        )));
     }
 }
 
@@ -860,6 +1089,7 @@ pub fn build_base_report(
         timing: None,
         visible_context: None,
         selection_reason: None,
+        failed_step: None,
     }
 }
 
@@ -1013,11 +1243,30 @@ pub fn parse_goal_tokens(tokens: &[String]) -> Result<(String, Goal), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::config::{CommandCapability, LoadConfigOptions, load_config};
     use deja_core::{ManifestWalk, WalkManifest, collect_flow_closure, serialize_walk_manifest};
+
+    #[test]
+    fn env_args_split_at_the_first_equals_sign_and_errors_hide_values() {
+        let parse =
+            |raw: &[&str]| parse_env_args(&raw.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let env = parse(&["A=1", "URL=http://x/?a=b", "EMPTY=", "A=2"]).unwrap();
+        assert_eq!(env["A"], "2");
+        assert_eq!(env["URL"], "http://x/?a=b");
+        assert_eq!(env["EMPTY"], "");
+        for bad in [
+            "hunter2",
+            "=hunter2",
+            "MY-KEY=hunter2",
+            "1A=hunter2",
+            " A=hunter2",
+        ] {
+            let err = parse(&["OK=1", bad]).unwrap_err();
+            assert!(err.contains("`-e` value 2"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
 
     #[test]
     fn precomputed_manifest_protection_never_rescans_manifest_per_goal() {

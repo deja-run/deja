@@ -1,51 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="348" viewBox="0 0 820 348" role="img" aria-labelledby="t d">
-<title id="t">Déjà run results: model calls and duration</title>
-<desc id="d">Android cold explore: 13 model calls, 97.9 s. Android warm replay: 0 model calls, 26.1 s. Android stale selector repair: 0 model calls, 66.9 s. Chromium warm replay: 0 model calls, 36.6 s. Source: demo/live-evidence run reports.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="460" viewBox="0 0 820 460" role="img" aria-labelledby="t d">
+<title id="t">Plain Maestro vs Déjà 0.3.0: seconds per iOS flow</title>
+<desc id="d">update-required: Maestro 18.4 s, Déjà 11.5 s, 1.6x. smoke: Maestro 19.8 s, Déjà 12.7 s, 1.6x. onboarding: Maestro 25.8 s, Déjà 14.2 s, 1.8x. today: Maestro 53.7 s, Déjà 30.8 s, 1.7x. delete-account: Maestro 93.4 s, Déjà 57.7 s, 1.6x. sign-in: Maestro 91.4 s, Déjà 43.7 s, 2.1x. reveal: Maestro 244.2 s, Déjà 161.7 s, 1.5x. Total: Déjà 332.3 s, Maestro 546.7 s, 1.6x faster.</desc>
 <style>
-  .ink { fill: #0b0b0b } .muted { fill: #52514e } .grid { stroke: #a9a8a2 } .axis { stroke: #a9a8a2 } .bar { fill: #2a78d6 }
+  .ink { fill: #15131a } .muted { fill: #5b5a57 } .axis { stroke: #c9c8c2 } .maestro { fill: #8a8984 } .deja { fill: #e8553a }
   text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif }
   @media (prefers-color-scheme: dark) {
-    .ink { fill: #f0efec } .muted { fill: #c3c2b7 } .grid { stroke: #6b6a64 } .axis { stroke: #6b6a64 } .bar { fill: #3987e5 }
+    .ink { fill: #f4f1ea } .muted { fill: #b0aea6 } .axis { stroke: #45444a } .maestro { fill: #6f6e69 } .deja { fill: #f0694f }
   }
 </style>
-<text class="ink" x="0" y="22" font-size="16" font-weight="600">Replay and repair make 0 model calls</text>
-<text class="muted" x="0" y="46" font-size="12">Saved run reports in demo/live-evidence. Different run types, so durations are not a speedup claim.</text>
-<text class="ink" x="0" y="127" font-size="13">Android cold explore</text>
-<text class="ink" x="0" y="173" font-size="13">Android warm replay</text>
-<text class="ink" x="0" y="219" font-size="13">Android stale selector repair</text>
-<text class="ink" x="0" y="265" font-size="13">Chromium warm replay</text>
-<text class="muted" x="236" y="86" font-size="12" font-weight="600">Model calls</text>
-<line class="axis" x1="236" x2="236" y1="100" y2="284" stroke-width="1"/>
-<text class="muted" x="236" y="302" font-size="11" text-anchor="middle">0</text>
-<line class="grid" x1="296" x2="296" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="296" y="302" font-size="11" text-anchor="middle">5</text>
-<line class="grid" x1="356" x2="356" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="356" y="302" font-size="11" text-anchor="middle">10</text>
-<line class="grid" x1="416" x2="416" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="416" y="302" font-size="11" text-anchor="middle">15</text>
-<path class="bar" d="M236,115H388Q392,115 392,119V127Q392,131 388,131H236Z"/>
-<text class="ink" x="398" y="127" font-size="12">13</text>
-<text class="ink" x="242" y="173" font-size="12">0</text>
-<text class="ink" x="242" y="219" font-size="12">0</text>
-<text class="ink" x="242" y="265" font-size="12">0</text>
-<text class="muted" x="490" y="86" font-size="12" font-weight="600">Duration (s)</text>
-<line class="axis" x1="490" x2="490" y1="100" y2="284" stroke-width="1"/>
-<text class="muted" x="490" y="302" font-size="11" text-anchor="middle">0</text>
-<line class="grid" x1="547.5" x2="547.5" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="547.5" y="302" font-size="11" text-anchor="middle">25</text>
-<line class="grid" x1="605" x2="605" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="605" y="302" font-size="11" text-anchor="middle">50</text>
-<line class="grid" x1="662.5" x2="662.5" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="662.5" y="302" font-size="11" text-anchor="middle">75</text>
-<line class="grid" x1="720" x2="720" y1="284" y2="288" stroke-width="1"/>
-<text class="muted" x="720" y="302" font-size="11" text-anchor="middle">100</text>
-<path class="bar" d="M490,115H711.1700000000001Q715.1700000000001,115 715.1700000000001,119V127Q715.1700000000001,131 711.1700000000001,131H490Z"/>
-<text class="ink" x="721.1700000000001" y="127" font-size="12">97.9 s</text>
-<path class="bar" d="M490,161H546.03Q550.03,161 550.03,165V173Q550.03,177 546.03,177H490Z"/>
-<text class="ink" x="556.03" y="173" font-size="12">26.1 s</text>
-<path class="bar" d="M490,207H639.87Q643.87,207 643.87,211V219Q643.87,223 639.87,223H490Z"/>
-<text class="ink" x="649.87" y="219" font-size="12">66.9 s</text>
-<path class="bar" d="M490,253H570.18Q574.18,253 574.18,257V265Q574.18,269 570.18,269H490Z"/>
-<text class="ink" x="580.18" y="265" font-size="12">36.6 s</text>
-<text class="muted" x="0" y="340" font-size="11">Repair duration is the repair step only. Generated by deja-repo-check.</text>
+<text class="ink" x="0" y="22" font-size="18" font-weight="600">332.3 s vs 546.7 s — 1.6x faster, 0 JVM</text>
+<text class="muted" x="0" y="45" font-size="13">Total time for 7 iOS end-to-end flows. Shorter is better.</text>
+<rect class="maestro" x="130" y="69" width="12" height="12" rx="2"/><text class="ink" x="148" y="79.5" font-size="13">Plain Maestro</text>
+<rect class="deja" x="256" y="69" width="12" height="12" rx="2"/><text class="ink" x="274" y="79.5" font-size="13">Déjà 0.3.0</text>
+<text class="muted" x="820" y="79.5" font-size="13" text-anchor="end">Speedup</text>
+<text class="ink" x="118" y="131.5" font-size="13" text-anchor="end">update-required</text>
+<path class="maestro" d="M130.0,112.0H168.2Q172.2,112.0 172.2,116.0V122.0Q172.2,126.0 168.2,126.0H130.0Z"/><text class="muted" x="179.2" y="123" font-size="12" font-weight="400">18.4 s</text>
+<path class="deja" d="M130.0,128.0H152.4Q156.4,128.0 156.4,132.0V138.0Q156.4,142.0 152.4,142.0H130.0Z"/><text class="ink" x="163.4" y="139" font-size="12" font-weight="600">11.5 s</text>
+<text class="ink" x="820" y="132" font-size="15" font-weight="600" text-anchor="end">1.6x</text>
+<text class="ink" x="118" y="177.5" font-size="13" text-anchor="end">smoke</text>
+<path class="maestro" d="M130.0,158.0H171.4Q175.4,158.0 175.4,162.0V168.0Q175.4,172.0 171.4,172.0H130.0Z"/><text class="muted" x="182.4" y="169" font-size="12" font-weight="400">19.8 s</text>
+<path class="deja" d="M130.0,174.0H155.1Q159.1,174.0 159.1,178.0V184.0Q159.1,188.0 155.1,188.0H130.0Z"/><text class="ink" x="166.1" y="185" font-size="12" font-weight="600">12.7 s</text>
+<text class="ink" x="820" y="178" font-size="15" font-weight="600" text-anchor="end">1.6x</text>
+<text class="ink" x="118" y="223.5" font-size="13" text-anchor="end">onboarding</text>
+<path class="maestro" d="M130.0,204.0H185.2Q189.2,204.0 189.2,208.0V214.0Q189.2,218.0 185.2,218.0H130.0Z"/><text class="muted" x="196.2" y="215" font-size="12" font-weight="400">25.8 s</text>
+<path class="deja" d="M130.0,220.0H158.6Q162.6,220.0 162.6,224.0V230.0Q162.6,234.0 158.6,234.0H130.0Z"/><text class="ink" x="169.6" y="231" font-size="12" font-weight="600">14.2 s</text>
+<text class="ink" x="820" y="224" font-size="15" font-weight="600" text-anchor="end">1.8x</text>
+<text class="ink" x="118" y="269.5" font-size="13" text-anchor="end">today</text>
+<path class="maestro" d="M130.0,250.0H249.1Q253.1,250.0 253.1,254.0V260.0Q253.1,264.0 249.1,264.0H130.0Z"/><text class="muted" x="260.1" y="261" font-size="12" font-weight="400">53.7 s</text>
+<path class="deja" d="M130.0,266.0H196.6Q200.6,266.0 200.6,270.0V276.0Q200.6,280.0 196.6,280.0H130.0Z"/><text class="ink" x="207.6" y="277" font-size="12" font-weight="600">30.8 s</text>
+<text class="ink" x="820" y="270" font-size="15" font-weight="600" text-anchor="end">1.7x</text>
+<text class="ink" x="118" y="315.5" font-size="13" text-anchor="end">delete-account</text>
+<path class="maestro" d="M130.0,296.0H340.2Q344.2,296.0 344.2,300.0V306.0Q344.2,310.0 340.2,310.0H130.0Z"/><text class="muted" x="351.2" y="307" font-size="12" font-weight="400">93.4 s</text>
+<path class="deja" d="M130.0,312.0H258.3Q262.3,312.0 262.3,316.0V322.0Q262.3,326.0 258.3,326.0H130.0Z"/><text class="ink" x="269.3" y="323" font-size="12" font-weight="600">57.7 s</text>
+<text class="ink" x="820" y="316" font-size="15" font-weight="600" text-anchor="end">1.6x</text>
+<text class="ink" x="118" y="361.5" font-size="13" text-anchor="end">sign-in</text>
+<path class="maestro" d="M130.0,342.0H335.6Q339.6,342.0 339.6,346.0V352.0Q339.6,356.0 335.6,356.0H130.0Z"/><text class="muted" x="346.6" y="353" font-size="12" font-weight="400">91.4 s</text>
+<path class="deja" d="M130.0,358.0H226.2Q230.2,358.0 230.2,362.0V368.0Q230.2,372.0 226.2,372.0H130.0Z"/><text class="ink" x="237.2" y="369" font-size="12" font-weight="600">43.7 s</text>
+<text class="ink" x="820" y="362" font-size="15" font-weight="600" text-anchor="end">2.1x</text>
+<text class="ink" x="118" y="407.5" font-size="13" text-anchor="end">reveal</text>
+<path class="maestro" d="M130.0,388.0H686.0Q690.0,388.0 690.0,392.0V398.0Q690.0,402.0 686.0,402.0H130.0Z"/><text class="muted" x="697.0" y="399" font-size="12" font-weight="400">244.2 s</text>
+<path class="deja" d="M130.0,404.0H496.8Q500.8,404.0 500.8,408.0V414.0Q500.8,418.0 496.8,418.0H130.0Z"/><text class="ink" x="507.8" y="415" font-size="12" font-weight="600">161.7 s</text>
+<text class="ink" x="820" y="408" font-size="15" font-weight="600" text-anchor="end">1.5x</text>
+<line class="axis" x1="130" x2="130" y1="104" y2="426" stroke-width="1"/>
+<text class="muted" x="0" y="452" font-size="12">Apple Silicon, iPhone 17 Simulator, iOS 27.2. Same app build and simulators.</text>
 </svg>

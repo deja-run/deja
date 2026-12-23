@@ -234,11 +234,11 @@ fn refuses_machine_data_control_chars_bad_hashes_duplicates_and_deja38_n4_collis
     };
 
     let bad_manifests = [
-        patch(|v| v["goal"] = json!("/Users/someone/work")),
+        patch(|v| v["goal"] = json!("/Users/example/work")),
         patch(|v| v["appId"] = json!("~/app")),
         patch(|v| v["profile"] = json!({ "name": "C:\\Users\\x" })),
         patch(|v| v["profile"] = json!({ "launchArguments": { "apiKey": "x" } })),
-        patch(|v| v["profile"] = json!({ "launchArguments": { "path": "/home/someone/a" } })),
+        patch(|v| v["profile"] = json!({ "launchArguments": { "path": "/home/example/a" } })),
         patch(|v| v["profile"] = json!({ "launchArguments": { "nested": { "a": 1 } } })),
         patch(|v| v["closureSha256"] = json!("ABC")),
         patch(|v| v["assertionsSha256"] = json!(&sha('b')[1..])),
@@ -467,6 +467,7 @@ fn contracts_normalize_goal_serde_and_gate_evaluation() {
             kind: ArtifactKind::Output,
             path: ".deja/reports/out.log".into(),
             sha256: None,
+            attempt: None,
         }],
         diffs: vec![],
         errors: vec![],

@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use deja_core::StaleBuildPolicy;
-use deja_flow::{DriverError, PlatformDriver};
+use deja_flow::{DriverError, PlatformDriver, ScriptHttpClient};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +46,8 @@ pub struct McpDriverContext {
     pub env: BTreeMap<String, String>,
     pub headless: Option<bool>,
     pub screen_size: Option<Value>,
+    /// Optional runtime string previously resolved via `McpDriverFactory::resolve_runtime`.
+    pub resolved_runtime: Option<String>,
 }
 
 /// Trait-abstracted driver lifecycle injected by `deja-cli` (or test mocks) into `deja-mcp`.
@@ -92,6 +95,9 @@ pub struct McpServerConfig {
     pub verification_timeout_ms: u64,
     pub retries: u8,
     pub crash_report_grace_ms: u64,
+    /// Optional `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` override (`0..=30_000`, validated by the CLI)
+    /// for how long a missing action selector polls before settled fail-fast applies (DEJA-88).
+    pub action_fail_fast_min_wait_ms: Option<u64>,
     pub crash_report_dir: Option<PathBuf>,
     pub disable_animations: bool,
     pub stale_build: Option<StaleBuildPolicy>,
@@ -109,6 +115,9 @@ pub struct McpServerConfig {
     pub explore_backend_available: bool,
     pub headless: Option<bool>,
     pub screen_size: Option<Value>,
+    /// HTTP access for scripts of workspace flows. Steps that a client sends to `deja_exec_batch`
+    /// never get it.
+    pub script_http: Arc<dyn ScriptHttpClient>,
 }
 
 impl McpServerConfig {
@@ -221,6 +230,7 @@ impl McpServerConfig {
             env: self.process_env.clone(),
             headless: self.headless,
             screen_size: self.screen_size.clone(),
+            resolved_runtime: None,
         }
     }
 }
