@@ -63,6 +63,9 @@ pub struct WebDriverConfig {
     pub navigation_timeout: Duration,
     /// Environment map used for Chromium binary discovery (`DEJA_CHROME`, `CHROME_PATH`, `PATH`).
     pub env: BTreeMap<String, String>,
+    /// Proxy for every request of the app, also to loopback addresses. The browser's own background
+    /// requests, such as update checks, then go nowhere.
+    pub proxy_server: Option<String>,
     #[cfg(test)]
     pub(crate) cdp_ws_url_override: Option<String>,
     #[cfg(test)]
@@ -90,6 +93,7 @@ impl WebDriverConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             env: BTreeMap::new(),
+            proxy_server: None,
             #[cfg(test)]
             cdp_ws_url_override: None,
             #[cfg(test)]
@@ -120,6 +124,12 @@ impl WebDriverConfig {
     #[must_use]
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env = env;
+        self
+    }
+
+    #[must_use]
+    pub fn with_proxy_server(mut self, proxy_server: Option<String>) -> Self {
+        self.proxy_server = proxy_server;
         self
     }
 
@@ -567,6 +577,7 @@ impl WebDriver {
             .await?;
             let ids = create_isolated_context_and_page(
                 &cdp,
+                self.config.proxy_server.as_deref(),
                 self.config.screen_size,
                 self.config.disable_animations,
                 self.config.request_timeout,
@@ -619,6 +630,7 @@ impl WebDriver {
             screen_size: self.config.screen_size,
             startup_timeout: self.config.startup_timeout,
             env: self.config.env.clone(),
+            isolate_network: self.config.proxy_server.is_some(),
         };
         let browser = ManagedBrowser::launch(&launch_opts, cancel).await?;
         let ws_url = browser.ws_url().to_string();
@@ -699,6 +711,7 @@ impl WebDriver {
 
         let new_ids = create_isolated_context_and_page(
             &handle.cdp,
+            self.config.proxy_server.as_deref(),
             self.config.screen_size,
             self.config.disable_animations,
             self.config.request_timeout,

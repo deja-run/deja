@@ -31,7 +31,10 @@ pub use backoff::{
 pub use capabilities::{
     DriverCapabilities, DriverCapability, ObservationSource, UnsupportedCapability, VisibleContext,
 };
-pub use checkpoint::{CheckpointReport, CheckpointSettings, CheckpointStatus};
+pub use checkpoint::{
+    CheckpointEntry, CheckpointEntryStatus, CheckpointLimits, CheckpointReport, CheckpointSettings,
+    CheckpointStatus, PruneReport, PruneScope, list_checkpoints, prune_checkpoints,
+};
 pub use classifier::{
     ClassificationInput, FailedStepContext, FailedStepReport, FailureClassifier, StepFailureKind,
     StepSource, count_assertions_in_closure, count_assertions_in_flow_yaml,
