@@ -109,6 +109,7 @@ mod tests {
             "manifest check",
             "list",
             "stats",
+            "shots",
             "inspect",
             "trace build",
             "trace inspect",

@@ -175,6 +175,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja manifest check` | Check that flows still match `deja.walks.json`, without a device |
 | `deja list` | List remembered flows |
 | `deja stats` | Show pass and flake rates, durations and the steps that fail most |
+| `deja shots <flows...>` | Collect screenshots from flows, with an HTML contact sheet |
 | `deja inspect <target>` | Show a saved report or a goal's history |
 | `deja doctor` | Check the local toolchain and devices, read-only |
 | `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |

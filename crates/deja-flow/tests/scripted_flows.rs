@@ -148,6 +148,7 @@ impl PlatformDriver for Device {
             app_id: "dev.deja.checkout".to_string(),
             state: "running_foreground".to_string(),
             viewport: Some(UiSize::new(390.0, 844.0)),
+            density: None,
             truncated: false,
             hierarchy_hash: String::new(),
             unchanged: false,

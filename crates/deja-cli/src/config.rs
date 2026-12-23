@@ -14,6 +14,7 @@ use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::commands::audit::AuditSettings;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::NetSession;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
@@ -157,6 +158,8 @@ pub struct LoadedConfig {
     pub step_timeout_ms: Option<u64>,
     /// Hooks from the Maestro `config.yaml` of a `deja test` suite.
     pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
+    /// What `--audit` asks for.
+    pub audit: Option<AuditSettings>,
     /// The network proxy of this run, set with [`Self::attach_net`].
     pub net: Option<Arc<NetSession>>,
 }
@@ -856,6 +859,7 @@ pub fn parse_config(
         env_overrides: BTreeMap::new(),
         step_timeout_ms: None,
         workspace_hooks: None,
+        audit: None,
         net: None,
     })
 }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use deja_core::audit::AuditReport;
 use deja_core::{
     ArtifactKind, CacheStatus, EngineReport, EngineSource, FailureCategory, ProviderKeyRedactor,
     Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, create_redactor,
@@ -22,6 +23,7 @@ use deja_store::validate_store_id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::commands::audit::audit_lines;
 use crate::fs_safe::{lexical_normalize, write_atomic_confined, write_atomic_nofollow_excl};
 
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -157,6 +159,9 @@ pub struct CliRunReport {
     pub failed_step: Option<FailedStepReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<SelectionReason>,
+    /// Present with `--audit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditReport>,
 }
 
 /// Summary of one execution shard (device + isolated store) in a batch run.
@@ -1005,6 +1010,11 @@ pub fn print_human_batch_report(
         {
             out.writeln_stdout(&format!("  {line}"));
         }
+        if let Some(audit) = entry.report.as_ref().and_then(|run| run.audit.as_ref()) {
+            for line in audit_lines(audit) {
+                out.writeln_stdout(&format!("    {}", redaction.redact_str(&line)));
+            }
+        }
         for err in &entry.errors {
             out.writeln_stderr(&format!("    error: {}", redaction.redact_str(err)));
         }
@@ -1089,6 +1099,11 @@ pub fn print_human_run_report(
             timing.store_ms,
             timing.total_ms
         ));
+    }
+    if let Some(ref audit) = report.audit {
+        for line in audit_lines(audit) {
+            out.writeln_stdout(&format!("  {}", redaction.redact_str(&line)));
+        }
     }
     if let Some(ref failure) = report.core.failure {
         out.writeln_stdout(&format!(
@@ -1239,6 +1254,7 @@ mod tests {
             visible_context: None,
             selection_reason: Some(SelectionReason::ChangedClosure),
             failed_step: None,
+            audit: None,
         };
         let sel_line = format_cli_summary_line(&cli_report, &redaction);
         assert!(
@@ -1288,6 +1304,7 @@ mod tests {
             visible_context: None,
             failed_step,
             selection_reason: None,
+            audit: None,
         }
     }
 
