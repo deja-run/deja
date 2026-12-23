@@ -4077,7 +4077,6 @@ mod tests {
         use deja_flow::{FlowExecutionConfig, FlowExecutor, LaunchOptions};
         use std::collections::BTreeMap;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("stub-xcrun");
         let bin_dir = root.join("bin");
@@ -4110,7 +4109,7 @@ exit 0
             log = log_file.display()
         );
         std::fs::write(&xcrun_path, script).unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let warmup_mode = Arc::new(StdMutex::new(0u8));
         let warmup_mode_clone = Arc::clone(&warmup_mode);
@@ -4442,7 +4441,6 @@ exit 0
         use deja_flow::LaunchOptions;
         use std::collections::BTreeMap;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("launch-prevalidate");
         let bin_dir = root.join("bin");
@@ -4457,7 +4455,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
         let mut cfg = IosDriverConfig::new(TEST_UDID);
@@ -4540,7 +4538,6 @@ exit 0
     #[tokio::test]
     async fn clear_state_cancellation_awaits_blocking_wipe_before_returning() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("clear-state-cancel");
         let bin_dir = root.join("bin");
@@ -4573,7 +4570,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mut cfg = IosDriverConfig::new(TEST_UDID);
         cfg.env.env_path = Some(OsString::from(bin_dir.as_os_str()));
@@ -4623,7 +4620,6 @@ exit 0
     async fn launch_app_enforces_launch_deadline_on_stalled_warmup_and_checks_crashes() {
         use deja_flow::LaunchOptions;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("stalled-warmup");
         let bin_dir = root.join("bin");
@@ -4637,7 +4633,7 @@ exit 0
             "#!/bin/sh\nif [ \"$2\" = \"launch\" ]; then echo \"dev.deja.ios.checkout: 999\"; fi\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let warmups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let warmups_seen = Arc::clone(&warmups);
@@ -5030,7 +5026,6 @@ exit 0
         use crate::process::acquire_simulator_lock_in_dir;
         use deja_flow::{LaunchOptions, OpenLinkOptions};
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("sim-ownership");
         let locks_dir = root.join("locks");
@@ -5049,7 +5044,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mut cfg = IosDriverConfig::new(TEST_UDID);
         cfg.env.env_path = Some(OsString::from(bin_dir.as_os_str()));
@@ -5166,7 +5161,6 @@ exit 0
     async fn launch_app_passes_full_remaining_launch_budget_to_warmup() {
         use deja_flow::LaunchOptions;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("warmup-budget");
         let bin_dir = root.join("bin");
@@ -5178,7 +5172,7 @@ exit 0
             "#!/bin/sh\nif [ \"$2\" = \"launch\" ]; then echo \"dev.deja.ios.checkout: 123\"; fi\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mock = MockAgent::start_async(Arc::new(|req| {
             Box::pin(async move {
@@ -5241,7 +5235,6 @@ exit 0
     async fn launch_app_bounds_stalled_simctl_launch_with_app_launch_timeout() {
         use deja_flow::LaunchOptions;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("stalled-simctl-launch");
         let bin_dir = root.join("bin");
@@ -5255,7 +5248,7 @@ exit 0
             "#!/bin/sh\nif [ \"$2\" = \"launch\" ]; then exec /bin/sleep 5; fi\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mock = MockAgent::start(Arc::new(|req| {
             if req.target == "/health" {
@@ -5670,7 +5663,6 @@ exit 0
         use crate::error::IosDriverError;
         use crate::process::acquire_simulator_lock_in_dir;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let root = unique_temp_dir("aborted-wipe-ownership");
@@ -5703,7 +5695,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         struct ReleaseOnDrop(Arc<AtomicBool>);
         impl Drop for ReleaseOnDrop {
@@ -5829,7 +5821,6 @@ exit 0
     async fn stalled_simulator_boot_respects_startup_timeout_and_releases_lock() {
         use crate::process::acquire_simulator_lock_in_dir;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("stalled-boot-timeout");
         let locks_dir = root.join("locks");
@@ -5842,7 +5833,7 @@ exit 0
             "#!/bin/sh\nif [ \"$2\" = \"bootstatus\" ]; then exec /bin/sleep 5; fi\nexit 0\n",
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mut cfg = IosDriverConfig::new(TEST_UDID);
         cfg.env.env_path = Some(OsString::from(bin_dir.as_os_str()));
@@ -5879,7 +5870,6 @@ exit 0
         use deja_flow::LaunchOptions;
         use std::collections::BTreeMap;
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("launch-default-perms");
         let bin_dir = root.join("bin");
@@ -5899,7 +5889,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let mock = MockAgent::start(Arc::new(|req| {
             if req.target == "/health" {
@@ -5968,7 +5958,6 @@ exit 0
     #[tokio::test]
     async fn disable_animations_sets_reduce_motion_by_default_and_supports_opt_out() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let root = unique_temp_dir("disable-animations-attach");
         let locks_dir = root.join("locks");
@@ -5987,7 +5976,7 @@ exit 0
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&xcrun_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&xcrun_path);
 
         let cancel = CancellationToken::new();
 
@@ -6149,8 +6138,6 @@ exit 0
     #[cfg(unix)]
     impl MotionSim {
         fn new(tag: &str, initial: Option<&str>) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
             let root = unique_temp_dir(tag);
             std::fs::create_dir_all(root.join("bin")).unwrap();
             if let Some(value) = initial {
@@ -6175,7 +6162,7 @@ esac
             .replace("ROOT", &root.display().to_string());
             let xcrun = root.join("bin/xcrun");
             std::fs::write(&xcrun, script).unwrap();
-            std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_executable::make_executable(&xcrun);
             Self { root }
         }
 

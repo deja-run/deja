@@ -1,5 +1,9 @@
 //! Comprehensive deterministic CLI integration tests (subprocess + mock-driver in-process).
 
+#[cfg(unix)]
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod executable;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +11,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use executable::make_executable;
 
 use deja_cli::driver_factory::{
     DoctorCheck, DoctorCheckStatus, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
@@ -3787,13 +3794,12 @@ async fn regression_r2_f6_debug_logs_never_emit_simctl_args_or_open_link_secrets
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         let stub_bin = ws.path.join("stub-bin");
         fs::create_dir_all(&stub_bin).unwrap();
         let xcrun_stub = stub_bin.join("xcrun");
         fs::write(&xcrun_stub, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&xcrun_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&xcrun_stub);
 
         #[derive(Clone, Default)]
         struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -6310,8 +6316,6 @@ async fn batch_in_process_cancellation_teardown_locks_sqlite_and_junit() {
 #[cfg(unix)]
 #[test]
 fn subprocess_batch_sigterm_exits_143_cleans_locks_and_writes_failing_junit() {
-    use std::os::unix::fs::PermissionsExt;
-
     let ws = TempWs::new("deja66-sigterm");
     ws.write_build("build/App.bin", b"build-v1");
     ws.write(
@@ -6352,7 +6356,7 @@ fn subprocess_batch_sigterm_exits_143_cleans_locks_and_writes_failing_junit() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&fake_xcrun);
 
     let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     let custom_path = format!("{}:{orig_path}", bin_dir.display());
@@ -7681,8 +7685,7 @@ async fn web_real_driver_factory_runtime_create_install_doctor_and_invalid_devic
     .unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_chrome, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&fake_chrome);
     }
 
     let mut env = BTreeMap::new();
@@ -8066,9 +8069,8 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
     .unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&broken_chromium, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&working_chrome, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&broken_chromium);
+        make_executable(&working_chrome);
     }
 
     let mut env = BTreeMap::new();
@@ -11272,8 +11274,6 @@ async fn build_bound_commands_never_run_an_installed_app() {
 #[cfg(unix)]
 #[tokio::test]
 async fn real_factory_checks_an_installed_app_and_never_installs() {
-    use std::os::unix::fs::PermissionsExt;
-
     let ws = TempWs::new("installed-app-factory");
     let log = ws.path.join("calls.log");
     let xcrun = ws.write(
@@ -11283,7 +11283,7 @@ async fn real_factory_checks_an_installed_app_and_never_installs() {
             log.display()
         ),
     );
-    fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+    make_executable(&xcrun);
     let path = ws.path.join("bin").display().to_string();
     let ctx = DriverContext {
         platform: "ios".to_string(),
@@ -12660,16 +12660,13 @@ async fn deja80_option_injection_and_flag_hygiene_rejected_before_invoking_git()
     fs::create_dir_all(&fake_bin).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let script = fake_bin.join("git");
         fs::write(
             &script,
             format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
         )
         .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        make_executable(&script);
     }
 
     let cases: &[&[&str]] = &[

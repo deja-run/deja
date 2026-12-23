@@ -19,20 +19,20 @@ The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Androi
 
 ## CLI
 
-`deja --help` lists the commands. Some sections below still describe behavior first validated on the
-retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prototype only are not in the CLI.
+`deja --help` lists the commands by group. This reference describes `main`; the [README](../README.md#cli) says which
+commands the released `v0.4.0` binaries have. IDs such as `WALK-016` or `DEJA-36` name the ticket that added a feature.
 
 | Command | Behavior |
 | --- | --- |
 | `explore <goal>` | Find a way to a goal in the running app, write it as a flow, and verify that flow from a clean state. Works without a model. See [Explore](#explore-deja-explore). |
 | `graph show`, `graph path`, `graph diff`, `graph clear` | The map of screens and actions that runs recorded. Never touches a device. See [UI graph](#ui-graph-deja-graph). |
 | `init` | Detect the platform, app and Maestro flows, and write `deja.config.json`. See [Set up a project](#set-up-a-project-deja-init). |
-| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: use `deja explore` for that; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
+| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). A goal that was verified only on another build returns `repair-rejected` (exit 1) in the classic store, on every platform; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. `run` never explores or repairs: use `deja explore` or [`deja heal`](#repair-a-flow-deja-heal) for that. A failed hit is recorded and is not reusable. |
 | `run --all` / `run --goals <file>` | Run every goal of the manifest, or a list of goals, on one or more `--devices`. `--all` takes `--include-tags` and `--exclude-tags`. `--changed-from <git-ref>` runs only the goals a change affects: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | `test <path>` | Run a Maestro flow file or suite directory as is, with no manifest and nothing remembered first. See [Run a Maestro suite](#run-a-maestro-suite-deja-test). |
 | `shots <flows...> [--out <dir>] [--themes light,dark]` | Run flows and collect their screenshots, with an HTML contact sheet. See [Collect screenshots](#collect-screenshots-deja-shots). |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
-| `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
+| `migrate [--dry-run] [--store <id>]` | Import a legacy `.deja/memory/walks.json` into the SQLite store. Never changes `walks.json`. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
 | `fix [<failure>]` | Explain a saved failure: fix the flow or the app? See [Explain a failure](#explain-a-failure-deja-fix). |
 | `heal <flow-or-goal> [--apply]` | Repair a flow whose element was renamed or moved, without touching its assertions. See [Repair a flow](#repair-a-flow-deja-heal). |
@@ -456,17 +456,17 @@ workspaces.
 | Optional `maestro.executable` | No longer supported: Déjà runs flows natively (see [Engine](#engine)). Setting it is an error. |
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
 | `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
-| `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
+| `repair` section | Left over from the prototype, which patched Android sources. Not used, and refused on iOS, on Web and together with `manifest`. [`deja heal`](#repair-a-flow-deja-heal) needs no configuration. |
 | Optional `crashReportGraceMs` | iOS and Android. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
-| Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | WALK-016 opt-in local retrieval proof. `local-lexical-v1` is the only implementation; defaults are 0.90 similarity and 0.15 winner margin. Missing/unsupported providers report unavailable and use the ordinary miss lifecycle. |
+| Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | Checked, but not used by any command yet. See [Semantic lookup](#semantic-lookup-not-used-yet). |
 | Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only loopback `appId` URLs and `browser: chromium` are accepted. |
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
 | Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
 | Optional `affectedSources` | Object that maps a goal name, flow path glob or `tag:<name>` to an array of source globs. Used by `run --changed-from`: see [Run only affected goals](#run-only-affected-goals---changed-from). |
-| Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
+| Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where your flows live: `deja manifest check --untracked` looks for flows without a manifest entry here. |
 
 When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
 execution timeout. `verificationTimeoutMs` does not override it, and verification uses the same
@@ -477,8 +477,6 @@ By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the fu
 Once a tap target is found, the tap waits up to 3 s for the screen to settle (two identical hierarchy captures in a row), then taps the target where it sits on the settled screen, like Maestro (DEJA-98). A tap made during a launch or dialog animation could otherwise do nothing, such as leave a text field without keyboard focus. A screen that never settles is still tapped after 3 s (plus up to 2 s for a capture already in progress).
 
 On iOS, `inputText` waits up to 3 s for keyboard focus before it types. If nothing has focus and the previous action was a single tap on a text field, it taps that field once more and waits up to 1.5 s again. It never repeats a tap that landed outside a text field.
-The spike also recognizes its more specific repair override; the production config's documented
-budget is `repair.timeBudgetMs`.
 
 ### Consumer-owned flows and the walk manifest
 
@@ -511,7 +509,7 @@ The manifest holds no secrets, no absolute paths and no machine data: an unknown
 or `..` path, a path under `.deja/`, a home-path-looking value, a duplicate entry or a bad hash is
 refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCredentials` value.
 
-- **History** stays in the gitignored `.deja/` (memory schema 4): one record per goal, app,
+- **History** stays in the gitignored `.deja/`: one record per goal, app,
   platform, adapter and browser, keyed by the manifest's `closureSha256`, with the build
   fingerprint and its validations. A new closure sha starts a new history. Reports, attempts and
   locks stay there too.
@@ -528,7 +526,7 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   is `assertions-changed`, exit 6, and nothing is written.
 - **Changing assertions** needs a reviewed `remember <goal> --flow <file> --accept-assertion-change`.
   Without the flag, `remember` refuses a flow whose assertions differ from the manifest's.
-- **Assertion hash, version 1** (not on `main` yet, so this PR defines its meaning). An ordered list
+- **Assertion hash, version 1.** An ordered list
   that keeps repeats, built by walking the flow the way it runs, from the main file down. Every
   line starts with the file's path and the chain of calls that reaches it, each with its
   parameters and the blocks around it, so an assertion moved into another file, or into a subflow
@@ -546,7 +544,7 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   not met, but it does not count toward `minAssertions`. For `ownerRules`, an assertion counts as
   always running only when nothing around it is conditional or `optional` (any value but an absent
   or literal `false`, so `yes` and a `<<` merge count). Golden vectors are in
-  `packages/core/test/flow-assertions.test.ts` and `packages/store-local/test/consumer-flow.test.ts`.
+  [`flow_assertions_golden.rs`](../crates/deja-core/tests/flow_assertions_golden.rs).
 - **Stateless CI.** A checkout with an empty `.deja/` has no validation history, so each run says
   `not-validated` until `--verify` runs. `--verify` also accepts a changed flow, so a CI job that
   always passes `--verify` does not see `flow-changed`. Keep `.deja/` between runs, or run
@@ -559,36 +557,13 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   records the new build in history. It never changes the manifest.
 - **Explore writes into your tree** only where you say: `deja explore <goal> --out <flow.yaml> --remember`
   writes the verified flow as a **new** file and adds a manifest entry. See [Explore](#explore-deja-explore).
-  The rest of this point describes the retired prototype, which explored on its own when a new goal had no
-  manifest entry and no old walk, and wrote under `flowsDir` (`<goal>.yaml`, or a `<goal>/` folder with its
-  layout kept when it ran subflows).
-  Nothing is ever overwritten: a different file at that path stops the save, a flow that holds a
-  `fixtureCredentials` value is never written into your tree (the check reads the raw text in its
-  plain, JSON-escaped, single-quoted, URL and base64 spellings, and every decoded YAML string, so
-  quotes, escapes, block scalars and flow style do not hide it; a value under 3 characters cannot be
-  checked, so config refuses it), and a goal the manifest already lists is not explored. If the save
-  fails after the files were written, they are removed again. Without a `flowsDir` (library hosts), explore gives
-  `exploration-rejected` before any model call.
-- **Repair is not available with a manifest yet** (config `repair` is refused). A repair that
-  proposes a diff or a draft PR against your flow is DEJA-6.
-- **Migration.** `deja migrate` (add `--dry-run` to preview, `--store <id>` for a device store):
-  for each goal it takes the newest walk that last passed and whose stored copy is intact, writes
-  that closure once into `flowsDir` (`<goal>/…` with its layout kept, or `<goal>.yaml`), adds the
-  manifest entry with fresh hashes, and rewrites the store as memory schema 4 with the history of
-  the bytes that moved. Order: files, manifest, backup, store. The old store file stays beside the
-  new one as `walks.json.schema3.bak` (`walks.sqlite.schema3.bak`), copied under a temporary name and
-  linked into place, so the first backup wins and a crash cannot leave a short one. `.deja/flows`
-  is left alone. If a step fails, the files and manifest bytes this run wrote are put back, so a
-  failed run leaves your tree as it was. Safe to run again: files and entries already there are
-  not touched. Two goals whose names map to one file (`Log in`, `Log-in`) cannot both move: the
-  first does, the other is left with the reason `slug-collision`, in a dry run too. A walk it cannot move
-  (never passed, copy missing or changed, subflows never stored, no adapter name, a different file
-  at the destination, a different manifest entry, a fixture credential value in the flow, a goal the manifest reader would refuse, a name collision) stays in the store and is listed with the reason;
-  until then its goal gives `needs-migration` (exit 6). The adapter of a walk from before adapters
-  were recorded (the Android adapter) comes from the config. Review the new files, then commit.
-- Library: build the store with `manifest: { path }` and pass the same `manifestPath` to
-  `createDeja`; a store without a manifest is refused. `run(goal, { verify })` and
-  `remember(goal, path, { acceptAssertionChange })`.
+  Nothing is ever overwritten: if there is a file at that path, the save stops.
+- **Repair** works on your own files: `deja heal <goal> --apply` changes the flow in place and updates the manifest. See
+  [Repair a flow](#repair-a-flow-deja-heal). The `repair` section of old configs is refused together with `manifest`.
+- **Migration.** `deja migrate` (add `--dry-run` to preview, `--store <id>` for a device store) imports the walks of a
+  legacy `walks.json`, versions 1 to 4, into the SQLite store in one transaction. It never changes `walks.json`, and
+  writes neither flow files nor manifest entries. A goal that has only such a walk and no manifest entry gives
+  `needs-migration` (exit 6): save its flow in your repository and run `deja remember <goal> --flow <file>`.
 
 ### Manifest check: a lint for your pull requests
 
@@ -653,41 +628,11 @@ deja manifest check --config deja.config.json --untracked
 # exit 8: run the printed `deja run <goal> --verify` (or `deja remember ...`), commit deja.walks.json.
 ```
 
-### Opt-in exact-first semantic proof (WALK-016)
+### Semantic lookup (not used yet)
 
-Semantic retrieval is off by default. Enable the deterministic local proof in a fixture config:
-
-```json
-{
-  "semantic": {
-    "provider": "local-lexical-v1",
-    "minimumSimilarity": 0.9,
-    "minimumMargin": 0.15
-  }
-}
-```
-
-Exact identity is always checked first and never calls or constructs an embedding provider. Only an
-exact `not-found` miss enters this fallback. Candidate walks must still match app, platform, schema,
-build, adapter/browser, canonical flow checksum, and latest passed validation through the local store
-before they are ranked. Equivalent goals can then select one walk only above both similarity/margin
-thresholds; unrelated, low-confidence, ambiguous, contradictory, and narrow adversarial-instruction
-goals do not select a walk. Adversarial markers stop before cold exploration. A missing provider or
-embedding failure instead follows the ordinary verified miss/explore lifecycle.
-Both floors may only be raised from the defaults, never lowered/disabled. The local provider also
-requires canonical-token equality after scoring so a raw hash collision cannot become a hit.
-
-Every selected flow is revalidated immediately after provider calls and then executed by Maestro;
-its result is recorded against the original stored exact identity. Semantic selection never
-substitutes for verification and never broadens
-repair eligibility. Human/JSON output shows semantic status/reason, embedding calls, eligible
-candidates, similarity, and the selected goal/YAML separately from cold-exploration model calls.
-
-The provider is a tiny in-process lexical hash embedder, not a learned model or remote vector DB. Its
-explicit normalizations are limited to examples such as `check out`/`checkout` and `finish`/`complete`.
-This proves local relevance/fallback plumbing only: **general semantic correctness, broad paraphrase
-coverage, non-English understanding, and complete adversarial detection are not claimed**. Review the
-deterministic WALK-016 lexical-embedding contract (`crates/deja-core`) before relying on a goal outside those examples.
+The prototype could find a remembered goal by similar wording. The CLI accepts and checks the `semantic` section of the
+config, but no command uses it: `deja run` finds a goal only by its exact normalized text. The matching code is in
+`deja-core` ([`semantic.rs`](../crates/deja-core/src/semantic.rs)).
 
 ### Shared validation cache (interface only)
 
@@ -1665,8 +1610,7 @@ Ids are 1 to 128 of `[A-Za-z0-9._-]`, starting with a letter or digit. Flow file
 `.deja/flows` (content-addressed, written atomically). Without `--store` the original single store
 is used. `list` and `inspect` work while a run holds the lock. Two runs on one store: the second
 exits `5` before it runs anything. The lock is released on exit, SIGINT and SIGTERM; after SIGKILL
-or a crash the next run takes over once the holder is provably gone. Hosts with a Bun or Node API
-pass `storeId` to `LocalWalkStore` or `SQLiteWalkStore`. Details and limits:
+or a crash the next run takes over once the holder is provably gone. Details and limits:
 [ARCHITECTURE.md](ARCHITECTURE.md#one-writer-per-store-one-store-per-device-deja-4).
 
 ### Artifacts and clean-state recovery
@@ -1676,14 +1620,13 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
 ```text
 .deja/
   flows/<goal>/<platform>-<flow-sha256>.yaml  # content-addressed verified flows
-  memory/walks.json                           # schema-3 exact identities and validation history
-  memory/walks.json.lock                      # writer lock, present while a run can write
-  memory/stores/<id>/walks.json               # the same, for `--store <id>`
-  attempts/                                   # cold/remember candidates and bounded raw logs
-  patches/                                    # repair diagnosis, diff, prior bytes, verification
+  memory/walks.sqlite                         # walks, validations, run statistics and the UI graph
+  memory/walks.sqlite.lock                    # writer lock, present while a run can write
+  memory/stores/<id>/walks.sqlite             # the same, for `--store <id>`
+  manifest.lock                               # lock for writes to `deja.walks.json`
+  patches/                                    # diffs of repairs that `deja heal --apply` wrote
   reports/<command>-<timestamp>-<pid>.json    # immutable per-run result
   reports/latest.json                         # atomically replaced latest result
-  reports/<run-id>/                           # runner stdout/stderr/combined output
   receipts/latest.json                        # receipt of the last `deja verify`
   reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
   reports/traces/<report name>/               # trace.html, trace.json and a PNG per step, with --trace
@@ -1692,8 +1635,8 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
 
 `.deja/` is local state, not release evidence. Preserve it for diagnosis or move the whole
 directory aside as shown in the quick start; do not edit a checksum-invalid flow into a hit. If
-metadata is malformed or unsafe, the CLI exits `4` without launching Maestro. Quarantine the entire
-ignored directory, then run verified cold exploration. Never delete curated files under
+metadata is malformed or unsafe, the CLI exits `4` before it runs a flow. Move the whole
+directory away, then run `deja remember` or `deja run --verify` again. Never delete curated files under
 `spikes/*/evidence/` as part of cleanup. Only reviewed, secret-free reports, logs, flows, and diffs
 belong in committed evidence.
 
@@ -1738,19 +1681,15 @@ the [recorded runs](https://github.com/deja-run/deja/tree/v0.3.0/demo/live-evide
   YAML-bearing subprocess output, screenshots, and state artifacts remain ignored. CLI text/JSON
   redacts configured values, credential-like fields, and workspace/home absolute paths, but redaction
   is not permission to commit raw runtime state.
-- **Bounded writes:** source repair accepts only canonical, non-symlinked files under configured
-  roots, with permitted extensions and exact expected content. It has one attempt and one shared
-  deadline. Failed patch/build/install/verification restores original source bytes.
-- **No auto-commit:** repair prints and preserves its exact proposed diff. Successful source changes
-  remain visible for human review; Déjà never runs Git, commits, or opens a pull request.
-- **Product regression rule:** a meaningful product assertion failure is a potential product
-  regression, not stale-selector evidence. Do not weaken or rewrite the assertion, patch source, or
-  save a candidate to make it pass. Product, unknown, timeout, navigation, runner, and ambiguous
-  failures do not enter this repair policy. A narrowly classified selector failure must independently
-  pass the unchanged full journey before atomic cache replacement.
+- **Bounded writes:** `deja heal --apply` changes only flow files inside the workspace, never through a symbolic link,
+  and only if they still have the contents that were verified. If a write fails, the files get their old contents back.
+  Déjà never changes your app's source.
+- **No auto-commit:** a repair is shown as a diff and saved in `.deja/patches/`. Déjà never commits or opens a pull
+  request.
+- **Product regression rule:** a failed product assertion can be a real bug in the app. Déjà never weakens or rewrites an
+  assertion to make a flow pass, and `deja heal` refuses failed assertions and crashes.
 
-See [Architecture](ARCHITECTURE.md) for exact cache identity, memory schemas, plugin contracts,
-failure classification, and atomic-write ordering.
+See [Architecture](ARCHITECTURE.md) for the crates, walk identity, storage, locks and failure classification.
 
 ## Tech stack
 
@@ -1784,7 +1723,7 @@ The legacy TypeScript/Bun packages and optional read-only Vite viewer were retir
 
 ## Repository guide and evidence workflow
 
-- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — implementation and persistence contracts.
+- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — crates, storage, and how the parts work together.
 - [`docs/PERFORMANCE.md`](PERFORMANCE.md) — latency baselines and native Rust optimization roadmap.
 - [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) — embedded agent guide printed by `deja guide`.
 - [`docs/design/ROUTE_GRAPH.md`](design/ROUTE_GRAPH.md) — diagnostic-only bounded Android route graphs, exact

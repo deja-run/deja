@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
+          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios crates/deja-core/tests/support/executable.rs drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
@@ -79,7 +79,8 @@ jobs:
     needs: ubuntu
     if: ${{ needs.ubuntu.outputs.run_macos == 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    # The ubuntu job already checks formatting, links, leaks and the results chart.
     steps:
       - name: Checkout exact commit
         uses: actions/checkout@v4
@@ -88,11 +89,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
       - name: Clippy
@@ -103,5 +102,3 @@ jobs:
         env:
           DEJA_BOUNDARIES_ALL_TARGETS: "1"
         run: cargo test --locked --offline -p deja-cli --test workspace_boundaries --all-features
-      - name: Validate tracked artifacts, links, leaks, and results chart
-        run: cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart

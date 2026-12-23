@@ -16,6 +16,9 @@ pub mod private_files;
 pub mod repo_check;
 pub mod script_http;
 pub mod sim_lock;
+#[cfg(all(test, unix))]
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod test_executable;
 pub mod trace;
 
 use std::collections::BTreeMap;

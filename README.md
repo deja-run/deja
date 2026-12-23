@@ -32,7 +32,8 @@ Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAM
 - **Fast suites.** Spread flows over simulators with `--shards`, split CI jobs with `--shard 1/2`, retry with `--rerun-failed`, and skip shared iOS sign-in steps with verified `--checkpoints`.
 - **Failure bundles.** Each failed attempt saves a screenshot, the UI hierarchy, a step trace and any `.ips` crash report, readable only by you (`0700`/`0600`). Text files are redacted; screenshots are not. `deja stats` shows flake rates and latency from local SQLite.
 - **Verified walk memory.** `deja remember` saves a flow in `deja.walks.json` only after it passes. `deja run` replays it with zero model calls, and `deja gate` checks that every goal passed on this exact build.
-- **Built for coding agents.** `deja mcp` is a local JSON-RPC 2.0 MCP server over stdio, confined to one workspace and app.
+- **Repairs flows, not assertions.** `deja fix` says whether the flow or the app is wrong. `deja heal` repairs a renamed or moved element, never changes an assertion, and proves the repair with a clean run. Both need no model. (`main` only)
+- **Built for coding agents.** `deja mcp` is a local JSON-RPC 2.0 MCP server over stdio, confined to one workspace and app. `deja guide` prints the workflow for agents.
 
 ## Install
 
@@ -78,17 +79,21 @@ cd deja
 cargo build --release -p deja-cli   # target/release/deja
 ```
 
+### What is in the release
+
+This README describes `main`. The `v0.4.0` binaries have the commands marked `v0.4.0` in the [CLI overview](#cli). The ones marked `main` come with the next release: until then, build from source. The [changelog](CHANGELOG.md) lists all unreleased changes.
+
 iOS flows need macOS with Xcode and a simulator runtime. Web flows need Chrome or Chromium.
 
 ## Quick Start
 
-**1. Set up your project.** `deja init` finds your platform, app ID and Maestro flows, and writes `deja.config.json`. Without flows, it adds a starter flow, `flows/smoke.yaml`. It never overwrites a file unless you pass `--force`; `--dry-run` shows the plan.
+**1. Set up your project.** `deja init` (not in `v0.4.0`) finds your platform, app ID and Maestro flows, and writes `deja.config.json`. Without flows, it adds a starter flow, `flows/smoke.yaml`. It never overwrites a file unless you pass `--force`; `--dry-run` shows the plan.
 
 ```sh
 deja init                 # add --ci for a GitHub Actions workflow
 ```
 
-Then add your build and, on iOS, a simulator:
+Then add your build and, on iOS, a simulator. With `v0.4.0`, write this file yourself:
 
 ```json
 {
@@ -158,34 +163,63 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | --- | --- | --- |
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
 | Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
-| Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. Clipboard, location and orientation commands are not supported yet. |
-| Self-heal of renamed or moved elements | Available | `deja heal`, `deja test --heal`. Assertions never change, and no model is needed. |
-| UI graph and exploration | Available | `deja graph` and `deja explore`. A model is optional. |
+| Android | Preview, `main` only | Emulators and devices over `adb`. No JDK or Android SDK build needed. Clipboard, location and orientation commands are not supported yet. |
+| Self-heal of renamed or moved elements | `main` only | `deja heal`, `deja test --heal`. Assertions never change, and no model is needed. |
+| UI graph and exploration | `main` only | `deja graph` and `deja explore`. A model is optional. |
 
 The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
 
 <h2 id="cli">CLI Overview</h2>
 
-| Command | What it does |
-| --- | --- |
-| `deja init` | Detect the app and flows, and write `deja.config.json` |
-| `deja test <path>` | Run a Maestro flow or suite directory as is |
-| `deja run <goal>` | Replay a remembered flow with zero model calls (`--all` for every goal) |
-| `deja remember <goal> --flow <file>` | Run a reviewed flow and save it only if it passes |
-| `deja gate --goals <file>` | Check that every required goal passed on this exact build |
-| `deja manifest check` | Check that flows still match `deja.walks.json`, without a device |
-| `deja list` | List remembered flows |
-| `deja stats` | Show pass and flake rates, durations and the steps that fail most |
-| `deja graph <show\|path\|diff\|clear>` | Show the screens and actions that runs recorded |
-| `deja explore <goal>` | Find a way to a goal and write it as a verified flow |
-| `deja shots <flows...>` | Collect screenshots from flows, with an HTML contact sheet |
-| `deja inspect <target>` | Show a saved report or a goal's history |
-| `deja doctor` | Check the local toolchain and devices, read-only |
-| `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |
-| `deja daemon <start\|status\|stop>` | Manage the daemon that keeps drivers warm between runs |
-| `deja mcp` | Start the MCP server on stdio |
-| `deja completions <shell>` | Print completions for `bash`, `zsh`, `fish`, `elvish` or `powershell` |
-| `deja guide` | Print the [agent guide](docs/AGENT_GUIDE.md) |
+`deja --help` shows the same groups. "Since" says which build has the command.
+
+**Core loop**, for people and coding agents:
+
+| Command | What it does | Since |
+| --- | --- | --- |
+| `deja init` | Detect the app and flows, and write `deja.config.json` | `main` |
+| `deja test <path>` | Run a Maestro flow or suite directory as is | `v0.4.0` |
+| `deja fix` | Explain the last failure: is it the flow or the app? | `main` |
+| `deja heal <flow\|goal>` | Repair a renamed or moved element, as a diff (`--apply` writes it) | `main` |
+| `deja verify` | Run the required goals on this build and write a receipt (`--check` checks one) | `main` |
+| `deja graph <show\|path\|diff\|clear>` | Show the screens and actions that runs recorded | `main` |
+| `deja trace <build\|inspect>` | Look at a recorded run step by step, in one HTML file or as a summary | `main` |
+
+**Walk memory and CI gates:**
+
+| Command | What it does | Since |
+| --- | --- | --- |
+| `deja remember <goal> --flow <file>` | Run a reviewed flow and save it only if it passes | `v0.4.0` |
+| `deja run <goal>` | Replay a remembered flow with zero model calls (`--all` for every goal) | `v0.4.0` |
+| `deja list` | List remembered flows | `v0.4.0` |
+| `deja gate --goals <file>` | Check that every required goal passed on this exact build | `v0.4.0` |
+| `deja manifest check` | Check that flows still match `deja.walks.json`, without a device | `v0.4.0` |
+
+**Explore, capture and local control plane:**
+
+| Command | What it does | Since |
+| --- | --- | --- |
+| `deja explore <goal>` | Find a way to a goal and write it as a verified flow | `main` |
+| `deja shots <flows...>` | Collect screenshots from flows, with an HTML contact sheet | `main` |
+| `deja serve` | Show runs, the UI graph, traces and screenshots in a local web dashboard | `main` |
+| `deja net <proxy\|inspect>` | Record, replay or break HTTP traffic with a local proxy | `main` |
+| `deja checkpoints <list\|prune>` | List or remove saved app states | `main` |
+| `deja inspect <target>` | Show a saved report or a goal's history | `v0.4.0` |
+| `deja stats` | Show pass and flake rates, durations and the steps that fail most | `v0.4.0` |
+
+**Setup and runtime:**
+
+| Command | What it does | Since |
+| --- | --- | --- |
+| `deja doctor` | Check the local toolchain and devices, read-only | `v0.4.0` |
+| `deja mcp` | Start the MCP server on stdio | `v0.4.0` |
+| `deja daemon <start\|status\|stop>` | Manage the daemon that keeps drivers warm between runs | `v0.4.0` |
+| `deja runner <warmup\|cache-key>` | Build the iOS runner ahead of time, or print its CI cache key | `v0.4.0` |
+| `deja guide` | Print the [agent guide](docs/AGENT_GUIDE.md) | `v0.4.0` |
+| `deja completions <shell>` | Print completions for `bash`, `zsh`, `fish`, `elvish` or `powershell` | `v0.4.0` |
+| `deja migrate` | Import a legacy `walks.json` into the SQLite store | `v0.4.0` |
+
+Also only on `main`: the options `--trace`, `--heal`, `--audit`, `--installed-app`, `--changed-from`, `--record-net`, `--replay-net`, `--net-fault` and `--offline`, and the MCP tools `deja_graph`, `deja_heal`, `deja_fix` and `deja_verify`.
 
 Add `--json` for machine-readable output. [Exit codes](docs/REFERENCE.md#exit-codes) are stable.
 

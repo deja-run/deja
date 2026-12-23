@@ -2016,9 +2016,26 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec(path: &std::path::Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
         fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(path);
+    }
+
+    /// On Linux, a script cannot run while anything has it open for writing (`ETXTBSY`). A child that
+    /// another test thread forks while a script is written keeps it open like this.
+    #[cfg(unix)]
+    #[test]
+    fn mock_executables_run_while_the_written_file_is_still_open() {
+        use std::io::Write as _;
+        let dir = temp_dir("busy");
+        let script = dir.join("adb");
+        let mut writer = fs::File::create(&script).unwrap();
+        writer.write_all(b"#!/bin/sh\necho ran\n").unwrap();
+        crate::test_executable::make_executable(&script);
+        let output = std::process::Command::new(&script).output().unwrap();
+        assert_eq!(output.stdout, b"ran\n");
+        drop(writer);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

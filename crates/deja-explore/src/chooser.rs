@@ -7,15 +7,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::Pin;
-use std::time::Duration;
 
 use deja_core::SelectorQuery;
-use reqwest::{Client, Url};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+use crate::llm_http::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL, ModelClient, env_value};
+
 /// More elements would make the request large without making the choice better.
 pub(crate) const MAX_CHOICES: usize = 60;
 
@@ -54,17 +52,14 @@ pub trait ElementChooser: Send + Sync {
 /// An OpenAI-compatible `chat/completions` endpoint, configured with `DEJA_MODEL_BASE_URL`,
 /// `DEJA_MODEL_API_KEY` and `DEJA_MODEL_NAME`.
 pub struct ModelChooser {
-    client: Client,
-    endpoint: Url,
-    api_key: Option<String>,
-    model: String,
+    client: ModelClient,
 }
 
 impl fmt::Debug for ModelChooser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Not the key, and not the URL, which can hold one too.
         f.debug_struct("ModelChooser")
-            .field("model", &self.model)
+            .field("model", &self.client.model())
             .finish_non_exhaustive()
     }
 }
@@ -72,109 +67,31 @@ impl fmt::Debug for ModelChooser {
 impl ModelChooser {
     /// `Ok(None)` if no model is configured.
     pub fn from_env(env: &BTreeMap<String, String>) -> Result<Option<Self>, String> {
-        let value = |name: &str| env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
-        let (base_url, model) = match (value("DEJA_MODEL_BASE_URL"), value("DEJA_MODEL_NAME")) {
+        let (base_url, model) = match (env_value(env, ENV_BASE_URL), env_value(env, ENV_MODEL)) {
             (None, None) => return Ok(None),
             (Some(base_url), Some(model)) => (base_url, model),
             _ => {
-                return Err(
-                    "set both DEJA_MODEL_BASE_URL and DEJA_MODEL_NAME to use a model, or neither"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "set both {ENV_BASE_URL} and {ENV_MODEL} to use a model, or neither"
+                ));
             }
         };
-        let mut endpoint =
-            Url::parse(base_url).map_err(|_| "DEJA_MODEL_BASE_URL is not a URL".to_string())?;
-        let is_loopback = match endpoint.host_str() {
-            Some("localhost" | "[::1]") => true,
-            Some(host) => host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_loopback()),
-            None => false,
-        };
-        if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && is_loopback) {
-            return Err("DEJA_MODEL_BASE_URL must use https, or http on this computer".to_string());
-        }
-        endpoint
-            .path_segments_mut()
-            .map_err(|()| "DEJA_MODEL_BASE_URL cannot be used as a base URL".to_string())?
-            .pop_if_empty()
-            .extend(["chat", "completions"]);
-        let client = Client::builder()
-            // The request goes to the configured server or nowhere.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(concat!("deja/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "could not start the HTTP client".to_string())?;
-        Ok(Some(Self {
-            client,
-            endpoint,
-            api_key: value("DEJA_MODEL_API_KEY").map(str::to_string),
-            model: model.to_string(),
-        }))
-    }
-
-    async fn ask(&self, body: &Value) -> Result<Option<usize>, String> {
-        // `reqwest` errors name the URL, which can hold a key.
-        let describe = |err: reqwest::Error| {
-            let what = if err.is_timeout() {
-                "it did not answer in time"
-            } else if err.is_connect() {
-                "could not connect"
-            } else {
-                "the request failed"
-            };
-            format!("the model gave no answer: {what}")
-        };
-        let mut request = self.client.post(self.endpoint.clone()).json(body);
-        if let Some(ref key) = self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let mut response = request.send().await.map_err(describe)?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "the model gave no answer: HTTP {}",
-                response.status().as_u16()
-            ));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(describe)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err("the model's answer is too long".to_string());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        parse_answer(&bytes)
+        let client = ModelClient::new(base_url, model, env_value(env, ENV_API_KEY))?;
+        Ok(Some(Self { client }))
     }
 }
 
-fn request_body(
-    model: &str,
-    command: &str,
-    missing: &SelectorQuery,
-    elements: &[ElementChoice],
-) -> Value {
-    let question = json!({
+fn question(command: &str, missing: &SelectorQuery, elements: &[ElementChoice]) -> String {
+    json!({
         "step": command,
         "missing": { "id": missing.id, "text": missing.text },
         "elements": elements,
-    });
-    json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": PROMPT },
-            { "role": "user", "content": question.to_string() },
-        ],
     })
+    .to_string()
 }
 
-fn parse_answer(bytes: &[u8]) -> Result<Option<usize>, String> {
+fn parse_answer(text: &str) -> Result<Option<usize>, String> {
     let unusable = || "the model's answer is not usable".to_string();
-    let response: Value = serde_json::from_slice(bytes).map_err(|_| unusable())?;
-    let text = response["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(unusable)?;
     // Models like to wrap JSON in a code fence.
     let start = text.find('{').ok_or_else(unusable)?;
     let end = text
@@ -201,18 +118,18 @@ impl ElementChooser for ModelChooser {
         elements: &'a [ElementChoice],
     ) -> ChooserFuture<'a> {
         Box::pin(async move {
-            let body = request_body(&self.model, command, missing, elements);
-            self.ask(&body).await
+            let question = question(command, missing, elements);
+            let answer = self.client.complete(PROMPT, &question).await;
+            let text = answer.map_err(|err| format!("the model gave no answer: {err}"))?;
+            parse_answer(&text)
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::*;
+    use crate::llm_http::test_support::{completion, serve};
 
     fn env(url: &str) -> BTreeMap<String, String> {
         [
@@ -238,61 +155,35 @@ mod tests {
         ] {
             assert!(ModelChooser::from_env(&env(refused)).is_err(), "{refused}");
         }
-        for (base, endpoint) in [
-            (
-                "https://models.example.com/v1/",
-                "https://models.example.com/v1/chat/completions",
-            ),
-            (
-                "http://localhost:11434/v1",
-                "http://localhost:11434/v1/chat/completions",
-            ),
+        for base in [
+            "https://models.example.com/v1/",
+            "http://localhost:11434/v1",
         ] {
             let chooser = ModelChooser::from_env(&env(base)).unwrap().unwrap();
-            assert_eq!(chooser.endpoint.as_str(), endpoint);
             assert!(!format!("{chooser:?}").contains("test-key-value"));
         }
     }
 
     #[test]
     fn reads_answers() {
-        let answer = |content: &str| {
-            let body = json!({ "choices": [{ "message": { "content": content } }] });
-            parse_answer(body.to_string().as_bytes())
-        };
-        assert_eq!(answer("{\"index\": 2}"), Ok(Some(2)));
-        assert_eq!(answer("```json\n{\"index\": null}\n```"), Ok(None));
-        for bad in ["2", "{}", "{\"index\": -1}", "{\"index\": \"2\"}", "} {"] {
-            assert!(answer(bad).is_err(), "{bad}");
+        assert_eq!(parse_answer("{\"index\": 2}"), Ok(Some(2)));
+        assert_eq!(parse_answer("```json\n{\"index\": null}\n```"), Ok(None));
+        for bad in [
+            "",
+            "2",
+            "{}",
+            "{\"index\": -1}",
+            "{\"index\": \"2\"}",
+            "} {",
+        ] {
+            assert!(parse_answer(bad).is_err(), "{bad}");
         }
-        assert!(parse_answer(b"[]").is_err());
     }
 
     #[tokio::test]
     async fn sends_only_the_selector_and_the_elements() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            // The body ends the request, and it ends with the messages array.
-            while !request.ends_with(b"}]}") && !request.ends_with(b"\"local-model\"}") {
-                let n = socket.read(&mut buffer).await.unwrap();
-                assert_ne!(n, 0, "the request ended early");
-                request.extend_from_slice(&buffer[..n]);
-            }
-            let body = r#"{"choices":[{"message":{"content":"{\"index\": 1}"}}]}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8(request).unwrap()
-        });
-        let chooser = ModelChooser::from_env(&env(&format!("http://{address}/v1")))
-            .unwrap()
-            .unwrap();
+        let (base, requests) = serve("200 OK", completion("{\"index\": 1}"));
+        let chooser = ModelChooser::from_env(&env(&base)).unwrap().unwrap();
         let missing = SelectorQuery {
             text: Some("Save".to_string()),
             ..SelectorQuery::default()
@@ -308,7 +199,7 @@ mod tests {
             Ok(Some(1))
         );
 
-        let request = server.await.unwrap();
+        let request = requests.recv().unwrap();
         assert!(
             request.starts_with("POST /v1/chat/completions "),
             "{request}"

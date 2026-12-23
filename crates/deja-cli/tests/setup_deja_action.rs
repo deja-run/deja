@@ -1,10 +1,14 @@
 //! Static checks on `.github/actions/setup-deja/action.yml`, and offline runs of its install script.
 #![cfg(unix)]
 
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod executable;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use executable::make_executable;
 
 use deja_core::{YamlValue, parse_yaml_documents};
 use sha2::{Digest, Sha256};
@@ -86,7 +90,7 @@ impl Runner {
         }
         let runner = Self(root);
         runner.write("bin/curl", CURL);
-        fs::set_permissions(runner.0.join("bin/curl"), fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&runner.0.join("bin/curl"));
         let binary = "#!/bin/sh\necho 'deja 1.2.3'\n";
         runner.write("site/deja-1.2.3-linux-x64", binary);
         let sum = hex::encode(Sha256::digest(binary));

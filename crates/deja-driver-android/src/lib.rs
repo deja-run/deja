@@ -9,6 +9,9 @@ pub mod driver;
 pub mod embed;
 pub mod error;
 pub mod process;
+#[cfg(all(test, unix))]
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod test_executable;
 
 pub use adb::{
     Adb, AdbDevice, AdbForwardGuard, AnimationScaleGuard, DEFAULT_ADB_COMMAND_TIMEOUT,

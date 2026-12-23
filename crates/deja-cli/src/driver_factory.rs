@@ -2211,7 +2211,7 @@ mod android_factory_tests {
     use deja_flow::DriverCapability;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio_util::sync::CancellationToken;
@@ -2258,7 +2258,7 @@ esac
             log = log.display()
         );
         fs::write(&adb, script).unwrap();
-        fs::set_permissions(&adb, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&adb);
         adb
     }
 

@@ -6,12 +6,58 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use deja_core::audit::{AuditCategories, DEFAULT_BUDGET_PCT, DEFAULT_SLOW_STEP_MS};
 
+/// What `deja --help` prints. A test makes sure that the command map has every visible command.
+const HELP_TEMPLATE: &str = "\
+{about-with-newline}
+Usage: {usage}
+
+Core loop (every day, for people and coding agents):
+  init         Detect the app and its flows, and write `deja.config.json`
+  test         Run a Maestro flow or suite directory as it is
+  fix          Explain the last failure: is it the flow or the app?
+  heal         Repair a renamed or moved element; assertions never change
+  verify       Run the required goals on this build and write a receipt
+  graph        Show the known screens and the actions between them
+  trace        Look at a recorded run step by step
+
+Walk memory and CI gates:
+  remember     Run a reviewed flow and save it only on a full pass
+  run          Replay remembered goals with zero model calls
+  list         List the remembered walks
+  gate         Did every required goal pass on this exact build?
+  manifest     Check that the flows still match `deja.walks.json`
+
+Explore, capture and local control plane:
+  explore      Find a way to a goal and write it as a verified flow
+  shots        Collect screenshots in an HTML contact sheet
+  serve        Show runs, graph, traces and shots in a local web dashboard
+  net          Record, replay or break the app's HTTP traffic
+  checkpoints  List or remove saved app states
+  inspect      Show a saved report or the history of a goal
+  stats        Show pass and flake rates, durations and the worst steps
+
+Setup and runtime:
+  doctor       Check the environment; changes nothing
+  mcp          Start the MCP server for coding agents on stdio
+  daemon       Start, stop or look at the warm driver daemon
+  runner       Build the native device runner ahead of time
+  guide        Print the agent guide
+  completions  Print a shell completion script
+  migrate      Import a legacy `walks.json`
+
+Options:
+{options}
+
+`deja <command> --help` lists the options of a command. New here? Start with `deja init`.
+";
+
 /// Top-level `deja` CLI arguments.
 #[derive(Debug, Parser)]
 #[command(
     name = "deja",
     version,
-    about = "Native Rust test runner and verified flow memory for maestro/v1 YAML"
+    about = "Native Rust test runner and verified flow memory for maestro/v1 YAML",
+    help_template = HELP_TEMPLATE
 )]
 pub struct Cli {
     /// Path to `deja.config.json` (default: `./deja.config.json`).
@@ -97,6 +143,7 @@ pub enum Commands {
     Completions(CompletionsArgs),
 
     /// Legacy engine command (Déjà now executes flows natively without Maestro).
+    #[command(hide = true)]
     Engine(EngineArgs),
 
     /// Start the stdio JSON-RPC 2.0 MCP server confined to this workspace and app.
@@ -1115,6 +1162,32 @@ mod tests {
     #[test]
     fn clap_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn grouped_help_has_every_visible_command_exactly_once() {
+        let mut command = Cli::command();
+        let mut visible: Vec<String> = command
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+        visible.sort();
+        assert!(!visible.contains(&"engine".to_string()));
+
+        for help in [command.render_help(), command.render_long_help()] {
+            let help = help.to_string();
+            let (map, options) = help.split_once("\nOptions:\n").unwrap();
+            let mut listed: Vec<&str> = map
+                .lines()
+                .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(listed, visible, "update HELP_TEMPLATE");
+            for option in ["--config", "--json", "--no-daemon", "--help", "--version"] {
+                assert!(options.contains(option), "{option}");
+            }
+        }
     }
 
     #[test]

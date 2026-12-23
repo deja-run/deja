@@ -31,6 +31,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Changed
 
+- `deja --help` groups the commands and starts with the core loop: `init`, `test`, `fix`, `heal`, `verify`, `graph` and `trace`. The retired `engine` command is hidden. `deja guide` starts with the same loop in six steps.
+- Rewrote `docs/ARCHITECTURE.md` for the Rust workspace, and removed prototype behavior from the reference. The README says which commands `v0.4.0` has.
 - Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
 - Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
 - Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
@@ -38,6 +40,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- `deja heal --apply` never replaces a file that appears at the path of its patch while it is being written.
+- `deja serve` refuses files over its size limit before it reads them.
 - `deja test` hides configured secrets in errors about finding the suite.
 - `takeScreenshot` adds `.png` to every path that does not end in it, as Maestro does. Before, a name with a dot, such as `home.v2`, was written without it.
 - Network recording: encoded answers without a body can be recorded, redirects keep their fragment, stalled answers end, and a cassette that changed during the recording is not replaced. Setup failures are reported as `NET_ERROR`, also in JUnit.

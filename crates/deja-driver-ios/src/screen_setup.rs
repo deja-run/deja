@@ -145,7 +145,6 @@ fn status_bar_override_args(udid: &str) -> [&str; 13] {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     const UDID: &str = "11111111-2222-3333-4444-555555555555";
 
@@ -163,7 +162,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::make_executable(&script);
         let env = SimctlEnv {
             env_path: Some(format!("{}:/usr/bin:/bin", dir.display()).into()),
             developer_dir: None,

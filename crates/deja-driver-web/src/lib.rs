@@ -6,6 +6,9 @@ pub mod dom;
 pub mod driver;
 pub mod error;
 pub mod input;
+#[cfg(all(test, unix))]
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod test_executable;
 
 pub use browser::{discover_chromium, discover_working_chromium, probe_chromium_version};
 pub use driver::{WebDriver, WebDriverConfig};

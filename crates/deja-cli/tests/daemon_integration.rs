@@ -9,6 +9,9 @@
 
 #![cfg(unix)]
 
+#[path = "../../deja-core/tests/support/executable.rs"]
+mod executable;
+
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
@@ -18,6 +21,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use executable::make_executable;
 
 use deja_cli::commands::daemon::run_stop_with_timeouts;
 use deja_cli::daemon::build_id::build_id_for_exe;
@@ -3477,7 +3482,7 @@ async fn competing_daemon_of_another_build_is_not_accepted() {
         format!("#!/bin/sh\n: > '{}'\nexec sleep 3\n", spawned.display()),
     )
     .unwrap();
-    fs::set_permissions(&exe, Permissions::from_mode(0o755)).unwrap();
+    make_executable(&exe);
 
     let stop = CancellationToken::new();
     let competitor = async {

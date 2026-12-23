@@ -317,6 +317,12 @@ fn stage(target: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> i
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    write_new(&staged, bytes, permissions)?;
+    Ok(staged)
+}
+
+/// Writes a file that does not exist yet, and removes it again if that fails.
+fn write_new(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> io::Result<()> {
     let mut options = OpenOptions::new();
     // `create_new` also refuses to follow a symbolic link.
     options.write(true).create_new(true);
@@ -325,7 +331,7 @@ fn stage(target: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> i
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(&staged)?;
+    let mut file = options.open(path)?;
     let written = (|| {
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
@@ -333,13 +339,9 @@ fn stage(target: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> i
         }
         file.sync_all()
     })();
-    match written {
-        Ok(()) => Ok(staged),
-        Err(err) => {
-            let _ = fs::remove_file(&staged);
-            Err(err)
-        }
-    }
+    written.inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
 }
 
 fn publish(staged: &Path, target: &Path) -> io::Result<()> {
@@ -348,13 +350,22 @@ fn publish(staged: &Path, target: &Path) -> io::Result<()> {
     })
 }
 
+/// Like [`publish`], but fails with [`ErrorKind::AlreadyExists`] if there is anything at `target`, also
+/// if it appeared only just now. Unlike a rename, a hard link never replaces a file. It fails on a file
+/// system without hard links: writing to `target` itself could leave a part of the file there.
+fn publish_new(staged: &Path, target: &Path) -> io::Result<()> {
+    let linked = fs::hard_link(staged, target);
+    let _ = fs::remove_file(staged);
+    linked
+}
+
 fn create_confined(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), ApplyError> {
     let create = || {
         let target = confined(root, relative, true)?;
         if fs::symlink_metadata(&target).is_ok() {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        publish(&stage(&target, bytes, None)?, &target)
+        publish_new(&stage(&target, bytes, None)?, &target)
     };
     create().map_err(|source| ApplyError::Write {
         path: relative.to_string(),
@@ -436,6 +447,64 @@ mod tests {
         create_confined(&root, "new/dir/b.diff", b"x").unwrap();
         // No staged file is left over.
         assert_eq!(fs::read_dir(root.join("flows")).unwrap().count(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_one_that_appeared_in_the_meantime() {
+        let base = std::env::temp_dir().join(format!("deja-apply-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = fs::canonicalize(&base).unwrap();
+
+        // After the check that nothing is there, and before the publication.
+        let target = root.join("a.diff");
+        let staged = stage(&target, b"mine", None).unwrap();
+        fs::write(&target, "theirs").unwrap();
+        let err = publish_new(&staged, &target).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(!staged.exists());
+
+        // Of many writers, one wins and the others are told.
+        let start = std::sync::Barrier::new(8);
+        let winners: Vec<u8> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|id| {
+                    let (start, root) = (&start, &root);
+                    scope.spawn(move || {
+                        start.wait();
+                        create_confined(root, "b.diff", &[id]).ok().map(|()| id)
+                    })
+                })
+                .collect();
+            let results = writers.into_iter().map(|writer| writer.join().unwrap());
+            results.flatten().collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert_eq!(fs::read(root.join("b.diff")).unwrap(), winners);
+        // No staged file is left over.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_publication_leaves_nothing_behind() {
+        let base = std::env::temp_dir().join(format!("deja-apply-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Any error but `AlreadyExists`, as on a file system without hard links.
+        let staged = stage(&base.join("a.diff"), b"mine", None).unwrap();
+        let target = base.join("missing/a.diff");
+        let err = publish_new(&staged, &target).unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+
+        // The same if the target could have been written directly.
+        let target = base.join("b.diff");
+        assert!(publish_new(&staged, &target).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
         fs::remove_dir_all(&base).unwrap();
     }
 
