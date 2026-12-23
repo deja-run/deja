@@ -315,10 +315,19 @@ fn links_are_never_written_through() {
     .unwrap();
     assert_eq!(project.refused(&["--force"]), "OUTPUT_PATH_REFUSED");
 
-    // The workflow is the last file, so the ones before it must be undone.
-    let project = Project::new(&[]);
-    symlink(&outside.0, project.0.join(".github")).unwrap();
-    assert_eq!(project.refused(&["--ci"]), "IO_ERROR");
+    // A linked folder on the way is refused while planning, wherever it leads.
+    for inside in [false, true] {
+        let project = Project::new(&[("real/x", "")]);
+        let target = if inside {
+            &project.0.join("real")
+        } else {
+            &outside.0
+        };
+        symlink(target, project.0.join(".github")).unwrap();
+        for args in [&["--ci"][..], &["--ci", "--dry-run"], &["--ci", "--force"]] {
+            assert_eq!(project.refused(args), "OUTPUT_PATH_REFUSED", "{args:?}");
+        }
+    }
     assert_eq!(outside.read("target.json"), "theirs");
     assert!(!outside.0.join("workflows").exists());
 }
@@ -354,7 +363,20 @@ fn the_workflow_is_valid_and_uses_real_flags() {
             assert!(!run.contains("${{"), "{run}");
         }
         assert!(text.contains("uses: deja-run/deja/.github/actions/setup-deja@main"));
-        assert!(text.contains("deja run --all --verify --changed-from \"origin/$BASE_REF\""));
+        // Without `affectedSources`, `--changed-from` would skip a change to app code only.
+        let commands: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#') && line.contains("deja run "))
+            .collect();
+        assert_eq!(commands.len(), 1);
+        assert!(
+            commands[0].ends_with(": deja run --all --verify"),
+            "{commands:?}"
+        );
+        for hint in ["affectedSources", "#   --changed-from \"origin/$BASE_REF\""] {
+            assert!(text.contains(hint), "{hint}");
+        }
     }
     use clap::Parser;
     let run = [
@@ -379,4 +401,161 @@ fn the_text_report_ends_with_three_next_steps() {
         "{report}"
     );
     assert!(report.contains("[unsupported-command]"), "{report}");
+}
+
+#[test]
+fn suite_env_is_copied_to_the_config() {
+    let project = Project::new(&[
+        (
+            ".maestro/config.yaml",
+            "env:\n  APP: com.acme.shop\n  API_TOKEN: hunter2hunter2hunter2\n",
+        ),
+        (".maestro/a.yaml", &flow("${APP}", "assertVisible: Hi")),
+    ]);
+    let (_, out, _) = project.deja(&["init", "--dry-run", "--json", "--app-id", "com.acme.shop"]);
+    assert!(
+        out.contains("API_TOKEN") && !out.contains("hunter2"),
+        "{out}"
+    );
+
+    let report = project.init(&["--app-id", "com.acme.shop"]);
+    // `${APP}` is only known through the copied `env`.
+    assert_eq!(report["flows"][0]["inManifest"], true, "{report}");
+    let env = project.config().env;
+    assert_eq!(env["APP"], "com.acme.shop");
+    assert_eq!(env.len(), 2);
+}
+
+#[test]
+fn flows_that_need_suite_hooks_are_not_listed_as_ready() {
+    let app = "com.acme.shop";
+    for (config, code) in [
+        ("onFlowStart:\n  - launchApp\n", "workspace-hooks"),
+        ("onFlowComplete:\n  - stopApp\n", "workspace-hooks"),
+        (
+            "onFlowStart:\n  - startRecording: x\n",
+            "invalid-suite-config",
+        ),
+    ] {
+        // In a subfolder, the suite finds no flows, but its config still counts.
+        for file in [".maestro/a.yaml", ".maestro/sub/a.yaml"] {
+            let project = Project::new(&[
+                (".maestro/config.yaml", config),
+                (file, &flow(app, "assertVisible: Hi")),
+            ]);
+            let report = project.init(&[]);
+            assert_eq!(report["flows"][0]["issue"]["code"], code, "{report}");
+            let manifest = parse_walk_manifest(&project.read("deja.walks.json")).unwrap();
+            assert!(manifest.walks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn flows_without_a_header_are_recognized() {
+    for dir in ["maestro", "flows"] {
+        let file = format!("{dir}/a.yaml");
+        for args in [&[][..], &["--from-maestro"], &["--from-maestro", dir]] {
+            let project = Project::new(&[(&file, "- launchApp\n- assertVisible: Hi\n")]);
+            let report = project.init(&[args, &["--app-id", "com.acme.shop"]].concat());
+            assert_eq!(report["flows"][0]["goal"], "a", "{report}");
+        }
+    }
+    // YAML of another tool is not a flow.
+    let project = Project::new(&[("flows/etl.yaml", "- extract: db\n- load: s3\n")]);
+    assert_eq!(project.init(&[])["flows"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn goals_are_ones_that_run_all_accepts() {
+    let named = |name: &str| format!("appId: com.acme.shop\nname: \"{name}\"\n---\n- launchApp\n");
+    let project = Project::new(&[
+        ("maestro/a.yaml", &named("Log\\u200Din")),
+        ("maestro/b\u{200d}c.yaml", &named("/Users\\u200B/x")),
+        ("maestro/\u{200b}.yaml", &named("\\u202E")),
+        ("maestro/d.yaml", &named("Pay now")),
+    ]);
+    project.init(&[]);
+    let manifest = parse_walk_manifest(&project.read("deja.walks.json")).unwrap();
+    let goals: Vec<&str> = manifest.walks.iter().map(|w| w.goal.as_str()).collect();
+    assert_eq!(goals, ["a", "bc", "flow", "Pay now"]);
+
+    // Nothing changed since HEAD, so the batch checks every goal but needs no simulator.
+    project.write("App.app/Info.plist", "");
+    let config = project.read("deja.config.json");
+    project.write(
+        "deja.config.json",
+        &config.replacen('{', "{\"buildPath\": \"App.app\",", 1),
+    );
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "x",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project.0)
+            .status();
+        assert!(git.unwrap().success());
+    }
+    let run_all = || {
+        let device = "11111111-2222-3333-4444-555555555555";
+        project.deja(&[
+            "--no-daemon",
+            "run",
+            "--all",
+            "--verify",
+            "--json",
+            "--changed-from",
+            "HEAD",
+            "--device",
+            device,
+        ])
+    };
+    let (code, out, err) = run_all();
+    assert_eq!(code, 0, "{out}{err}");
+    // The goal as it was in the flow would have stopped the whole batch.
+    let manifest = project.read("deja.walks.json");
+    project.write(
+        "deja.walks.json",
+        &manifest.replace("Pay now", "Pay\u{200d}now"),
+    );
+    let (code, out, err) = run_all();
+    assert_eq!(code, 2);
+    assert!((out + &err).contains("INVALID_GOAL"));
+}
+
+#[cfg(unix)]
+#[test]
+fn overwritten_files_keep_their_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(&[("deja.config.json", "{}"), (".gitignore", "build\n")]);
+    for (file, mode) in [("deja.config.json", 0o600), (".gitignore", 0o664)] {
+        fs::set_permissions(project.0.join(file), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    project.init(&["--force", "--update-gitignore"]);
+    for (file, mode) in [("deja.config.json", 0o600), (".gitignore", 0o664)] {
+        let meta = fs::metadata(project.0.join(file)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, mode, "{file}");
+    }
+}
+
+#[test]
+fn a_negated_gitignore_entry_does_not_count() {
+    let project = Project::new(&[(".gitignore", ".deja/\n!/.deja/\n")]);
+    assert_eq!(project.init(&["--dry-run"])["gitignore"], "not-ignored");
+    assert_eq!(
+        project.init(&["--update-gitignore"])["gitignore"],
+        "updated"
+    );
+    assert_eq!(project.read(".gitignore"), ".deja/\n!/.deja/\n.deja/\n");
 }

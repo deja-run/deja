@@ -67,24 +67,27 @@ Run it in the project folder. It needs no flags and writes:
 | `deja.config.json` | Always. It has no `buildPath`, and no `device` on iOS and Android: add them, or pass `--device`. |
 | `flows/smoke.yaml` | Only if the project has no flows |
 | `deja.walks.json` | Only if it has flows. Lists each flow Déjà can run. |
-| `.github/workflows/deja.yml` | With `--ci`. It uses [`setup-deja`](#github-action-setup-deja) and `deja run --all --verify --changed-from`. Its build step fails until you fill it in. |
+| `.github/workflows/deja.yml` | With `--ci`. It uses [`setup-deja`](#github-action-setup-deja) and `deja run --all --verify`, so every flow runs. A comment in it explains how to add `--changed-from` once `affectedSources` is set. Its build step fails until you fill it in. |
 | `.gitignore` | With `--update-gitignore`, if `.deja/` is not in it. Without the flag you only get a note. |
 
 - **Flows** come from `.maestro/`, `maestro/` or `flows/`, the first that has any, or from `--from-maestro <dir>`.
-  `--from-maestro` without a folder fails if there are none. The `config.yaml` of the suite counts, as in `deja test`.
+  `--from-maestro` without a folder fails if there are none. Flows without a header count too.
+- **The suite's `config.yaml`:** its `flows` patterns apply, and its `env` is copied to `deja.config.json`. `deja run`
+  does not run its `onFlowStart` and `onFlowComplete`, so with those no flow is listed: move the steps into each flow's
+  header first.
 - **Platform:** project files in the root, `ios/` and `android/` (`*.xcodeproj`, `*.xcworkspace` or `Package.swift`;
   `build.gradle`, `build.gradle.kts` or `gradlew`; `package.json`). If several match, the order is iOS, Android, Web.
   A bundle ID in the flows rules out Web, and a URL rules out iOS and Android. If nothing matches, it is iOS.
 - **`appId`:** the most common one in the flow headers that is valid on the platform, or else a placeholder.
 - **Flows with problems** are not in `deja.walks.json`. The report gives the first problem of each, as `flows[].issue.code`:
-  `unsupported-command`, `invalid-flow`, `other-app`, `unreadable` or `not-allowed-in-manifest`.
+  `unsupported-command`, `invalid-flow`, `other-app`, `workspace-hooks`, `invalid-suite-config`, `unreadable` or `not-allowed-in-manifest`.
 
 The entries in `deja.walks.json` have real checksums, but no pass is recorded, so `deja gate` stays closed until
 the flows have passed. `deja run --all --verify` runs them.
 
 If a file already exists, nothing is written and the exit code is `2`. `--force` overwrites, and that includes
-reviewed entries and `ownerRules` in `deja.walks.json`. If one write fails, the others are undone. Links are never
-written through, and nothing outside the project folder is changed.
+reviewed entries and `ownerRules` in `deja.walks.json`. Overwritten files keep their
+permissions. If one write fails, the others are undone. A link anywhere in an output path is refused, also by `--dry-run`, and nothing outside the project folder is changed.
 
 ### GitHub Action: `setup-deja`
 

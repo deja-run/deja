@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 
 use deja_core::{
     FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest, assertions_sha256,
-    collect_flow_closure, empty_walk_manifest, normalize_goal, parse_walk_manifest,
-    serialize_walk_manifest,
+    collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
+    parse_walk_manifest, serialize_walk_manifest,
 };
 use deja_driver_android::validate_package_id;
 use deja_driver_ios::validate_bundle_id;
 use deja_driver_web::validate_loopback_http_url;
 use deja_flow::{
-    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, parse_flow,
+    FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, parse_flow,
     validate_closure_app_id_confinement,
 };
 use deja_store::check_flows_dir;
@@ -26,12 +26,17 @@ use serde_json::json;
 
 use crate::CliDeps;
 use crate::cli::{InitArgs, Platform};
-use crate::commands::manifest::{escape_unsafe_chars, posix_single_quote};
+use crate::commands::manifest::{
+    escape_unsafe_chars, has_unsafe_control_or_bidi_char, is_unsafe_control_or_bidi_char,
+    posix_single_quote,
+};
 use crate::config::{CommandCapability, LoadConfigOptions, parse_config};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
-    ensure_confined_parent_dir, read_to_string_nofollow_bounded, write_atomic_nofollow_excl,
+    ensure_confined_parent_dir, read_to_string_nofollow_bounded,
+    write_atomic_nofollow_excl_with_mode,
 };
+use crate::glob::compile_glob;
 use crate::output::RedactionContext;
 
 const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -100,14 +105,24 @@ struct FoundFlows {
     /// Whether `deja test <dir>` runs these flows. If not, they are in subfolders, or the suite has
     /// an error.
     is_suite: bool,
+    /// `env` of the suite's `config.yaml`. `deja run` does not read that file.
+    env: BTreeMap<String, String>,
+    /// Why no flow of this suite works on its own, without its `config.yaml`.
+    suite_issue: Option<FlowIssue>,
     notes: Vec<String>,
 }
 
 struct PlannedFile {
     rel: &'static str,
     contents: String,
-    /// The current bytes, to restore if a later write fails. `None` for a new file.
-    previous: Option<Vec<u8>>,
+    /// The current file, to restore if a later write fails. `None` for a new file.
+    previous: Option<Previous>,
+}
+
+#[derive(Debug, Clone)]
+struct Previous {
+    bytes: Vec<u8>,
+    permissions: fs::Permissions,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,7 +215,12 @@ fn init(
     let flows_dir = found
         .as_ref()
         .map_or_else(|| STARTER_FLOWS_DIR.to_string(), |found| found.dir.clone());
-    let config = render_config(platform, &app_id, &flows_dir);
+    let config = render_config(
+        platform,
+        &app_id,
+        &flows_dir,
+        found.as_ref().map(|found| &found.env),
+    );
     parse_config(
         &config,
         root.join(CONFIG_FILE),
@@ -315,9 +335,8 @@ fn find_flows(
             continue;
         };
         if let Some(found) = read_flows_dir(root, &path, rel, redaction)
-            // Other tools use these names too, so something in there must name an app.
-            && (dir == ".maestro"
-                || found.flows.iter().any(|flow| flow.frontmatter.app_id.is_some()))
+            // Other tools use these names too, so something in there must be a Maestro flow.
+            && (dir == ".maestro" || found.flows.iter().any(is_maestro_flow))
         {
             return Ok(Some(found));
         }
@@ -331,6 +350,13 @@ fn find_flows(
     Ok(None)
 }
 
+/// Whether the file names an app or, as the header is optional, holds only Maestro commands.
+fn is_maestro_flow(flow: &FoundFlow) -> bool {
+    flow.frontmatter.app_id.is_some()
+        || read_to_string_nofollow_bounded(&flow.path, MAX_FLOW_BYTES)
+            .is_ok_and(|text| parse_flow(&text).is_ok_and(|flow| !flow.steps.is_empty()))
+}
+
 /// The flows in `dir` (canonical), or `None` if there are none.
 fn read_flows_dir(
     root: &Path,
@@ -340,6 +366,27 @@ fn read_flows_dir(
 ) -> Option<FoundFlows> {
     let mut notes = Vec::new();
     let all = walk_flow_files(dir);
+    let (workspace, suite_issue) = read_suite_config(dir, &rel_dir, redaction);
+    let WorkspaceConfig { env, app_id, .. } = workspace;
+    if !env.is_empty() {
+        notes.push(format!(
+            "copied `env` from the config.yaml in {rel_dir} to {CONFIG_FILE}"
+        ));
+    }
+    let secrets: Vec<&str> = env
+        .keys()
+        .map(String::as_str)
+        .filter(|name| is_key_like_name(name))
+        .collect();
+    if !secrets.is_empty() {
+        notes.push(format!(
+            "check that {} in `env` may be committed; `deja run -e NAME=VALUE` sets it without a file",
+            secrets.join(", ")
+        ));
+    }
+    if let Some(ref issue) = suite_issue {
+        notes.push(issue.message.clone());
+    }
     match Suite::discover(&SuiteOptions {
         workspace_root: root,
         path: dir,
@@ -373,6 +420,8 @@ fn read_flows_dir(
                 dir: rel_dir,
                 flows,
                 is_suite: true,
+                env,
+                suite_issue,
                 notes,
             });
         }
@@ -389,9 +438,13 @@ fn read_flows_dir(
         .into_iter()
         .filter(|path| !used.contains(path))
         .filter_map(|path| {
+            let mut frontmatter = FlowFrontmatter::read(root, &path).unwrap_or_default();
+            if frontmatter.app_id.is_none() {
+                frontmatter.app_id.clone_from(&app_id);
+            }
             Some(FoundFlow {
                 rel: relative(root, &path)?,
-                frontmatter: FlowFrontmatter::read(root, &path).unwrap_or_default(),
+                frontmatter,
                 path,
             })
         })
@@ -403,8 +456,67 @@ fn read_flows_dir(
         dir: rel_dir,
         flows,
         is_suite: false,
+        env,
+        suite_issue,
         notes,
     })
+}
+
+/// The suite's `config.yaml`, read apart from its flows, so that a broken flow does not hide it. The
+/// issue is set if the flows need steps from it that `deja run` would leave out.
+fn read_suite_config(
+    dir: &Path,
+    rel_dir: &str,
+    redaction: &RedactionContext,
+) -> (WorkspaceConfig, Option<FlowIssue>) {
+    let Some(path) = ["config.yaml", "config.yml"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| fs::symlink_metadata(path).is_ok())
+    else {
+        return (WorkspaceConfig::default(), None);
+    };
+    // A link inside the suite is fine, as in `deja test`.
+    let parsed = fs::canonicalize(&path)
+        .and_then(|path| {
+            if path.starts_with(dir) {
+                read_to_string_nofollow_bounded(&path, MAX_FLOW_BYTES)
+            } else {
+                Err(io::Error::other("it is a link that leaves the suite"))
+            }
+        })
+        .map_err(|err| err.to_string())
+        .and_then(|text| WorkspaceConfig::parse(&text));
+    match parsed {
+        Ok(config) => {
+            let header = &config.hooks.header;
+            let hooks: Vec<&str> = [
+                ("`onFlowStart`", &header.on_flow_start),
+                ("`onFlowComplete`", &header.on_flow_complete),
+            ]
+            .into_iter()
+            .filter(|(_, steps)| !steps.is_empty())
+            .map(|(name, _)| name)
+            .collect();
+            let problem = (!hooks.is_empty()).then(|| {
+                issue(
+                    "workspace-hooks",
+                    format!(
+                        "the config.yaml in {rel_dir} has {}, which `deja test` runs but `deja run` does not; move the steps into the header of each flow, then run `deja init --force`",
+                        hooks.join(" and ")
+                    ),
+                )
+            });
+            (config, problem)
+        }
+        Err(err) => (
+            WorkspaceConfig::default(),
+            Some(issue(
+                "invalid-suite-config",
+                redaction.redact_str(&format!("cannot use the config.yaml in {rel_dir}: {err}")),
+            )),
+        ),
+    }
 }
 
 /// Every flow file below `dir`, sorted. Never follows links.
@@ -628,7 +740,12 @@ fn quoted(text: &str) -> String {
     serde_json::to_string(text).expect("a string serializes")
 }
 
-fn render_config(platform: Platform, app_id: &str, flows_dir: &str) -> String {
+fn render_config(
+    platform: Platform,
+    app_id: &str,
+    flows_dir: &str,
+    env: Option<&BTreeMap<String, String>>,
+) -> String {
     let mut fields = vec![
         ("workspaceRoot", "."),
         ("platform", platform.as_str()),
@@ -641,10 +758,14 @@ fn render_config(platform: Platform, app_id: &str, flows_dir: &str) -> String {
         fields.extend([("browser", "chromium"), ("device", "chromium")]);
     }
     fields.extend([("manifest", MANIFEST_FILE), ("flowsDir", flows_dir)]);
-    let lines: Vec<String> = fields
+    let mut lines: Vec<String> = fields
         .into_iter()
         .map(|(key, value)| format!("  {}: {}", quoted(key), quoted(value)))
         .collect();
+    if let Some(env) = env.filter(|env| !env.is_empty()) {
+        let env = serde_json::to_string_pretty(env).expect("strings serialize");
+        lines.push(format!("  \"env\": {}", env.replace('\n', "\n  ")));
+    }
     format!("{{\n{}\n}}\n", lines.join(",\n"))
 }
 
@@ -678,7 +799,7 @@ tags: [smoke]
 }
 
 const WORKFLOW_HEAD: &str = "\
-# Runs the Déjà flows that a pull request affects. Written by `deja init --ci`.
+# Runs the Déjà flows on every pull request. Written by `deja init --ci`.
 name: Deja
 
 on:
@@ -693,7 +814,7 @@ jobs:
 
 const WORKFLOW_SETUP: &str = "      - uses: actions/checkout@v4
         with:
-          # --changed-from needs the history up to the merge base.
+          # Only `--changed-from` needs this and BASE_REF. See the last step.
           fetch-depth: 0
           persist-credentials: false
       # Pin this action to a commit SHA, and `version` to a release, for repeatable runs.
@@ -710,7 +831,14 @@ const WORKFLOW_SETUP: &str = "      - uses: actions/checkout@v4
 
 /// `--verify` is needed because a fresh checkout has no record of earlier passes. It would also
 /// accept a changed flow, so `deja manifest check` runs first.
-const RUN_AFFECTED: &str = "deja run --all --verify --changed-from \"origin/$BASE_REF\"";
+const RUN_ALL: &str = "deja run --all --verify";
+
+/// Without `affectedSources`, `--changed-from` skips every flow when only app code changed.
+const RUN_COMMENT: &str = "      # Runs every flow, so a change to app code is always tested. To run only the affected flows,
+      # first map your sources to goals with `affectedSources` in deja.config.json. Without it, a pull
+      # request that changes only app code runs no flows. Then add this to the command below:
+      #   --changed-from \"origin/$BASE_REF\"
+";
 
 fn render_workflow(platform: Platform) -> String {
     let runner = match platform {
@@ -730,8 +858,8 @@ fn render_workflow(platform: Platform) -> String {
           echo \"DEJA_DEVICE=$udid\" >> \"$GITHUB_ENV\"
       - name: Build the Deja runner
         run: deja runner warmup
-      - name: Run affected flows
-        run: {RUN_AFFECTED}
+{RUN_COMMENT}      - name: Run the flows
+        run: {RUN_ALL}
 "
         ),
         Platform::Android => format!(
@@ -741,20 +869,20 @@ fn render_workflow(platform: Platform) -> String {
             sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Run affected flows
+{RUN_COMMENT}      - name: Run the flows
         uses: reactivecircus/android-emulator-runner@v2
         env:
           DEJA_DEVICE: emulator-5554
         with:
           api-level: 35
           arch: x86_64
-          script: {RUN_AFFECTED}
+          script: {RUN_ALL}
 "
         ),
         Platform::Web => format!(
             "      # If the app needs a server, start it here in the background.
-      - name: Run affected flows
-        run: {RUN_AFFECTED}
+{RUN_COMMENT}      - name: Run the flows
+        run: {RUN_ALL}
 "
         ),
     };
@@ -774,8 +902,11 @@ fn build_manifest(
     let mut reports = Vec::new();
     let mut goal_keys = BTreeSet::new();
     for flow in &found.flows {
-        let entry = check_flow(root, flow, app_id).and_then(|closure| {
-            let goal = unique_goal(flow, &found.dir, &goal_keys)?;
+        let entry = check_flow(root, flow, app_id, &found.env).and_then(|closure| {
+            if let Some(ref problem) = found.suite_issue {
+                return Err(problem.clone());
+            }
+            let goal = unique_goal(flow, &found.dir, &goal_keys);
             let walk = ManifestWalk {
                 goal,
                 app_id: app_id.to_string(),
@@ -853,6 +984,7 @@ fn check_flow(
     root: &Path,
     flow: &FoundFlow,
     app_id: &str,
+    env: &BTreeMap<String, String>,
 ) -> std::result::Result<FlowClosure, FlowIssue> {
     let text = read_to_string_nofollow_bounded(&flow.path, MAX_FLOW_BYTES)
         .map_err(|err| issue("unreadable", err.to_string()))?;
@@ -865,53 +997,90 @@ fn check_flow(
                 .map_err(|err| parse_issue(&err, Some(&file.source)))?;
         }
     }
-    validate_closure_app_id_confinement(&closure, app_id, &BTreeMap::new())
+    validate_closure_app_id_confinement(&closure, app_id, env)
         .map_err(|err| issue("other-app", err))?;
     Ok(closure)
 }
 
-/// The flow's `name`, or else its path in the flows folder, with a number if that goal is taken.
-fn unique_goal(
-    flow: &FoundFlow,
-    dir: &str,
-    taken: &BTreeSet<String>,
-) -> std::result::Result<String, FlowIssue> {
+/// Whether `deja run --all` and the manifest loader accept the goal.
+fn is_allowed_goal(goal: &str) -> bool {
+    let hash = "0".repeat(64);
+    !has_unsafe_control_or_bidi_char(goal)
+        && normalize_goal(goal).is_ok()
+        && render_manifest(vec![ManifestWalk {
+            goal: goal.to_string(),
+            app_id: "com.example.app".to_string(),
+            platform: "ios".to_string(),
+            adapter: adapter(Platform::Ios),
+            browser: None,
+            flow: STARTER_FLOW.to_string(),
+            closure_sha256: hash.clone(),
+            assertions_sha256: hash,
+            owner_rules: None,
+            profile: None,
+        }])
+        .is_ok()
+}
+
+/// The flow's `name`, or else its path in the flows folder without characters that a goal cannot
+/// have. Gets a number if that goal is taken.
+fn unique_goal(flow: &FoundFlow, dir: &str, taken: &BTreeSet<String>) -> String {
     let in_dir = flow
         .rel
         .strip_prefix(dir)
         .map_or(flow.rel.as_str(), |rel| rel.trim_start_matches('/'));
-    let stem = in_dir.rsplit_once('.').map_or(in_dir, |(stem, _)| stem);
-    let candidates = flow
-        .frontmatter
+    let stem: String = in_dir
+        .rsplit_once('.')
+        .map_or(in_dir, |(stem, _)| stem)
+        .chars()
+        .filter(|ch| !is_unsafe_control_or_bidi_char(*ch))
+        .collect();
+    let stem = if is_allowed_goal(&stem) {
+        stem
+    } else {
+        "flow".to_string()
+    };
+    let is_free = |goal: &String| normalize_goal(goal).is_ok_and(|goal| !taken.contains(&goal.key));
+    flow.frontmatter
         .name
         .iter()
+        .filter(|name| is_allowed_goal(name))
         .cloned()
-        .chain([stem.to_string()])
-        .chain((2..).map(|n| format!("{stem} {n}")));
-    for goal in candidates {
-        let key = normalize_goal(&goal)
-            .map_err(|err| issue("not-allowed-in-manifest", err.to_string()))?
-            .key;
-        if !taken.contains(&key) {
-            return Ok(goal);
-        }
-    }
-    unreachable!("the candidates never end")
+        .chain([stem.clone()])
+        .chain((2..).map(|n| format!("{stem} {n}")))
+        .find(is_free)
+        .expect("the candidates never end")
 }
 
 // ---------------------------------------------------------------------------------------------
 // Writing
 
-/// The bytes of a regular file, or `None` if nothing is there.
-fn read_existing(root: &Path, rel: &str) -> Result<Option<Vec<u8>>> {
+/// The regular file at `rel`, or `None` if nothing is there. Refuses a path with a link in it.
+fn read_existing(root: &Path, rel: &str) -> Result<Option<Previous>> {
     let path = root.join(rel);
+    for parent in path.ancestors().skip(1).take_while(|dir| *dir != root) {
+        if fs::symlink_metadata(parent).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(InitError::new(
+                "OUTPUT_PATH_REFUSED",
+                format!(
+                    "{} is a link or a file, not a folder; nothing was written",
+                    relative(root, parent).unwrap_or_default()
+                ),
+            ));
+        }
+    }
     match fs::symlink_metadata(&path) {
         Ok(meta) if !meta.is_file() => Err(InitError::new(
             "OUTPUT_PATH_REFUSED",
             format!("{rel} is not a regular file; nothing was written"),
         )),
-        Ok(_) => fs::read(&path)
-            .map(Some)
+        Ok(meta) => fs::read(&path)
+            .map(|bytes| {
+                Some(Previous {
+                    bytes,
+                    permissions: meta.permissions(),
+                })
+            })
             .map_err(|err| InitError::new("IO_ERROR", format!("cannot read {rel}: {err}"))),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(InitError::new(
@@ -951,13 +1120,30 @@ fn plan_files(
     Ok(files)
 }
 
+/// Whether git ignores the `.deja` folder in the root. As in git, the last matching line wins, and
+/// `!` takes an entry back.
 fn ignores_deja(gitignore: &str) -> bool {
-    gitignore.lines().any(|line| {
-        matches!(
-            line.trim_end(),
-            ".deja" | ".deja/" | "/.deja" | "/.deja/" | "**/.deja" | "**/.deja/"
-        )
-    })
+    let mut ignored = false;
+    for line in gitignore.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_end();
+        let (pattern, ignores) = match line.strip_prefix('!') {
+            Some(pattern) => (pattern, false),
+            None => (line, true),
+        };
+        let name = pattern.strip_suffix('/').unwrap_or(pattern);
+        let name = name
+            .strip_prefix("**/")
+            .or_else(|| name.strip_prefix('/'))
+            .unwrap_or(name);
+        // Deeper patterns are about files in the folder. Braces have no meaning in `.gitignore`.
+        if name.is_empty() || name.starts_with('#') || name.contains(['/', '{']) {
+            continue;
+        }
+        if name == ".deja" || compile_glob(name).is_ok_and(|glob| glob.matches(".deja")) {
+            ignored = ignores;
+        }
+    }
+    ignored
 }
 
 /// The `.gitignore` status for the report, and the file to write if it changes.
@@ -969,7 +1155,13 @@ fn plan_gitignore(root: &Path, update: bool) -> Result<(&'static str, Option<Pla
         return Ok((if ignored { "ignored" } else { "not-ignored" }, None));
     }
     let previous = read_existing(root, GITIGNORE_FILE)?;
-    let mut contents = String::from_utf8(previous.clone().unwrap_or_default()).map_err(|_| {
+    let mut contents = String::from_utf8(
+        previous
+            .as_ref()
+            .map(|file| file.bytes.clone())
+            .unwrap_or_default(),
+    )
+    .map_err(|_| {
         InitError::new(
             "IO_ERROR",
             ".gitignore is not UTF-8; nothing was written. Add `.deja/` to it by hand",
@@ -993,6 +1185,23 @@ fn plan_gitignore(root: &Path, update: bool) -> Result<(&'static str, Option<Pla
     ))
 }
 
+/// Writes a file atomically, with the permissions of the one it replaces.
+fn replace_file(target: &Path, bytes: &[u8], previous: Option<&Previous>) -> io::Result<()> {
+    #[cfg(unix)]
+    let mode = previous.map(|file| {
+        use std::os::unix::fs::PermissionsExt;
+        file.permissions.mode() & 0o7777
+    });
+    #[cfg(not(unix))]
+    let mode = None;
+    write_atomic_nofollow_excl_with_mode(target, bytes, mode)?;
+    #[cfg(not(unix))]
+    if let Some(file) = previous {
+        fs::set_permissions(target, file.permissions.clone())?;
+    }
+    Ok(())
+}
+
 /// Writes all files or none: after an error, the files and folders of this call are put back.
 fn write_files(root: &Path, files: &[PlannedFile]) -> Result<()> {
     let mut new_dirs = Vec::new();
@@ -1006,7 +1215,7 @@ fn write_files(root: &Path, files: &[PlannedFile]) -> Result<()> {
                 .map(Path::to_path_buf),
         );
         let written = ensure_confined_parent_dir(root, &target)
-            .and_then(|_| write_atomic_nofollow_excl(&target, file.contents.as_bytes()));
+            .and_then(|_| replace_file(&target, file.contents.as_bytes(), file.previous.as_ref()));
         if let Err(err) = written {
             let left = undo(root, &files[..index], &mut new_dirs);
             let outcome = if left.is_empty() {
@@ -1028,7 +1237,7 @@ fn undo<'a>(root: &Path, written: &'a [PlannedFile], new_dirs: &mut [PathBuf]) -
     let restore = |file: &PlannedFile| -> io::Result<()> {
         let target = root.join(file.rel);
         match file.previous {
-            Some(ref bytes) => write_atomic_nofollow_excl(&target, bytes),
+            Some(ref previous) => replace_file(&target, &previous.bytes, Some(previous)),
             None => fs::remove_file(&target),
         }
     };
@@ -1157,10 +1366,26 @@ mod tests {
 
     #[test]
     fn gitignore_entries_for_the_state_folder_are_recognized() {
-        for yes in [".deja/", "a\n/.deja\n", "**/.deja/  \nb"] {
+        for yes in [
+            ".deja/",
+            "a\n/.deja\n",
+            "**/.deja/  \nb",
+            "!.deja/\n.deja/",
+            ".*",
+            "!.deja\n*",
+        ] {
             assert!(ignores_deja(yes), "{yes:?}");
         }
-        for no in ["", "#.deja/", "!.deja/", ".deja/reports", ".dejavu/"] {
+        for no in [
+            "",
+            "#.deja/",
+            "!.deja/",
+            ".deja/reports",
+            ".dejavu/",
+            ".deja/\n!/.deja/",
+            ".deja\n!.*",
+            "{.deja}",
+        ] {
             assert!(!ignores_deja(no), "{no:?}");
         }
     }
@@ -1171,16 +1396,23 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let root = fs::canonicalize(&dir).unwrap();
         fs::write(root.join(CONFIG_FILE), "old").unwrap();
-        let file = |rel, previous: Option<&[u8]>| PlannedFile {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(CONFIG_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let old = read_existing(&root, CONFIG_FILE).ok().unwrap();
+        let permissions = old.clone().unwrap().permissions;
+        let file = |rel, previous| PlannedFile {
             rel,
             contents: "new".to_string(),
-            previous: previous.map(<[u8]>::to_vec),
+            previous,
         };
         // The last target's parent is a file, so it cannot be created.
         let err = write_files(
             &root,
             &[
-                file(CONFIG_FILE, Some(b"old")),
+                file(CONFIG_FILE, old),
                 file(WORKFLOW_FILE, None),
                 file("deja.config.json/x.yaml", None),
             ],
@@ -1192,6 +1424,8 @@ mod tests {
             err.message
         );
         assert_eq!(fs::read(root.join(CONFIG_FILE)).unwrap(), b"old");
+        let restored = fs::metadata(root.join(CONFIG_FILE)).unwrap().permissions();
+        assert_eq!(restored, permissions);
         assert!(!root.join(".github").exists());
         fs::remove_dir_all(&root).unwrap();
     }
