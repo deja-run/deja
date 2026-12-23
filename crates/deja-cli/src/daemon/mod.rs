@@ -34,9 +34,13 @@ pub const ALLOWED_DRIVER_ENV_KEYS: &[&str] = &[
     "DEJA_ADB",
 ];
 
-/// Agent APK overrides additionally forwarded ONLY for Android sessions, so a warm daemon installs
-/// the same agent the caller asked for.
+/// Variables additionally forwarded ONLY for Android sessions, so a warm daemon talks to the
+/// caller's ADB server and installs the agent the caller asked for. Every key is also part of the
+/// warm-session key.
 pub const ALLOWED_ANDROID_ENV_KEYS: &[&str] = &[
+    "ADB_SERVER_SOCKET",
+    "ANDROID_ADB_SERVER_ADDRESS",
+    "ANDROID_ADB_SERVER_PORT",
     "DEJA_ANDROID_AGENT_APK",
     "DEJA_ANDROID_AGENT_APK_SHA256",
     "DEJA_ANDROID_BUILD_AGENT_FROM_SOURCE",

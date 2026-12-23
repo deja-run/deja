@@ -1040,6 +1040,42 @@ mod tests {
     }
 
     #[test]
+    fn android_session_key_separates_adb_servers() {
+        let with_env = |vars: &[(&str, &str)]| {
+            let mut ctx = sample_ios_ctx("emulator-5554", "com.example.app");
+            ctx.platform = "android".to_string();
+            for (key, val) in vars {
+                ctx.env.insert((*key).to_string(), (*val).to_string());
+            }
+            ctx
+        };
+        let contexts = [
+            with_env(&[]),
+            with_env(&[("ANDROID_ADB_SERVER_PORT", "5038")]),
+            with_env(&[("ANDROID_ADB_SERVER_PORT", "5039")]),
+            with_env(&[("ANDROID_ADB_SERVER_ADDRESS", "adb-host")]),
+            with_env(&[("ADB_SERVER_SOCKET", "tcp:5038")]),
+            with_env(&[("ADB_SERVER_SOCKET", "tcp:adb-host:5038")]),
+            with_env(&[
+                ("ADB_SERVER_SOCKET", "tcp:5038"),
+                ("ANDROID_ADB_SERVER_PORT", "5038"),
+            ]),
+        ];
+        let keys: std::collections::BTreeSet<String> =
+            contexts.iter().map(compute_session_key).collect();
+        assert_eq!(
+            keys.len(),
+            contexts.len(),
+            "every ADB server needs its own session"
+        );
+        assert_eq!(
+            compute_session_key(&contexts[1]),
+            compute_session_key(&contexts[1].clone()),
+            "the same ADB server reuses the warm session"
+        );
+    }
+
+    #[test]
     fn web_session_key_normalizes_screen_size_representations() {
         let mut a = sample_ios_ctx("chromium", "http://127.0.0.1:4174");
         a.platform = "web".to_string();

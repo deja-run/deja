@@ -585,33 +585,32 @@ impl Drop for ManagedInstrumentation {
     }
 }
 
+/// Variables that select the ADB server a client connects to.
+const ADB_SERVER_ENV_KEYS: [&str; 3] = [
+    "ADB_SERVER_SOCKET",
+    "ANDROID_ADB_SERVER_ADDRESS",
+    "ANDROID_ADB_SERVER_PORT",
+];
+
 pub(crate) fn apply_adb_env(cmd: &mut Command, env: &BTreeMap<String, String>) {
-    for key in [
-        "PATH",
-        "HOME",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "ADB_SERVER_SOCKET",
-        "ANDROID_ADB_SERVER_PORT",
-    ] {
+    apply_adb_env_std(cmd.as_std_mut(), env);
+}
+
+/// Passes the caller's toolchain and ADB server settings to an `adb` command.
+///
+/// Server variables missing from `env` are removed rather than inherited: inside the warm daemon
+/// the process environment belongs to whoever started it, and could select another ADB server.
+pub(crate) fn apply_adb_env_std(cmd: &mut std::process::Command, env: &BTreeMap<String, String>) {
+    for key in ["PATH", "HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(val) = env.get(key) {
             cmd.env(key, val);
         }
     }
-}
-
-pub(crate) fn apply_adb_env_std(cmd: &mut std::process::Command, env: &BTreeMap<String, String>) {
-    for key in [
-        "PATH",
-        "HOME",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-        "ADB_SERVER_SOCKET",
-        "ANDROID_ADB_SERVER_PORT",
-    ] {
-        if let Some(val) = env.get(key) {
-            cmd.env(key, val);
-        }
+    for key in ADB_SERVER_ENV_KEYS {
+        match env.get(key) {
+            Some(val) => cmd.env(key, val),
+            None => cmd.env_remove(key),
+        };
     }
 }
 
@@ -707,6 +706,29 @@ mod tests {
     };
     use crate::error::AndroidDriverError;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn adb_commands_use_only_the_callers_adb_server() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+
+        let env = BTreeMap::from([("ANDROID_ADB_SERVER_PORT".to_string(), "5038".to_string())]);
+        let mut cmd = tokio::process::Command::new("adb");
+        // Stands in for a value the daemon process would otherwise pass on.
+        cmd.env("ADB_SERVER_SOCKET", "tcp:daemon-host:5037");
+        super::apply_adb_env(&mut cmd, &env);
+
+        let envs: BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("ANDROID_ADB_SERVER_PORT")),
+            Some(&Some(OsStr::new("5038")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("ADB_SERVER_SOCKET")),
+            Some(&None),
+            "an unset server variable must be removed, not inherited"
+        );
+    }
 
     #[test]
     fn validate_serial_accepts_standard_and_rejects_unsafe() {

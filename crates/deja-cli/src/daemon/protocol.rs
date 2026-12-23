@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_driver_context_forwards_agent_overrides_only_for_android() {
+    fn wire_driver_context_forwards_adb_server_and_agent_overrides_only_for_android() {
         let env = BTreeMap::from([
             ("DEJA_ADB".to_string(), "tools/adb".to_string()),
             (
@@ -1302,6 +1302,15 @@ mod tests {
                 "./agent.apk".to_string(),
             ),
             ("DEJA_ANDROID_AGENT_APK_SHA256".to_string(), "ab".repeat(32)),
+            (
+                "ADB_SERVER_SOCKET".to_string(),
+                "tcp:adb-host:5037".to_string(),
+            ),
+            (
+                "ANDROID_ADB_SERVER_ADDRESS".to_string(),
+                "adb-host".to_string(),
+            ),
+            ("ANDROID_ADB_SERVER_PORT".to_string(), "5038".to_string()),
             ("OPENAI_API_KEY".to_string(), "secret-val".to_string()),
         ]);
         let mut ctx = DriverContext {
@@ -1332,10 +1341,15 @@ mod tests {
             get("DEJA_ANDROID_AGENT_APK_SHA256"),
             Some("ab".repeat(32).as_str())
         );
+        assert_eq!(get("ADB_SERVER_SOCKET"), Some("tcp:adb-host:5037"));
+        assert_eq!(get("ANDROID_ADB_SERVER_ADDRESS"), Some("adb-host"));
+        assert_eq!(get("ANDROID_ADB_SERVER_PORT"), Some("5038"));
         assert_eq!(get("OPENAI_API_KEY"), None);
 
         ctx.platform = "ios".to_string();
         let ios = WireDriverContext::from_driver_context(&ctx);
-        assert!(!ios.env.contains_key("DEJA_ANDROID_AGENT_APK"));
+        for key in crate::daemon::ALLOWED_ANDROID_ENV_KEYS {
+            assert!(!ios.env.contains_key(*key), "{key} leaked into iOS");
+        }
     }
 }
