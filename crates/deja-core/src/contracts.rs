@@ -381,6 +381,21 @@ pub struct WalkFailure {
     pub crash: Option<CrashSignal>,
 }
 
+/// What has to be equal for two failed attempts of a flow to count as the same failure.
+///
+/// A timeout ignores the step: where the flow was when the time ran out varies between attempts, so
+/// two timeouts at different steps are still one consistent failure, not a flaky run.
+#[must_use]
+pub fn failure_signature(
+    failure: Option<&WalkFailure>,
+) -> (Option<FailureCategory>, Option<String>) {
+    match failure {
+        Some(f) if f.category == FailureCategory::Timeout => (Some(f.category), None),
+        Some(f) => (Some(f.category), f.failing_step.clone()),
+        None => (None, None),
+    }
+}
+
 /// Kind of artifact emitted by a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
