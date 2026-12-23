@@ -808,8 +808,12 @@ pub(crate) struct PageSessionIds {
 
 /// Enables target discovery and creates a fresh isolated `BrowserContext` + `about:blank` target
 /// attached with `flatten: true`, configured with viewport metrics and optional reduced-motion.
+///
+/// With `proxy_server`, every request of the context goes there, also those to loopback addresses,
+/// which Chromium would otherwise never send to a proxy.
 pub(crate) async fn create_isolated_context_and_page(
     cdp: &CdpClient,
+    proxy_server: Option<&str>,
     screen_size: ScreenSize,
     disable_animations: bool,
     timeout: Duration,
@@ -824,13 +828,13 @@ pub(crate) async fn create_isolated_context_and_page(
         )
         .await?;
 
+    let mut context = json!({ "disposeOnDetach": true });
+    if let Some(proxy) = proxy_server {
+        context["proxyServer"] = json!(proxy);
+        context["proxyBypassList"] = json!("<-loopback>");
+    }
     let ctx_res = cdp
-        .call_browser(
-            "Target.createBrowserContext",
-            json!({ "disposeOnDetach": true }),
-            timeout,
-            cancel,
-        )
+        .call_browser("Target.createBrowserContext", context, timeout, cancel)
         .await?;
     let browser_context_id = ctx_res
         .get("browserContextId")

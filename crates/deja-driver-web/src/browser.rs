@@ -413,6 +413,8 @@ pub(crate) struct BrowserLaunchOptions {
     pub screen_size: ScreenSize,
     pub startup_timeout: Duration,
     pub env: BTreeMap<String, String>,
+    /// Cuts the browser itself off from the network. Only contexts with their own proxy get through.
+    pub isolate_network: bool,
 }
 
 /// Running Chromium child process with isolated process group (`pgid == pid`), continuously
@@ -477,6 +479,14 @@ impl ManagedBrowser {
             "--window-size={},{}",
             opts.screen_size.width, opts.screen_size.height
         ));
+        if opts.isolate_network {
+            // Chrome calls home from its own profile, which would end up in network recordings. Nothing
+            // listens on this port.
+            cmd.args([
+                "--proxy-server=127.0.0.1:1",
+                "--proxy-bypass-list=<-loopback>",
+            ]);
+        }
         cmd.arg("about:blank");
 
         if let Some(path) = opts.env.get("PATH") {

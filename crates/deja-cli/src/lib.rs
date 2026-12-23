@@ -9,6 +9,7 @@ pub mod exit_codes;
 pub mod fs_safe;
 pub mod glob;
 pub mod markdown_summary;
+pub mod net_proxy;
 pub mod output;
 pub mod private_files;
 pub mod repo_check;
@@ -26,6 +27,8 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, Commands};
+use crate::commands::net::NetRequest;
+use crate::config::CommandCapability;
 use crate::driver_factory::{DoctorProbes, DriverFactory, RealDoctorProbes, RealDriverFactory};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::output::OutputSink;
@@ -57,6 +60,8 @@ pub struct CliDeps {
     pub cancel: CancellationToken,
     /// OS termination signal recorded BEFORE `cancel.cancel()` (`0` = none/token, `2` = SIGINT, `15` = SIGTERM).
     pub cancel_signal: Arc<AtomicU8>,
+    /// Set while `deja run` or `deja test` works with a network flag such as `--replay-net`.
+    pub net: Option<Arc<commands::net::NetSession>>,
 }
 
 impl CliDeps {
@@ -95,6 +100,7 @@ impl CliDeps {
             doctor_probes: Arc::new(RealDoctorProbes),
             cancel,
             cancel_signal,
+            net: None,
         }
     }
 }
@@ -126,10 +132,60 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
             commands::init::run(args, explicit_config, cli.json, effective_deps)
         }
         Some(Commands::Run(ref args)) => {
-            commands::run::run(args, explicit_config, cli.json, effective_deps).await
+            let net = NetRequest {
+                command: "run",
+                flags: &args.net,
+                explicit_config,
+                capability: CommandCapability::Execute,
+                device: args
+                    .device
+                    .as_deref()
+                    .or(args.devices.first().map(String::as_str)),
+                env: &args.env,
+                junit: args.junit.as_deref(),
+                outputs: vec![args.report.as_deref()],
+                json_mode: cli.json,
+                summary: args.summary,
+            };
+            match commands::net::begin(net, effective_deps).await {
+                Ok(None) => {
+                    commands::run::run(args, explicit_config, cli.json, effective_deps).await
+                }
+                Ok(Some(net)) => {
+                    let code =
+                        commands::run::run(args, explicit_config, cli.json, net.deps()).await;
+                    net.finish(code).await
+                }
+                Err(code) => code,
+            }
         }
         Some(Commands::Test(ref args)) => {
-            commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
+            let net = NetRequest {
+                command: "test",
+                flags: &args.net,
+                explicit_config,
+                capability: CommandCapability::Test {
+                    installed_app: args.installed_app,
+                },
+                device: args.devices.first().map(String::as_str),
+                env: &args.env,
+                junit: args.junit.as_deref(),
+                outputs: vec![args.report.as_deref(), args.markdown_summary.as_deref()],
+                json_mode: cli.json,
+                summary: false,
+            };
+            match commands::net::begin(net, effective_deps).await {
+                Ok(None) => {
+                    commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
+                }
+                Ok(Some(net)) => {
+                    let code =
+                        commands::test_suite::run(args, explicit_config, cli.json, net.deps())
+                            .await;
+                    net.finish(code).await
+                }
+                Err(code) => code,
+            }
         }
         Some(Commands::Remember(ref args)) => {
             commands::remember::run(args, explicit_config, cli.json, effective_deps).await
@@ -166,6 +222,10 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Runner(ref args)) => {
             commands::runner::run(args, cli.json, effective_deps).await
+        }
+        Some(Commands::Net(ref args)) => commands::net::run(args, cli.json, effective_deps).await,
+        Some(Commands::Checkpoints(ref args)) => {
+            commands::checkpoints::run(args, cli.json, effective_deps)
         }
         Some(Commands::Daemon(ref args)) => {
             commands::daemon::run(args, cli.json, effective_deps).await

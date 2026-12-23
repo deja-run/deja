@@ -15,8 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::net::NetSession;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
 use crate::glob::compile_glob;
+use crate::net_proxy::NET_PROXY_ENV;
 
 /// Maximum `deja.config.json` file size (1 MiB).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -155,14 +157,31 @@ pub struct LoadedConfig {
     pub step_timeout_ms: Option<u64>,
     /// Hooks from the Maestro `config.yaml` of a `deja test` suite.
     pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
+    /// The network proxy of this run, set with [`Self::attach_net`].
+    pub net: Option<Arc<NetSession>>,
 }
 
 impl LoadedConfig {
-    /// Whether `-e` values change what the flows do. Such a run says nothing about the project's own
-    /// configuration, so it must not count as a validation.
+    /// Whether `-e` values or the network proxy change what the flows do. Such a run says nothing about
+    /// the project's own configuration and real servers, so it must not count as a validation.
     #[must_use]
     pub fn is_ad_hoc(&self) -> bool {
-        !self.env_overrides.is_empty()
+        !self.env_overrides.is_empty() || self.net.is_some()
+    }
+
+    /// Sends the network of this run through a proxy, and tells the flows and the app about it. The
+    /// project's own `HTTP_PROXY` and `HTTPS_PROXY` stay as they are.
+    pub fn attach_net(&mut self, net: Option<Arc<NetSession>>) {
+        if let Some(net) = &net {
+            self.env
+                .insert(NET_PROXY_ENV.to_string(), net.proxy_url.clone());
+            for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
+                self.env
+                    .entry(name.to_string())
+                    .or_insert_with(|| net.proxy_url.clone());
+            }
+        }
+        self.net = net;
     }
 }
 
@@ -837,6 +856,7 @@ pub fn parse_config(
         env_overrides: BTreeMap::new(),
         step_timeout_ms: None,
         workspace_hooks: None,
+        net: None,
     })
 }
 
