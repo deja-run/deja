@@ -8,17 +8,20 @@ The figures below come from the benchmark data, recorded run reports and spike e
 
 ### Déjà 0.3.0 vs plain Maestro
 
-Six passing end-to-end flows of a production SwiftUI app, with the same app build and simulators (Apple Silicon, `iPhone 17` Simulator, iOS `27.2`). The data is in [ios-maestro-vs-deja.json](benchmarks/ios-maestro-vs-deja.json).
+Seven passing end-to-end flows of a production SwiftUI app, averaged over three clean runs with the same app build and simulators (Apple Silicon, `iPhone 17` Simulator, iOS `27.2`). The data is in [ios-maestro-vs-deja.json](benchmarks/ios-maestro-vs-deja.json).
 
 | Flow | Plain Maestro | Déjà 0.3.0 | Speedup |
 | --- | ---: | ---: | ---: |
-| `update-required` | `19.7 s` | `9.8 s` | 2.0× |
-| `smoke` | `21.9 s` | `12.6 s` | 1.7× |
-| `onboarding` | `25.4 s` | `15.4 s` | 1.6× |
-| `today` | `59.6 s` | `33.0 s` | 1.8× |
-| `delete-account` | `95.3 s` | `58.2 s` | 1.6× |
-| `sign-in` | `96.4 s` | `47.2 s` | 2.0× |
-| **Total** | **`318.3 s`** | **`176.2 s`** | **1.8×** |
+| `update-required` | `18.4 s` | `11.5 s` | 1.6× |
+| `smoke` | `19.8 s` | `12.7 s` | 1.6× |
+| `onboarding` | `25.8 s` | `14.2 s` | 1.8× |
+| `today` | `53.7 s` | `30.8 s` | 1.7× |
+| `delete-account` | `93.4 s` | `57.7 s` | 1.6× |
+| `sign-in` | `91.4 s` | `43.7 s` | 2.1× |
+| `reveal` | `244.2 s` | `161.7 s` | 1.5× |
+| **Total** | **`546.7 s`** | **`332.3 s`** | **1.6×** |
+
+Split over two shards, the suite's wall time averaged 3m 40s with Déjà and 6m 50s with plain Maestro (its slower shard): 1.86× faster.
 
 ### Legacy Bun/TypeScript + Maestro 2.12
 

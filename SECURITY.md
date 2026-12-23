@@ -20,7 +20,7 @@ Déjà is pre-1.0. Security fixes go into the latest release only.
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x | Yes |
+| 0.4.x | Yes |
 | Older | No |
 
 ## What to know about the security model

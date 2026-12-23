@@ -21,9 +21,9 @@ Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAM
   <a href="#docs">Docs</a>
 </p>
 
-<p align="center"><img src="docs/results-chart.svg" alt="Bar chart of six iOS end-to-end flows. Déjà 0.3.0 takes 176.2 s in total, plain Maestro 318.3 s: 1.8x faster." width="100%"></p>
+<p align="center"><img src="docs/results-chart.svg" alt="Bar chart of seven iOS end-to-end flows, averaged over three runs. Déjà 0.3.0 takes 332.3 s in total, plain Maestro 546.7 s: 1.6x faster." width="100%"></p>
 
-<p align="center"><sub>Six SwiftUI flows from a production iOS app, same build and simulators. Apple Silicon, iPhone 17 Simulator, iOS 27.2.</sub></p>
+<p align="center"><sub>Seven SwiftUI flows from a production iOS app, 3-run average, same build and simulators. Apple Silicon, iPhone 17 Simulator, iOS 27.2.</sub></p>
 
 ## Highlights
 
@@ -43,15 +43,15 @@ install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/downlo
   printf '%s\n' "$install_sh" | sh
 ```
 
-This works from the first release after 0.3.0; until then, use one of the options below. [`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
+[`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
 
 ### Pinned, for CI
 
-Copy the checksum for your platform from `SHA256SUMS` on the [v0.3.0 release](https://github.com/deja-run/deja/releases/tag/v0.3.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
+Copy the checksum for your platform from `SHA256SUMS` on the [v0.4.0 release](https://github.com/deja-run/deja/releases/tag/v0.4.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.3.0/docs/examples/install-deja.sh
-deja="$(DEJA_VERSION=0.3.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
+curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.4.0/docs/examples/install-deja.sh
+deja="$(DEJA_VERSION=0.4.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
 "$deja" --version
 ```
 
@@ -118,17 +118,20 @@ deja mcp                                             # serve it to a coding agen
 
 ## Benchmarks
 
-Six passing end-to-end flows, same app build and simulators ([data](docs/benchmarks/ios-maestro-vs-deja.json)):
+Seven passing end-to-end flows, averaged over three clean runs on the same app build and simulators ([data](docs/benchmarks/ios-maestro-vs-deja.json)):
 
 | Flow | Plain Maestro | Déjà 0.3.0 | Speedup |
 | --- | ---: | ---: | ---: |
-| `update-required` | 19.7 s | 9.8 s | 2.0× |
-| `smoke` | 21.9 s | 12.6 s | 1.7× |
-| `onboarding` | 25.4 s | 15.4 s | 1.6× |
-| `today` | 59.6 s | 33.0 s | 1.8× |
-| `delete-account` | 95.3 s | 58.2 s | 1.6× |
-| `sign-in` | 96.4 s | 47.2 s | 2.0× |
-| **Total** | **318.3 s** | **176.2 s** | **1.8×** |
+| `update-required` | 18.4 s | 11.5 s | 1.6× |
+| `smoke` | 19.8 s | 12.7 s | 1.6× |
+| `onboarding` | 25.8 s | 14.2 s | 1.8× |
+| `today` | 53.7 s | 30.8 s | 1.7× |
+| `delete-account` | 93.4 s | 57.7 s | 1.6× |
+| `sign-in` | 91.4 s | 43.7 s | 2.1× |
+| `reveal` | 244.2 s | 161.7 s | 1.5× |
+| **Total** | **546.7 s** | **332.3 s** | **1.6×** |
+
+Split over two shards, the suite's wall time averaged 3m 40s with Déjà and 6m 50s with plain Maestro (its slower shard): 1.86× faster.
 
 In an earlier baseline on the open-source `DejaFixture` app, a warm runner attach plus the full checkout flow took `17.9–19.7 s`, against `29.1–31.3 s` with Maestro 2.12. See the [raw evidence](drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md) and [performance notes](docs/PERFORMANCE.md).
 
