@@ -2,15 +2,15 @@
 # Download a pinned deja release binary, verify its sha256 and print its path.
 # Pin both values in your repo. Nothing here trusts "latest".
 #
-#   DEJA_VERSION=0.1.0 DEJA_SHA256=<64 hex chars> docs/examples/install-deja.sh
-#   deja="$(DEJA_VERSION=0.1.0 DEJA_SHA256=... docs/examples/install-deja.sh)"
+#   DEJA_VERSION=0.3.0 DEJA_SHA256=<64 hex chars> docs/examples/install-deja.sh
+#   deja="$(DEJA_VERSION=0.3.0 DEJA_SHA256=... docs/examples/install-deja.sh)"
 #   "$deja" run "checkout" --config deja.config.json --summary
 set -euo pipefail
 
-: "${DEJA_VERSION:?Set DEJA_VERSION, for example 0.1.0}"
+: "${DEJA_VERSION:?Set DEJA_VERSION, for example 0.3.0}"
 : "${DEJA_SHA256:?Set DEJA_SHA256 to the checksum for this version and platform}"
 if ! printf '%s' "$DEJA_VERSION" | grep -Eq '^[0-9][0-9A-Za-z.+-]*$'; then
-  echo "DEJA_VERSION must look like 0.1.0, got: $DEJA_VERSION" >&2
+  echo "DEJA_VERSION must look like 0.3.0, got: $DEJA_VERSION" >&2
   exit 1
 fi
 DEJA_SHA256="$(printf '%s' "$DEJA_SHA256" | tr 'A-F' 'a-f')"

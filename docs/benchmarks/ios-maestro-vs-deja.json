@@ -1,0 +1,13 @@
+{
+  "environment": "Apple Silicon, iPhone 17 Simulator, iOS 27.2",
+  "dejaVersion": "0.3.0",
+  "notes": "Same app build and simulators; 6 passing SwiftUI E2E flows; Déjà runs natively with zero JVM.",
+  "flows": [
+    { "name": "update-required", "maestroSeconds": 19.7, "dejaSeconds": 9.8 },
+    { "name": "smoke", "maestroSeconds": 21.9, "dejaSeconds": 12.6 },
+    { "name": "onboarding", "maestroSeconds": 25.4, "dejaSeconds": 15.4 },
+    { "name": "today", "maestroSeconds": 59.6, "dejaSeconds": 33.0 },
+    { "name": "delete-account", "maestroSeconds": 95.3, "dejaSeconds": 58.2 },
+    { "name": "sign-in", "maestroSeconds": 96.4, "dejaSeconds": 47.2 }
+  ]
+}

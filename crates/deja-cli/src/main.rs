@@ -99,8 +99,25 @@ mod tests {
     #[test]
     fn embedded_agent_guide_is_present_and_well_formed() {
         assert!(EMBEDDED_AGENT_GUIDE_MD.starts_with("# Déjà Agent Guide\n"));
-        assert!(EMBEDDED_AGENT_GUIDE_MD.contains("deja doctor"));
-        assert!(EMBEDDED_AGENT_GUIDE_MD.contains("deja remember"));
-        assert!(EMBEDDED_AGENT_GUIDE_MD.contains("deja run"));
+        for command in [
+            "doctor",
+            "test",
+            "run",
+            "remember",
+            "gate",
+            "manifest check",
+            "list",
+            "stats",
+            "inspect",
+            "runner warmup",
+            "daemon",
+            "mcp",
+            "guide",
+        ] {
+            assert!(
+                EMBEDDED_AGENT_GUIDE_MD.contains(&format!("deja {command}")),
+                "guide does not document `deja {command}`"
+            );
+        }
     }
 }

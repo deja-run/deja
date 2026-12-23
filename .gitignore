@@ -8,9 +8,6 @@ logs
 .tmp/
 .deja/
 .walkcache/
-demo/assets/
-demo/generated/
-demo/rehearsal/scene-*.png
 *.local
 .env
 .env.*
@@ -27,15 +24,6 @@ demo/rehearsal/scene-*.png
 *.sln
 *.sw?
 
-# Film build files
-demo/film/frames/
-demo/film/vo/*.mp3
-demo/film/vo/*.wav
-demo/film/bg.png
-demo/film/mask.png
-demo/film/cap*.png
-demo/film/device.mp4
-
 # Local agent tooling state
 .omc/
 .omx/
@@ -50,6 +38,7 @@ dist-bin/
 
 # Legacy retired prototype build artifacts (kept ignored for upgraded checkouts)
 /rust/target/
+/demo/
 node_modules/
 dist/
 dist-ssr/

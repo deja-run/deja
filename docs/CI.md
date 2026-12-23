@@ -26,7 +26,7 @@ cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-ch
 `deja-repo-check` validates every strict tracked JSON file, rejects generated cache/build/dependency/binary
 artifacts (including tracked `target/` files), checks every local Markdown link, scans text for
 private keys/token shapes and machine-specific home paths, verifies `docs/results-chart.svg` matches
-`demo/live-evidence/` run reports, and fails if the checkout changed during checks.
+`docs/benchmarks/ios-maestro-vs-deja.json`, and fails if the checkout changed during checks.
 
 ## Reproduce a clean checkout
 
@@ -53,7 +53,7 @@ alongside their fixtures and spike evidence:
   / [`walk011-remember.txt`](../spikes/003-ios-deja/evidence/walk011-remember.txt)).
 - Android baseline: [`walk010-android-warm.txt`](../spikes/001-android-deja/evidence/walk010-android-warm.txt),
   [`walk012-readme-review.txt`](../spikes/001-android-deja/evidence/walk012-readme-review.txt), and
-  [`SUBFLOW_COMPOSITION.md`](SUBFLOW_COMPOSITION.md).
+  [`SUBFLOW_COMPOSITION.md`](design/SUBFLOW_COMPOSITION.md).
 - Web baseline: [`walk010-warm.txt`](../spikes/002-web-deja/evidence/walk010-warm.txt),
   [`walk010-remember.txt`](../spikes/002-web-deja/evidence/walk010-remember.txt),
   [`walk010-product-regression.txt`](../spikes/002-web-deja/evidence/walk010-product-regression.txt),

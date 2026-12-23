@@ -1,153 +1,189 @@
-<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/deja-logo-dark.svg"><img alt="Déjà" src="docs/brand/deja-logo.svg" width="280"></picture></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/deja-logo-dark.svg"><img alt="Déjà" src="docs/brand/deja-logo.svg" width="260"></picture></h1>
 
 <p align="center">
-Verified app test memory and native <code>maestro/v1</code> runner in Rust for iOS, Android, and Web. Learn or bring a flow once, verify it cleanly, then replay it with zero model calls.
+Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAML — zero JVM, sharded iOS &amp; Web E2E, failure bundles, and MCP.
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache%202.0-blue.svg"/></a>
-  <a href="https://github.com/deja-run/deja/actions/workflows/rust-checks.yml"><img alt="Rust checks" src="https://github.com/deja-run/deja/actions/workflows/rust-checks.yml/badge.svg"/></a>
+  <a href="https://github.com/deja-run/deja/actions/workflows/rust-checks.yml"><img alt="Rust checks" src="https://github.com/deja-run/deja/actions/workflows/rust-checks.yml/badge.svg"></a>
+  <a href="https://github.com/deja-run/deja/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/deja-run/deja?include_prereleases&style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square"></a>
 </p>
 
-<p align="center"><img src="demo/deja-preview.gif" alt="Recorded prototype walkthrough showing cold exploration, zero-model warm replay, scoped selector repair, and product regression failure" width="80%"/></p>
+<p align="center">
+  <a href="#highlights">Highlights</a> •
+  <a href="#install">Install</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#platforms">Platforms</a> •
+  <a href="#cli">CLI</a> •
+  <a href="#docs">Docs</a>
+</p>
 
-<p align="center"><sub>Recorded on the retired prototype (1.5x speed, silent): cold exploration, zero-model replay, scoped selector repair, and product regression failure.</sub></p>
+<p align="center"><img src="docs/results-chart.svg" alt="Bar chart of six iOS end-to-end flows. Déjà 0.3.0 takes 176.2 s in total, plain Maestro 318.3 s: 1.8x faster." width="100%"></p>
 
-## How Déjà works
+<p align="center"><sub>Six SwiftUI flows from a production iOS app, same build and simulators. Apple Silicon, iPhone 17 Simulator, iOS 27.2.</sub></p>
 
-AI testing agents can navigate an app on their own, yet most call the model again on every run just to repeat flows that already passed.
+## Highlights
 
-Déjà splits learning a test from running it. You start with a flow from cold exploration or `maestro/v1` YAML you already keep in Git, and Déjà executes it end-to-end before saving it or updating `deja.walks.json`. Once verified for a build, replays run with zero model calls and no API key. Selector drift can produce a scoped repair proposal, while a failing product assertion stays failed so real regressions never pass. Flows stay plain [Maestro](https://github.com/mobile-dev-inc/Maestro)-compatible YAML that teams review in pull requests.
+- **Runs the Maestro YAML you have.** `deja test` reads `maestro/v1` flows, `config.yaml`, tags, subflows, `-e` variables and JavaScript (sandboxed, in pure Rust via `boa_engine`). No JVM, Java or Node.
+- **Native drivers.** iOS Simulators run through `xcrun simctl` and a cached Swift `DejaXCTestRunner`, with zero-orphan teardown and `.ips` crash attribution. Chromium runs directly over a CDP WebSocket.
+- **Fast suites.** Spread flows over simulators with `--shards`, split CI jobs with `--shard 1/2`, retry with `--rerun-failed`, and skip shared iOS sign-in steps with verified `--checkpoints`.
+- **Failure bundles.** Each failed attempt saves a screenshot, the UI hierarchy, a step trace and any `.ips` crash report, readable only by you (`0700`/`0600`). Text files are redacted; screenshots are not. `deja stats` shows flake rates and latency from local SQLite.
+- **Verified walk memory.** `deja remember` saves a flow in `deja.walks.json` only after it passes. `deja run` replays it with zero model calls, and `deja gate` checks that every goal passed on this exact build.
+- **Built for coding agents.** `deja mcp` is a local JSON-RPC 2.0 MCP server over stdio, confined to one workspace and app.
 
-## What works today
+## Install
 
-Déjà is a standalone pure-Rust binary with no JVM, Node, Bun, or external Maestro dependency. On `main`, the native `maestro/v1` interpreter, SQLite v5 store, CLI (`remember`, `run`, `gate`, `manifest check`, `list`, `inspect`, `doctor`, `mcp`), multi-device batch runs, and the iOS Simulator and Chromium drivers run end to end. Android and the Graph Explorer are still in progress. Release binaries (`darwin-arm64`, `linux-x64`) pass a clean-PATH behavioral smoke test before each release ([docs/RELEASING.md](docs/RELEASING.md)).
+### Pre-built binary
 
-| Component | Status on `main` | Reference |
-| --- | --- | --- |
-| Cargo workspace and DAG | 9 crates (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`, `rustls` only), boundary rules enforced in tests | [Cargo.toml](Cargo.toml), [workspace_boundaries.rs](crates/deja-cli/tests/workspace_boundaries.rs) |
-| Native iOS Simulator runner spike | `deja-driver-ios` + embedded Swift `DejaXCTestRunner` verified live on iOS Simulator across 7 loopback endpoints, runner build caching, and zero-orphan `SIGTERM` teardown (0 Maestro/JVM) | [SPIKE_EVIDENCE.md](drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md) |
-| Flow primitives | `PollSchedule`, `SettleTracker`, chrome-stripped `hash_hierarchy_nodes`, `DriverCapabilities`, `ObservationSource`, `VisibleContext`, and `RunTimingBreakdown` | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-| Embedded agent guide | Printable directly via `deja guide` | [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) |
-| Repository validator | `deja-repo-check` verifies tracked artifacts, local Markdown links, JSON syntax, leaks, clean working tree, and `docs/results-chart.svg` parity | [docs/results-chart.svg](docs/results-chart.svg) |
-
-## Quick start
-
-To use a release, pin a version and the SHA-256 of your platform's binary from the release's
-`SHA256SUMS`, then let [`docs/examples/install-deja.sh`](docs/examples/install-deja.sh) download and
-verify it:
+[Releases](https://github.com/deja-run/deja/releases) have binaries for `darwin-arm64` and `linux-x64`. Copy the checksum for your platform from `SHA256SUMS` on the [v0.3.0 release](https://github.com/deja-run/deja/releases/tag/v0.3.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it and prints its path:
 
 ```sh
-deja="$(DEJA_VERSION=<version> DEJA_SHA256=<sha256> docs/examples/install-deja.sh)"
-"$deja" doctor
+curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.3.0/docs/examples/install-deja.sh
+deja="$(DEJA_VERSION=0.3.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
+"$deja" --version
 ```
 
-To build from source:
+The examples below assume `deja` is on your `PATH`.
 
-You need Rust `1.89` or newer. Running the live iOS Simulator spike also requires macOS, Xcode, and an iOS Simulator runtime (no Bun, Node, or Java required).
+### From source
 
-Clone the repo and run the workspace tests, the embedded agent guide, and the repository validator:
+You need Rust 1.89 or newer.
 
 ```sh
 git clone https://github.com/deja-run/deja.git
 cd deja
-
-cargo test --workspace
-cargo run -- guide
-cargo run --bin deja-repo-check -- --require-clean --check-chart
+cargo build --release -p deja-cli   # target/release/deja
 ```
 
-To run the live iOS Simulator spike (`DEJA-60`), boot a dedicated simulator and pass its UDID via `DEJA_IOS_TEST_UDID`. Never point this at a simulator used by another task or run `simctl shutdown all`.
+iOS flows need macOS with Xcode and a simulator runtime. Web flows need Chrome or Chromium.
+
+## Quick Start
+
+**1. Describe your app** in `deja.config.json`:
+
+```json
+{
+  "workspaceRoot": ".",
+  "platform": "ios",
+  "appId": "com.example.app",
+  "adapter": "maestro-ios/v1",
+  "buildPath": "build/Example.app",
+  "device": "<simulator-udid>",
+  "manifest": "deja.walks.json"
+}
+```
+
+**2. Write a flow**, or use one you have, such as `.maestro/login.yaml`:
+
+```yaml
+appId: com.example.app
+tags: [core]
+---
+- launchApp:
+    clearState: true
+- tapOn: "Sign in"
+- assertVisible: "Welcome back"
+```
+
+**3. Run it.** Déjà uses only the simulators you name, and boots one if it is shut down:
 
 ```sh
-UDID=$(xcrun simctl create deja com.apple.CoreSimulator.SimDeviceType.iPhone-17)
-xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b
-
-DEJA_IOS_TEST_UDID="$UDID" \
-  cargo test --locked -p deja-driver-ios --test ios_simulator_spike -- --ignored --nocapture --test-threads=1
+deja doctor                                  # check Xcode, simulators and Chromium
+deja test .maestro --include-tags core       # run a suite on the configured device
+deja test .maestro --include-tags core \
+  --devices "$UDID1,$UDID2" --shards 2 --rerun-failed
+deja stats                                   # flake rates, durations, worst steps
 ```
 
-Delete the temporary simulator when finished:
+**4. Remember and gate** the flows a release depends on:
 
 ```sh
-xcrun simctl delete "$UDID"
+deja remember "sign in" --flow .maestro/login.yaml   # save it only if it passes
+deja run "sign in"                                   # replay, zero model calls
+deja gate --goals deja.walks.json                    # did every goal pass on this build?
+deja mcp                                             # serve it to a coding agent
 ```
 
-## Workspace layout
+## Benchmarks
 
-The workspace enforces a strict dependency DAG in [workspace_boundaries.rs](crates/deja-cli/tests/workspace_boundaries.rs). `deja-core` keeps a closed-world dependency allowlist with no SQLite, HTTP, async runtime, or driver crates; concrete drivers cannot depend on one another; and `deja-cli` is the only composition root.
+Six passing end-to-end flows, same app build and simulators ([data](docs/benchmarks/ios-maestro-vs-deja.json)):
 
-| Crate | Responsibility | Current state |
+| Flow | Plain Maestro | Déjà 0.3.0 | Speedup |
+| --- | ---: | ---: | ---: |
+| `update-required` | 19.7 s | 9.8 s | 2.0× |
+| `smoke` | 21.9 s | 12.6 s | 1.7× |
+| `onboarding` | 25.4 s | 15.4 s | 1.6× |
+| `today` | 59.6 s | 33.0 s | 1.8× |
+| `delete-account` | 95.3 s | 58.2 s | 1.6× |
+| `sign-in` | 96.4 s | 47.2 s | 2.0× |
+| **Total** | **318.3 s** | **176.2 s** | **1.8×** |
+
+In an earlier baseline on the open-source `DejaFixture` app, a warm runner attach plus the full checkout flow took `17.9–19.7 s`, against `29.1–31.3 s` with Maestro 2.12. See the [raw evidence](drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md) and [performance notes](docs/PERFORMANCE.md).
+
+<h2 id="platforms">Platform &amp; Feature Support</h2>
+
+| Platform or feature | Status | Notes |
 | --- | --- | --- |
-| `deja-core` | Domain contracts, YAML 1.2 closure, assertion hashing, manifest validation, redaction, streaming build fingerprinting | Scaffolded (`DEJA-61`) |
-| `deja-store` | Unified SQLite v5 store (`rusqlite` `bundled`), stat cache, writer locks, manifest persistence | Scaffolded (`DEJA-62`) |
-| `deja-flow` | Platform-neutral `maestro/v1` interpreter, polling/settle, capability contracts, failure classification, telemetry, JUnit XML | Polling, settle, capabilities, and timing primitives landed; interpreter in `DEJA-63` |
-| `deja-driver-ios` | Native iOS Simulator driver (`xcrun simctl` + embedded `DejaXCTestRunner` Swift companion) | Live spike proven (`DEJA-60`); production integration in `DEJA-64` |
-| `deja-driver-android` | Native Android driver (`adb` + bundled UiAutomator2 APK, zero host JDK) | Scaffolded (`DEJA-68`) |
-| `deja-driver-web` | Direct Chromium Chrome DevTools Protocol driver (`tokio-tungstenite`, zero Node/Playwright) | Scaffolded (`DEJA-69`) |
-| `deja-explore` | Graph Explorer, action choosers, path memory, bounded step repair | Scaffolded (`DEJA-71`..`DEJA-72`) |
-| `deja-mcp` | Local stdio JSON-RPC 2.0 MCP server for coding agents | Scaffolded (`DEJA-67`) |
-| `deja-cli` | Composition root (`deja` CLI and `deja-repo-check`) | `guide` and `deja-repo-check` runnable; full CLI in `DEJA-65`..`DEJA-66` |
+| iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
+| Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
+| Android | In progress | `deja-driver-android` |
+| AI cold exploration and bounded repair | Planned | `deja-explore` |
 
-## Live iOS runner results (DEJA-60)
+The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
 
-Measured on Apple Silicon (`iPhone 17` simulator, `iOS 27.2`, Xcode `27.2` `27B52`) with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` (no Maestro or JDK on `PATH`). The spike builds `DejaFixture`, clears its container, launches with `-DEJA_FIXTURE_ORDER WC-2026`, completes login, cart, and `#WC-2026` confirmation, captures a PNG screenshot, exercises `/swipe` and `/key`, and verifies `SIGTERM` cleanup.
+<h2 id="cli">CLI Overview</h2>
 
-| Metric | Native `DejaXCTestRunner` (DEJA-60) | Maestro 2.12 (WALK-011) | Notes |
-| --- | ---: | ---: | --- |
-| Cold runner build (`xcodebuild build-for-testing`) | `14.8–40.6 s` | n/a | Cached per `<xcode>-<sdk>-<arch>-<sha256>` (`34,633 ms` in latest run) |
-| Warm runner attach (`test-without-building` -> `/health`) | `8.2–9.4 s` | - | Reuses cached runner build (`9,399 ms` in latest run) |
-| Attached `DejaFixture` checkout flow | `9.6–10.3 s` | - | Full flow inside attached session (`10,298 ms` in latest run) |
-| Steady-state `/hierarchy` snapshot | `11.1–19.5 ms` median | - | `3.6–3.9 s` p95 spike on first post-launch accessibility read (`n = 16`) |
-| **Warm attach + full checkout E2E** | **`17.9–19.7 s`** | **`29.1–31.3 s`** | `19,697 ms` vs. `29,067 ms` (`remember`) / `31,258 ms` (`warm`); ~35–40% faster, 0 Maestro/JVM |
-| `SIGTERM` mid-run cleanup | `2,418 ms` | - | `0` orphaned `xcodebuild` PIDs after normal exit or `SIGTERM` |
+| Command | What it does |
+| --- | --- |
+| `deja test <path>` | Run a Maestro flow or suite directory as is |
+| `deja run <goal>` | Replay a remembered flow with zero model calls (`--all` for every goal) |
+| `deja remember <goal> --flow <file>` | Run a reviewed flow and save it only if it passes |
+| `deja gate --goals <file>` | Check that every required goal passed on this exact build |
+| `deja manifest check` | Check that flows still match `deja.walks.json`, without a device |
+| `deja list` | List remembered flows |
+| `deja stats` | Show pass and flake rates, durations and the steps that fail most |
+| `deja inspect <target>` | Show a saved report or a goal's history |
+| `deja doctor` | Check the local toolchain and devices, read-only |
+| `deja runner warmup` | Build the iOS runner ahead of time (`cache-key` prints its CI cache key) |
+| `deja daemon <start\|status\|stop>` | Manage the daemon that keeps drivers warm between runs |
+| `deja mcp` | Start the MCP server on stdio |
+| `deja guide` | Print the [agent guide](docs/AGENT_GUIDE.md) |
 
-Full timings, endpoints, and iOS 27.2 `NWListener` findings are documented in [SPIKE_EVIDENCE.md](drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Add `--json` for machine-readable output. [Exit codes](docs/REFERENCE.md#exit-codes) are stable.
 
-## Prototype baseline evidence
+## Workspace Architecture
 
-Recorded run reports in `demo/live-evidence/` from the retired TypeScript/Bun + Maestro 2.12 prototype (`Kimi K3.1 Pro` on `Cerebras` for cold exploration) established model avoidance (`0` model calls on replay and bounded repair) and showed that >99% of wall-clock time sat in JVM/Maestro startup, driver attach, and polling sleeps rather than Déjà orchestration.
+Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/workspace_boundaries.rs). `unsafe` code is denied, and TLS is `rustls` only.
 
-<p align="center"><img src="docs/results-chart.svg" alt="Bar charts of model calls and duration per run: Android cold explore 13 calls, 97.9 s; Android warm replay 0 calls, 26.1 s; Android stale selector repair 0 calls, 66.9 s; Chromium warm replay 0 calls, 36.6 s" width="100%"/></p>
+| Crate | Responsibility | Status |
+| --- | --- | --- |
+| `deja-core` | Contracts, YAML closure and assertion hashing, manifest, redaction, build fingerprints | Implemented |
+| `deja-store` | SQLite store, writer locks, run statistics, release gate | Implemented |
+| `deja-flow` | `maestro/v1` interpreter, selectors, JavaScript, checkpoints, JUnit | Implemented |
+| `deja-driver-ios` | iOS Simulator driver with the embedded Swift `DejaXCTestRunner` | Implemented |
+| `deja-driver-web` | Chromium driver over the Chrome DevTools Protocol | Implemented |
+| `deja-mcp` | MCP server over stdio | Implemented |
+| `deja-cli` | The `deja` binary, warm daemon and `deja-repo-check` | Implemented |
+| `deja-driver-android` | Android driver over `adb` | In progress |
+| `deja-explore` | AI exploration and bounded repair | Planned |
 
-| Run | Evidence file | Outcome | Model calls | Assertions | Duration |
-| --- | --- | --- | ---: | ---: | ---: |
-| Android cold explore | `android/cold-run-report.json` | cold-recorded | 13 | 14 | 97.9 s |
-| Android warm replay | `android/warm-run-report.json` | passed (cache hit) | 0 | 14 | 26.1 s |
-| Android stale selector repair | `android/stale-repair-run-report.json` | repaired (1 repair) | 0 | 12 | 66.9 s (repair step) |
-| Chromium warm replay | `chromium/run-run-report.json` | passed (cache hit) | 0 | 12 | 36.6 s |
+<h2 id="docs">Documentation</h2>
 
-## Roadmap
-
-Active engineering on `main` follows the Linear backlog in platform order (`iOS -> Android -> Web`):
-
-- `DEJA-61` (`deja-core`): Pure-Rust contracts, `deja.walks.json` v1 hash parity, YAML 1.2 flow closures, redaction, and streaming build fingerprinting.
-- `DEJA-62` (`deja-store`): Unified SQLite v5 store, `build_fingerprint_cache`, writer locks, and consumer manifest persistence.
-- `DEJA-63` (`deja-flow`): Full `maestro/v1` YAML interpreter, selector matching, failure classification, JS scripting, and JUnit XML.
-- `DEJA-64` (`deja-driver-ios`): Production `PlatformDriver` implementation, compound `POST /act`, server-side `POST /waitForSelector`, `.ips` crash attribution, and animation disabling.
-- `DEJA-65`..`DEJA-67` (`deja-cli`, `deja-mcp`): Full native CLI (`doctor`, `manifest check`, `remember`, `run`, `gate`, `list`, `inspect`), dynamic `--devices` sharding, `deja-summary v=1`, stdio JSON-RPC 2.0 `deja mcp` with cancellation, and standalone release binaries.
-- `DEJA-68` (`deja-driver-android`): Native `adb` + bundled UiAutomator2 instrumentation APK with zero host JDK at runtime.
-- `DEJA-69` (`deja-driver-web`): Direct Chromium CDP driver over WebSocket with zero Node or Playwright.
-- `DEJA-71`..`DEJA-72` (`deja-explore`): Cross-platform Graph Explorer, path memory, subflow reuse, and bounded selector repair proposals.
-
-## Docs
-
-- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): Latency baselines, Amdahl bottlenecks, and optimization roadmap.
-- [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): Embedded agent guide printed by `deja guide`.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/REFERENCE.md](docs/REFERENCE.md): `deja.walks.json` v1, closure/assertion-hashing rules, failure classification, and `maestro/v1` behavior contracts (some sections still reflect pre-cutover TypeScript internals while `DEJA-61` through `DEJA-67` land).
-- [docs/RELEASING.md](docs/RELEASING.md): Release binary targets and verification workflow.
-- Platform fixture and spike records: [iOS](spikes/003-ios-deja/README.md), [Android](spikes/001-android-deja/README.md), and [Web](spikes/002-web-deja/README.md).
-
-## History
-
-Déjà began as a hackathon prototype validating zero-model replay with Maestro and TypeScript. That prototype was retired so Déjà could be rebuilt from the ground up as a standalone native Rust runner and test memory layer.
+- [Reference](docs/REFERENCE.md): configuration, commands, reports and exit codes
+- [Agent guide](docs/AGENT_GUIDE.md): how coding agents should use Déjà
+- [Architecture](docs/ARCHITECTURE.md) and [performance](docs/PERFORMANCE.md)
+- [CI checks](docs/CI.md) and [releasing](docs/RELEASING.md)
+- [Changelog](CHANGELOG.md) and [security policy](SECURITY.md)
 
 ## Contributing
 
-Pull requests from outside contributors are not accepted right now. Bug reports and ideas are welcome as [GitHub issues](https://github.com/deja-run/deja/issues). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Bug reports and ideas are welcome as [GitHub issues](https://github.com/deja-run/deja/issues). Pull requests from outside contributors are not accepted right now. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## License
+## License & Trademarks
 
-[Apache-2.0](LICENSE)
+Déjà is licensed under [Apache-2.0](LICENSE). The Déjà name is covered by the draft [trademark policy](TRADEMARKS.md).
 
-The Déjà name is covered by the draft [trademark policy](TRADEMARKS.md).
+[Maestro](https://github.com/mobile-dev-inc/Maestro) is a project of mobile.dev. Déjà is independent and not affiliated with it.

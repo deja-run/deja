@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to Déjà are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor version may contain breaking changes.
+
+## [Unreleased]
+
+### Added
+
+- iOS benchmark data for plain Maestro and Déjà 0.3.0, and a new results chart drawn from it.
+- Changelog, security policy, and issue and pull request templates.
+
+### Changed
+
+- Rewrote the README and the guide printed by `deja guide` for the native CLI.
+- Moved historical design documents to `docs/design/`.
+
+### Fixed
+
+- `deja-repo-check` now flags any private home path under `/Users/` or `/home/`, not only one hardcoded name.
+
+### Removed
+
+- The retired prototype's `demo/` directory. It stays in git history and in the `v0.3.0` tag.
+
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- `deja test` runs Maestro flows and suites as they are, with `config.yaml`, tags, `-e` variables, `--shards`, `--shard K/N`, reruns, and JUnit, JSON and Markdown reports.
+- Sandboxed JavaScript in pure Rust: `${...}` expressions, `evalScript`, `runScript`, `assertTrue`, `when.true`, `while.true` and `http.*`.
+- Clipboard, random input, location, travel, orientation and `openBrowser` commands on iOS and Web.
+- Failure evidence for each failed attempt: screenshot, UI hierarchy, step trace and `.ips` crash report.
+- `deja stats` for pass and flake rates, durations and the steps that fail most.
+- `deja runner warmup` and `deja runner cache-key` for building the iOS runner ahead of time.
+- `-e` for `deja run`, and tag filters for `deja run --all`.
+
+### Changed
+
+- Failures show the flow file and line, a clear error when a text field has no focus, and the most relevant visible elements.
+- An idle daemon from another Déjà build is replaced automatically. A busy one is never interrupted.
+
+### Fixed
+
+- The simulator's Reduce Motion setting is restored even when teardown is interrupted.
+- Overlapping secret values are redacted completely.
+
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- `deja daemon` keeps drivers warm between runs, and releases idle simulators that other runs need.
+- `--checkpoints` restores a verified iOS app state instead of replaying a shared clean-launch prefix.
+
+### Fixed
+
+- A tap waits for the screen to settle first.
+- `inputText` on iOS waits longer for keyboard focus and taps the field once more if it has none.
+
+## [0.1.0] - 2026-11-28
+
+First release as a standalone Rust binary for macOS (Apple silicon) and Linux (x86-64). It replaces the TypeScript prototype.
+
+### Added
+
+- Native `maestro/v1` interpreter with selectors, subflows, failure classification and JUnit XML.
+- iOS Simulator driver with an embedded Swift XCTest runner and `.ips` crash detection.
+- Chromium driver over the Chrome DevTools Protocol.
+- `remember`, `run`, `gate`, `manifest check`, `list`, `inspect`, `doctor`, `migrate` and `guide` commands.
+- Batch runs over several devices with `deja run --all --devices`.
+- SQLite store with writer locks, and the committed `deja.walks.json` manifest.
+- `deja mcp`, a local MCP server over stdio.
+
+[Unreleased]: https://github.com/deja-run/deja/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/deja-run/deja/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/deja-run/deja/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/deja-run/deja/releases/tag/v0.1.0
