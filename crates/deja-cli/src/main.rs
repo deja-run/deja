@@ -109,6 +109,8 @@ mod tests {
             "list",
             "stats",
             "inspect",
+            "trace build",
+            "trace inspect",
             "runner warmup",
             "daemon",
             "net proxy",

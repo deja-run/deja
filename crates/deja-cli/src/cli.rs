@@ -46,6 +46,9 @@ pub enum Commands {
     /// Inspect a saved JSON report file or a goal's validation history from the store.
     Inspect(InspectArgs),
 
+    /// Build an HTML viewer from a saved run, or summarize its steps.
+    Trace(TraceArgs),
+
     /// Show pass and flake rates, durations, and the steps that fail most, from recorded runs.
     Stats(StatsArgs),
 
@@ -292,6 +295,11 @@ pub struct RunArgs {
     #[command(flatten)]
     pub net: NetFlags,
 
+    /// Record every step and save an HTML trace viewer, by default in `.deja/reports/traces/`.
+    /// Each flow gets its own directory. Needs `=` before DIR, which must be in the workspace.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+    pub trace: Option<Option<PathBuf>>,
+
     /// Hidden trap so `deja run --flow ...` emits a clear exit-2 usage message.
     #[arg(long, hide = true, value_name = "FILE")]
     pub flow: Option<PathBuf>,
@@ -396,6 +404,11 @@ pub struct TestArgs {
 
     #[command(flatten)]
     pub net: NetFlags,
+
+    /// Record every step and save an HTML trace viewer, by default in `.deja/reports/traces/`.
+    /// Each flow gets its own directory. Needs `=` before DIR, which must be in the workspace.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+    pub trace: Option<Option<PathBuf>>,
 }
 
 /// Platform names accepted on the command line.
@@ -546,6 +559,41 @@ pub struct InspectArgs {
     /// Emit a single-line `deja-summary v=1` trailer when inspecting a run report.
     #[arg(long)]
     pub summary: bool,
+}
+
+/// Arguments for `deja trace <subcommand>`.
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    #[command(subcommand)]
+    pub command: TraceCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TraceCommand {
+    /// Write a self-contained HTML viewer that works offline.
+    Build(TraceBuildArgs),
+
+    /// Print the duration, the slowest steps and the failing step.
+    Inspect(TraceInspectArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TraceBuildArgs {
+    /// A `trace.json`, a directory in `.deja/reports/traces/` or `.deja/reports/failures/`, or a JSON
+    /// run report.
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+
+    /// HTML file to write (default: next to the input).
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceInspectArgs {
+    /// Anything that `deja trace build` accepts.
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
 }
 
 /// Arguments for `deja manifest <subcommand>`.
@@ -847,6 +895,24 @@ mod tests {
             let args = ["deja"].iter().chain(bad);
             assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn trace_takes_its_directory_only_with_an_equals_sign() {
+        let parse = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Some(Commands::Run(args)) => (args.goal, args.trace),
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let goal = vec!["checkout".to_string()];
+        assert_eq!(parse(&["deja", "run", "checkout"]), (goal.clone(), None));
+        assert_eq!(
+            parse(&["deja", "run", "--trace", "checkout"]),
+            (goal.clone(), Some(None))
+        );
+        assert_eq!(
+            parse(&["deja", "run", "--trace=out", "checkout"]),
+            (goal, Some(Some(PathBuf::from("out"))))
+        );
     }
 
     #[test]

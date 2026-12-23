@@ -28,7 +28,7 @@ use crate::commands::exec_common::{
     build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
     checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
     finalize_run_report, make_walk_identity, note_ad_hoc_run, parse_env_args, parse_goal_tokens,
-    parse_tag_filter, record_run_event, run_artifacts, to_execution_result,
+    parse_tag_filter, record_run_event, run_artifacts, save_run_trace, to_execution_result,
     validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
     validate_run_app_id_confinement,
 };
@@ -40,6 +40,7 @@ use crate::glob::compile_glob;
 use crate::output::{
     RedactionContext, failure_category_wire, prepare_safe_junit, workspace_relative_display,
 };
+use crate::trace::resolve_trace_root;
 
 pub async fn run(
     args: &RunArgs,
@@ -598,6 +599,25 @@ pub async fn run(
         );
     }
 
+    let trace_root =
+        match resolve_trace_root(args.trace.as_ref(), &deps.cwd, &config.workspace_root) {
+            Ok(root) => root,
+            Err(msg) => {
+                return emit_early_exec_error(
+                    deps,
+                    "run",
+                    &raw_goal,
+                    effective_junit.as_deref(),
+                    json_mode,
+                    args.summary,
+                    &redaction,
+                    "TRACE_PATH_REFUSED",
+                    &msg,
+                    EXIT_USAGE_OR_CONFIG,
+                );
+            }
+        };
+
     let cmd_started_at = now_iso8601();
     let cmd_t0 = Instant::now();
     let immutable_report_rel = allocate_report_rel_path(RunCommand::Run);
@@ -956,7 +976,11 @@ pub async fn run(
     let mut attempts_raw: Vec<ExecutedAttempt> = Vec::new();
     let mut mid_retry_drift: Option<String> = None;
 
-    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel);
+    let mut evidence = RunEvidence::new(
+        &config.workspace_root,
+        &immutable_report_rel,
+        trace_root.as_deref(),
+    );
 
     let first_attempt = execute_single_attempt(
         driver.as_ref(),
@@ -1056,6 +1080,13 @@ pub async fn run(
             steps: attempts_raw[0].timing.steps.clone(),
             ..RunTimingBreakdown::default()
         });
+        save_run_trace(
+            &evidence,
+            &mut report,
+            &config.workspace_root,
+            &redaction,
+            deps,
+        );
         return finalize_run_report(
             deps,
             &config.workspace_root,
@@ -1293,6 +1324,13 @@ pub async fn run(
             .push(redaction.redact_str(&err.to_string()));
         report.core.artifacts = run_artifacts(&attempts_raw);
         report.timing = Some(timing);
+        save_run_trace(
+            &evidence,
+            &mut report,
+            &config.workspace_root,
+            &redaction,
+            deps,
+        );
         return finalize_run_report(
             deps,
             &config.workspace_root,
@@ -1385,6 +1423,13 @@ pub async fn run(
         first.failed_step.clone()
     };
 
+    save_run_trace(
+        &evidence,
+        &mut report,
+        &config.workspace_root,
+        &redaction,
+        deps,
+    );
     finalize_run_report(
         deps,
         &config.workspace_root,

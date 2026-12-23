@@ -417,6 +417,8 @@ pub enum ArtifactKind {
     FailureTrace,
     /// Copy of the `.ips` report of a crash that failed an attempt.
     CrashReport,
+    /// Self-contained HTML view of a run made with `--trace`.
+    Trace,
 }
 
 /// Artifact path (and optional checksum) recorded on a run report.

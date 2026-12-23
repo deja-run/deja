@@ -22,3 +22,4 @@ pub mod run_batch;
 pub mod runner;
 pub mod stats;
 pub mod test_suite;
+pub mod trace;

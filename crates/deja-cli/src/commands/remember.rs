@@ -799,7 +799,7 @@ pub async fn run(
 
     // Live execution on device using exact immutable preflight closure bytes.
     let exec_t0 = Instant::now();
-    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel);
+    let mut evidence = RunEvidence::new(&config.workspace_root, &immutable_report_rel, None);
     let mut attempt = execute_single_attempt(
         driver.as_ref(),
         &config,
