@@ -10670,6 +10670,29 @@ async fn test_runs_scripts_and_hides_the_secrets_they_fetch() {
     );
 }
 
+#[tokio::test]
+async fn regression_deja122_discovery_errors_are_redacted() {
+    let ws = TempWs::new("deja122-discovery");
+    write_suite_config(
+        &ws,
+        json!({"redact": ["acme-launch"], "env": {"API_TOKEN": "tok-8842-xyz"}}),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for json_flag in [&["--json"][..], &[]] {
+        for suite in ["acme-launch/suite", "tok-8842-xyz/suite"] {
+            let argv = [&["deja", "test", suite], json_flag].concat();
+            let (code, out) = run_deja(&ws, &factory, &argv).await;
+            assert_eq!(code, 2, "{out:?}");
+            let text = format!("{}{}", out.stdout, out.stderr);
+            assert!(text.contains("/suite"), "the error names the path: {text}");
+            assert!(
+                !text.contains("acme-launch") && !text.contains("tok-8842"),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// A quoted name with spaces and a comment after it cannot be found by looking at the text.
 #[tokio::test]
 async fn test_keeps_media_of_a_malformed_flow_when_no_flow_matches() {
@@ -11450,6 +11473,20 @@ fn seed_manifest_at_dir(dir: &Path, entries: &[(&str, &str)]) {
     .unwrap();
 }
 
+/// The line has exactly the fields that the v1 regex in `docs/REFERENCE.md` accepts, in that order.
+fn assert_documented_summary(line: &str, goal: &str) {
+    let fields = line
+        .strip_prefix("deja-summary v=1 ")
+        .unwrap_or_else(|| panic!("not a summary: {line}"));
+    let (keys, values): (Vec<_>, Vec<_>) = fields
+        .split(' ')
+        .map(|field| field.split_once('=').expect("key=value"))
+        .unzip();
+    let documented = "outcome cache fingerprint engine model_calls failure goal";
+    assert_eq!(keys.join(" "), documented, "{line}");
+    assert_eq!(values[6], goal, "{line}");
+}
+
 #[tokio::test]
 async fn deja80_direct_flow_edit_committed_staged_unstaged_and_summary_grammar() {
     let ws = TempWs::new("deja80-direct-edit");
@@ -11517,18 +11554,14 @@ async fn deja80_direct_flow_edit_committed_staged_unstaged_and_summary_grammar()
         "changed-closure"
     );
 
-    // `--summary` in `--json` mode emits to stderr with `selection=changed-closure` strictly before `goal=`.
+    // `--summary` in `--json` mode emits to stderr, in the documented v1 grammar without `selection=`.
     let summary_lines: Vec<&str> = out
         .stderr
         .lines()
         .filter(|l| l.starts_with("deja-summary v=1 "))
         .collect();
     assert_eq!(summary_lines.len(), 1, "stderr: {}", out.stderr);
-    assert!(
-        summary_lines[0].ends_with(" selection=changed-closure goal=login"),
-        "expected `selection=changed-closure` immediately before `goal=`, got: {}",
-        summary_lines[0]
-    );
+    assert_documented_summary(summary_lines[0], "login");
 
     // Persisted per-goal report preserves `selectionReason` when inspected with `deja inspect --summary`.
     let saved_rel = parsed["goals"][0]["reportPath"].as_str().unwrap();
@@ -11542,10 +11575,7 @@ async fn deja80_direct_flow_edit_committed_staged_unstaged_and_summary_grammar()
         run_cli_from_args(["deja", "inspect", saved_rel, "--summary"], &insp_deps).await;
     assert_eq!(insp_code, 0);
     let insp_stdout = insp_cap.lock().unwrap().stdout.clone();
-    assert!(
-        insp_stdout.contains(" selection=changed-closure goal=login"),
-        "inspect --summary must preserve selection= before goal=: {insp_stdout}"
-    );
+    assert_documented_summary(insp_stdout.trim_end().lines().last().unwrap(), "login");
 
     // Commit the manifest update from `--verify` so HEAD is a clean new base for staged/unstaged checks.
     let clean_base = commit_all(&ws.path, "sync manifest after verify");
@@ -11628,14 +11658,12 @@ async fn deja80_direct_flow_edit_committed_staged_unstaged_and_summary_grammar()
         parsed_u["goals"][0]["report"]["selectionReason"],
         "changed-closure"
     );
-    assert!(
-        out_u.stderr.contains("outcome=flow-changed")
-            && out_u
-                .stderr
-                .contains(" selection=changed-closure goal=login"),
-        "refused goal summary must keep selection= before goal=: {}",
-        out_u.stderr
-    );
+    let refused = out_u
+        .stderr
+        .lines()
+        .find(|line| line.contains("outcome=flow-changed"))
+        .unwrap_or_else(|| panic!("no summary: {}", out_u.stderr));
+    assert_documented_summary(refused, "login");
 }
 
 #[tokio::test]
@@ -11878,14 +11906,13 @@ async fn deja80_always_include_goal_name_and_flow_glob_and_precedence() {
         reasons.get("checkout").map(String::as_str),
         Some("changed-closure")
     );
-    assert!(
-        out.stderr
-            .contains(" selection=always-include goal=smoke%20boot")
-    );
-    assert!(
-        out.stderr
-            .contains(" selection=changed-closure goal=checkout")
-    );
+    for goal in ["smoke%20boot", "checkout"] {
+        let line = out
+            .stderr
+            .lines()
+            .find(|l| l.ends_with(&format!(" goal={goal}")));
+        assert_documented_summary(line.unwrap(), goal);
+    }
 }
 
 #[tokio::test]
@@ -12035,8 +12062,8 @@ async fn deja80_fallback_all_on_glob_and_all_fail_closed_fallbacks() {
     assert_eq!(parsed["counts"]["skippedBySelection"], 0);
     assert_eq!(parsed["goals"][0]["selectionReason"], "fallback-all");
     assert_eq!(parsed["goals"][1]["selectionReason"], "fallback-all");
-    assert!(out.stderr.contains(" selection=fallback-all goal=g1"));
-    assert!(out.stderr.contains(" selection=fallback-all goal=g2"));
+    assert!(out.stderr.contains(" goal=g1") && out.stderr.contains(" goal=g2"));
+    assert!(!out.stderr.contains("selection="), "{}", out.stderr);
     let _ = fs::remove_file(ws.path.join("Package.swift"));
 
     // 6a. `deja.config.json` edit -> `fallback-all`.
@@ -13452,6 +13479,86 @@ async fn regression_deja80_r2_f2_symlink_target_edits_select_the_goal() {
     assert_skipped(&report, json!(["file link", "main link", "other"]));
 }
 
+/// The main flow is a link into another directory, and only that directory has the subflow.
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_deja121_main_flow_link_uses_subflows_next_to_the_real_file() {
+    use std::os::unix::fs::symlink;
+    let ws = TempWs::new("deja121-main-link");
+    ws.write_build("build/App.bin", b"build-v1");
+    for version in ["v1", "v2"] {
+        write_tagged_flow(&ws, &format!("shared/{version}/sub.yaml"), "sub");
+        ws.write(
+            &format!("shared/{version}/main.yaml"),
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- launchApp\n- runFlow: sub.yaml\n- assertVisible: Done\n"
+            ),
+        );
+    }
+    write_tagged_flow(&ws, "flows/other.yaml", "other");
+    // Same name, but the linked flow does not use it.
+    write_tagged_flow(&ws, "flows/sub.yaml", "unused");
+    let link = ws.path.join("flows/main.yaml");
+    seed_manifest_at_dir(
+        &ws.path,
+        &[
+            ("linked", "shared/v1/main.yaml"),
+            ("other", "flows/other.yaml"),
+        ],
+    );
+    let manifest = fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    ws.write(
+        "deja.walks.json",
+        &manifest.replace("shared/v1/main.yaml", "flows/main.yaml"),
+    );
+    symlink("../shared/v1/main.yaml", &link).unwrap();
+    write_deja80_config(&ws.path, None);
+    let base = init_git_repo_and_commit_all(&ws.path, "base");
+    let skipped = async || {
+        let report = deja80_run_all_changed_from(&ws.path, &base).await;
+        assert_eq!(report["selection"]["fallbackAll"], false, "{report}");
+        report["selection"]["skippedGoals"].clone()
+    };
+
+    write_tagged_flow(&ws, "shared/v1/sub.yaml", "sub edited");
+    assert_eq!(skipped().await, json!(["other"]));
+
+    git_cmd_in(&ws.path, &["checkout", "-q", "--", "."]);
+    write_tagged_flow(&ws, "flows/sub.yaml", "still unused");
+    assert_eq!(skipped().await, json!(["linked", "other"]));
+
+    git_cmd_in(&ws.path, &["checkout", "-q", "--", "."]);
+    fs::remove_file(&link).unwrap();
+    symlink("../shared/v2/main.yaml", &link).unwrap();
+    assert_eq!(skipped().await, json!(["other"]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_deja121_workspace_path_with_a_newline_keeps_its_prefix() {
+    let repo = TempWs::new("deja121-newline");
+    let ws = repo.path.join("apps\nmobile ");
+    for dir in ["build", "flows"] {
+        fs::create_dir_all(ws.join(dir)).unwrap();
+    }
+    fs::write(ws.join("build/App.bin"), b"build-v1").unwrap();
+    let write_flow = |name: &str, text: &str| {
+        let yaml = format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: {text:?}\n- assertVisible: Done\n"
+        );
+        fs::write(ws.join("flows").join(name), yaml).unwrap();
+    };
+    write_flow("g1.yaml", "g1");
+    write_flow("g2.yaml", "g2");
+    seed_manifest_at_dir(&ws, &[("g1", "flows/g1.yaml"), ("g2", "flows/g2.yaml")]);
+    write_deja80_config(&ws, None);
+    let base = init_git_repo_and_commit_all(&repo.path, "base");
+    write_flow("g1.yaml", "edited");
+    let report = deja80_run_all_changed_from(&ws, &base).await;
+    assert_eq!(report["selection"]["fallbackAll"], false, "{report}");
+    assert_eq!(report["selection"]["skippedGoals"], json!(["g2"]));
+}
+
 // ===========================================================================
 // DEJA-114: `--trace` and `deja trace`
 // ===========================================================================
@@ -13722,6 +13829,61 @@ async fn deja114_trace_build_and_inspect_accept_every_input() {
         let (code, out) = run_with(&ws, &driver, &argv).await;
         assert_eq!(code, 2, "{argv:?}");
         assert!(out.stderr.starts_with("deja trace error: "), "{out:?}");
+    }
+}
+
+/// A bundle whose directory and file names hold a secret, with one screenshot that is too large to embed.
+#[tokio::test]
+async fn regression_deja123_trace_build_finds_and_hides_secret_file_names() {
+    let ws = TempWs::new("trace-names");
+    write_evidence_ws(&ws, json!({"redact": ["acme-launch"]}));
+    let driver = scripted_driver(&[Launch::Passes]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let bundle = ws.path.join("acme-launch/bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("acme-launch-1.png"), &png).unwrap();
+    png.push(0);
+    for large in ["acme-launch-2.png", "large.png"] {
+        fs::write(bundle.join(large), &png).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(bundle.join(large));
+        file.unwrap().set_len(40 * 1024 * 1024).unwrap();
+    }
+    let names = ["acme-launch-1.png", "acme-launch-2.png", "large.png"];
+    let steps: Vec<_> = (1..)
+        .zip(names)
+        .map(|(index, name)| {
+            json!({"index": index, "attempt": 1, "command": "Back", "action": "back",
+                "status": "passed", "startedAtMs": 0, "durationMs": 1, "screenshot": name})
+        })
+        .collect();
+    let trace = json!({"schemaVersion": 1, "kind": "deja-trace", "goal": "checkout",
+        "outcome": "passed", "passed": true, "durationMs": 3, "steps": steps});
+    fs::write(bundle.join("trace.json"), trace.to_string()).unwrap();
+
+    // Next to the screenshots, one with a harmless name can be linked. From elsewhere, none can.
+    for (out, linked, omitted) in [("acme-launch/bundle/t.html", 1, 1), ("out/t.html", 0, 2)] {
+        let argv = [
+            "deja",
+            "trace",
+            "build",
+            bundle.to_str().unwrap(),
+            "--out",
+            out,
+            "--json",
+        ];
+        let (code, captured) = run_with(&ws, &driver, &argv).await;
+        assert_eq!(code, 0, "{captured:?}");
+        let built: Value = serde_json::from_str(&captured.stdout).unwrap();
+        assert_eq!(built["embeddedScreenshots"], 1, "{built}");
+        assert_eq!(built["linkedScreenshots"], linked, "{built}");
+        assert_eq!(built["omittedScreenshots"], omitted, "{built}");
+        assert!(captured.stderr.contains("were left out"), "{captured:?}");
+        let html = fs::read_to_string(ws.path.join(out)).unwrap();
+        assert!(!html.contains("acme"), "{out}");
+        assert!(!html.contains("../"), "{out}");
+        assert_eq!(html.contains("\"./large.png\""), linked == 1, "{out}");
+        assert!(html.contains("\"screenshot-0001.png\":\"data:image/png;base64,"));
+        assert!(html.contains("\"screenshot\":\"screenshot-0001.png\""));
     }
 }
 

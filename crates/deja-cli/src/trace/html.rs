@@ -1,6 +1,6 @@
 //! Renders a trace as one HTML file that needs no network and no other file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -32,23 +32,52 @@ pub struct TraceImages {
     pub embedded: usize,
     /// Too large to embed, so the HTML file only links to them.
     pub linked: usize,
+    /// Too large to embed, and not to be linked.
+    pub omitted: usize,
 }
 
-/// Reads the screenshots of `doc` from `bundle_dir` for an HTML file in `html_dir`. Both are canonical.
-/// Files that are missing, unsafe or no PNG are left out.
+impl TraceImages {
+    /// Replaces the file name in every step, and here, by a generated key. A name can hold a secret,
+    /// and redacting it would separate a step from its screenshot. `names` are the original names of
+    /// all steps, from before `doc` was redacted.
+    pub fn use_generated_keys(&mut self, doc: &mut RunTraceDocument, names: Vec<Option<String>>) {
+        let mut keys = BTreeMap::new();
+        for (step, name) in doc.steps.iter_mut().zip(names) {
+            step.screenshot = name.map(|name| {
+                let next = keys.len() + 1;
+                keys.entry(name)
+                    .or_insert_with(|| format!("screenshot-{next:04}.png"))
+                    .clone()
+            });
+        }
+        self.sources = std::mem::take(&mut self.sources)
+            .into_iter()
+            .filter_map(|(name, source)| Some((keys.get(&name)?.clone(), source)))
+            .collect();
+    }
+}
+
+/// Reads the screenshots of `doc` from `bundle_dir`, which is canonical. Files that are missing, unsafe or
+/// no PNG are left out. One that is too large to embed is linked if `may_link` allows its name, which only
+/// works for an HTML file in `bundle_dir`.
 #[must_use]
-pub fn load_images(doc: &RunTraceDocument, bundle_dir: &Path, html_dir: &Path) -> TraceImages {
-    load_images_within(doc, bundle_dir, html_dir, MAX_EMBEDDED_BYTES)
+pub fn load_images(
+    doc: &RunTraceDocument,
+    bundle_dir: &Path,
+    may_link: impl Fn(&str) -> bool,
+) -> TraceImages {
+    load_images_within(doc, bundle_dir, may_link, MAX_EMBEDDED_BYTES)
 }
 
 fn load_images_within(
     doc: &RunTraceDocument,
     bundle_dir: &Path,
-    html_dir: &Path,
+    may_link: impl Fn(&str) -> bool,
     max_bytes: usize,
 ) -> TraceImages {
     let mut images = TraceImages::default();
     let mut left = max_bytes;
+    let mut omitted = BTreeSet::new();
     // If not everything fits, the failed steps matter most.
     let (failed, others): (Vec<_>, Vec<_>) = doc
         .steps
@@ -59,7 +88,10 @@ fn load_images_within(
         .chain(others)
         .filter_map(|step| step.screenshot.as_deref())
     {
-        if images.sources.contains_key(name) || !is_safe_screenshot_path(name) {
+        if images.sources.contains_key(name)
+            || omitted.contains(name)
+            || !is_safe_screenshot_path(name)
+        {
             continue;
         }
         let path = bundle_dir.join(name);
@@ -86,12 +118,16 @@ fn load_images_within(
             left -= uri.len();
             images.embedded += 1;
             uri
-        } else {
+        } else if may_link(name) {
             images.linked += 1;
-            relative_url(html_dir, &path)
+            relative_url(name)
+        } else {
+            omitted.insert(name);
+            continue;
         };
         images.sources.insert(name.to_string(), source);
     }
+    images.omitted = omitted.len();
     images
 }
 
@@ -107,17 +143,10 @@ pub fn is_safe_screenshot_path(path: &str) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// URL of `file` for a page in `from`. Both are absolute and normalized.
-fn relative_url(from: &Path, file: &Path) -> String {
-    let shared = from
-        .components()
-        .zip(file.components())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let ups = from.components().skip(shared).map(|_| Component::ParentDir);
-    let path: PathBuf = ups.chain(file.components().skip(shared)).collect();
+/// URL of the file `name` for a page in the directory that `name` is relative to.
+fn relative_url(name: &str) -> String {
     let mut url = String::from("./");
-    for byte in path.to_string_lossy().bytes() {
+    for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || b"/.-_~".contains(&byte) {
             url.push(char::from(byte));
         } else {
@@ -181,8 +210,6 @@ pub(crate) fn canonical_parent(file: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::super::test_support::{TempDir, document};
     use super::*;
 
@@ -263,16 +290,51 @@ mod tests {
             fs::write(dir.0.join(format!("{index}.png")), png(300)).unwrap();
         }
         let doc = document(3);
-        let all = load_images(&doc, &dir.0, &dir.0);
+        let all = load_images(&doc, &dir.0, |_| true);
         assert_eq!((all.embedded, all.linked), (3, 0));
 
         // Room for two of them.
-        let html_dir = dir.0.join("a b");
-        let images = load_images_within(&doc, &dir.0, &html_dir, 900);
+        let images = load_images_within(&doc, &dir.0, |_| true, 900);
         assert_eq!((images.embedded, images.linked), (2, 1));
         assert!(images.sources["3.png"].starts_with(PNG_DATA_URI));
-        assert_eq!(images.sources["2.png"], "./../2.png");
+        assert_eq!(images.sources["2.png"], "./2.png");
         assert!(images.sources.values().map(String::len).sum::<usize>() < 920);
+
+        let images = load_images_within(&doc, &dir.0, |_| false, 900);
+        assert_eq!((images.embedded, images.linked, images.omitted), (2, 0, 1));
+        assert!(!images.sources.contains_key("2.png"));
+    }
+
+    #[test]
+    fn generated_keys_connect_steps_and_images_without_the_file_names() {
+        let mut doc = document(4);
+        let names: Vec<_> = ["secret-b.png", "a.png", "secret-b.png", "gone.png"]
+            .map(|name| Some(name.to_string()))
+            .into();
+        let mut images = TraceImages::default();
+        for name in ["secret-b.png", "a.png"] {
+            images
+                .sources
+                .insert(name.to_string(), format!("data:{}", name.len()));
+        }
+        images.use_generated_keys(&mut doc, names);
+        let keys: Vec<_> = doc
+            .steps
+            .iter()
+            .map(|s| s.screenshot.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "screenshot-0001.png",
+                "screenshot-0002.png",
+                "screenshot-0001.png",
+                "screenshot-0003.png"
+            ]
+        );
+        assert_eq!(images.sources.len(), 2);
+        assert_eq!(images.sources[keys[0]], "data:12");
+        assert_eq!(images.sources[keys[1]], "data:5");
     }
 
     #[test]
@@ -298,13 +360,12 @@ mod tests {
         for (step, name) in doc.steps.iter_mut().zip(names) {
             step.screenshot = Some(name);
         }
-        let images = load_images(&doc, &dir.0, &dir.0);
+        let images = load_images(&doc, &dir.0, |_| true);
         assert!(images.sources.is_empty(), "{images:?}");
     }
 
     #[test]
     fn relative_urls_are_encoded() {
-        let url = relative_url(Path::new("/w/out"), Path::new("/w/a b/#1?.png"));
-        assert_eq!(url, "./../a%20b/%231%3F.png");
+        assert_eq!(relative_url("a b/#1?.png"), "./a%20b/%231%3F.png");
     }
 }

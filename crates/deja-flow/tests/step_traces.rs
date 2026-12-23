@@ -56,6 +56,8 @@ enum AfterScreenshot {
     Stays,
     /// It is 100 points further down after every screenshot.
     Moves,
+    /// Only the first screenshot moves it.
+    MovesOnce,
     /// It moves too, and the first hierarchy after every screenshot does not have it.
     Blinks,
 }
@@ -83,6 +85,7 @@ impl Shop {
         }
         let moved = match self.after_screenshot {
             AfterScreenshot::Stays => 0.0,
+            AfterScreenshot::MovesOnce => 100.0 * self.count("screenshot").min(1) as f64,
             _ => 100.0 * self.count("screenshot") as f64,
         };
         Some(UiRect::new(100.0, 200.0 + moved, 40.0, 20.0))
@@ -372,9 +375,29 @@ async fn a_gesture_never_uses_a_point_from_before_a_slow_screenshot() {
             assert_eq!((point.x, point.y), (120.0, y), "{gesture}");
             let frame = record.hierarchy.as_ref().unwrap().nodes[0].frame.unwrap();
             assert_eq!(frame.y + 10.0, y, "{gesture}");
-            assert!(steps[1].screenshot.is_some());
+            assert!(
+                steps[1].screenshot.is_none(),
+                "{gesture}: no screenshot shows the target where it was touched"
+            );
         }
     }
+}
+
+#[tokio::test]
+async fn a_screenshot_retaken_after_the_target_moved_is_kept() {
+    let shop = Shop {
+        after_screenshot: AfterScreenshot::MovesOnce,
+        ..Shop::new()
+    };
+    let sink = Arc::new(Sink::default());
+    let flow = "appId: dev.deja.shop\n---\n- tapOn: Buy\n";
+    let outcome = run_flow(&shop, Some(Arc::clone(&sink)), flow).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(shop.touched.lock().unwrap().unwrap().y, 310.0);
+    assert_eq!(shop.count("screenshot"), 2);
+    let steps = sink.steps.lock().unwrap();
+    assert_eq!(steps[0].screenshot.as_deref(), Some(&b"Buy"[..]));
+    assert_eq!(steps[0].record.tap_point.unwrap().y, 310.0);
 }
 
 #[tokio::test]

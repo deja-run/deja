@@ -1508,33 +1508,39 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
         "child process {child_pid} in Chromium process group must not survive teardown"
     );
 
-    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile.
-    let crash_chrome = ws_dir.path().join("crash-chrome.sh");
-    write_executable(
-        &crash_chrome,
-        "#!/bin/sh\necho 'fatal gpu error' >&2\nexit 42\n",
-    );
-    let err = ManagedBrowser::launch(
-        &BrowserLaunchOptions {
-            executable: crash_chrome,
-            headless: true,
-            screen_size: ScreenSize::default(),
-            startup_timeout: Duration::from_secs(5),
-            env: BTreeMap::new(),
-        },
-        &cancel,
-    )
-    .await
-    .expect_err("early exit must fail launch");
-    match err {
-        WebDriverError::BrowserExitedEarly {
-            status,
-            stderr_tail,
-        } => {
-            assert_eq!(status, Some(42));
-            assert!(stderr_tail.contains("fatal gpu error"));
+    // Early exit surfaces BrowserExitedEarly with captured stderr tail and removes temp profile, also
+    // when stderr closes well before the exit status is there.
+    for (name, last_lines) in [
+        ("crash-chrome.sh", "exit 42"),
+        ("slow-crash-chrome.sh", "exec 2>&-\n/bin/sleep 0.2\nexit 42"),
+    ] {
+        let crash_chrome = ws_dir.path().join(name);
+        write_executable(
+            &crash_chrome,
+            &format!("#!/bin/sh\necho 'fatal gpu error' >&2\n{last_lines}\n"),
+        );
+        let err = ManagedBrowser::launch(
+            &BrowserLaunchOptions {
+                executable: crash_chrome,
+                headless: true,
+                screen_size: ScreenSize::default(),
+                startup_timeout: Duration::from_secs(5),
+                env: BTreeMap::new(),
+            },
+            &cancel,
+        )
+        .await
+        .expect_err("early exit must fail launch");
+        match err {
+            WebDriverError::BrowserExitedEarly {
+                status,
+                stderr_tail,
+            } => {
+                assert_eq!(status, Some(42), "{name}");
+                assert!(stderr_tail.contains("fatal gpu error"), "{name}");
+            }
+            other => panic!("expected BrowserExitedEarly, got {other:?}"),
         }
-        other => panic!("expected BrowserExitedEarly, got {other:?}"),
     }
 }
 

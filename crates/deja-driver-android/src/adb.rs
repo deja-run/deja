@@ -76,6 +76,26 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     }
 }
 
+/// [`device_lock_key`] of a device that no driver exists for yet. Only a wireless transport needs `adb`
+/// for this: an emulator locks by its serial, and a USB serial is the hardware serial.
+pub async fn resolve_device_lock_key(
+    serial: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let serial = validate_serial(serial)?;
+    if serial.starts_with("emulator-") {
+        return Ok(device_lock_key(&serial, None));
+    }
+    if !is_wireless_or_tcp_serial(&serial) {
+        return Ok(device_lock_key(&serial, Some(&serial)));
+    }
+    let device = Adb::discover(env.clone())?
+        .resolve_target_device(&serial, cancel)
+        .await?;
+    Ok(device_lock_key(&serial, device.hardware_serial.as_deref()))
+}
+
 /// Parses device wall-clock epoch milliseconds from `date +%s%3N` (12+ digits) or `date +%s`
 /// (9–11 digits, converted to ms). Returns `None` when toybox/toolbox prints literal `%N`/`N`.
 #[must_use]
@@ -519,6 +539,15 @@ pub fn parse_android_runtime_sdk(raw_sdk: &str) -> Result<String> {
     Ok(format!("android-{sdk}"))
 }
 
+/// Oldest Android API level that the agent APK can be installed on (its `minSdkVersion`).
+pub const MIN_ANDROID_API_LEVEL: u32 = 24;
+
+/// API level of a runtime identifier made by [`parse_android_runtime_sdk`].
+#[must_use]
+pub fn android_runtime_api_level(runtime: &str) -> Option<u32> {
+    runtime.strip_prefix("android-")?.parse().ok()
+}
+
 /// Known platform runtime permissions (API 23–36). Used to recognize runtime entries in
 /// `dumpsys package <pkg>` and as the `all` fallback when the package dump is unavailable.
 const KNOWN_ANDROID_RUNTIME_PERMISSIONS: &[&str] = &[
@@ -654,9 +683,16 @@ pub fn map_android_permissions(raw_key: &str) -> Result<Vec<String>> {
     let mapped: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
         "all" => KNOWN_ANDROID_RUNTIME_PERMISSIONS,
         "camera" => &["android.permission.CAMERA"],
-        "location" | "location-always" | "location_always" => &[
+        "location" => &[
             "android.permission.ACCESS_FINE_LOCATION",
             "android.permission.ACCESS_COARSE_LOCATION",
+        ],
+        // Background access can only be granted after foreground access. API levels below 29 do not know
+        // it, and `set_permissions` skips it there.
+        "location-always" | "location_always" => &[
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION",
         ],
         "contacts" | "contacts-limited" | "contacts_limited" => &[
             "android.permission.READ_CONTACTS",
@@ -1893,6 +1929,39 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_keys_without_a_driver_match_those_of_the_driver() {
+        let (env, cancel) = (BTreeMap::new(), CancellationToken::new());
+        for (serial, hardware) in [("emulator-5554", None), ("R5CT123", Some("R5CT123"))] {
+            assert_eq!(
+                super::resolve_device_lock_key(serial, &env, &cancel)
+                    .await
+                    .unwrap(),
+                super::device_lock_key(serial, hardware)
+            );
+        }
+    }
+
+    #[test]
+    fn location_always_includes_background_access() {
+        let last = |key: &str| super::map_android_permissions(key).unwrap().pop().unwrap();
+        for key in ["location-always", "location_always"] {
+            assert_eq!(last(key), "android.permission.ACCESS_BACKGROUND_LOCATION");
+        }
+        assert_eq!(
+            last("location"),
+            "android.permission.ACCESS_COARSE_LOCATION"
+        );
+    }
+
+    #[test]
+    fn api_levels_come_from_runtime_identifiers() {
+        assert_eq!(super::android_runtime_api_level("android-24"), Some(24));
+        for other in ["android-", "android-x", "ios-27.2", "24"] {
+            assert_eq!(super::android_runtime_api_level(other), None);
+        }
     }
 
     #[test]

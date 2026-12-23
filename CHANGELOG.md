@@ -18,6 +18,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- `deja test` hides configured secrets in errors about finding the suite.
 - `takeScreenshot` adds `.png` to every path that does not end in it, as Maestro does. Before, a name with a dot, such as `home.v2`, was written without it.
 
 ## [0.4.0] - 2026-12-23

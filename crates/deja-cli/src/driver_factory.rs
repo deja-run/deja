@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::{fingerprint_file_cancellable, fingerprint_tree_cancellable};
 use deja_driver_android::{
-    Adb, AgentApkReadiness, AndroidDriver, AndroidDriverConfig, AndroidDriverError, discover_adb,
+    Adb, AgentApkReadiness, AndroidDriver, AndroidDriverConfig, AndroidDriverError,
+    MIN_ANDROID_API_LEVEL, android_runtime_api_level, discover_adb,
     extract_apk_package_id_from_path, inspect_agent_apk_readiness, verify_and_hash_apk,
 };
 use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
@@ -584,6 +585,8 @@ impl DriverFactory for RealDriverFactory {
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);
                     cfg.request_timeout = cfg.request_timeout.min(timeout_cap);
                     cfg.app_launch_timeout = cfg.app_launch_timeout.min(timeout_cap);
+                    // DEJA-120: as for iOS, an idle daemon gives the device up first.
+                    crate::sim_lock::preflight_android_lock(&ctx.device, &ctx.env, cancel).await?;
                     let driver = AndroidDriver::new(cfg).map_err(map_android_factory_err)?;
                     Ok(Box::new(driver) as Box<dyn PlatformDriver>)
                 }
@@ -1796,6 +1799,30 @@ impl DoctorProbes for RealDoctorProbes {
     }
 }
 
+/// The runtime of an online device, or why Déjà cannot use it.
+async fn probe_android_api_level(
+    adb: &Adb,
+    serial: &str,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let runtime = adb
+        .runtime_version(serial, cancel)
+        .await
+        .map_err(|err| format!("{serial} did not report its API level: {err}"))?;
+    match android_runtime_api_level(&runtime) {
+        Some(level) if level >= MIN_ANDROID_API_LEVEL => Ok(runtime),
+        _ => Err(format!(
+            "{serial} is too old ({runtime}; Déjà needs API {MIN_ANDROID_API_LEVEL} or later)"
+        )),
+    }
+}
+
+fn android_api_remediation() -> String {
+    format!(
+        "Use a device or emulator with Android 7.0 (API {MIN_ANDROID_API_LEVEL}) or later that answers `adb shell getprop ro.build.version.sdk`"
+    )
+}
+
 async fn probe_android(
     env: &BTreeMap<String, String>,
     device: Option<&str>,
@@ -1868,20 +1895,25 @@ async fn probe_android(
                 if let Some(target_serial) = device {
                     match devices.iter().find(|d| d.serial == target_serial) {
                         Some(dev) if dev.state == "device" => {
-                            let rt = adb
-                                .runtime_version(target_serial, &cancel)
-                                .await
-                                .unwrap_or_else(|_| "android-unknown".to_string());
-                            out.push(DoctorCheck {
-                                name: "android-devices".to_string(),
-                                status: DoctorCheckStatus::Ready,
-                                required,
-                                detail: format!(
-                                    "Device {target_serial} ready ({rt}); {} device(s) online",
-                                    ready_devices.len()
-                                ),
-                                remediation: None,
-                            });
+                            match probe_android_api_level(&adb, target_serial, &cancel).await {
+                                Ok(rt) => out.push(DoctorCheck {
+                                    name: "android-devices".to_string(),
+                                    status: DoctorCheckStatus::Ready,
+                                    required,
+                                    detail: format!(
+                                        "Device {target_serial} ready ({rt}); {} device(s) online",
+                                        ready_devices.len()
+                                    ),
+                                    remediation: None,
+                                }),
+                                Err(problem) => out.push(DoctorCheck {
+                                    name: "android-devices".to_string(),
+                                    status: DoctorCheckStatus::NotReady,
+                                    required: true,
+                                    detail: format!("Target Android device {problem}"),
+                                    remediation: Some(android_api_remediation()),
+                                }),
+                            }
                         }
                         Some(dev) => {
                             let remediation = match dev.state.as_str() {
@@ -1942,16 +1974,39 @@ async fn probe_android(
                         ),
                     });
                 } else {
+                    let mut usable = Vec::new();
+                    let mut problems = Vec::new();
+                    for serial in &ready_devices {
+                        match probe_android_api_level(&adb, serial, &cancel).await {
+                            Ok(_) => usable.push(*serial),
+                            Err(problem) => problems.push(problem),
+                        }
+                    }
+                    let mut details = Vec::new();
+                    if !usable.is_empty() {
+                        details.push(format!(
+                            "{} ready Android device(s): {}",
+                            usable.len(),
+                            usable.join(", ")
+                        ));
+                    }
+                    details.extend(
+                        problems
+                            .iter()
+                            .map(|problem| format!("Android device {problem}")),
+                    );
                     out.push(DoctorCheck {
                         name: "android-devices".to_string(),
-                        status: DoctorCheckStatus::Ready,
+                        status: if !usable.is_empty() {
+                            DoctorCheckStatus::Ready
+                        } else if required {
+                            DoctorCheckStatus::NotReady
+                        } else {
+                            DoctorCheckStatus::Warn
+                        },
                         required,
-                        detail: format!(
-                            "{} ready Android device(s): {}",
-                            ready_devices.len(),
-                            ready_devices.join(", ")
-                        ),
-                        remediation: None,
+                        detail: details.join("; "),
+                        remediation: usable.is_empty().then(android_api_remediation),
                     });
                 }
             }
@@ -2169,6 +2224,8 @@ esac
 
         let mut env = BTreeMap::new();
         env.insert("DEJA_ADB".to_string(), adb.to_string_lossy().into_owned());
+        // `create` checks the device lock, which must not be the one of a real session.
+        env.insert("HOME".to_string(), dir.to_string_lossy().into_owned());
 
         let ctx = DriverContext {
             platform: "android".to_string(),
@@ -2362,6 +2419,49 @@ esac
             "JDK-free host should report embedded prebuilt agent ready: {}",
             by_name("android-agent").detail
         );
+
+        // Too old for the agent, or not answering. Without a target, one usable device is enough.
+        let probe = async |device: Option<&str>| {
+            let request = DoctorProbeRequest {
+                platform: Some("android".to_string()),
+                device: device.map(str::to_string),
+                env: env.clone(),
+                deja_home: Some(dir.join("home")),
+            };
+            let checks = probes.probe(&request).await;
+            checks
+                .into_iter()
+                .find(|c| c.name == "android-devices")
+                .unwrap()
+        };
+        let any = probe(None).await;
+        assert_eq!(any.status, DoctorCheckStatus::Ready, "{any:?}");
+        let script = fs::read_to_string(&adb).unwrap();
+        for (sdk, status, expected) in [
+            ("24", DoctorCheckStatus::Ready, "android-24"),
+            ("23", DoctorCheckStatus::NotReady, "is too old (android-23"),
+            (
+                "",
+                DoctorCheckStatus::NotReady,
+                "did not report its API level",
+            ),
+        ] {
+            fs::write(
+                &adb,
+                script.replace("echo \"35\"", &format!("echo \"{sdk}\"")),
+            )
+            .unwrap();
+            let target = probe(Some("emulator-5554")).await;
+            assert_eq!(target.status, status, "{target:?}");
+            assert!(target.detail.contains(expected), "{target:?}");
+            let any = probe(None).await;
+            assert_eq!(any.status, status, "{any:?}");
+            assert_eq!(
+                any.remediation.is_some(),
+                status != DoctorCheckStatus::Ready
+            );
+        }
+        fs::write(&adb, script).unwrap();
 
         // Offline serial fails closed with NotReady + remediation.
         let offline_checks = probes

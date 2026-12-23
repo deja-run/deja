@@ -29,7 +29,7 @@ use deja_cli::daemon::paths::{
     connect_verified, current_uid, probe_daemon_lock_held, read_daemon_metadata,
     write_daemon_metadata,
 };
-use deja_cli::daemon::pool::ReleaseIdleOutcome;
+use deja_cli::daemon::pool::{DriverPool, ReleaseIdleOutcome};
 use deja_cli::daemon::protocol::{ClientMessage, DriverOp, WireDriverContext};
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
@@ -2734,9 +2734,31 @@ async fn deja89_release_idle_device_frees_only_unleased_slots() {
 }
 
 #[tokio::test]
+async fn deja120_release_idle_device_frees_an_idle_android_device() {
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("android")));
+    let pool = DriverPool::new(Arc::clone(&factory) as Arc<dyn DriverFactory>);
+    let cancel = CancellationToken::new();
+    let (used, other) = ("emulator-5554", "emulator-5556");
+    let lease = pool
+        .acquire_lease(&sample_ctx("android", used, "dev.deja.app"), &cancel)
+        .await
+        .unwrap();
+    let release = async |device| pool.release_idle_device("android", device).await;
+
+    assert_eq!(release(used).await, ReleaseIdleOutcome::Busy);
+    assert_eq!(factory.total_shutdowns(), 0);
+    lease.release_clean().await;
+    assert_eq!(release(other).await, ReleaseIdleOutcome::NotPooled);
+    assert_eq!(factory.total_shutdowns(), 0);
+    assert_eq!(release(used).await, ReleaseIdleOutcome::Released);
+    assert_eq!(factory.total_shutdowns(), 1);
+    assert_eq!(release(used).await, ReleaseIdleOutcome::NotPooled);
+}
+
+#[tokio::test]
 async fn deja89_r1_busy_release_leaves_every_matching_slot_intact() {
-    // Two Web configurations share device `chromium` but use separate slots. Releases are iOS-only
-    // (one slot per simulator), so Web always reports Busy and no driver is ever shut down.
+    // Two Web configurations share device `chromium` but use separate slots. Releases need one slot
+    // per device, so Web always reports Busy and no driver is ever shut down.
     let dir = ShortDaemonDir::new("d89-busy");
     let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
     let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("web")));

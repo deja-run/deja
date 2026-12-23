@@ -198,6 +198,19 @@ pub fn find_device_runtime_version(devices: &[SimDevice], udid: &str) -> Result<
     Ok(normalized)
 }
 
+/// Whether an `appinfo` record, in the old or the XML plist format, has a value for `ApplicationType`.
+/// The name can also occur in a value, such as a bundle ID.
+fn has_application_type(record: &str) -> bool {
+    record.contains("<key>ApplicationType</key>")
+        || record.lines().any(|line| {
+            let field = line.trim_start_matches(|c: char| c == '{' || c.is_whitespace());
+            field.split_once('=').is_some_and(|(key, value)| {
+                key.trim().trim_matches('"') == "ApplicationType"
+                    && !value.trim().trim_end_matches(';').trim().is_empty()
+            })
+        })
+}
+
 /// Maps Maestro/Déjà privacy permission actions onto `xcrun simctl privacy` actions (fail-closed).
 pub fn map_privacy_action(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -704,7 +717,9 @@ impl Simctl {
         // `get_app_container` is not reliable for system apps on every runtime; `appinfo` is.
         match self.run_simctl(&["appinfo", &canonical, &bundle]).await {
             // Some Xcode versions exit 0 for an unknown app and print a record without a type.
-            Ok(output) => Ok(String::from_utf8_lossy(&output.stdout).contains("ApplicationType")),
+            Ok(output) => Ok(has_application_type(&String::from_utf8_lossy(
+                &output.stdout,
+            ))),
             Err(IosDriverError::CommandFailed { stderr, .. })
                 if stderr.contains("No application record found")
                     || stderr.contains("Application not found") =>
@@ -2393,6 +2408,29 @@ exit 0
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn application_type_must_be_a_field_of_the_record() {
+        use super::has_application_type;
+        for record in [
+            "{\n    ApplicationType = User;\n    CFBundleName = App;\n}",
+            "{ ApplicationType = System; }",
+            "    \"ApplicationType\" = \"User\";",
+            "<dict>\n\t<key>ApplicationType</key>\n\t<string>User</string>\n</dict>",
+        ] {
+            assert!(has_application_type(record), "{record}");
+        }
+        for record in [
+            "",
+            "{ CFBundleIdentifier = \"dev.ApplicationType.stub\"; }",
+            "{\n    CFBundleIdentifier = \"dev.ApplicationType\";\n}",
+            "    ApplicationTypeName = User;",
+            "    ApplicationType = ;",
+            "<string>ApplicationType</string>",
+        ] {
+            assert!(!has_application_type(record), "{record}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn system_apps_are_found_but_their_state_is_never_touched() {
@@ -2412,6 +2450,7 @@ exit 0
 echo "$*" >> "{log}"
 case "$4" in
   com.apple.MobileSMS) echo '    ApplicationType = System;' ;;
+  dev.ApplicationType.stub) echo '{{ CFBundleIdentifier = "dev.ApplicationType.stub"; }}' ;;
   dev.deja.stub) echo '{{ CFBundleIdentifier = "dev.deja.stub"; }}' ;;
   dev.deja.broken) echo "Unable to boot" >&2; exit 5 ;;
   *) echo "No application record found for that bundle identifier" >&2; exit 3 ;;
@@ -2429,7 +2468,7 @@ esac
 
         let sms = "com.apple.MobileSMS";
         assert!(simctl.is_app_installed(TEST_UDID, sms).await.unwrap());
-        for missing in ["dev.deja.none", "dev.deja.stub"] {
+        for missing in ["dev.deja.none", "dev.deja.stub", "dev.ApplicationType.stub"] {
             assert!(!simctl.is_app_installed(TEST_UDID, missing).await.unwrap());
         }
         assert!(

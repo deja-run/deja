@@ -112,7 +112,7 @@ pub enum SelectionReason {
 }
 
 impl SelectionReason {
-    /// Wire kebab-case name used in JSON reports and `deja-summary v=1` (`selection=<reason>`).
+    /// Wire kebab-case name used in JSON reports and the human batch output.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -780,27 +780,16 @@ fn encode_bounded_summary_field(raw: &str, redaction: &RedactionContext) -> Stri
     percent_encode_summary(&truncated)
 }
 
+/// Format a [`CliRunReport`] into `deja-summary v=1`. Why a goal was selected is not part of that line,
+/// whose grammar is fixed; JSON reports and the human batch output have it.
+#[must_use]
+pub fn format_cli_summary_line(report: &CliRunReport, redaction: &RedactionContext) -> String {
+    format_summary_line(&report.core, redaction)
+}
+
 /// Format a [`RunResult`] into the exact `deja-summary v=1` single-line grammar.
 #[must_use]
 pub fn format_summary_line(result: &RunResult, redaction: &RedactionContext) -> String {
-    format_summary_line_with_selection(result, None, redaction)
-}
-
-/// Format a [`CliRunReport`] into `deja-summary v=1`, emitting `selection=<reason>` immediately
-/// before `goal=` ONLY when `report.selection_reason` is `Some`.
-#[must_use]
-pub fn format_cli_summary_line(report: &CliRunReport, redaction: &RedactionContext) -> String {
-    format_summary_line_with_selection(&report.core, report.selection_reason, redaction)
-}
-
-/// Format a [`RunResult`] into `deja-summary v=1`, optionally inserting `selection=<reason>`
-/// immediately before `goal=<pct-enc>` (keeping `goal=` strictly last per `docs/REFERENCE.md`).
-#[must_use]
-pub fn format_summary_line_with_selection(
-    result: &RunResult,
-    selection_reason: Option<SelectionReason>,
-    redaction: &RedactionContext,
-) -> String {
     let outcome = outcome_wire_name(result.outcome);
     let cache = cache_status_wire(result.cache_status);
     let fingerprint = format_fingerprint_12(&result.identity.build_fingerprint);
@@ -852,10 +841,6 @@ pub fn format_summary_line_with_selection(
         }
     }
 
-    if let Some(reason) = selection_reason {
-        line.push_str(&format!(" selection={}", reason.as_str()));
-    }
-
     let goal_redacted = if !result.identity.goal.trim().is_empty() {
         redaction.redact_goal_key(&result.identity.goal)
     } else {
@@ -887,36 +872,12 @@ pub fn format_batch_status_summary_line(
     build_fingerprint: &str,
     redaction: &RedactionContext,
 ) -> String {
-    format_batch_status_summary_line_with_selection(
-        raw_goal,
-        outcome,
-        failure,
-        build_fingerprint,
-        None,
-        redaction,
-    )
-}
-
-/// Variant of [`format_batch_status_summary_line`] that inserts `selection=<reason>` immediately
-/// before `goal=<pct-enc>` when `selection_reason` is `Some`.
-#[must_use]
-pub fn format_batch_status_summary_line_with_selection(
-    raw_goal: &str,
-    outcome: &str,
-    failure: &str,
-    build_fingerprint: &str,
-    selection_reason: Option<SelectionReason>,
-    redaction: &RedactionContext,
-) -> String {
     let fingerprint = format_fingerprint_12(build_fingerprint);
     let engine = format_engine_semver(Some(&native_engine_report()));
     let goal_redacted = redaction.redact_goal_key(raw_goal);
     let goal_encoded = percent_encode_summary(&goal_redacted);
-    let selection_part = selection_reason
-        .map(|r| format!(" selection={}", r.as_str()))
-        .unwrap_or_default();
     format!(
-        "deja-summary v=1 outcome={outcome} cache=not-checked fingerprint={fingerprint} engine={engine} model_calls=0 failure={failure}{selection_part} goal={goal_encoded}"
+        "deja-summary v=1 outcome={outcome} cache=not-checked fingerprint={fingerprint} engine={engine} model_calls=0 failure={failure} goal={goal_encoded}"
     )
 }
 
@@ -1231,7 +1192,7 @@ mod tests {
         assert!(flaky_line.contains("attempt1_step=Tap%20on%20Checkout"));
         assert!(flaky_line.ends_with(" goal=complete%20checkout%21"));
 
-        // Optional `selection=<reason>` appears immediately before `goal=` ONLY when present.
+        // The selection reason stays out of the line, so v1 parsers keep working.
         let cli_report = CliRunReport {
             core: flaky.clone(),
             runtime: None,
@@ -1240,23 +1201,7 @@ mod tests {
             selection_reason: Some(SelectionReason::ChangedClosure),
             failed_step: None,
         };
-        let sel_line = format_cli_summary_line(&cli_report, &redaction);
-        assert!(
-            sel_line.ends_with(" selection=changed-closure goal=complete%20checkout%21"),
-            "expected selection immediately before goal=, got: {sel_line}"
-        );
-        let status_sel_line = format_batch_status_summary_line_with_selection(
-            "Complete checkout!",
-            "error",
-            "error",
-            &"a".repeat(64),
-            Some(SelectionReason::AlwaysInclude),
-            &redaction,
-        );
-        assert!(
-            status_sel_line.ends_with(" selection=always-include goal=complete%20checkout%21"),
-            "expected selection immediately before goal=, got: {status_sel_line}"
-        );
+        assert_eq!(format_cli_summary_line(&cli_report, &redaction), flaky_line);
     }
 
     fn step(file: Option<&str>, line: Option<u32>, idx: usize, command: &str) -> FailedStepReport {

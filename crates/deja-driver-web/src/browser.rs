@@ -22,6 +22,9 @@ use crate::input::{ScreenSize, validate_loopback_ws_url};
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_TAIL_MAX_BYTES: usize = 32 * 1024;
 const STDERR_MAX_LINE_BYTES: usize = 16 * 1024;
+/// When the browser exits during startup, how long to wait for whichever of its exit status and the
+/// end of its stderr comes second.
+const EARLY_EXIT_WAIT: Duration = Duration::from_millis(500);
 const DEVTOOLS_PREFIX: &str = "DevTools listening on ";
 const PATH_BINARY_NAMES: &[&str] = &[
     "chromium",
@@ -536,7 +539,9 @@ impl ManagedBrowser {
                     ws_res = ws_rx => match ws_res {
                         Ok(res) => res,
                         Err(_) => {
-                            let status = browser.child.try_wait().ok().flatten().and_then(|s| s.code());
+                            // A dying process closes stderr shortly before it can be reaped.
+                            let exited = tokio::time::timeout(EARLY_EXIT_WAIT, browser.child.wait());
+                            let status = exited.await.ok().and_then(|res| res.ok()?.code());
                             Err(WebDriverError::BrowserExitedEarly {
                                 status,
                                 stderr_tail: browser.stderr_tail_string(),
@@ -545,8 +550,14 @@ impl ManagedBrowser {
                     },
                     exit_res = browser.child.wait() => {
                         let status = exit_res.ok().and_then(|s| s.code());
-                        // Give stderr task a brief slice to flush remaining lines into tail buffer.
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        // Let the stderr task read what is left. A helper process that is still alive
+                        // can keep the pipe open, so this is bounded too.
+                        let deadline = Instant::now() + EARLY_EXIT_WAIT;
+                        while browser.stderr_task.as_ref().is_some_and(|task| !task.is_finished())
+                            && Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
                         Err(WebDriverError::BrowserExitedEarly {
                             status,
                             stderr_tail: browser.stderr_tail_string(),

@@ -97,9 +97,10 @@ impl DaemonServer {
         let Some(lock) = acquire_daemon_lock(&paths)? else {
             return Err(DaemonStartError::AlreadyRunning);
         };
-        // Simulator locks taken by drivers in this process name this daemon, so a process that
-        // finds a simulator busy can ask us to release an idle one (DEJA-89).
+        // Device locks taken by drivers in this process name this daemon, so a process that finds a
+        // simulator or Android device busy can ask us to release an idle one (DEJA-89, DEJA-120).
         deja_driver_ios::set_simulator_lock_owner_note(daemon_lock_owner_note(&paths));
+        deja_driver_android::set_device_lock_owner_note(daemon_lock_owner_note(&paths));
         let daemon_uid = current_uid().map_err(DaemonPathError::Io)?;
 
         // Remove any stale `daemon.json` BEFORE publishing the new socket so connecting clients

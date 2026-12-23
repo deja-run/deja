@@ -76,17 +76,16 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// Loads and redacts the input. An old file may hold a value that was only later added to `secrets`.
+    /// Loads the input. It must be redacted before use: an old file may hold a value that was only later
+    /// added to `secrets`.
     fn load(&self, input: &Path) -> Result<LoadedTrace, Failure> {
         let input = lexical_normalize(&self.deps.cwd.join(input));
-        let mut loaded = load(&input, &self.workspace_root)
-            .map_err(|err| ("INVALID_TRACE", format!("{}: {err}", input.display())))?;
-        redact_document(&mut loaded.doc, &self.redaction);
-        Ok(loaded)
+        load(&input, &self.workspace_root)
+            .map_err(|err| ("INVALID_TRACE", format!("{}: {err}", input.display())))
     }
 
     fn build(&self, args: &TraceBuildArgs) -> Result<(), Failure> {
-        let loaded = self.load(&args.input)?;
+        let mut loaded = self.load(&args.input)?;
         let input_dir = canonical_parent(&loaded.default_out)
             .map_err(|err| ("INVALID_TRACE", err.to_string()))?;
         // A bundle downloaded from CI is often outside the workspace, so its own directory is fine too.
@@ -113,7 +112,15 @@ impl Context<'_> {
             ("OUTPUT_WRITE_ERROR", format!("cannot write {path}: {err}"))
         };
         let out_dir = ensure_confined_parent_dir(root, &out).map_err(write_error)?;
-        let images = load_images(&loaded.doc, &loaded.dir, &out_dir);
+        // The files are found by their real names, which redaction may change. A link would show the name,
+        // and one into another directory also the names of directories.
+        let mut images = load_images(&loaded.doc, &loaded.dir, |name| {
+            out_dir == loaded.dir && self.redaction.redact_str(name) == name
+        });
+        let names = loaded.doc.steps.iter().map(|s| s.screenshot.clone());
+        let names = names.collect();
+        redact_document(&mut loaded.doc, &self.redaction);
+        images.use_generated_keys(&mut loaded.doc, names);
         let html = render_html(&loaded.doc, &images);
         write_atomic_nofollow_excl_with_mode(&out, html.as_bytes(), Some(0o600))
             .map_err(write_error)?;
@@ -121,12 +128,19 @@ impl Context<'_> {
         let path = workspace_relative_display(&self.workspace_root, &out);
         let path = self.redaction.redact_str(&path);
         let output = &self.deps.output;
+        if images.omitted > 0 {
+            output.writeln_stderr(&format!(
+                "deja warning: {} screenshots did not fit in the file and were left out; without `--out`, the file is written next to them and can link to them",
+                images.omitted
+            ));
+        }
         if self.json {
             output.writeln_stdout(&pretty(&json!({
                 "path": path,
                 "steps": loaded.doc.steps.len(),
                 "embeddedScreenshots": images.embedded,
                 "linkedScreenshots": images.linked,
+                "omittedScreenshots": images.omitted,
             })));
         } else {
             output.writeln_stdout(&format!(
@@ -145,7 +159,8 @@ impl Context<'_> {
     }
 
     fn inspect(&self, input: &Path) -> Result<(), Failure> {
-        let doc = self.load(input)?.doc;
+        let mut doc = self.load(input)?.doc;
+        redact_document(&mut doc, &self.redaction);
         let output = &self.deps.output;
         if self.json {
             output.writeln_stdout(&pretty(&summary_json(&doc)));

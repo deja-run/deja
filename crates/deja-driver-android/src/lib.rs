@@ -12,12 +12,13 @@ pub mod process;
 
 pub use adb::{
     Adb, AdbDevice, AdbForwardGuard, AnimationScaleGuard, DEFAULT_ADB_COMMAND_TIMEOUT,
-    DEFAULT_ADB_TRANSFER_TIMEOUT, Wakefulness, apply_clock_offset_ms, device_lock_key,
-    discover_adb, is_wireless_or_tcp_serial, map_android_permission_action,
-    map_android_permissions, parse_adb_devices_l, parse_android_runtime_sdk, parse_device_epoch_ms,
-    parse_display_bounds, parse_keyguard_showing, parse_requested_runtime_permissions,
-    parse_resolved_activity, parse_wakefulness, parse_wm_size, shell_quote, validate_extra_key,
-    validate_media_paths, validate_open_link_url, validate_package_id,
+    DEFAULT_ADB_TRANSFER_TIMEOUT, MIN_ANDROID_API_LEVEL, Wakefulness, android_runtime_api_level,
+    apply_clock_offset_ms, device_lock_key, discover_adb, is_wireless_or_tcp_serial,
+    map_android_permission_action, map_android_permissions, parse_adb_devices_l,
+    parse_android_runtime_sdk, parse_device_epoch_ms, parse_display_bounds, parse_keyguard_showing,
+    parse_requested_runtime_permissions, parse_resolved_activity, parse_wakefulness, parse_wm_size,
+    resolve_device_lock_key, shell_quote, validate_extra_key, validate_media_paths,
+    validate_open_link_url, validate_package_id,
 };
 pub use apk::{extract_apk_package_id, extract_apk_package_id_from_path};
 pub use cache::{
@@ -38,9 +39,10 @@ pub use driver::{
 pub use error::{AndroidDriverError, Result};
 pub use process::{
     AGENT_INSTRUMENTATION_COMPONENT, AGENT_PACKAGE_ID, DEFAULT_DEVICE_PORT, DeviceLockGuard,
-    ManagedInstrumentation, READY_SENTINEL_PREFIX, ReadySentinel, acquire_device_lock,
-    acquire_device_lock_in_dir, open_read_nofollow, parse_ready_sentinel_line,
-    resolve_device_locks_dir, validate_serial,
+    DeviceLockHolder, ManagedInstrumentation, READY_SENTINEL_PREFIX, ReadySentinel,
+    acquire_device_lock, acquire_device_lock_in_dir, open_read_nofollow, parse_ready_sentinel_line,
+    read_device_lock_holder_in_dir, resolve_device_locks_dir, set_device_lock_owner_note,
+    validate_serial,
 };
 
 /// Canonical crate identifier used by workspace smoke checks.

@@ -342,7 +342,9 @@ impl AndroidDriver {
         if let Some(ref dir) = self.device_locks_dir {
             return acquire_device_lock_in_dir(dir, lock_key);
         }
-        acquire_device_lock(lock_key, &self.config.env)
+        let guard = acquire_device_lock(lock_key, &self.config.env)?;
+        guard.record_holder(&self.serial);
+        Ok(guard)
     }
 
     fn cached_lock_key(&self) -> Option<String> {
