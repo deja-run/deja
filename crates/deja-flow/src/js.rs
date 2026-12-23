@@ -1413,8 +1413,11 @@ mod tests {
         let source = "console.log('a', 1, {b: [2]}, null, undefined); console.error('second')";
         let logs = js.run_file(source, None).await.logs;
         assert_eq!(logs, [r#"a 1 {"b":[2]} null undefined"#, "second"]);
-        let source = "for (let i = 0; i < 1000; i++) console.log('x'.repeat(100000))";
-        let logs = js.run_file(source, None).await.logs;
+        let source = format!(
+            "const big = 'x'.repeat(100000); console.log(big); for (let i = 0; i < {}; i++) console.log(i)",
+            MAX_LOG_LINES + 5
+        );
+        let logs = js.run_file(&source, None).await.logs;
         assert_eq!(logs.len(), MAX_LOG_LINES + 1);
         assert_eq!(logs[0], "(a line of 100000 characters is too long to show)");
         let error = js.failure("throw new Error('x'.repeat(100000))").await;
