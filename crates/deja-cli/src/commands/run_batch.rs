@@ -33,9 +33,9 @@ use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
-    AttemptOutput, ExecutedAttempt, GoalTargetFilter, RunEvidence, allocate_batch_id,
-    allocate_batch_report_rel_path_for_id, allocate_report_rel_path, build_base_report,
-    build_consumer_flows, build_driver_context, check_closure_forbidden_values,
+    AttemptOutput, ExecutedAttempt, GoalTargetFilter, INSTALLED_APP_FINGERPRINT, RunEvidence,
+    allocate_batch_id, allocate_batch_report_rel_path_for_id, allocate_report_rel_path,
+    build_base_report, build_consumer_flows, build_driver_context, check_closure_forbidden_values,
     checkpoint_settings_for, collect_config_manifest_protected_paths, emit_early_exec_error,
     execute_single_attempt, failure_run_outcome, make_walk_identity, note_ad_hoc_run,
     parse_env_args, parse_goals_file_for_target, parse_tag_filter, record_run_event, run_artifacts,
@@ -854,15 +854,17 @@ async fn run_batch_inner(
 
     // Compute `build_fingerprint` ONCE via `stores[0]` inside a cancellable `spawn_blocking` task
     // and broadcast read-only (`Arc<String>`).
-    let build_path = config
-        .build_path
-        .as_ref()
-        .expect("Execute capability requires build_path");
     let fp_t0 = Instant::now();
     let mut cancelled_during_setup = deps.cancel.is_cancelled();
     let build_fingerprint = if cancelled_during_setup {
         Arc::new(String::new())
+    } else if config.installed_app {
+        Arc::new(INSTALLED_APP_FINGERPRINT.to_string())
     } else {
+        let build_path = config
+            .build_path
+            .as_ref()
+            .expect("a run without `installed_app` requires build_path");
         let fp_store = Arc::clone(&opened_stores[0]);
         let fp_ws = config.workspace_root.clone();
         let fp_build_path = build_path.clone();

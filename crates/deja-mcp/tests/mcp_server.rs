@@ -1875,7 +1875,7 @@ async fn regression_r1_f2_mcp_screenshots_confined_to_dedicated_dir_and_no_clobb
         .call_tool(
             json!(1),
             "deja_exec_batch",
-            json!({"steps": ["launchApp", {"takeScreenshot": "batch-shot"}]}),
+            json!({"steps": ["launchApp", {"takeScreenshot": "batch-shot.v2"}]}),
         )
         .await;
     assert_eq!(batch_ok["result"]["isError"], false, "batch_ok: {batch_ok}");
@@ -1888,9 +1888,10 @@ async fn regression_r1_f2_mcp_screenshots_confined_to_dedicated_dir_and_no_clobb
         batch_shot_rel.starts_with(".deja/reports/stores/sim-s/mcp-screenshots/attempt-"),
         "screenshot must live in isolated per-attempt store-scoped dir, got: {batch_shot_rel}"
     );
+    assert!(batch_shot_rel.ends_with("/batch-shot.v2.png"));
     assert!(ws.path.join(batch_shot_rel).is_file());
     assert!(
-        !ws.path.join("batch-shot.png").exists(),
+        !ws.path.join("batch-shot.v2.png").exists(),
         "screenshot must never write to workspace root"
     );
 

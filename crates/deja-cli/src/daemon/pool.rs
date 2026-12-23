@@ -947,6 +947,7 @@ mod tests {
             device: device.to_string(),
             app_id: app_id.to_string(),
             build_path: PathBuf::from("/tmp/App.app"),
+            installed_app: false,
             expected_build_fingerprint: None,
             workspace_root: PathBuf::from("/tmp/ws"),
             disable_animations: true,

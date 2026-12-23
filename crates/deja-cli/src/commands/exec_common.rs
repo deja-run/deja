@@ -1,6 +1,7 @@
 //! Shared flow validation, live execution, crash-check fallback, timing, and reporting helpers
 //! used by `deja remember` and `deja run`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -619,7 +620,8 @@ pub fn checkpoint_settings_for(
     requested: bool,
     build_fingerprint: &str,
 ) -> Option<deja_flow::CheckpointSettings> {
-    if !(requested || config.checkpoints_requested) {
+    // Without a fingerprint, nothing ties a checkpoint to the app it was made with.
+    if config.installed_app || !(requested || config.checkpoints_requested) {
         return None;
     }
     let home_override = deps
@@ -668,7 +670,8 @@ pub fn build_driver_context(
         device: config.device.clone().unwrap_or_default(),
         app_id: config.app_id.clone(),
         build_path: config.build_path.clone().unwrap_or_default(),
-        expected_build_fingerprint,
+        installed_app: config.installed_app,
+        expected_build_fingerprint: expected_build_fingerprint.filter(|_| !config.installed_app),
         workspace_root: config.workspace_root.clone(),
         disable_animations: config.disable_animations,
         crash_report_grace_ms: config.crash_report_grace_ms,
@@ -968,6 +971,10 @@ pub fn run_artifacts(attempts: &[ExecutedAttempt]) -> Vec<RunArtifact> {
         .collect()
 }
 
+/// `buildFingerprint` in the reports of a run on an installed app. It is no SHA-256, so it never
+/// matches a build and summaries print `fingerprint=unknown`.
+pub const INSTALLED_APP_FINGERPRINT: &str = "installed-app";
+
 /// Records a finished run and its failed attempts for `deja stats`. A failure here only warns: it must
 /// not change the result of the run.
 #[allow(clippy::too_many_arguments)]
@@ -1010,7 +1017,12 @@ pub fn record_run_event(
         created_at: now_iso8601(),
         failed_steps,
     };
-    if let Err(err) = store.record_run_event(identity, &event) {
+    let mut identity = Cow::Borrowed(identity);
+    if identity.build_fingerprint == INSTALLED_APP_FINGERPRINT {
+        // The store accepts only SHA-256 digests; all zeros stands for "no build".
+        identity.to_mut().build_fingerprint = "0".repeat(64);
+    }
+    if let Err(err) = store.record_run_event(&identity, &event) {
         deps.output.writeln_stderr(&redaction.redact_str(&format!(
             "deja warning: could not record this run for `deja stats`: {err}"
         )));

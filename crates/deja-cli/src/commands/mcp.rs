@@ -32,6 +32,7 @@ impl CliMcpDriverFactory {
             device: ctx.device.clone(),
             app_id: ctx.app_id.clone(),
             build_path: ctx.build_path.clone(),
+            installed_app: false,
             expected_build_fingerprint: ctx.expected_build_fingerprint.clone(),
             workspace_root: ctx.workspace_root.clone(),
             disable_animations: ctx.disable_animations,

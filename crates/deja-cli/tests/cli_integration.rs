@@ -2085,6 +2085,7 @@ async fn regression_r1_f1_ios_bundle_validation_rejects_non_app_missing_plist_mi
         device: TEST_UDID.to_string(),
         app_id: TEST_APP_ID.to_string(),
         build_path,
+        installed_app: false,
         expected_build_fingerprint: None,
         workspace_root: ws.path.clone(),
         disable_animations: true,
@@ -3183,6 +3184,7 @@ async fn regression_r2_f1_ios_bundle_staging_binds_install_to_fingerprinted_buil
         device: TEST_UDID.to_string(),
         app_id: TEST_APP_ID.to_string(),
         build_path: app_dir.clone(),
+        installed_app: false,
         expected_build_fingerprint: Some(fp_v1.clone()),
         workspace_root: ws.path.clone(),
         disable_animations: true,
@@ -5032,6 +5034,7 @@ struct BatchMockFactory {
     create_delay_by_device: BTreeMap<String, Duration>,
     stage_real_ios_bundle: bool,
     on_goal: Option<AsyncGoalHook>,
+    created_with: Arc<Mutex<Vec<DriverContext>>>,
 }
 
 impl BatchMockFactory {
@@ -5053,6 +5056,7 @@ impl BatchMockFactory {
             create_delay_by_device: BTreeMap::new(),
             stage_real_ios_bundle: false,
             on_goal: None,
+            created_with: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -5152,6 +5156,11 @@ impl DriverFactory for BatchMockFactory {
                     "batch worker create() must receive shared staged_build"
                 );
             }
+            // Without the staged build, which must be deleted when the batch ends.
+            self.created_with.lock().unwrap().push(DriverContext {
+                staged_build: None,
+                ..ctx.clone()
+            });
             *self
                 .create_calls_by_device
                 .lock()
@@ -6422,6 +6431,7 @@ async fn batch_verify_serializes_manifest_commits_across_shards_and_real_factory
         device: TEST_UDID.to_string(),
         app_id: TEST_APP_ID.to_string(),
         build_path: app_dir.clone(),
+        installed_app: false,
         expected_build_fingerprint: Some(expected_fp.clone()),
         workspace_root: ws.path.clone(),
         disable_animations: true,
@@ -7676,6 +7686,7 @@ async fn web_real_driver_factory_runtime_create_install_doctor_and_invalid_devic
         device: device.to_string(),
         app_id: "http://127.0.0.1:4174".to_string(),
         build_path: ws.path.join("public"),
+        installed_app: false,
         expected_build_fingerprint: None,
         workspace_root: ws.path.clone(),
         disable_animations: true,
@@ -8080,6 +8091,7 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
         device: "chromium".to_string(),
         app_id: "http://127.0.0.1:4174".to_string(),
         build_path: ws.path.clone(),
+        installed_app: false,
         expected_build_fingerprint: None,
         workspace_root: ws.path.clone(),
         disable_animations: true,
@@ -11053,6 +11065,297 @@ async fn deja112_repeated_timeouts_are_failed_not_flaky() {
             assert_eq!(seen, categories, "{json}");
         }
     }
+}
+
+const MESSAGES: &str = "com.apple.MobileSMS";
+
+fn write_messages_flow(ws: &TempWs) {
+    ws.write(
+        "sms/open.yaml",
+        &format!(
+            "appId: {MESSAGES}\n---\n- launchApp\n- inputText: sms\n- assertVisible: Done\n- takeScreenshot: 01-home\n"
+        ),
+    );
+}
+
+#[tokio::test]
+async fn test_drives_an_installed_app_without_a_build() {
+    let ws = TempWs::new("installed-app");
+    write_messages_flow(&ws);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let flag = [
+        "deja",
+        "test",
+        "sms",
+        "--installed-app",
+        "--app-id",
+        MESSAGES,
+        "--checkpoints",
+        "--json",
+    ];
+    let implicit = ["deja", "test", "sms", "--app-id", MESSAGES, "--json"];
+
+    // The config is for another app: its build is ignored, even when it is not there.
+    write_suite_config(&ws, json!({}));
+    let project = fs::read_to_string(ws.path.join("deja.config.json")).unwrap();
+    let no_build = json!({"platform": "ios", "appId": TEST_APP_ID, "device": TEST_UDID});
+    for (config, argv) in [
+        (project.clone(), &flag[..]),
+        (project.replace("App.bin", "Gone.app"), &flag),
+        (no_build.to_string(), &flag),
+        (no_build.to_string(), &implicit),
+    ] {
+        ws.write("deja.config.json", &config);
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), ["sms"]);
+        assert!(
+            out.stderr.contains("driving the installed app"),
+            "{}",
+            out.stderr
+        );
+        assert!(!out.stderr.contains("deja warning"), "{}", out.stderr);
+        assert_eq!(
+            out.stderr.contains("checkpoints need a build fingerprint"),
+            argv.contains(&"--checkpoints")
+        );
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(report["buildFingerprint"], "installed-app");
+        assert!(out.stdout.contains("/01-home.png\""), "{}", out.stdout);
+
+        let ctx = factory.created_with.lock().unwrap().pop().unwrap();
+        assert!(ctx.installed_app);
+        assert_eq!(ctx.app_id, MESSAGES);
+        assert!(ctx.build_path.as_os_str().is_empty());
+        assert!(ctx.expected_build_fingerprint.is_none());
+    }
+
+    // The runs count in `deja stats`, but nothing was remembered.
+    let argv = ["deja", "stats", "--json"];
+    ws.write(
+        "deja.config.json",
+        &no_build.to_string().replace(TEST_APP_ID, MESSAGES),
+    );
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("sms/open.yaml"), "{}", out.stdout);
+    let (_, out) = run_deja(&ws, &factory, &["deja", "list", "--json"]).await;
+    assert!(!out.stdout.contains("open.yaml"), "{}", out.stdout);
+
+    // Without the flag, the configured build is still what runs.
+    ws.write("deja.config.json", &project);
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let ctx = factory.created_with.lock().unwrap().pop().unwrap();
+    assert!(!ctx.installed_app);
+    assert!(ctx.build_path.ends_with("build/App.bin"));
+    assert_eq!(ctx.expected_build_fingerprint.map(|fp| fp.len()), Some(64));
+
+    let bad_id = [
+        "deja",
+        "test",
+        "sms",
+        "--installed-app",
+        "--app-id",
+        "Messages",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &bad_id).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("bundle identifier"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn build_bound_commands_never_run_an_installed_app() {
+    let ws = TempWs::new("installed-app-refused");
+    write_messages_flow(&ws);
+    ws.write("goals.txt", "open messages\n");
+    let config = json!({"platform": "ios", "appId": MESSAGES, "device": TEST_UDID});
+    ws.write("deja.config.json", &config.to_string());
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for args in [
+        &["remember", "open messages", "--flow", "sms/open.yaml"][..],
+        &["run", "open messages"],
+        &["run", "--goals", "goals.txt"],
+        &["gate", "--goals", "goals.txt"],
+    ] {
+        let argv: Vec<&str> = ["deja"].iter().chain(args).copied().collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert!(matches!(code, 2 | 11), "{args:?}: {code} {}", out.stderr);
+        assert!(
+            format!("{}{}", out.stdout, out.stderr).contains("`buildPath`"),
+            "{args:?}: {}",
+            out.stderr
+        );
+
+        let out = deja_bin()
+            .args(args)
+            .arg("--installed-app")
+            .current_dir(&ws.path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unexpected argument"), "{args:?}: {stderr}");
+    }
+    assert_eq!(factory.total_create_calls(), 0);
+
+    // A build of another app is refused by every command that uses the build.
+    let plist = format!(
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{TEST_APP_ID}</string></dict></plist>"
+    );
+    ws.write("build/Other.app/Info.plist", &plist);
+    let mut config = config;
+    config["buildPath"] = "build/Other.app".into();
+    ws.write("deja.config.json", &config.to_string());
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")).with_real_ios_staging());
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "sms"]).await;
+    assert_eq!(code, 2, "{}", out.stdout);
+    assert!(out.stderr.contains(TEST_APP_ID), "{}", out.stderr);
+
+    let driver = MockDriver::new(vec![]);
+    let factory: Arc<dyn DriverFactory> =
+        Arc::new(MockFactory::new(Some("ios-27.2"), driver).with_ios_stage_verification());
+    let (deps, captured) = make_deps(
+        &ws.path,
+        factory,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let argv = [
+        "deja",
+        "remember",
+        "open messages",
+        "--flow",
+        "sms/open.yaml",
+    ];
+    let code = run_cli_from_args(argv.map(String::from).to_vec(), &deps).await;
+    let out = captured.lock().unwrap().clone();
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains(TEST_APP_ID), "{}", out.stderr);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_factory_checks_an_installed_app_and_never_installs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWs::new("installed-app-factory");
+    let log = ws.path.join("calls.log");
+    let xcrun = ws.write(
+        "bin/xcrun",
+        &format!(
+            "#!/bin/sh\necho \"$2 $4\" >> '{}'\n[ \"$4\" = {MESSAGES} ] && echo 'ApplicationType = System;' && exit 0\necho 'Application not found' >&2\nexit 3\n",
+            log.display()
+        ),
+    );
+    fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = ws.path.join("bin").display().to_string();
+    let ctx = DriverContext {
+        platform: "ios".to_string(),
+        device: TEST_UDID.to_string(),
+        app_id: MESSAGES.to_string(),
+        build_path: PathBuf::new(),
+        installed_app: true,
+        expected_build_fingerprint: None,
+        workspace_root: ws.path.clone(),
+        disable_animations: true,
+        crash_report_grace_ms: 0,
+        crash_report_dir: None,
+        deja_home: None,
+        headless: None,
+        screen_size: None,
+        timeout_ms: 5_000,
+        env: BTreeMap::from([("PATH".to_string(), path)]),
+        staged_build: None,
+        resolved_runtime: None,
+    };
+    let cancel = CancellationToken::new();
+    let factory = RealDriverFactory;
+    // The daemon gets the same context and must not look for a build either.
+    let wire = deja_cli::daemon::protocol::WireDriverContext::from_driver_context(&ctx);
+    let json = serde_json::to_string(&wire).unwrap();
+    let wire: deja_cli::daemon::protocol::WireDriverContext = serde_json::from_str(&json).unwrap();
+    for ctx in [&ctx, &wire.into_driver_context()] {
+        assert!(ctx.installed_app);
+        factory.validate_warm_context(ctx).unwrap();
+        let staged = factory.prepare_batch_build(ctx, &cancel).await.unwrap();
+        assert!(staged.is_none());
+        factory.install_app(ctx, &cancel).await.unwrap();
+    }
+
+    let mut missing = ctx.clone();
+    missing.app_id = "dev.deja.none".to_string();
+    let err = factory.install_app(&missing, &cancel).await.unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert!(err.to_string().contains("is not installed"), "{err}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "appinfo com.apple.MobileSMS",
+            "appinfo com.apple.MobileSMS",
+            "appinfo dev.deja.none"
+        ]
+    );
+
+    // A caller that expects a build, or another platform, is refused.
+    let mut expects_build = ctx.clone();
+    expects_build.expected_build_fingerprint = Some("a".repeat(64));
+    let mut web = ctx.clone();
+    web.platform = "web".to_string();
+    let mut normal = ctx;
+    normal.installed_app = false;
+    for bad in [expects_build, web, normal] {
+        let err = factory.validate_warm_context(&bad).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_installed_app_redacts_the_app_id_and_ignores_an_invalid_build_path() {
+    let ws = TempWs::new("installed-app-redact");
+    let app_id = "dev.codename-falcon.app";
+    write_suite_config(
+        &ws,
+        json!({"appId": app_id, "buildPath": "", "redact": ["codename-falcon"]}),
+    );
+    ws.write(
+        "suite/a.yaml",
+        &format!("appId: {app_id}\n---\n- launchApp\n- inputText: a\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let base = ["deja", "test", "suite", "--installed-app"];
+
+    let (code, out) = run_deja(&ws, &factory, &base).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"]);
+    assert!(
+        out.stderr.contains("driving the installed app dev."),
+        "{}",
+        out.stderr
+    );
+    let ctx = factory.created_with.lock().unwrap().pop().unwrap();
+    assert_eq!(ctx.app_id, app_id);
+    let printed = format!("{}{}", out.stdout, out.stderr);
+    assert!(!printed.contains("codename-falcon"), "{printed}");
+
+    // The error for an invalid id quotes the id.
+    let argv: Vec<&str> = base
+        .into_iter()
+        .chain(["--app-id", "codename-falcon"])
+        .collect();
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("bundle identifier"), "{}", out.stderr);
+    let printed = format!("{}{}", out.stdout, out.stderr);
+    assert!(!printed.contains("codename-falcon"), "{printed}");
+
+    // Without the flag, the invalid `buildPath` is refused.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 2);
+    assert!(out.stderr.contains("non-empty string"), "{}", out.stderr);
 }
 
 // ===========================================================================
