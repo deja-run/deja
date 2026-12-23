@@ -4,11 +4,11 @@ Long reference material moved from the README.
 
 ## Verified support and limitations
 
-| Platform | Status in 0.4.0 | Limits |
+| Platform | Status | Limits |
 | --- | --- | --- |
 | iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
-| Android | In progress. Runs fail with a configuration error | No driver yet |
+| Android | Preview, not in 0.4.0. Runs over `adb` with an embedded UiAutomator agent. Tested against a simulated `adb`; no live-device evidence is published yet | No clipboard, location, orientation or airplane mode commands, and no `clearKeychain` |
 
 Cold exploration does not ship on any platform yet (DEJA-71). A flow that works on
 one platform is not proof that it works on another. For timings against plain Maestro, see
@@ -37,6 +37,7 @@ retired TypeScript/Bun prototype (before commit `fedb4e5`), and rows marked prot
 | `gate --goals <file>` | Read-only release gate: did every listed goal pass on this exact build? See [Release gate](#release-gate). |
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
+| `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...]` | Read-only pass and flake rates, durations and the steps that fail most. See [Run statistics](#run-statistics). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `mcp [--device <id>] [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
@@ -130,6 +131,7 @@ its repair is remembered with the flow's path as the goal.
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--heal`, `--apply-heal` | Repair flows whose elements were renamed or moved, and with `--apply-heal` also write the repairs. See [Repair a flow](#repair-a-flow-deja-heal). |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
+| `--trace[=<dir>]` | Record every step for an HTML viewer. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
@@ -347,13 +349,13 @@ deja runner warmup --json           # builds only when that directory is not com
 
 `warmup --json` prints `cache_hit`, `cache_key`, `build_dir` and `duration_ms`; `cache-key --json` adds
 the `cache_dir` and the Xcode version. `--device <udid>` also checks that the simulator exists. Neither
-command boots or changes a simulator. They exit `2` without Xcode and for `--platform android`, which has
-no runner to build yet; a failed build exits `1`.
+command boots or changes a simulator. They exit `2` without Xcode and for `--platform android`, whose
+agent ships prebuilt inside Déjà; a failed build exits `1`.
 
 ### Engine
 
 Déjà runs `maestro/v1` flows itself: the `deja` binary is a native Rust interpreter with its own
-drivers (`DejaXCTestRunner` on iOS, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
+drivers (`DejaXCTestRunner` on iOS, a UiAutomator agent on Android, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
 install, pin or override, and Déjà never reads or writes `~/.maestro`. Install a release binary
 with [`scripts/install.sh`](../scripts/install.sh), or pin its checksum with
 [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
@@ -383,7 +385,7 @@ workspaces.
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
 | `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
 | `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
-| Optional `crashReportGraceMs` | iOS only. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
+| Optional `crashReportGraceMs` | iOS and Android. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
 | Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | WALK-016 opt-in local retrieval proof. `local-lexical-v1` is the only implementation; defaults are 0.90 similarity and 0.15 winner margin. Missing/unsupported providers report unavailable and use the ordinary miss lifecycle. |
 | Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only loopback `appId` URLs and `browser: chromium` are accepted. |
@@ -764,6 +766,53 @@ crash report are redacted, including the keys and numbers of a crash report; one
 JSON is not copied. **The screenshot is
 not redacted**, so check it before you share it. On macOS and Linux only your user can read these
 files. Déjà does not delete old evidence.
+
+### Step traces: `--trace` and `deja trace`
+
+`deja test --trace` and `deja run --trace` record every step of every attempt. Each flow gets its own
+directory, `.deja/reports/traces/<report name>/`:
+
+| File | Content |
+| --- | --- |
+| `trace.html` | The viewer. One file that needs no network and no other file, so it also works as a CI artifact |
+| `trace.json` | The same data for tools (`schemaVersion` 1) |
+| `attempt-<n>-step-<m>.png` | One screenshot per step |
+
+The run prints the path of `trace.html`, and the report lists it in `artifacts` with `kind` `trace`.
+
+```sh
+deja test .maestro --trace                   # in .deja/reports/traces/
+deja run checkout --trace=artifacts/traces   # in artifacts/traces/<report name>/; the `=` is required
+deja trace build .deja/reports/failures/<report name>/ --out failure.html
+deja trace inspect .deja/reports/traces/<report name>/ --json
+```
+
+The viewer has a list of steps with a filter, the screenshot with a mark where the step tapped, the
+searchable UI hierarchy, the error, and the crash report if there is one. The arrow keys, `j` and `k`
+move through the steps.
+
+- **Tap steps show the screen right before the tap**, so the mark is on the element it was meant for.
+  A swipe is marked where it starts. All other steps show the screen after them.
+- `status` is `passed`, `failed` or `skipped`. A step is skipped if it is optional and its failure was
+  ignored, or if the `when` condition of its `runFlow` was false. `startedAtMs` counts from the start of the trace.
+- Tracing makes extra device calls after each step, so a run takes longer. That time is not part of a
+  step's `durationMs`, but it does count towards the flow timeout. Without `--trace` there are no extra calls.
+- A screenshot that cannot be taken is left out, and a trace that cannot be saved only gives a warning.
+  Neither changes the result. A cancelled run leaves no trace.
+- `trace.json` is never larger than the 64 MiB that `deja trace` reads. A larger trace loses the UI hierarchies
+  of its oldest steps first and those of failed steps last, and then most of its longer texts.
+- One trace keeps up to 2,000 steps, 500 elements per step and 256 MiB of screenshots. `trace.html` holds up to
+  32 MiB of them, failed steps first, and links to the rest, which then have to stay next to it.
+- All text is redacted, and only you can read the files. **The screenshots are not redacted**, also not inside
+  `trace.html`. Check them before you share a trace.
+- `<dir>` must be in the workspace, with no symbolic link on the way.
+
+`deja trace build` and `deja trace inspect` accept a trace directory or its `trace.json`, a
+[failure evidence](#evidence-of-failed-attempts) directory, or a JSON run report. For a run
+without `--trace`, they show what is known: the steps with their times, and the screen of each failed
+attempt. `--out` must be an `.html` file in the workspace or in the directory of the input, which is also
+the default place. A report of several flows is refused; use the `reportPath` of one of them.
+Exit codes: `0`, or `2` if the input cannot be used or the output is refused.
 
 ### Run statistics
 
@@ -1264,6 +1313,7 @@ All runtime state is generated beneath the configured workspace's ignored `.deja
   reports/<run-id>/                           # runner stdout/stderr/combined output
   receipts/latest.json                        # receipt of the last `deja verify`
   reports/failures/<report name>/             # screenshot, hierarchy, trace and crash report per failed attempt
+  reports/traces/<report name>/               # trace.html, trace.json and a PNG per step, with --trace
 ```
 
 `.deja/` is local state, not release evidence. Preserve it for diagnosis or move the whole
@@ -1326,8 +1376,8 @@ failure classification, and atomic-write ordering.
 - Rust 1.89+ (edition 2024), one standalone binary with no JVM, Node, Bun or Maestro install
 - A native `maestro/v1` interpreter (`deja-flow`)
 - iOS Simulator driver with an embedded Swift XCTest runner and a Chromium driver over the Chrome
-  DevTools Protocol. An Android driver over `adb` is scaffolded but not wired into the CLI yet
-  (DEJA-66)
+  DevTools Protocol. The Android driver works over `adb` with an embedded UiAutomator agent
+  (preview)
 - SQLite through `rusqlite` (bundled), `rustls` only
 - A local stdio MCP server (`deja mcp`)
 - No fixed model or provider (see [Models](#models))

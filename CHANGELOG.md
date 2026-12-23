@@ -6,9 +6,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `--trace` on `deja test` and `deja run` records every step: its time, screenshot, tap point and UI hierarchy. The result is one HTML file that works offline, in `.deja/reports/traces/` or the directory given as `--trace=DIR`.
+- `deja trace build` makes the same viewer from a saved trace, the evidence of a failed run, or a run report. `deja trace inspect [--json]` prints the failing step and the slowest steps.
+- Preview of the native Android driver. `deja test`, `run` and `remember` work with emulators and devices over `adb`, using an agent APK embedded in the binary. Clipboard, location and orientation commands are not supported yet.
 - `deja test --installed-app` drives an app that is already on the iOS simulator, such as `com.apple.MobileSMS`, without a build. An iOS config without `buildPath` does the same.
 - `deja run --all --changed-from <git-ref>` (also with `--goals`) runs only the goals affected by a change. `--always-include`, `--fallback-all-on` and the `affectedSources` config field adjust the selection.
-
 - `deja heal <flow-or-goal>` repairs a flow that fails because an element or a navigation target was renamed or moved. Assertions never change, and a repair must pass a run from a clean state. It shows a diff, and writes only with `--apply`. It needs no model; a model can be set up to pick an element when the built-in matcher is not sure.
 - `deja test --heal` tries such repairs in a suite and reports healed flows as `repaired`. `--apply-heal` also writes them.
 - `deja fix` explains the last failure: what kind it is, whether to change the flow or the app, a flow patch if one is safe, and what to search the code for.

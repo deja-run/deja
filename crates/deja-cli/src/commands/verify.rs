@@ -380,6 +380,7 @@ fn batch_args(args: &VerifyArgs) -> RunArgs {
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),
+        trace: None,
         flow: None,
     }
 }

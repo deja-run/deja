@@ -47,6 +47,9 @@ deja verify --check .deja/receipts/latest.json   # is this receipt intact and st
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+deja run <goal> --trace                          # record every step (also: deja test --trace)
+deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
+deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
 
 # Integrate
 deja mcp --config deja.config.json               # MCP server on stdio
@@ -60,7 +63,7 @@ Commands that work with an app read `deja.config.json` in the current directory,
 ## When a Run Fails
 
 1. Run `deja fix` (or call `deja_fix`). It names the category, the failing step and the next command.
-2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save only the hierarchy and the trace.
+2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save only the hierarchy and the step trace. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
 3. `product-assertion` and `app-crash`: fix the app. `deja heal` refuses these. Search the code for the hints that `deja fix` gives.
 4. `selector-drift` or `navigation-regression`: check that the change in the app is intended. Then run `deja heal <flow-or-goal>`, review the diff, and run it again with `--apply`. You can write the repair yourself and pass it with `--candidate <file.yaml>`; it has to follow the same rules.
 5. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
@@ -96,13 +99,13 @@ Or give each server its own `--config` with a different `device`, and still pass
 
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
-- **Android:** in progress. Runs fail with a configuration error today.
+- **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
 - **Repair:** `deja heal` looks for a renamed or moved element. It never changes an assertion, and it clears the app's data before each run.
 - **AI exploration:** planned. Write the first flow YAML yourself.
 
 ## Privacy Rules
 
 - Never commit `.deja/`. It is local state.
-- Failure screenshots are not redacted. Check them before you share them.
+- Failure and trace screenshots are not redacted, also inside `trace.html`. Check them before you share them.
 - Never put local home paths (`/Users/...`) or credentials in committed flows, configs or reports.
 - Keep flows as plain `maestro/v1` YAML in the app repository, next to `deja.walks.json`.

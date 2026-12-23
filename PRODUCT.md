@@ -32,7 +32,7 @@ Verification gates every saved test, and replay uses no model. Learning a flow w
 
 - Current version: `0.4.0`. Pre-built binaries for `darwin-arm64` and `linux-x64` are on GitHub Releases.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
-- Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (in progress: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
+- Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (preview: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
 - Optional cold exploration with an OpenAI-compatible chooser is planned (`DEJA-71`). `deja test`, remember, replay, repair, and gating work with zero model calls and no API key.
 
 ## Capabilities and Constraints

@@ -425,6 +425,7 @@ fn plan(
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),
+        trace: args.trace.clone(),
         flow: None,
         device: None,
         store: None,
@@ -487,6 +488,7 @@ pub(crate) fn plan_single_flow(
         junit: None,
         report: None,
         markdown_summary: None,
+        trace: None,
         heal: false,
         apply_heal: false,
     };
