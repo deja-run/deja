@@ -29,8 +29,8 @@ use crate::commands::exec_common::{
     build_consumer_flows, build_driver_context, check_closure_forbidden_values, checkpoint_note,
     checkpoint_settings_for, emit_early_exec_error, execute_single_attempt, failure_run_outcome,
     finalize_run_report, make_walk_identity, note_ad_hoc_run, parse_env_args, parse_goal_tokens,
-    parse_tag_filter, record_run_event, retry_config, run_artifacts, save_run_trace,
-    to_execution_result, validate_early_output_path, validate_explicit_output_path,
+    parse_tag_filter, record_run_event, retry_config, run_artifacts, run_checkpoint,
+    save_run_trace, to_execution_result, validate_early_output_path, validate_explicit_output_path,
     validate_non_overlapping_outputs, validate_run_app_id_confinement,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
@@ -1014,15 +1014,11 @@ pub async fn run(
         &deps.cancel,
     )
     .await;
-    if !json_mode && let Some(report) = first_attempt.checkpoint.as_ref() {
-        deps.output.writeln_stderr(&checkpoint_note(report));
-    }
     let first_passed = first_attempt.passed;
     attempts_raw.push(first_attempt);
 
     if !first_passed && max_extra_retries > 0 && !deps.cancel.is_cancelled() {
         let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-        let retry_config = retry_config(&config, &attempts_raw[0]);
         for attempt in (2u32..).take(max_extra_retries) {
             if deps.cancel.is_cancelled() {
                 break;
@@ -1040,6 +1036,7 @@ pub async fn run(
                     break;
                 }
             }
+            let retry_config = retry_config(&config, &attempts_raw);
             let retry_attempt = execute_single_attempt(
                 driver.as_ref(),
                 &retry_config,
@@ -1065,6 +1062,9 @@ pub async fn run(
     }
 
     let flow_exec_ms = exec_t0.elapsed().as_millis() as u64;
+    if !json_mode && let Some(checkpoint) = run_checkpoint(&attempts_raw) {
+        deps.output.writeln_stderr(&checkpoint_note(&checkpoint));
+    }
 
     // Guaranteed driver shutdown BEFORE releasing store lock or finalizing reports.
     let _ = driver.shutdown().await;
@@ -1092,7 +1092,7 @@ pub async fn run(
         report.core.assertions = assertion_count;
         report.core.errors.push(redaction.redact_str(&drift_msg));
         report.core.artifacts = run_artifacts(&attempts_raw);
-        report.core.checkpoint = attempts_raw[0].checkpoint.clone();
+        report.core.checkpoint = run_checkpoint(&attempts_raw);
         report.timing = Some(RunTimingBreakdown {
             build_fingerprint_ms,
             driver_attach_ms,
@@ -1347,7 +1347,7 @@ pub async fn run(
             .errors
             .push(redaction.redact_str(&err.to_string()));
         report.core.artifacts = run_artifacts(&attempts_raw);
-        report.core.checkpoint = attempts_raw[0].checkpoint.clone();
+        report.core.checkpoint = run_checkpoint(&attempts_raw);
         report.timing = Some(timing);
         save_run_trace(
             &evidence,
@@ -1397,7 +1397,7 @@ pub async fn run(
     };
     report.core.execution = Some(to_execution_result(first, Some(&closure)));
     report.core.errors = first.errors.clone();
-    report.core.checkpoint = first.checkpoint.clone();
+    report.core.checkpoint = run_checkpoint(&attempts_raw);
     report.core.artifacts.push(RunArtifact {
         kind: ArtifactKind::Yaml,
         path: exec_plan.display_flow_path,

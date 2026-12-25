@@ -748,24 +748,37 @@ pub fn checkpoint_note(report: &CheckpointReport) -> String {
     format!("Checkpoint {}", report.summary())
 }
 
-/// The config for the retries of a run whose `first` attempt failed. They run without checkpoints when
-/// the checkpoint may have caused the failure, so that such a failure shows as a flaky run.
+/// The first failure among `attempts` that a checkpoint may have caused.
+fn checkpoint_failure(attempts: &[ExecutedAttempt]) -> Option<&CheckpointReport> {
+    attempts
+        .iter()
+        .filter(|attempt| !attempt.passed)
+        .filter_map(|attempt| attempt.checkpoint.as_ref())
+        .find(|checkpoint| checkpoint.may_explain_failure())
+}
+
+/// The config for the next retry after the failed `attempts`. Once a checkpoint may have caused one of
+/// the failures, all later retries run without checkpoints, so that such a failure shows as a flaky run.
 #[must_use]
 pub fn retry_config<'a>(
     config: &'a LoadedConfig,
-    first: &ExecutedAttempt,
+    attempts: &[ExecutedAttempt],
 ) -> Cow<'a, LoadedConfig> {
-    if first
-        .checkpoint
-        .as_ref()
-        .is_some_and(CheckpointReport::may_explain_failure)
-    {
-        let mut cold = config.clone();
-        cold.checkpoints = None;
-        Cow::Owned(cold)
-    } else {
-        Cow::Borrowed(config)
+    if config.checkpoints.is_none() || checkpoint_failure(attempts).is_none() {
+        return Cow::Borrowed(config);
     }
+    let mut cold = config.clone();
+    cold.checkpoints = None;
+    Cow::Owned(cold)
+}
+
+/// The checkpoint use that a report of the whole run shows: that of the first failure a checkpoint may
+/// have caused, or else that of the first attempt.
+#[must_use]
+pub fn run_checkpoint(attempts: &[ExecutedAttempt]) -> Option<CheckpointReport> {
+    checkpoint_failure(attempts)
+        .or_else(|| attempts.first()?.checkpoint.as_ref())
+        .cloned()
 }
 
 /// Build a [`DriverContext`] from validated [`LoadedConfig`] and [`CliDeps`].

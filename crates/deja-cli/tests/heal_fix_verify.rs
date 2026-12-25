@@ -817,6 +817,62 @@ async fn a_retry_after_a_checkpoint_failure_runs_cold_and_is_flaky() {
     }
 }
 
+/// Attempt 1 fails cold, attempt 2 fails the same way on a stale checkpoint.
+#[tokio::test]
+async fn a_later_attempt_that_fails_on_a_checkpoint_also_makes_the_next_one_cold() {
+    for command in [
+        &["run", "save a note", "--checkpoints"][..],
+        &["test", "flows/save.yaml", "--checkpoints"],
+    ] {
+        for json in [true, false] {
+            let (ws, home) = checkpoint_ws().await;
+            let env = [("DEJA_HOME", home.as_str())];
+            let healthy = with_saved_states(SavedStates::default());
+            assert_eq!(ws.deja_with(&healthy, &env, command).await.code, 0);
+
+            let app = stale();
+            app.hiccup.store(true, Ordering::Relaxed);
+            let mut args = [command, &["--retries", "3", "--junit", "out/run.xml"]].concat();
+            if json {
+                args.push("--json");
+            }
+            let ran = ws.deja_with(&app, &env, &args).await;
+            assert_eq!(ran.code, 7, "{ran:?}");
+            assert_eq!(app.count("snapshot"), 0, "attempt 3 must run cold");
+            let summary = "restored (prefix skipped; invalidated after failure): ";
+            let xml = ws.read("out/run.xml");
+            if command[0] == "test" {
+                let attempt = xml.split("attempt 2: failed (").nth(1).expect("attempt 2");
+                let attempt = attempt.split("attempt 3").next().unwrap();
+                assert!(attempt.contains(&format!("checkpoint: {summary}")), "{xml}");
+            }
+            assert!(xml.contains(&format!("checkpoint: {summary}")), "{xml}");
+            if !json {
+                assert!(
+                    ran.err.contains(&format!("Checkpoint {summary}")),
+                    "{ran:?}"
+                );
+                continue;
+            }
+            let mut report = ran.json();
+            if command[0] == "test" {
+                let goal = report["goals"][0].clone();
+                assert_eq!(goal["checkpoint"], goal["report"]["checkpoint"]);
+                report = goal["report"].clone();
+            }
+            let attempts = report["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 3);
+            assert_eq!(attempts[0]["checkpoint"]["status"], "replayed");
+            assert_eq!(attempts[0]["checkpoint"].get("invalidated"), None);
+            assert_eq!(attempts[1]["checkpoint"]["status"], "hit");
+            assert_eq!(attempts[1]["checkpoint"]["invalidated"], true);
+            assert_eq!(attempts[2].get("checkpoint"), None);
+            assert_eq!(attempts[2]["passed"], true);
+            assert_eq!(report["checkpoint"], attempts[1]["checkpoint"]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_suite_reports_checkpoints_in_json_junit_and_text() {
     let (ws, home) = checkpoint_ws().await;

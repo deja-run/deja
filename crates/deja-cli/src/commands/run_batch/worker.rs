@@ -31,8 +31,8 @@ use crate::commands::exec_common::{
     AttemptOutput, ExecutedAttempt, RunEvidence, allocate_report_rel_path, build_base_report,
     build_consumer_flows, check_closure_forbidden_values, execute_single_attempt,
     failure_run_outcome, make_walk_identity, record_run_event, retry_config, run_artifacts,
-    save_run_trace, to_execution_result, validate_explicit_output_path_with_precomputed_manifest,
-    validate_run_app_id_confinement,
+    run_checkpoint, save_run_trace, to_execution_result,
+    validate_explicit_output_path_with_precomputed_manifest, validate_run_app_id_confinement,
 };
 use crate::commands::heal::{HealOnDriver, apply_report, heal_on_driver, repair_result};
 use crate::commands::run::{ExecMode, RunPlan, plan_execution, verify_unchanged_closure};
@@ -661,7 +661,6 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         let mut cancelled_in_retry = false;
         if !first_passed && ctx.max_extra_retries > 0 && !ctx.deps.cancel.is_cancelled() {
             let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-            let retry_config = retry_config(&ctx.config, &attempts_raw[0]);
             for attempt in (2u32..).take(ctx.max_extra_retries) {
                 if ctx.deps.cancel.is_cancelled() {
                     cancelled_in_retry = true;
@@ -682,6 +681,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
                 let retry_shot_dir = ctx
                     .batch_screenshot_root
                     .join(format!("goal-{}-attempt-{attempt}", bg.index));
+                let retry_config = retry_config(&ctx.config, &attempts_raw);
                 let retry_attempt = execute_single_attempt(
                     driver_ref,
                     &retry_config,
@@ -752,7 +752,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
                 .errors
                 .push(ctx.redaction.redact_str(&drift_msg));
             report.core.artifacts = run_artifacts(&attempts_raw);
-            report.core.checkpoint = attempts_raw[0].checkpoint.clone();
+            report.core.checkpoint = run_checkpoint(&attempts_raw);
             report.timing = Some(RunTimingBreakdown {
                 build_fingerprint_ms: ctx.build_fingerprint_ms,
                 driver_attach_ms,
@@ -1118,7 +1118,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
                 .errors
                 .push(ctx.redaction.redact_str(&err.to_string()));
             report.core.artifacts = run_artifacts(&attempts_raw);
-            report.core.checkpoint = attempts_raw[0].checkpoint.clone();
+            report.core.checkpoint = run_checkpoint(&attempts_raw);
             report.timing = Some(timing);
             report.selection_reason = bg.selection_reason;
             save_run_trace(
@@ -1176,7 +1176,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         };
         report.core.execution = Some(to_execution_result(first, Some(&closure)));
         report.core.errors = first.errors.clone();
-        report.core.checkpoint = first.checkpoint.clone();
+        report.core.checkpoint = run_checkpoint(&attempts_raw);
         if let Some(repair) = repair {
             report.core.repair_count = repair.repair_count;
             report.core.diffs = repair.diffs.clone();

@@ -73,6 +73,8 @@ struct Model {
     fail_snapshot: bool,
     fail_restore: bool,
     fail_keychain_clear: bool,
+    /// Runs at the start of `restore_app_state`.
+    on_restore: Option<Box<dyn Fn() + Send>>,
     /// Every `inputText`, in order.
     inputs: Vec<String>,
     /// `inputText: cancel` cancels this caller token.
@@ -202,6 +204,11 @@ impl PlatformDriver for AppModel {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            self.with(|m| {
+                if let Some(hook) = &m.on_restore {
+                    hook();
+                }
+            });
             if let Some(delay) = self.with(|m| m.restore_delay) {
                 tokio::select! {
                     _ = _cancel.cancelled() => return Err(deja_flow::DriverError::Cancelled),
@@ -1231,5 +1238,85 @@ async fn steps_after_a_restored_prefix_keep_their_own_source_lines() {
         assert!(!outcome.checkpoint.expect("report").invalidated);
         driver.with(|m| m.cancel_on_input = None);
         assert_eq!(status(&fx.run(&driver, true).await), CheckpointStatus::Hit);
+    }
+}
+
+/// Makes a directory writable again on drop, so that it can be deleted.
+#[cfg(unix)]
+struct Unlock(PathBuf);
+
+#[cfg(unix)]
+fn chmod(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        chmod(&self.0, 0o700);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkpoint_that_cannot_be_removed_is_not_reported_as_invalidated() {
+    type Setup = fn(&mut Model);
+    let cases: [(&str, Setup, CheckpointStatus); 3] = [
+        (
+            "later step",
+            |m| m.break_restored_state = true,
+            CheckpointStatus::Hit,
+        ),
+        (
+            "restore",
+            |m| m.fail_restore = true,
+            CheckpointStatus::Replayed,
+        ),
+        (
+            "mismatch",
+            |m| m.forget_on_relaunch = true,
+            CheckpointStatus::Replayed,
+        ),
+    ];
+    for (name, break_app, expected) in cases {
+        let fx = Fixture::new(
+            &root_with("- inputText: break\n- assertVisible: Home\n"),
+            LOGIN_PLAIN,
+        );
+        let driver = AppModel::new();
+        assert_eq!(
+            status(&fx.run(&driver, true).await),
+            CheckpointStatus::Created
+        );
+
+        driver.with(break_app);
+        let dir = fx.store.0.join("checkpoints");
+        let unlock = Unlock(dir.clone());
+        chmod(&dir, 0o500);
+        if fs::write(dir.join("probe"), "").is_ok() {
+            return; // root ignores permissions
+        }
+        chmod(&dir, 0o700);
+        // A store that is read-only from the start is never used at all.
+        driver.with(|m| m.on_restore = Some(Box::new(move || chmod(&dir, 0o500))));
+        let outcome = fx.run(&driver, true).await;
+        drop(unlock);
+        assert_eq!(status(&outcome), expected, "{name}");
+        assert_eq!(outcome.passed, expected == CheckpointStatus::Replayed);
+        assert!(!report(&outcome).invalidated, "{name}");
+        assert!(!reason(&outcome).contains("invalidated"), "{name}");
+        if expected == CheckpointStatus::Hit {
+            assert!(reason(&outcome).contains("could not remove the checkpoint"));
+        }
+
+        driver.with(|m| {
+            m.on_restore = None;
+            m.break_restored_state = false;
+            m.fail_restore = false;
+            m.forget_on_relaunch = false;
+        });
+        let next = fx.run(&driver, true).await;
+        assert_eq!(status(&next), CheckpointStatus::Hit, "{name}: still there");
     }
 }

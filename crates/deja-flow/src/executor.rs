@@ -995,9 +995,9 @@ impl FlowExecutor {
         // At most two attempts run. Only a restore that failed before the first step of the flow is
         // followed by a cold replay, so no step is ever silently executed twice.
         let invalidate = |key: Option<&str>| {
-            if let (Some(key), Ok(store)) = (key, CheckpointStore::open(&settings.dir)) {
-                store.invalidate(key);
-            }
+            key.is_some_and(|key| {
+                CheckpointStore::open(&settings.dir).is_ok_and(|store| store.invalidate(key))
+            })
         };
         let mut mode = AttemptMode::Auto;
         let mut fallback_reason: Option<String> = None;
@@ -1020,10 +1020,7 @@ impl FlowExecutor {
             let cancelled = parent_cancel.is_cancelled();
             if let Some(abort) = info.abort.take() {
                 if !cancelled {
-                    fallback_invalidated = abort.invalidates();
-                    if fallback_invalidated {
-                        invalidate(info.key.as_deref());
-                    }
+                    fallback_invalidated = abort.invalidates() && invalidate(info.key.as_deref());
                     fallback_reason = Some(abort.into_reason());
                     mode = AttemptMode::Off;
                     continue;
@@ -1039,12 +1036,14 @@ impl FlowExecutor {
             if !outcome.passed && !cancelled && info.used_checkpoint() {
                 // The saved state may have caused the failure, but the steps that ran must not be
                 // repeated here. The next run starts cold and creates the checkpoint again.
-                invalidate(info.key.as_deref());
-                report.invalidated = true;
-                report.reason.get_or_insert_with(|| {
+                report.invalidated = invalidate(info.key.as_deref());
+                let reason = if report.invalidated {
                     "the run failed after using a checkpoint; invalidated without replaying cold"
-                        .to_string()
-                });
+                } else {
+                    "the run failed after using a checkpoint; could not remove the checkpoint, and did \
+                     not replay cold"
+                };
+                report.reason.get_or_insert_with(|| reason.to_string());
             }
             outcome.checkpoint = Some(report);
             return outcome;
@@ -2239,8 +2238,7 @@ impl FlowExecutor {
                     Err(err) => {
                         // The cold replay starts with its own clean launch, so a partial restore
                         // cannot leak into it.
-                        store.invalidate(&key);
-                        state.checkpoint_info.invalidated = true;
+                        state.checkpoint_info.invalidated = store.invalidate(&key);
                         state.checkpoint_info.set(
                             CheckpointStatus::Replayed,
                             Some(self.scrub(&format!("restoring the checkpoint failed: {err}"))),

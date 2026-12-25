@@ -713,8 +713,9 @@ pub struct RunResult {
     pub engine: Option<EngineReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<Vec<RunAttempt>>,
-    /// How this run used app-state checkpoints. With several attempts, this is the
-    /// first one. Absent when they are off.
+    /// How this run used app-state checkpoints. With several attempts, this is
+    /// the first failure that a checkpoint may have caused, or else the first attempt. Absent when they
+    /// are off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointReport>,
 }

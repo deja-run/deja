@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use deja_flow::{
@@ -30,6 +31,10 @@ pub struct App {
     pub crash: Option<DriverCrashSignal>,
     /// `None` when the device cannot save app states.
     pub saved_states: Option<SavedStates>,
+    /// The next separate keychain reset fails, and the clean launch after it opens an app that ignores
+    /// taps.
+    pub hiccup: Arc<AtomicBool>,
+    ignores_next_taps: Arc<AtomicBool>,
     ignores_taps: Arc<Mutex<bool>>,
     screen: Arc<Mutex<usize>>,
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -51,6 +56,8 @@ impl App {
             links,
             crash: None,
             saved_states: None,
+            hiccup: Arc::default(),
+            ignores_next_taps: Arc::default(),
             ignores_taps: Arc::default(),
             screen: Arc::default(),
             calls: Arc::default(),
@@ -106,8 +113,11 @@ impl PlatformDriver for App {
         options: &'a LaunchOptions,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        *self.ignores_taps.lock().unwrap() =
-            !options.clear_state && self.saved_states.is_some_and(|states| states.are_stale);
+        *self.ignores_taps.lock().unwrap() = if options.clear_state {
+            self.ignores_next_taps.swap(false, Ordering::SeqCst)
+        } else {
+            self.saved_states.is_some_and(|states| states.are_stale)
+        };
         *self.screen.lock().unwrap() = 0;
         self.act("launch")
     }
@@ -121,6 +131,12 @@ impl PlatformDriver for App {
         self.act("clear")
     }
     fn clear_keychain<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        if self.hiccup.swap(false, Ordering::SeqCst) {
+            self.ignores_next_taps.store(true, Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DriverError::InvalidArgument("keychain is busy".to_string()))
+            });
+        }
         self.act("keychain")
     }
     fn open_link<'a>(

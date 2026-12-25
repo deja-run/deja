@@ -1089,8 +1089,8 @@ Déjà never silently runs a step of the flow twice. What happens after a failur
 
 - After a failed creation, `onFlowComplete` hooks still run, unless the time ran out. When the relaunch landed on
   a different screen, Déjà remembers the prefix as not checkpointable, and all later runs replay it cold.
-- **Use `--checkpoints` with `--rerun-failed` or `--retries`.** After a failure in a run that used, saved or could not
-  save a checkpoint, the retries run without checkpoints. A failure that only the checkpoint caused then ends as
+- **Use `--checkpoints` with `--rerun-failed` or `--retries`.** After a failed attempt that used, saved or could
+  not save a checkpoint, all later retries run without checkpoints. A failure that only the checkpoint caused then ends as
   `flaky` (exit `7`), and not as `failed`. A retry does run the whole flow again, including its side effects.
 
 More rules:
@@ -1130,7 +1130,8 @@ Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their ow
 or `optional`.
 
 **In reports.** With checkpoints on, JSON run reports, each entry of `attempts`, and the goals of batch and suite
-reports have a `checkpoint` object. With several attempts, the one of the run is that of the first attempt:
+reports have a `checkpoint` object. With several attempts, the one of the run is
+that of the first failure that a checkpoint may have caused, or else that of the first attempt:
 
 ```json
 "checkpoint": { "status": "hit", "invalidated": true, "reason": "the run failed after using a checkpoint; ..." }
@@ -1145,7 +1146,8 @@ reports have a `checkpoint` object. With several attempts, the one of the run is
 | `ineligible` | The flow has no prefix that qualifies |
 | `unsupported` | The driver cannot save app states |
 
-`invalidated` is only present when it is `true`: the run removed the checkpoint. `reason` is redacted. Human output
+`invalidated` is only present when it is `true`: the run removed the checkpoint. If it could not, for example because
+the directory is read-only, the field is absent and `reason` says so after a failed run. `reason` is redacted. Human output
 prints the same as one `Checkpoint ...` line on stderr, for each flow in a suite. In JUnit, a failure that a
 checkpoint may have caused has `checkpoint: ...` in its text. Without checkpoints the field is absent, and
 `deja-summary` never changes.

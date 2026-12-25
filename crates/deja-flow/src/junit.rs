@@ -7,7 +7,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use deja_core::{
-    CrashSignalSource, FailureCategory, ProviderKeyRedactor, Redactor, RunAttempt, redact_combined,
+    CheckpointReport, CrashSignalSource, FailureCategory, ProviderKeyRedactor, Redactor,
+    RunAttempt, redact_combined,
 };
 
 /// Attributes whose numeric/status values must never be altered by redaction so CI parsers
@@ -235,12 +236,8 @@ pub fn synthesized_attempts_junit(input: &SynthesizedAttemptsJunitInput<'_>) -> 
                     ));
                 }
             }
-            if let Some(checkpoint) = attempt
-                .checkpoint
-                .as_ref()
-                .filter(|checkpoint| checkpoint.may_explain_failure())
-            {
-                parts.push(format!("checkpoint: {}", checkpoint.summary()));
+            if let Some(checkpoint) = failure_checkpoint(attempt) {
+                parts.push(format!("checkpoint: {checkpoint}"));
             }
             let detail = parts.join("; ");
             let short_msg = escape_xml(&collapse_whitespace_and_truncate(&detail, 300));
@@ -271,6 +268,16 @@ pub struct BatchJunitAttemptSummary {
     pub failing_step: Option<String>,
     pub artifact_path: Option<String>,
     pub crash_summary: Option<String>,
+    /// Set when a checkpoint may have caused the failure of this attempt.
+    pub checkpoint: Option<String>,
+}
+
+fn failure_checkpoint(attempt: &RunAttempt) -> Option<String> {
+    attempt
+        .checkpoint
+        .as_ref()
+        .filter(|checkpoint| !attempt.passed && checkpoint.may_explain_failure())
+        .map(CheckpointReport::summary)
 }
 
 impl From<&RunAttempt> for BatchJunitAttemptSummary {
@@ -302,6 +309,7 @@ impl From<&RunAttempt> for BatchJunitAttemptSummary {
             failing_step,
             artifact_path,
             crash_summary,
+            checkpoint: failure_checkpoint(attempt),
         }
     }
 }
@@ -347,6 +355,9 @@ fn format_batch_attempt_summary(attempt: &BatchJunitAttemptSummary) -> String {
         }
         if let Some(ref crash) = attempt.crash_summary {
             parts.push(format!("crash signal: {crash}"));
+        }
+        if let Some(ref checkpoint) = attempt.checkpoint {
+            parts.push(format!("checkpoint: {checkpoint}"));
         }
         parts.push(format!("{}ms", attempt.duration_ms));
         format!("attempt {}: failed ({})", attempt.attempt, parts.join(", "))

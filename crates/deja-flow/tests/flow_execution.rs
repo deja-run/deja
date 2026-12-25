@@ -4900,6 +4900,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                         failing_step: Some("Tap Checkout".to_string()),
                         artifact_path: None,
                         crash_summary: None,
+                        checkpoint: None,
                     },
                     BatchJunitAttemptSummary {
                         attempt: 2,
@@ -4909,6 +4910,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                         failing_step: None,
                         artifact_path: None,
                         crash_summary: None,
+                        checkpoint: None,
                     },
                 ],
             },

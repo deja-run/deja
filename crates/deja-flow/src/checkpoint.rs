@@ -881,15 +881,16 @@ impl CheckpointStore {
         let _ = self.commit(key, &staging, &manifest);
     }
 
-    /// Removes the entry for `key` (atomically hidden first, then deleted).
-    pub fn invalidate(&self, key: &str) {
-        let entry = self.entry(key);
-        if fs::symlink_metadata(&entry).is_err() {
-            return;
-        }
+    /// Removes the entry for `key` (atomically hidden first, then deleted). Returns whether later runs
+    /// can no longer find it, which is also the case when it was already gone.
+    pub fn invalidate(&self, key: &str) -> bool {
         let trash = self.dir.join(format!(".trash-{key}-{}", unique_suffix()));
-        if fs::rename(&entry, &trash).is_ok() {
-            let _ = fs::remove_dir_all(&trash);
+        match fs::rename(self.entry(key), &trash) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&trash);
+                true
+            }
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
         }
     }
 
@@ -1609,7 +1610,8 @@ mod tests {
             .commit("k1", &staging2, &ready_manifest("a", "h2"))
             .expect("commit2");
         assert!(!staging2.exists());
-        store.invalidate("k1");
+        assert!(store.invalidate("k1"));
+        assert!(store.invalidate("k1"), "already gone");
         assert_eq!(store.lookup("k1"), Lookup::Missing);
 
         // A corrupt entry is replaced by the next publisher instead of blocking it.
@@ -1620,7 +1622,7 @@ mod tests {
             .commit("k3", &staging3, &ready_manifest("a", "h3"))
             .expect("commit over corrupt entry");
         assert!(matches!(store.lookup("k3"), Lookup::Ready { .. }));
-        store.invalidate("k3");
+        assert!(store.invalidate("k3"));
         store.mark_unverifiable("k2", "a", "relaunch differs");
         assert_eq!(store.lookup("k2"), Lookup::Unverifiable);
         let leftovers: Vec<_> = fs::read_dir(&tmp)
