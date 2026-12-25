@@ -8,9 +8,16 @@ use std::{fs, io};
 use tracing::warn;
 
 use crate::fs_safe::{
-    FileIdentity, create_private_dir_confined, remove_created_file,
+    FileIdentity, create_private_dir_confined, remove_created_dir, remove_created_file,
     write_atomic_nofollow_excl_with_mode,
 };
+
+/// What to delete, by canonical path.
+#[derive(Default)]
+struct Created {
+    files: Vec<(PathBuf, FileIdentity)>,
+    dir: Option<(PathBuf, FileIdentity)>,
+}
 
 /// Dropping this deletes the files it created, so a run that is cancelled or never reports them leaves
 /// nothing behind. [`Self::keep`] keeps them.
@@ -20,7 +27,7 @@ pub struct PrivateFiles {
     dir: PathBuf,
     /// Whether `parent` is Déjà's own, and so may be made private too.
     owns_parent: bool,
-    created: Mutex<Vec<(PathBuf, FileIdentity)>>,
+    created: Mutex<Created>,
     keep: AtomicBool,
 }
 
@@ -50,25 +57,29 @@ impl PrivateFiles {
         if self.owns_parent || !self.parent.exists() {
             create_private_dir_confined(root, &self.parent)?;
         }
-        let path = create_private_dir_confined(root, &self.dir)?.join(name);
+        let dir = create_private_dir_confined(root, &self.dir)?;
+        let path = dir.join(name);
         if fs::symlink_metadata(&path).is_ok() {
             // Not ours, so neither replace it now nor delete it later.
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         write_atomic_nofollow_excl_with_mode(&path, bytes, Some(0o600))?;
         let file = FileIdentity::from_metadata(&fs::symlink_metadata(&path)?);
-        self.lock_created().push((path, file));
+        let dir_identity = FileIdentity::from_metadata(&fs::symlink_metadata(&dir)?);
+        let mut created = self.lock_created();
+        created.files.push((path, file));
+        created.dir.get_or_insert((dir, dir_identity));
         Ok(())
     }
 
     /// Deletes the file `name`, if this created it.
     pub fn remove(&self, name: &str) {
-        let mut created = self.lock_created();
-        if let Some(at) = created
+        let files = &mut self.lock_created().files;
+        if let Some(at) = files
             .iter()
             .position(|(path, _)| path.file_name() == Some(name.as_ref()))
         {
-            let (path, file) = created.swap_remove(at);
+            let (path, file) = files.swap_remove(at);
             self.delete(&path, file);
         }
     }
@@ -77,11 +88,12 @@ impl PrivateFiles {
         self.keep.store(true, Ordering::SeqCst);
     }
 
-    fn lock_created(&self) -> MutexGuard<'_, Vec<(PathBuf, FileIdentity)>> {
+    fn lock_created(&self) -> MutexGuard<'_, Created> {
         self.created.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn delete(&self, path: &Path, file: FileIdentity) {
+        // The error has no path: it would show where the workspace is.
         if let Err(err) = remove_created_file(&self.workspace_root, path, file) {
             warn!(error = %err, "could not delete a file of a run that was not reported");
         }
@@ -90,12 +102,13 @@ impl PrivateFiles {
     /// Deletes exactly the files this created, and the directory if nothing else is in there.
     pub fn discard(&self) {
         let created = std::mem::take(&mut *self.lock_created());
-        for (path, file) in &created {
+        for (path, file) in &created.files {
             self.delete(path, *file);
         }
-        if let Some(dir) = created.first().and_then(|(path, _)| path.parent()) {
-            // Fails if the directory is not empty.
-            let _ = fs::remove_dir(dir);
+        if let Some((dir, identity)) = created.dir
+            && let Err(err) = remove_created_dir(&self.workspace_root, &dir, identity)
+        {
+            warn!(error = %err, "could not delete the directory of a run that was not reported");
         }
     }
 }

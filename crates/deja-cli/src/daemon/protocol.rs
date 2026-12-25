@@ -21,7 +21,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 use crate::daemon::filter_driver_env_for_context;
 use crate::driver_factory::{DriverContext, DriverFactoryError};
-use crate::fs_safe::lexical_normalize;
 
 /// Hard maximum size of a single NDJSON frame (32 MiB) to bound memory usage.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -136,6 +135,12 @@ pub fn absolutize_android_env_paths_with_cwd(env: &mut BTreeMap<String, String>,
     );
 }
 
+/// Joins a relative path onto `cwd` and drops `.` components. Keeps `..`: after a symlink it leads
+/// somewhere else than the text suggests, and a run without the daemon follows the symlink.
+fn join_cwd(cwd: &Path, relative: &Path) -> PathBuf {
+    cwd.join(relative).components().collect()
+}
+
 fn absolutize_env_paths_with_cwd(env: &mut BTreeMap<String, String>, keys: &[&str], cwd: &Path) {
     for &key in keys {
         if let Some(val) = env.get_mut(key) {
@@ -145,8 +150,7 @@ fn absolutize_env_paths_with_cwd(env: &mut BTreeMap<String, String>, keys: &[&st
             }
             let p = Path::new(trimmed);
             if !p.is_absolute() {
-                let resolved = lexical_normalize(&cwd.join(p));
-                *val = resolved.to_string_lossy().into_owned();
+                *val = join_cwd(cwd, p).to_string_lossy().into_owned();
             }
         }
     }
@@ -171,9 +175,7 @@ pub fn absolutize_path_env_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Pa
             if p.is_absolute() {
                 entry.to_string()
             } else {
-                lexical_normalize(&cwd.join(p))
-                    .to_string_lossy()
-                    .into_owned()
+                join_cwd(cwd, p).to_string_lossy().into_owned()
             }
         })
         .collect();
@@ -236,7 +238,8 @@ impl WireDriverContext {
     ///
     /// Relative `DEJA_HOME` values (the `deja_home` field and the forwarded env var) are resolved
     /// against the caller's directory, as the direct iOS path does, because the shared daemon's own
-    /// working directory belongs to whichever caller happened to spawn it.
+    /// working directory belongs to whichever caller happened to spawn it. `deja_home` is always set,
+    /// also to the caller's default, because the daemon's own default comes from that caller too.
     #[must_use]
     pub fn from_driver_context_with_cwd(ctx: &DriverContext, cwd: &Path) -> Self {
         Self::from_driver_context_inner(ctx, Some(cwd))
@@ -253,17 +256,18 @@ impl WireDriverContext {
                 && !home.as_os_str().is_empty()
                 && !home.is_absolute()
             {
-                *home = lexical_normalize(&cwd.join(&*home));
+                *home = join_cwd(cwd, home);
             }
             if let Some(val) = env.get_mut("DEJA_HOME") {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
-                    *val = lexical_normalize(&cwd.join(trimmed))
+                    *val = join_cwd(cwd, Path::new(trimmed))
                         .to_string_lossy()
                         .into_owned();
                 }
             }
         }
+        let deja_home = effective_deja_home(&ctx.platform, deja_home, &env);
         Self {
             platform: ctx.platform.clone(),
             device: ctx.device.clone(),
@@ -314,6 +318,26 @@ impl WireDriverContext {
             resolved_runtime: self.resolved_runtime,
         }
     }
+}
+
+/// The directory that a driver in this process would use for `platform`: `configured`, `DEJA_HOME` in
+/// `env`, or the default of this process.
+fn effective_deja_home(
+    platform: &str,
+    configured: Option<PathBuf>,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let home = configured.or_else(|| {
+        env.get("DEJA_HOME")
+            .filter(|home| !home.trim().is_empty())
+            .map(|home| PathBuf::from(home.trim()))
+    });
+    let resolved = match platform {
+        "android" => deja_driver_android::resolve_deja_home(home.as_deref(), env).ok(),
+        _ => deja_driver_ios::resolve_deja_home(home.as_deref()).ok(),
+    };
+    // Without a home directory the drivers fail with a clear error themselves.
+    resolved.or(home)
 }
 
 /// Wire representation of [`WaitSelectorRequest`] that NEVER transmits client redactors or
@@ -1002,6 +1026,52 @@ mod tests {
     }
 
     #[test]
+    fn deja_home_is_always_the_one_of_the_caller() {
+        let mut ctx = DriverContext {
+            platform: "ios".to_string(),
+            device: "11111111-2222-3333-4444-555555555555".to_string(),
+            app_id: "dev.deja.app".to_string(),
+            build_path: PathBuf::from("/tmp/App.app"),
+            installed_app: false,
+            expected_build_fingerprint: None,
+            workspace_root: PathBuf::from("/tmp/ws"),
+            disable_animations: true,
+            crash_report_grace_ms: 0,
+            crash_report_dir: None,
+            deja_home: None,
+            headless: None,
+            screen_size: None,
+            timeout_ms: 30_000,
+            env: BTreeMap::from([("HOME".to_string(), "/caller/home".to_string())]),
+            staged_build: None,
+            resolved_runtime: None,
+        };
+        let sent = |ctx: &DriverContext| {
+            WireDriverContext::from_driver_context_with_cwd(ctx, Path::new("/caller/dir"))
+                .into_driver_context()
+                .deja_home
+        };
+        // Without any setting it is what the driver would use in this process. The iOS driver looks
+        // only at the environment of the process, the Android driver first at that of the run.
+        assert_eq!(sent(&ctx), deja_driver_ios::resolve_deja_home(None).ok());
+        ctx.platform = "android".to_string();
+        assert_eq!(
+            sent(&ctx),
+            deja_driver_android::resolve_deja_home(None, &ctx.env).ok()
+        );
+        for platform in ["ios", "android"] {
+            ctx.platform = platform.to_string();
+            ctx.env
+                .insert("DEJA_HOME".to_string(), "../homes/a".to_string());
+            assert_eq!(
+                sent(&ctx),
+                Some(PathBuf::from("/caller/dir/../homes/a")),
+                "{platform}"
+            );
+        }
+    }
+
+    #[test]
     fn relative_path_entries_resolve_against_caller_cwd_and_empty_entries_drop() {
         let mut env = BTreeMap::from([(
             "PATH".to_string(),
@@ -1010,8 +1080,53 @@ mod tests {
         absolutize_path_env_with_cwd(&mut env, Path::new("/wt/caller-b"));
         assert_eq!(
             env.get("PATH").map(String::as_str),
-            Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b/node_modules/.bin")
+            Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b/tools/../node_modules/.bin")
         );
+    }
+
+    /// A lexical `link/..` is the directory of the link, but the system goes to the parent of its target.
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_through_a_symlink_name_the_same_file_as_for_the_caller() {
+        let base =
+            std::env::temp_dir().join(format!("deja-symlink-env-{}", crate::fs_safe::temp_nonce()));
+        let cwd = base.join("work");
+        for dir in ["work", "elsewhere/target", "elsewhere/bin"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("elsewhere/target"), cwd.join("link")).unwrap();
+        std::fs::write(base.join("elsewhere/bin/chrome"), "right").unwrap();
+        // What the collapsed path would find.
+        std::fs::create_dir(cwd.join("bin")).unwrap();
+        std::fs::write(cwd.join("bin/chrome"), "wrong").unwrap();
+
+        let relative = "link/../bin/chrome".to_string();
+        let mut env = BTreeMap::from([
+            ("DEJA_CHROME".to_string(), relative.clone()),
+            ("CHROME_PATH".to_string(), format!("./{relative}")),
+            ("PATH".to_string(), "/usr/bin:link/../bin".to_string()),
+        ]);
+        absolutize_chrome_env_paths_with_cwd(&mut env, &cwd);
+        absolutize_path_env_with_cwd(&mut env, &cwd);
+        let in_path = env["PATH"].strip_prefix("/usr/bin:").unwrap();
+        for file in [
+            PathBuf::from(&env["DEJA_CHROME"]),
+            PathBuf::from(&env["CHROME_PATH"]),
+            Path::new(in_path).join("chrome"),
+        ] {
+            assert!(file.is_absolute());
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "right",
+                "{}",
+                file.display()
+            );
+        }
+        assert_eq!(
+            env["DEJA_CHROME"], env["CHROME_PATH"],
+            "`.` makes no difference"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -1265,19 +1380,11 @@ mod tests {
         let wire = WireDriverContext::from_driver_context(&ctx);
         assert_eq!(
             wire.env.get("DEJA_CHROME").map(String::as_str),
-            Some(
-                lexical_normalize(&cwd.join("bin/my-chrome"))
-                    .to_string_lossy()
-                    .as_ref()
-            )
+            Some(cwd.join("bin/my-chrome").to_string_lossy().as_ref())
         );
         assert_eq!(
             wire.env.get("CHROME_PATH").map(String::as_str),
-            Some(
-                lexical_normalize(&cwd.join("tools/chrome-bin"))
-                    .to_string_lossy()
-                    .as_ref()
-            )
+            Some(cwd.join("tools/chrome-bin").to_string_lossy().as_ref())
         );
         assert_eq!(wire.env.get("DISPLAY").map(String::as_str), Some(":1"));
         assert_eq!(

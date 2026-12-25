@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::build_id::{BuildMatch, compare_daemon_with_exe};
 use crate::daemon::paths::{
-    DaemonMetadata, DaemonPathError, DaemonPaths, connect_verified, ensure_daemon_dir_secure,
-    probe_daemon_lock_held,
+    DaemonMetadata, DaemonPathError, DaemonPaths, check_reserved_files, connect_verified,
+    ensure_daemon_dir_secure, probe_daemon_lock_held,
 };
 use crate::daemon::pool::compute_session_key;
 use crate::daemon::protocol::{
@@ -1489,8 +1489,8 @@ pub async fn ensure_background_daemon_started_with_exe(
     poll_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<StartedDaemonInfo, DaemonPathError> {
-    // Validate directory security and create stable `<daemon_dir>/tmp` (`0o700`) so the daemon
-    // never inherits a short-lived caller's ephemeral `TMPDIR`.
+    // The daemon directory is also the daemon's `TMPDIR`, so it never inherits a short-lived
+    // caller's.
     ensure_daemon_dir_secure(&paths.dir)?;
 
     // Fast path: already running. Replace at most one daemon, so clients of two different builds
@@ -1514,6 +1514,9 @@ pub async fn ensure_background_daemon_started_with_exe(
         break;
     }
 
+    // The daemon would refuse these too, but it has nowhere to say why.
+    check_reserved_files(paths)?;
+
     let spawn_child = || -> Result<tokio::process::Child, DaemonPathError> {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args([
@@ -1536,10 +1539,9 @@ pub async fn ensure_background_daemon_started_with_exe(
             }
         }
         cmd.env("DEJA_DAEMON_DIR", &paths.dir);
-        // The private `0o700` daemon directory is the daemon's `TMPDIR`: stable across caller
-        // jobs, and the shortest owned path available, which keeps Chromium's
-        // `$TMPDIR/.org.chromium.Chromium.*/SingletonSocket` under the Linux `sun_path` limit.
-        // Drivers remove their own temporary profiles; the daemon never deletes recursively.
+        // The private `0o700` daemon directory is the daemon's `TMPDIR`, stable across caller
+        // jobs. If it is too long for Chromium's socket, the daemon gives browsers a shorter one,
+        // see `ShortTempDir`. Drivers remove their own temporary profiles; the daemon never deletes recursively.
         cmd.env("TMPDIR", &paths.dir);
         cmd.spawn().map_err(DaemonPathError::Io)
     };

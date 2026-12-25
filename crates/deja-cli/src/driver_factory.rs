@@ -35,6 +35,7 @@ use deja_flow::{PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
 use crate::net_proxy::NET_PROXY_ENV;
 
@@ -657,6 +658,7 @@ impl DriverFactory for RealDriverFactory {
                         .with_screen_size(screen_size)
                         .with_disable_animations(ctx.disable_animations)
                         .with_proxy_server(ctx.env.get(NET_PROXY_ENV).cloned())
+                        .with_temp_dir(ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from))
                         .with_env(ctx.env.clone());
                     let timeout_cap = Duration::from_millis(ctx.timeout_ms.max(1_000));
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);

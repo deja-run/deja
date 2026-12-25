@@ -18,13 +18,18 @@ use crate::daemon::paths::DaemonMetadata;
 use crate::daemon::protocol::{
     DaemonStatusReport, PooledSessionStatus, absolutize_chrome_env_paths,
 };
-use crate::daemon::{ALLOWED_ANDROID_ENV_KEYS, ALLOWED_WEB_HEADFUL_ENV_KEYS};
+use crate::daemon::{
+    ALLOWED_ANDROID_ENV_KEYS, ALLOWED_WEB_HEADFUL_ENV_KEYS, DEFAULT_IDLE_TIMEOUT_SECS,
+};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 
 /// Bounded shutdown budget per pooled driver during graceful daemon shutdown or replacement.
 pub const DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded shutdown budget when evicting an aborted/dirty driver after an abrupt client disconnect.
 pub const DIRTY_DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many idle browsers stay warm. Every viewport, timeout or browser setting has its own, so a
+/// daemon in constant use would otherwise collect them without end.
+pub const MAX_IDLE_WEB_SESSIONS: usize = 4;
 const WEB_MAX_DRIVER_TIMEOUT_MS: u64 = 30_000;
 
 /// Canonical lease-gate key isolating concurrent callers by physical device or Web configuration.
@@ -308,6 +313,82 @@ struct DeviceSlot {
     meta: StdMutex<SlotSnapshot>,
 }
 
+impl DeviceSlot {
+    /// Takes the driver out of an unleased slot whose gate the caller holds.
+    fn take_idle_driver(&self, state: &mut SlotState) -> Option<Arc<dyn PlatformDriver>> {
+        let entry = state.entry.take()?;
+        let mut snap = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+        snap.driver = None;
+        snap.leased = false;
+        snap.lease_id = None;
+        snap.last_activity = Instant::now();
+        Some(entry.driver)
+    }
+}
+
+/// A reference to a slot of the pool, held by everyone who uses or waits for it. The last one to go
+/// takes an empty slot out of the pool, so that `DriverPool::slots` has only warm and used ones.
+///
+/// Drop it after the gate of the slot, and never while `DriverPool::slots` is locked.
+struct SlotHandle {
+    pool: Arc<DriverPool>,
+    /// `None` only while it is dropped.
+    slot: Option<Arc<DeviceSlot>>,
+}
+
+impl SlotHandle {
+    /// `slot` must come from `pool.slots`, which the caller still has locked. Otherwise the slot could
+    /// be removed in between, and the next lease would get another one for the same device.
+    fn new(pool: &Arc<DriverPool>, slot: &Arc<DeviceSlot>) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            slot: Some(Arc::clone(slot)),
+        }
+    }
+}
+
+impl Clone for SlotHandle {
+    /// Needs no lock: this handle already keeps the slot in the pool.
+    fn clone(&self) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            slot: self.slot.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for SlotHandle {
+    type Target = DeviceSlot;
+
+    fn deref(&self) -> &DeviceSlot {
+        self.slot.as_deref().expect("only taken on drop")
+    }
+}
+
+impl Drop for SlotHandle {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        // References are only added with the lock or by cloning a handle, so with the lock, a count of
+        // two (the map and this one) means that nobody else has the slot or can get it.
+        let mut slots = self.pool.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let unused = Arc::strong_count(&slot) == 2
+            // Whoever holds or waits for the gate has a reference to it, too.
+            && Arc::strong_count(&slot.state) == 1
+            && slot.state.try_lock().is_ok_and(|state| state.entry.is_none())
+            // Shutdown empties the map.
+            && slots
+                .get(&slot.gate_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot));
+        if unused {
+            slots.remove(&slot.gate_key);
+        }
+        // Before the lock is released, so that the next handle to go sees the right count.
+        drop(slot);
+    }
+}
+
 struct PoolLifecycle {
     shutting_down: bool,
 }
@@ -324,9 +405,28 @@ pub enum ReleaseIdleOutcome {
     Busy,
 }
 
+/// Which idle browsers a [`DriverPool`] keeps. iOS and Android have one session per device, which
+/// these limits never touch.
+#[derive(Debug, Clone, Copy)]
+pub struct WebIdleLimits {
+    pub max_sessions: usize,
+    /// How long a browser stays without a lease while others keep the daemon busy.
+    pub ttl: Duration,
+}
+
+impl Default for WebIdleLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: MAX_IDLE_WEB_SESSIONS,
+            ttl: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        }
+    }
+}
+
 /// Shared pool of warm [`PlatformDriver`] instances managed by the daemon.
 pub struct DriverPool {
     factory: Arc<dyn DriverFactory>,
+    web_idle_limits: WebIdleLimits,
     slots: StdMutex<BTreeMap<GateKey, Arc<DeviceSlot>>>,
     lifecycle: StdMutex<PoolLifecycle>,
     active_leases: AtomicUsize,
@@ -334,8 +434,8 @@ pub struct DriverPool {
     started_at: Instant,
     last_activity_ms: AtomicU64,
     shutdown_token: CancellationToken,
-    /// Idle-device releases whose driver teardown has not finished (DEJA-89); daemon shutdown
-    /// waits for them before reporting stopped.
+    /// Idle-device releases (DEJA-89) and evictions of idle browsers whose driver teardown has not
+    /// finished; daemon shutdown waits for them before reporting stopped.
     in_flight_releases: AtomicUsize,
 }
 
@@ -356,7 +456,7 @@ impl Drop for ActivityTicket {
     }
 }
 
-/// Counts one idle-device release until its driver teardown finishes.
+/// Counts one idle-device release or eviction until its driver teardown finishes.
 struct InFlightRelease {
     pool: Arc<DriverPool>,
 }
@@ -378,7 +478,7 @@ pub struct LeaseGuard {
     session_key: String,
     warm_hit: bool,
     driver: Arc<dyn PlatformDriver>,
-    slot: Arc<DeviceSlot>,
+    slot: SlotHandle,
     slot_guard: Option<OwnedMutexGuard<SlotState>>,
     _ticket: ActivityTicket,
     released_clean: bool,
@@ -433,14 +533,15 @@ impl LeaseGuard {
             snap.last_activity = Instant::now();
         }
         let slot_guard = self.slot_guard.take();
-        let shutdown_token = self._ticket.pool.shutdown_token().clone();
-        if let Some(mut guard) = slot_guard
-            && self.driver.needs_idle_reuse_prep()
+        let pool = Arc::clone(&self._ticket.pool);
+        let shutdown_token = pool.shutdown_token().clone();
+        if self.driver.needs_idle_reuse_prep()
             && !shutdown_token.is_cancelled()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Some(mut guard) = slot_guard
         {
             let driver = Arc::clone(&self.driver);
-            let slot = Arc::clone(&self.slot);
+            let slot = self.slot.clone();
             handle.spawn(async move {
                 let res = driver.prepare_idle_reuse(&shutdown_token).await;
                 if let Err(err) = res
@@ -458,7 +559,13 @@ impl LeaseGuard {
                     }
                 }
                 drop(guard);
+                drop(slot);
+                // Not before: a slot whose gate is taken does not count as idle.
+                pool.evict_idle_web_sessions();
             });
+        } else {
+            drop(slot_guard);
+            pool.evict_idle_web_sessions();
         }
     }
 
@@ -526,8 +633,17 @@ impl Drop for AbortOnDrop {
 impl DriverPool {
     #[must_use]
     pub fn new(factory: Arc<dyn DriverFactory>) -> Arc<Self> {
+        Self::with_web_idle_limits(factory, WebIdleLimits::default())
+    }
+
+    #[must_use]
+    pub fn with_web_idle_limits(
+        factory: Arc<dyn DriverFactory>,
+        web_idle_limits: WebIdleLimits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             factory,
+            web_idle_limits,
             slots: StdMutex::new(BTreeMap::new()),
             lifecycle: StdMutex::new(PoolLifecycle {
                 shutting_down: false,
@@ -620,13 +736,13 @@ impl DriverPool {
     }
 
     fn get_or_create_slot(
-        &self,
+        self: &Arc<Self>,
         gate_key: GateKey,
         platform: &str,
         device: &str,
-    ) -> Arc<DeviceSlot> {
+    ) -> SlotHandle {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(slots.entry(gate_key.clone()).or_insert_with(|| {
+        let slot = slots.entry(gate_key.clone()).or_insert_with(|| {
             Arc::new(DeviceSlot {
                 gate_key,
                 state: Arc::new(AsyncMutex::new(SlotState { entry: None })),
@@ -641,7 +757,14 @@ impl DriverPool {
                     last_activity: Instant::now(),
                 }),
             })
-        }))
+        });
+        SlotHandle::new(self, slot)
+    }
+
+    /// Number of slots: devices and browser settings with a warm driver, a lease, or someone waiting.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Acquire an exclusive [`LeaseGuard`] for the target device/config, reusing an existing warm
@@ -793,28 +916,21 @@ impl DriverPool {
         if !matches!(platform, "ios" | "android") {
             return ReleaseIdleOutcome::Busy;
         }
-        let in_flight = {
-            let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
-            if lc.shutting_down {
-                // Shutdown is already stopping every pooled driver.
-                return ReleaseIdleOutcome::NotPooled;
-            }
-            self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
-            self.touch_activity();
-            InFlightRelease {
-                pool: Arc::clone(self),
-            }
+        let Some(in_flight) = self.begin_release() else {
+            // Shutdown is already stopping every pooled driver.
+            return ReleaseIdleOutcome::NotPooled;
         };
+        self.touch_activity();
 
         let normalized = match platform {
             "ios" => device.trim().to_ascii_uppercase(),
             _ => device.trim().to_string(),
         };
-        let slots: Vec<Arc<DeviceSlot>> = {
+        let slots: Vec<SlotHandle> = {
             let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             map.iter()
                 .filter(|(k, _)| k.platform == platform && k.device == normalized)
-                .map(|(_, v)| Arc::clone(v))
+                .map(|(_, v)| SlotHandle::new(self, v))
                 .collect()
         };
         let mut guards = Vec::with_capacity(slots.len());
@@ -827,26 +943,94 @@ impl DriverPool {
 
         let mut drivers = Vec::new();
         for (slot, guard) in slots.iter().zip(guards.iter_mut()) {
-            if let Some(entry) = guard.entry.take() {
-                let mut snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
-                snap.driver = None;
-                snap.leased = false;
-                snap.lease_id = None;
-                snap.last_activity = Instant::now();
-                drivers.push(entry.driver);
-            }
+            drivers.extend(slot.take_idle_driver(guard));
         }
         if drivers.is_empty() {
             return ReleaseIdleOutcome::NotPooled;
         }
 
-        let teardown = tokio::spawn(async move {
+        let _ = Self::spawn_teardown(drivers, guards, slots, in_flight).await;
+        self.touch_activity();
+        ReleaseIdleOutcome::Released
+    }
+
+    /// Shuts down browsers that no client leases: those idle for longer than the TTL, and the least
+    /// recently used ones above the maximum. Teardown runs in the background, as for
+    /// [`Self::release_idle_device`]. Returns how many are being shut down.
+    ///
+    /// Does not count as activity, so it never keeps the daemon itself from expiring. Must be called
+    /// in a Tokio runtime.
+    pub fn evict_idle_web_sessions(self: &Arc<Self>) -> usize {
+        // Locked to the end, so that another eviction does not take the gates held here for leases.
+        let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        // Whoever has the gate of a slot is using it or about to. With the gate here, no lease can
+        // start before the decision, and later ones wait until the old browser is down.
+        let mut idle: Vec<_> = map
+            .values()
+            .filter(|slot| slot.gate_key.platform == "web")
+            .filter_map(|slot| {
+                let guard = Arc::clone(&slot.state).try_lock_owned().ok()?;
+                guard.entry.as_ref()?;
+                let snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
+                Some((snap.last_activity, slot, guard))
+            })
+            .collect();
+        idle.sort_by_key(|(last_activity, ..)| *last_activity);
+
+        let expired = idle
+            .iter()
+            .take_while(|(last_activity, ..)| last_activity.elapsed() >= self.web_idle_limits.ttl)
+            .count();
+        let surplus = idle.len().saturating_sub(self.web_idle_limits.max_sessions);
+        idle.truncate(expired.max(surplus));
+        if idle.is_empty() {
+            return 0;
+        }
+        let Some(in_flight) = self.begin_release() else {
+            return 0;
+        };
+
+        let mut drivers = Vec::with_capacity(idle.len());
+        let mut guards = Vec::with_capacity(idle.len());
+        let mut slots = Vec::with_capacity(idle.len());
+        for (_, slot, mut guard) in idle {
+            drivers.extend(slot.take_idle_driver(&mut guard));
+            guards.push(guard);
+            slots.push(SlotHandle::new(self, slot));
+        }
+        // Dropping a handle locks it, which a runtime that is shutting down does right in `spawn`.
+        drop(map);
+        let evicted = drivers.len();
+        drop(Self::spawn_teardown(drivers, guards, slots, in_flight));
+        evicted
+    }
+
+    /// Counts a release that shutdown has to wait for, or `None` if the pool is shutting down.
+    fn begin_release(self: &Arc<Self>) -> Option<InFlightRelease> {
+        let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        if lc.shutting_down {
+            return None;
+        }
+        self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
+        Some(InFlightRelease {
+            pool: Arc::clone(self),
+        })
+    }
+
+    fn spawn_teardown(
+        drivers: Vec<Arc<dyn PlatformDriver>>,
+        guards: Vec<OwnedMutexGuard<SlotState>>,
+        slots: Vec<SlotHandle>,
+        in_flight: InFlightRelease,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
             // Hold the slot gates until each driver (and its device lock) is fully down, so no
             // lease can recreate one on this device in between.
-            let _gates = guards;
             let _in_flight = in_flight;
-            // Concurrently, so a device with several slots (Web configurations) is down within
-            // one shutdown budget, inside the client deadline and daemon shutdown's wait.
+            let _slots = slots;
+            let _gates = guards;
+            // Concurrently, so several drivers are down within one shutdown budget, inside the
+            // client deadline and daemon shutdown's wait.
             let mut set = tokio::task::JoinSet::new();
             for driver in drivers {
                 set.spawn(async move {
@@ -854,10 +1038,7 @@ impl DriverPool {
                 });
             }
             while set.join_next().await.is_some() {}
-        });
-        let _ = teardown.await;
-        self.touch_activity();
-        ReleaseIdleOutcome::Released
+        })
     }
 
     async fn wait_for_in_flight_releases(&self, budget: Duration) {
@@ -874,13 +1055,9 @@ impl DriverPool {
         metadata: &DaemonMetadata,
         idle_timeout: Duration,
     ) -> DaemonStatusReport {
-        let slots: Vec<Arc<DeviceSlot>> = {
-            let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-            map.values().cloned().collect()
-        };
-
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         let mut sessions = Vec::new();
-        for slot in slots {
+        for slot in slots.values() {
             let snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ref driver) = snap.driver {
                 sessions.push(PooledSessionStatus {
@@ -900,6 +1077,7 @@ impl DriverPool {
                 });
             }
         }
+        drop(slots);
 
         DaemonStatusReport {
             running: true,

@@ -357,13 +357,13 @@ pub(crate) struct TempProfileDir {
 }
 
 impl TempProfileDir {
-    pub(crate) fn create() -> Result<Self> {
+    pub(crate) fn create(parent: &Path) -> Result<Self> {
         let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "deja-web-profile-{}-{seq}-{nanos:x}",
             std::process::id()
         ));
@@ -418,6 +418,8 @@ pub(crate) struct BrowserLaunchOptions {
     pub env: BTreeMap<String, String>,
     /// Cuts the browser itself off from the network. Only contexts with their own proxy get through.
     pub isolate_network: bool,
+    /// Used instead of `$TMPDIR`.
+    pub temp_dir: Option<PathBuf>,
 }
 
 /// Running Chromium child process with isolated process group (`pgid == pid`), continuously
@@ -444,7 +446,9 @@ impl ManagedBrowser {
             return Err(WebDriverError::Cancelled);
         }
 
-        let profile_dir = TempProfileDir::create()?;
+        let default_temp_dir = std::env::temp_dir();
+        let temp_dir = opts.temp_dir.as_ref().unwrap_or(&default_temp_dir);
+        let profile_dir = TempProfileDir::create(temp_dir)?;
         let started = Instant::now();
 
         let mut cmd = Command::new(&opts.executable);
@@ -494,6 +498,9 @@ impl ManagedBrowser {
 
         if let Some(path) = opts.env.get("PATH") {
             cmd.env("PATH", path);
+        }
+        if let Some(ref dir) = opts.temp_dir {
+            cmd.env("TMPDIR", dir);
         }
         if !opts.headless {
             for key in [

@@ -565,33 +565,75 @@ impl FileIdentity {
 /// Deletes a file this process created at `path`, a canonical path inside `canonical_root`.
 ///
 /// Refuses if a directory on the way became a symlink, or if the file is no longer the one recorded
-/// as `created`. A file that is already gone is fine.
+/// as `created`. A file that is already gone is fine. Errors never name `path`, so they can be logged.
 pub fn remove_created_file(
     canonical_root: &Path,
     path: &Path,
     created: FileIdentity,
 ) -> io::Result<()> {
-    let refuse = |why: &str| {
-        Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("not deleting {}: {why}", path.display()),
-        ))
-    };
+    match confined_created_entry(canonical_root, path, created)? {
+        None => Ok(()),
+        Some(meta) if meta.is_file() => fs::remove_file(path),
+        Some(_) => Err(refuse_removal("it is not a regular file")),
+    }
+}
+
+/// Deletes the directory recorded as `created` at `dir`, a canonical path inside `canonical_root`,
+/// if it is empty. Refuses in the same cases as [`remove_created_file`]. A directory that is already
+/// gone or not empty is fine.
+pub fn remove_created_dir(
+    canonical_root: &Path,
+    dir: &Path,
+    created: FileIdentity,
+) -> io::Result<()> {
+    match confined_created_entry(canonical_root, dir, created)? {
+        None => Ok(()),
+        Some(meta) if meta.is_dir() => match fs::remove_dir(dir) {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+                ) =>
+            {
+                Err(err)
+            }
+            _ => Ok(()),
+        },
+        Some(_) => Err(refuse_removal("it is not a directory")),
+    }
+}
+
+fn refuse_removal(why: &str) -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!("not deleting it: {why}"),
+    )
+}
+
+/// Metadata of what is at `path`, or `None` if nothing is. Fails unless it is still the entry recorded
+/// as `created` and no directory on the way became a symlink.
+fn confined_created_entry(
+    canonical_root: &Path,
+    path: &Path,
+    created: FileIdentity,
+) -> io::Result<Option<Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     let Some(parent) = path.parent() else {
-        return refuse("it has no parent directory");
+        return Err(refuse_removal("it has no parent directory"));
     };
     if !path_inside(canonical_root, path) || fs::canonicalize(parent)? != parent {
-        return refuse("its directory moved or leaves the workspace");
+        return Err(refuse_removal(
+            "its directory moved or leaves the workspace",
+        ));
     }
-    if !meta.file_type().is_file() || FileIdentity::from_metadata(&meta) != created {
-        return refuse("it was replaced by another file");
+    if FileIdentity::from_metadata(&meta) != created {
+        return Err(refuse_removal("it was replaced by something else"));
     }
-    fs::remove_file(path)
+    Ok(Some(meta))
 }
 
 /// Error returned when validating or removing gate evidence paths.
