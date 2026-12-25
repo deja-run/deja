@@ -6,8 +6,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deja_flow::{
@@ -69,6 +69,8 @@ struct Model {
     restore_delay: Option<Duration>,
     /// `inputText: cancel` cancels this caller token.
     cancel_on_input: Option<CancellationToken>,
+    /// Runs on `inputText: hook`.
+    on_hook: Option<Box<dyn Fn() + Send>>,
     logins: usize,
     snapshots: usize,
     restores: usize,
@@ -377,6 +379,10 @@ impl PlatformDriver for AppModel {
                 && let Some(token) = &m.cancel_on_input
             {
                 token.cancel();
+            } else if text == "hook"
+                && let Some(hook) = &m.on_hook
+            {
+                hook();
             }
         });
         ok()
@@ -618,6 +624,249 @@ async fn failure_after_restore_is_rerun_cold_and_invalidates() {
         CheckpointStatus::Created,
         "the checkpoint used by the failed attempt must be invalidated"
     );
+}
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G'];
+
+/// The checkpointed prefix, followed by `steps`.
+fn root_with(steps: &str) -> String {
+    format!(
+        "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n{steps}"
+    )
+}
+
+/// DEJA-95: the discarded attempt used to overwrite, and the fallback then to delete, a file that the
+/// cold replay never writes.
+#[tokio::test]
+async fn a_discarded_attempt_never_touches_existing_screenshots() {
+    let root = root_with(
+        "- inputText: break\n- runFlow:\n    when:\n      visible: Broken\n    commands:\n      - takeScreenshot: shots/broken\n      - takeScreenshot: new/broken\n      - inputText: hook\n- assertVisible: Home\n",
+    );
+    let fx = Fixture::new(&root, LOGIN_PLAIN);
+    let existing = fx.ws.0.join("shots/broken.png");
+    fs::create_dir(fx.ws.0.join("shots")).expect("shots");
+    fs::write(&existing, "keep").expect("existing");
+    let driver = AppModel::new();
+    assert_eq!(
+        status(&fx.run(&driver, true).await),
+        CheckpointStatus::Created
+    );
+
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let (hook_flag, during) = (Arc::clone(&hook_ran), existing.clone());
+    driver.with(|m| {
+        m.break_restored_state = true;
+        m.on_hook = Some(Box::new(move || {
+            assert_eq!(fs::read(&during).expect("existing"), b"keep");
+            hook_flag.store(true, Ordering::SeqCst);
+        }));
+    });
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "the attempt took the screenshots"
+    );
+    assert_eq!(fs::read(&existing).expect("existing"), b"keep");
+    assert!(!fx.ws.0.join("new").exists());
+    assert!(outcome.screenshots.is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_attempt_publishes_its_screenshots_in_order() {
+    let root = root_with("- takeScreenshot: shots/home\n- takeScreenshot: again\n");
+    let fx = Fixture::new(&root, LOGIN_PLAIN);
+    let files = [fx.ws.0.join("shots/home.png"), fx.ws.0.join("again.png")];
+    let driver = AppModel::new();
+    for expected in [CheckpointStatus::Created, CheckpointStatus::Hit] {
+        fs::write(&files[1], "old").expect("existing");
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected);
+        assert_eq!(outcome.screenshots, files);
+        for file in &files {
+            assert_eq!(fs::read(file).expect("screenshot"), PNG);
+        }
+    }
+
+    // MCP's private directory gets its files the same way.
+    let strict = fx.ws.0.join("private");
+    let outcome = fx
+        .run_with(&driver, true, |config| {
+            config.screenshot_dir = Some(strict.clone());
+            config.screenshot_confine_to_dir = true;
+            config.screenshot_no_clobber = true;
+        })
+        .await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Hit);
+    assert_eq!(
+        outcome.screenshots,
+        [strict.join("shots__home.png"), strict.join("again.png")]
+    );
+}
+
+/// The checks of a direct write run again when a staged screenshot is published.
+#[cfg(unix)]
+#[tokio::test]
+async fn publishing_refuses_paths_that_became_unsafe() {
+    let fx = Fixture::new(
+        &root_with("- takeScreenshot: shots/home\n- inputText: hook\n"),
+        LOGIN_PLAIN,
+    );
+    let outside = TempDir::new("outside");
+    let shots = fx.ws.0.join("shots");
+    let driver = AppModel::new();
+    let (link, target) = (shots.clone(), outside.0.clone());
+    driver.with(|m| {
+        m.on_hook = Some(Box::new(move || {
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        }));
+    });
+    let outcome = fx.run(&driver, true).await;
+    assert!(!outcome.passed);
+    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+    let failed = outcome.failed_step.as_ref().expect("failed step");
+    assert_eq!(failed.command, "takeScreenshot");
+    assert!(outcome.screenshots.is_empty());
+    assert_eq!(fs::read_dir(&outside.0).expect("outside").count(), 0);
+
+    // Without clobbering, a file that appears after the screenshot was taken stays as it is.
+    fs::remove_file(&shots).expect("unlink");
+    fs::create_dir(&shots).expect("shots");
+    let late = shots.join("home.png");
+    let hook_file = late.clone();
+    driver.with(|m| {
+        m.on_hook = Some(Box::new(move || {
+            fs::write(&hook_file, "keep").expect("late file");
+        }));
+    });
+    let outcome = fx
+        .run_with(&driver, true, |config| config.screenshot_no_clobber = true)
+        .await;
+    assert!(!outcome.passed);
+    assert_eq!(fs::read(&late).expect("late file"), b"keep");
+}
+
+/// A write that fails cold must fail at the same step in an attempt that only stages it, although a
+/// later step makes the path usable.
+#[tokio::test]
+async fn an_unusable_screenshot_path_fails_its_step_at_once() {
+    for (path, blocker) in [("home", "home.png"), ("shots/home", "shots")] {
+        let fx = Fixture::new(
+            &root_with(&format!(
+                "- takeScreenshot: {path}\n- inputText: hook\n- assertVisible: Home\n"
+            )),
+            LOGIN_PLAIN,
+        );
+        let blocker = fx.ws.0.join(blocker);
+        if path == "home" {
+            fs::create_dir(&blocker).expect("directory");
+        } else {
+            fs::write(&blocker, "keep").expect("file");
+        }
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let (flag, unblock) = (Arc::clone(&hook_ran), blocker.clone());
+        let driver = AppModel::new();
+        driver.with(|m| {
+            m.on_hook = Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                let _ = fs::remove_dir(&unblock);
+                let _ = fs::remove_file(&unblock);
+            }));
+        });
+        let cold = fx.run(&driver, false).await;
+        let outcome = fx.run(&driver, true).await;
+        assert!(!cold.passed && !outcome.passed, "{path}");
+        driver.with(|m| assert_eq!(m.snapshots, 1, "a checkpoint was in use"));
+        let (cold, failed) = (cold.failed_step.unwrap(), outcome.failed_step.unwrap());
+        assert_eq!(failed.command, "takeScreenshot", "{path}");
+        assert_eq!(failed.kind, cold.kind, "{path}");
+        assert!(!hook_ran.load(Ordering::SeqCst), "{path}");
+        assert!(blocker.exists());
+    }
+}
+
+/// The restored app takes screenshots that a cold run does not, and they cannot be saved.
+#[tokio::test]
+async fn screenshots_that_cannot_be_published_lead_to_a_cold_replay() {
+    for (last_shots, blocks_path) in [
+        // The hook puts a directory at the path after the screenshot was taken.
+        ("      - takeScreenshot: blocked\n", true),
+        // The first file is in the way of the second, which only shows once files are written.
+        (
+            "      - takeScreenshot: blocked\n      - takeScreenshot: blocked.png/inner\n",
+            false,
+        ),
+    ] {
+        let root = root_with(&format!(
+            "- inputText: break\n- runFlow:\n    when:\n      visible: Broken\n    commands:\n      - takeScreenshot: existing\n      - takeScreenshot: new/broken\n{last_shots}      - inputText: hook\n- assertNotVisible: Nowhere\n"
+        ));
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let existing = fx.ws.0.join("existing.png");
+        let blocked = fx.ws.0.join("blocked.png");
+        fs::write(&existing, "keep").expect("existing");
+        let driver = AppModel::new();
+        assert_eq!(
+            status(&fx.run(&driver, true).await),
+            CheckpointStatus::Created
+        );
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let (flag, block) = (Arc::clone(&hook_ran), blocked.clone());
+        driver.with(|m| {
+            m.break_restored_state = true;
+            m.on_hook = Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                if blocks_path {
+                    fs::create_dir(&block).expect("directory");
+                }
+            }));
+        });
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert!(hook_ran.load(Ordering::SeqCst));
+        assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+        let reason = outcome.checkpoint.unwrap().reason.unwrap();
+        assert!(reason.contains("could not be saved"), "{reason}");
+        assert!(outcome.screenshots.is_empty());
+        assert_eq!(fs::read(&existing).expect("existing"), b"keep");
+        assert!(!fx.ws.0.join("new").exists());
+        assert_eq!(blocked.exists(), blocks_path);
+    }
+}
+
+/// An attempt refuses any symlink in the path; the cold replay allows one that stays in the workspace.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_screenshot_directory_is_left_to_the_cold_replay() {
+    let fx = Fixture::new(&root_with("- takeScreenshot: shots/home\n"), LOGIN_PLAIN);
+    fs::create_dir(fx.ws.0.join("real")).expect("directory");
+    std::os::unix::fs::symlink(fx.ws.0.join("real"), fx.ws.0.join("shots")).expect("symlink");
+    let outcome = fx.run(&AppModel::new(), true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+    assert_eq!(
+        fs::read(fx.ws.0.join("real/home.png")).expect("screenshot"),
+        PNG
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_screenshot_path_fails_without_clobbering() {
+    let fx = Fixture::new(
+        &root_with("- takeScreenshot: home\n- takeScreenshot: home\n"),
+        LOGIN_PLAIN,
+    );
+    let outcome = fx
+        .run_with(&AppModel::new(), true, |config| {
+            config.screenshot_no_clobber = true;
+        })
+        .await;
+    assert!(!outcome.passed);
+    let message = &outcome.failed_step.expect("failed step").message;
+    assert!(message.contains("refusing to overwrite"), "{message}");
 }
 
 #[tokio::test]

@@ -909,6 +909,11 @@ pub enum ClientMessage {
     },
 }
 
+/// Daemons that do not report it have clients drop captures, as before.
+const fn default_can_drop_hierarchy_capture() -> bool {
+    true
+}
+
 /// Daemon-to-client NDJSON message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -935,6 +940,9 @@ pub enum ServerMessage {
         /// The same for the clipboard, location, orientation, and airplane mode ops.
         #[serde(default)]
         device_commands: bool,
+        /// [`deja_flow::PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
+        #[serde(default = "default_can_drop_hierarchy_capture")]
+        can_drop_hierarchy_capture: bool,
     },
     FactoryError(WireFactoryError),
     RpcResult {
@@ -1189,8 +1197,12 @@ mod tests {
             ServerMessage::LeaseAcquired {
                 checkpoints,
                 device_commands,
+                can_drop_hierarchy_capture,
                 ..
-            } => assert!(!checkpoints && !device_commands),
+            } => {
+                assert!(!checkpoints && !device_commands);
+                assert!(can_drop_hierarchy_capture);
+            }
             other => panic!("unexpected message: {other:?}"),
         }
     }

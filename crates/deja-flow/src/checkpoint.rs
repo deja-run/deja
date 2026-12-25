@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::driver::{UiHierarchy, UiNode};
 use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
+use crate::staging::{StagingDir, create_private_file};
 use crate::template::has_expression;
 
 /// Opt-in checkpoint configuration supplied by the composition root.
@@ -152,7 +153,7 @@ pub(crate) enum AttemptAbort {
 }
 
 /// Per-attempt checkpoint bookkeeping returned with the attempt outcome.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct AttemptInfo {
     pub key: Option<String>,
     pub status: Option<CheckpointStatus>,
@@ -160,6 +161,39 @@ pub(crate) struct AttemptInfo {
     pub abort: Option<AttemptAbort>,
     /// `true` once the app was relaunched on restored or snapshotted state.
     pub relaunched: bool,
+    /// Screenshots of an attempt that may still be discarded.
+    pub staged_screenshots: StagedScreenshots,
+}
+
+/// A `takeScreenshot` whose file is published only when its attempt is accepted.
+#[derive(Debug)]
+pub(crate) struct StagedScreenshot {
+    /// The path in the flow, with its extension. It is resolved and confined again on publishing.
+    pub raw_path: String,
+    /// The configured file, as resolved when the screenshot was taken.
+    pub target: PathBuf,
+    /// The PNG in the staging directory.
+    pub file: PathBuf,
+}
+
+/// Screenshots in a private temporary directory, which is removed on drop.
+#[derive(Debug, Default)]
+pub(crate) struct StagedScreenshots {
+    dir: Option<StagingDir>,
+    pub shots: Vec<StagedScreenshot>,
+}
+
+impl StagedScreenshots {
+    /// Writes `png` to a new private file and returns its path.
+    pub fn write(&mut self, png: &[u8]) -> std::io::Result<PathBuf> {
+        let dir = match self.dir {
+            Some(ref dir) => dir,
+            None => self.dir.insert(StagingDir::create("deja-shots")?),
+        };
+        let file = dir.path().join(format!("{}.png", self.shots.len()));
+        create_private_file(&file, png)?;
+        Ok(file)
+    }
 }
 
 impl AttemptInfo {

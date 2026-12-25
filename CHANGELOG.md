@@ -41,6 +41,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- On iOS, a slow screen capture before a tap no longer restarts the test runner. The tap waits for the capture and uses the position it shows.
+- `--checkpoints` no longer overwrites or deletes existing screenshots when a run is discarded and replayed.
 - `deja heal --apply` never replaces a file that appears at the path of its patch while it is being written.
 - `deja serve` refuses files over its size limit before it reads them.
 - `deja test` hides configured secrets in errors about finding the suite.

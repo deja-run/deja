@@ -887,6 +887,13 @@ pub trait PlatformDriver: Send + Sync {
         false
     }
 
+    /// Whether the future of [`Self::hierarchy`] can be dropped while it is in flight without
+    /// harming the session. When `false`, the driver ends every capture itself (for example with a
+    /// request timeout), and the pre-tap settle waits for that instead of dropping the capture.
+    fn can_drop_hierarchy_capture(&self) -> bool {
+        true
+    }
+
     /// Optional post-lease idle reset hook invoked asynchronously by the warm daemon after
     /// releasing a client lease when [`Self::needs_idle_reuse_prep`] returns `true`.
     fn prepare_idle_reuse<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {

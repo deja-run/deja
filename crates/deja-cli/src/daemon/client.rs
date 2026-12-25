@@ -463,6 +463,7 @@ impl DaemonClient {
                 warm_hit,
                 checkpoints,
                 device_commands,
+                can_drop_hierarchy_capture,
             } => Ok((
                 lease_id,
                 platform,
@@ -472,6 +473,7 @@ impl DaemonClient {
                 DaemonFeatures {
                     checkpoints,
                     device_commands,
+                    can_drop_hierarchy_capture,
                 },
             )),
             ServerMessage::FactoryError(wire_err) => Err(wire_err.into()),
@@ -610,12 +612,24 @@ fn static_platform_str(raw: &str) -> &'static str {
     }
 }
 
-/// Op groups that the daemon advertised in `LeaseAcquired`. An op it cannot decode would make it
-/// close the connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the daemon advertised in `LeaseAcquired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaemonFeatures {
+    /// Op groups that the daemon can decode. Any other op would make it close the connection.
     pub checkpoints: bool,
     pub device_commands: bool,
+    /// [`PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
+    pub can_drop_hierarchy_capture: bool,
+}
+
+impl Default for DaemonFeatures {
+    fn default() -> Self {
+        Self {
+            checkpoints: false,
+            device_commands: false,
+            can_drop_hierarchy_capture: true,
+        }
+    }
 }
 
 /// [`PlatformDriver`] proxy backed by a leased warm driver inside `deja daemon`.
@@ -731,6 +745,10 @@ impl PlatformDriver for DaemonDriver {
 
     fn is_daemon_backed(&self) -> bool {
         true
+    }
+
+    fn can_drop_hierarchy_capture(&self) -> bool {
+        self.features.can_drop_hierarchy_capture
     }
 
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
