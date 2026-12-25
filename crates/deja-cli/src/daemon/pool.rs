@@ -18,13 +18,18 @@ use crate::daemon::paths::DaemonMetadata;
 use crate::daemon::protocol::{
     DaemonStatusReport, PooledSessionStatus, absolutize_chrome_env_paths,
 };
-use crate::daemon::{ALLOWED_ANDROID_ENV_KEYS, ALLOWED_WEB_HEADFUL_ENV_KEYS};
+use crate::daemon::{
+    ALLOWED_ANDROID_ENV_KEYS, ALLOWED_WEB_HEADFUL_ENV_KEYS, DEFAULT_IDLE_TIMEOUT_SECS,
+};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 
 /// Bounded shutdown budget per pooled driver during graceful daemon shutdown or replacement.
 pub const DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded shutdown budget when evicting an aborted/dirty driver after an abrupt client disconnect.
 pub const DIRTY_DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many idle browsers stay warm. Every viewport, timeout or browser setting has its own, so a
+/// daemon in constant use would otherwise collect them without end.
+pub const MAX_IDLE_WEB_SESSIONS: usize = 4;
 const WEB_MAX_DRIVER_TIMEOUT_MS: u64 = 30_000;
 
 /// Canonical lease-gate key isolating concurrent callers by physical device or Web configuration.
@@ -308,6 +313,19 @@ struct DeviceSlot {
     meta: StdMutex<SlotSnapshot>,
 }
 
+impl DeviceSlot {
+    /// Takes the driver out of an unleased slot whose gate the caller holds.
+    fn take_idle_driver(&self, state: &mut SlotState) -> Option<Arc<dyn PlatformDriver>> {
+        let entry = state.entry.take()?;
+        let mut snap = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+        snap.driver = None;
+        snap.leased = false;
+        snap.lease_id = None;
+        snap.last_activity = Instant::now();
+        Some(entry.driver)
+    }
+}
+
 struct PoolLifecycle {
     shutting_down: bool,
 }
@@ -324,9 +342,28 @@ pub enum ReleaseIdleOutcome {
     Busy,
 }
 
+/// Which idle browsers a [`DriverPool`] keeps. iOS and Android have one session per device, which
+/// these limits never touch.
+#[derive(Debug, Clone, Copy)]
+pub struct WebIdleLimits {
+    pub max_sessions: usize,
+    /// How long a browser stays without a lease while others keep the daemon busy.
+    pub ttl: Duration,
+}
+
+impl Default for WebIdleLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: MAX_IDLE_WEB_SESSIONS,
+            ttl: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        }
+    }
+}
+
 /// Shared pool of warm [`PlatformDriver`] instances managed by the daemon.
 pub struct DriverPool {
     factory: Arc<dyn DriverFactory>,
+    web_idle_limits: WebIdleLimits,
     slots: StdMutex<BTreeMap<GateKey, Arc<DeviceSlot>>>,
     lifecycle: StdMutex<PoolLifecycle>,
     active_leases: AtomicUsize,
@@ -334,8 +371,8 @@ pub struct DriverPool {
     started_at: Instant,
     last_activity_ms: AtomicU64,
     shutdown_token: CancellationToken,
-    /// Idle-device releases whose driver teardown has not finished (DEJA-89); daemon shutdown
-    /// waits for them before reporting stopped.
+    /// Idle-device releases (DEJA-89) and evictions of idle browsers whose driver teardown has not
+    /// finished; daemon shutdown waits for them before reporting stopped.
     in_flight_releases: AtomicUsize,
 }
 
@@ -356,7 +393,7 @@ impl Drop for ActivityTicket {
     }
 }
 
-/// Counts one idle-device release until its driver teardown finishes.
+/// Counts one idle-device release or eviction until its driver teardown finishes.
 struct InFlightRelease {
     pool: Arc<DriverPool>,
 }
@@ -433,11 +470,12 @@ impl LeaseGuard {
             snap.last_activity = Instant::now();
         }
         let slot_guard = self.slot_guard.take();
-        let shutdown_token = self._ticket.pool.shutdown_token().clone();
-        if let Some(mut guard) = slot_guard
-            && self.driver.needs_idle_reuse_prep()
+        let pool = Arc::clone(&self._ticket.pool);
+        let shutdown_token = pool.shutdown_token().clone();
+        if self.driver.needs_idle_reuse_prep()
             && !shutdown_token.is_cancelled()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Some(mut guard) = slot_guard
         {
             let driver = Arc::clone(&self.driver);
             let slot = Arc::clone(&self.slot);
@@ -458,7 +496,12 @@ impl LeaseGuard {
                     }
                 }
                 drop(guard);
+                // Not before: a slot whose gate is taken does not count as idle.
+                pool.evict_idle_web_sessions();
             });
+        } else {
+            drop(slot_guard);
+            pool.evict_idle_web_sessions();
         }
     }
 
@@ -526,8 +569,17 @@ impl Drop for AbortOnDrop {
 impl DriverPool {
     #[must_use]
     pub fn new(factory: Arc<dyn DriverFactory>) -> Arc<Self> {
+        Self::with_web_idle_limits(factory, WebIdleLimits::default())
+    }
+
+    #[must_use]
+    pub fn with_web_idle_limits(
+        factory: Arc<dyn DriverFactory>,
+        web_idle_limits: WebIdleLimits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             factory,
+            web_idle_limits,
             slots: StdMutex::new(BTreeMap::new()),
             lifecycle: StdMutex::new(PoolLifecycle {
                 shutting_down: false,
@@ -793,18 +845,11 @@ impl DriverPool {
         if !matches!(platform, "ios" | "android") {
             return ReleaseIdleOutcome::Busy;
         }
-        let in_flight = {
-            let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
-            if lc.shutting_down {
-                // Shutdown is already stopping every pooled driver.
-                return ReleaseIdleOutcome::NotPooled;
-            }
-            self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
-            self.touch_activity();
-            InFlightRelease {
-                pool: Arc::clone(self),
-            }
+        let Some(in_flight) = self.begin_release() else {
+            // Shutdown is already stopping every pooled driver.
+            return ReleaseIdleOutcome::NotPooled;
         };
+        self.touch_activity();
 
         let normalized = match platform {
             "ios" => device.trim().to_ascii_uppercase(),
@@ -827,26 +872,88 @@ impl DriverPool {
 
         let mut drivers = Vec::new();
         for (slot, guard) in slots.iter().zip(guards.iter_mut()) {
-            if let Some(entry) = guard.entry.take() {
-                let mut snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
-                snap.driver = None;
-                snap.leased = false;
-                snap.lease_id = None;
-                snap.last_activity = Instant::now();
-                drivers.push(entry.driver);
-            }
+            drivers.extend(slot.take_idle_driver(guard));
         }
         if drivers.is_empty() {
             return ReleaseIdleOutcome::NotPooled;
         }
 
-        let teardown = tokio::spawn(async move {
+        let _ = Self::spawn_teardown(drivers, guards, in_flight).await;
+        self.touch_activity();
+        ReleaseIdleOutcome::Released
+    }
+
+    /// Shuts down browsers that no client leases: those idle for longer than the TTL, and the least
+    /// recently used ones above the maximum. Teardown runs in the background, as for
+    /// [`Self::release_idle_device`]. Returns how many are being shut down.
+    ///
+    /// Does not count as activity, so it never keeps the daemon itself from expiring. Must be called
+    /// in a Tokio runtime.
+    pub fn evict_idle_web_sessions(self: &Arc<Self>) -> usize {
+        // Locked to the end, so that another eviction does not take the gates held here for leases.
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        // Whoever has the gate of a slot is using it or about to. With the gate here, no lease can
+        // start before the decision, and later ones wait until the old browser is down.
+        let mut idle: Vec<_> = slots
+            .values()
+            .filter(|slot| slot.gate_key.platform == "web")
+            .filter_map(|slot| {
+                let guard = Arc::clone(&slot.state).try_lock_owned().ok()?;
+                guard.entry.as_ref()?;
+                let snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
+                Some((snap.last_activity, slot, guard))
+            })
+            .collect();
+        idle.sort_by_key(|(last_activity, ..)| *last_activity);
+
+        let expired = idle
+            .iter()
+            .take_while(|(last_activity, ..)| last_activity.elapsed() >= self.web_idle_limits.ttl)
+            .count();
+        let surplus = idle.len().saturating_sub(self.web_idle_limits.max_sessions);
+        idle.truncate(expired.max(surplus));
+        if idle.is_empty() {
+            return 0;
+        }
+        let Some(in_flight) = self.begin_release() else {
+            return 0;
+        };
+
+        let mut drivers = Vec::with_capacity(idle.len());
+        let mut guards = Vec::with_capacity(idle.len());
+        for (_, slot, mut guard) in idle {
+            drivers.extend(slot.take_idle_driver(&mut guard));
+            guards.push(guard);
+        }
+        let evicted = drivers.len();
+        drop(Self::spawn_teardown(drivers, guards, in_flight));
+        evicted
+    }
+
+    /// Counts a release that shutdown has to wait for, or `None` if the pool is shutting down.
+    fn begin_release(self: &Arc<Self>) -> Option<InFlightRelease> {
+        let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        if lc.shutting_down {
+            return None;
+        }
+        self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
+        Some(InFlightRelease {
+            pool: Arc::clone(self),
+        })
+    }
+
+    fn spawn_teardown(
+        drivers: Vec<Arc<dyn PlatformDriver>>,
+        guards: Vec<OwnedMutexGuard<SlotState>>,
+        in_flight: InFlightRelease,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
             // Hold the slot gates until each driver (and its device lock) is fully down, so no
             // lease can recreate one on this device in between.
             let _gates = guards;
             let _in_flight = in_flight;
-            // Concurrently, so a device with several slots (Web configurations) is down within
-            // one shutdown budget, inside the client deadline and daemon shutdown's wait.
+            // Concurrently, so several drivers are down within one shutdown budget, inside the
+            // client deadline and daemon shutdown's wait.
             let mut set = tokio::task::JoinSet::new();
             for driver in drivers {
                 set.spawn(async move {
@@ -854,10 +961,7 @@ impl DriverPool {
                 });
             }
             while set.join_next().await.is_some() {}
-        });
-        let _ = teardown.await;
-        self.touch_activity();
-        ReleaseIdleOutcome::Released
+        })
     }
 
     async fn wait_for_in_flight_releases(&self, budget: Duration) {

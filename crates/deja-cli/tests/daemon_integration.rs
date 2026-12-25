@@ -34,7 +34,9 @@ use deja_cli::daemon::paths::{
     connect_verified, current_uid, probe_daemon_lock_held, read_daemon_metadata,
     write_daemon_metadata,
 };
-use deja_cli::daemon::pool::{DriverPool, ReleaseIdleOutcome};
+use deja_cli::daemon::pool::{
+    DriverPool, MAX_IDLE_WEB_SESSIONS, ReleaseIdleOutcome, WebIdleLimits,
+};
 use deja_cli::daemon::protocol::{ClientMessage, DriverOp, WireDriverContext};
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
@@ -142,6 +144,8 @@ struct DaemonMockDriver {
     shutdown_completed: Arc<AtomicUsize>,
     /// If `true`, typing through `act_and_observe` fails with `NoKeyboardFocus`.
     no_keyboard_focus: bool,
+    /// If `true`, resets in the background after a lease, as `WebDriver` does.
+    idle_reuse_prep: bool,
 }
 
 impl DaemonMockDriver {
@@ -172,6 +176,7 @@ impl DaemonMockDriver {
             shutdown_delay_ms: Arc::new(AtomicU64::new(0)),
             shutdown_completed: Arc::new(AtomicUsize::new(0)),
             no_keyboard_focus: false,
+            idle_reuse_prep: false,
         }
     }
 
@@ -580,6 +585,17 @@ impl PlatformDriver for DaemonMockDriver {
         Box::pin(async move {
             self.record("check_app_crash");
             Ok(self.crash_signal.lock().unwrap().clone())
+        })
+    }
+
+    fn needs_idle_reuse_prep(&self) -> bool {
+        self.idle_reuse_prep
+    }
+
+    fn prepare_idle_reuse<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(())
         })
     }
 
@@ -3650,4 +3666,414 @@ async fn daemon_that_predates_build_ids_is_never_stopped() {
     );
     legacy.abort();
     let _ = legacy.await;
+}
+
+// ---------------------------------------------------------------------------
+// DEJA-90: idle browsers are limited
+// ---------------------------------------------------------------------------
+
+/// A Web context with its own browser per `width`.
+fn web_ctx(width: u32) -> DriverContext {
+    let mut ctx = sample_ctx("web", "chromium", "http://127.0.0.1:4174");
+    ctx.screen_size = Some(json!(format!("{width}x720")));
+    ctx
+}
+
+/// A pool of mock drivers, and which of them were shut down, by order of creation.
+struct LimitedPool {
+    pool: Arc<DriverPool>,
+    factory: Arc<DaemonMockFactory>,
+}
+
+impl LimitedPool {
+    fn new(limits: WebIdleLimits, idle_reuse_prep: bool) -> Self {
+        let factory = DaemonMockFactory::new(Arc::new(move |ctx, _| {
+            let mut driver =
+                DaemonMockDriver::new(if ctx.platform == "web" { "web" } else { "ios" });
+            driver.idle_reuse_prep = idle_reuse_prep;
+            driver
+        }));
+        let pool = DriverPool::with_web_idle_limits(
+            Arc::clone(&factory) as Arc<dyn DriverFactory>,
+            limits,
+        );
+        Self { pool, factory }
+    }
+
+    async fn lease(&self, ctx: &DriverContext) -> deja_cli::daemon::pool::LeaseGuard {
+        let cancel = CancellationToken::new();
+        self.pool.acquire_lease(ctx, &cancel).await.unwrap()
+    }
+
+    async fn use_once(&self, ctx: &DriverContext) {
+        self.lease(ctx).await.release_clean().await;
+    }
+
+    fn shut_down(&self) -> Vec<usize> {
+        let drivers = self.factory.created_drivers.lock().unwrap();
+        (0..drivers.len())
+            .filter(|&at| drivers[at].shutdown_completed.load(Ordering::SeqCst) > 0)
+            .collect()
+    }
+
+    async fn wait_for_shut_down(&self, expected: &[usize]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.shut_down() != expected && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(self.shut_down(), expected);
+    }
+}
+
+#[tokio::test]
+async fn deja90_least_recently_used_idle_browsers_are_evicted_above_the_limit() {
+    for idle_reuse_prep in [false, true] {
+        let limits = WebIdleLimits {
+            max_sessions: 2,
+            ttl: Duration::from_secs(3600),
+        };
+        let limited = LimitedPool::new(limits, idle_reuse_prep);
+        let ios = sample_ctx(
+            "ios",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "dev.deja.app",
+        );
+        // 0 is idle and 1 in use, both longer than any other, but neither may be evicted.
+        limited.use_once(&ios).await;
+        let active = limited.lease(&web_ctx(1000)).await;
+
+        limited.use_once(&web_ctx(1002)).await;
+        limited.use_once(&web_ctx(1003)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(limited.shut_down().is_empty(), "at the limit");
+
+        // Using 2 again makes 3 the least recently used one.
+        limited.use_once(&web_ctx(1002)).await;
+        limited.use_once(&web_ctx(1004)).await;
+        limited.wait_for_shut_down(&[3]).await;
+
+        // Its next user gets a new browser, and 2 has to go.
+        let again = limited.lease(&web_ctx(1003)).await;
+        assert!(!again.warm_hit());
+        assert_eq!(limited.shut_down(), [3], "leases do not count");
+        again.release_clean().await;
+        limited.wait_for_shut_down(&[2, 3]).await;
+
+        assert!(limited.lease(&web_ctx(1004)).await.warm_hit());
+        active.release_clean().await;
+        assert!(limited.lease(&ios).await.warm_hit());
+    }
+}
+
+#[tokio::test]
+async fn deja90_browsers_idle_past_their_ttl_are_evicted() {
+    let limits = WebIdleLimits {
+        max_sessions: 10,
+        ttl: Duration::from_millis(200),
+    };
+    let limited = LimitedPool::new(limits, false);
+    let ios = sample_ctx(
+        "ios",
+        "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+        "dev.deja.app",
+    );
+    limited.use_once(&ios).await;
+    let active = limited.lease(&web_ctx(1001)).await;
+    limited.use_once(&web_ctx(1002)).await;
+    assert_eq!(limited.pool.evict_idle_web_sessions(), 0);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let idle_before = limited.pool.idle_elapsed();
+    assert_eq!(limited.pool.evict_idle_web_sessions(), 1);
+    assert!(
+        limited.pool.idle_elapsed() >= idle_before,
+        "an eviction must not keep the daemon alive"
+    );
+    limited.wait_for_shut_down(&[2]).await;
+    assert_eq!(limited.pool.evict_idle_web_sessions(), 0);
+    active.release_clean().await;
+}
+
+#[tokio::test]
+async fn deja90_shutdown_waits_for_an_eviction_and_the_evicted_slot_stays_locked() {
+    let limits = WebIdleLimits {
+        max_sessions: 0,
+        ttl: Duration::from_secs(3600),
+    };
+    let limited = LimitedPool::new(limits, false);
+    let lease = limited.lease(&web_ctx(1000)).await;
+    limited.factory.created_drivers.lock().unwrap()[0]
+        .shutdown_delay_ms
+        .store(300, Ordering::SeqCst);
+    lease.release_clean().await;
+    assert!(
+        limited.shut_down().is_empty(),
+        "teardown runs in the background"
+    );
+
+    // A new lease of the same browser settings starts only when the old browser is gone.
+    let next = limited.lease(&web_ctx(1000)).await;
+    assert!(!next.warm_hit());
+    assert_eq!(limited.shut_down(), [0]);
+
+    limited.factory.created_drivers.lock().unwrap()[1]
+        .shutdown_delay_ms
+        .store(300, Ordering::SeqCst);
+    next.release_clean().await;
+    limited.pool.shutdown_all_drivers().await;
+    assert_eq!(limited.shut_down(), [0, 1]);
+}
+
+/// The daemon as a whole stays in use, so only the slot's own TTL can end the idle browser.
+#[tokio::test]
+async fn deja90_busy_daemon_evicts_browsers_past_the_idle_timeout_and_above_the_limit() {
+    let dir = ShortDaemonDir::new("d90-ttl");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("web")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(server.run(stop.clone()));
+    let client = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let active = client.create(&web_ctx(1000), &cancel).await.unwrap();
+    for at in 1..=MAX_IDLE_WEB_SESSIONS as u32 + 1 {
+        let idle = client.create(&web_ctx(1000 + at), &cancel).await.unwrap();
+        idle.shutdown().await.unwrap();
+    }
+
+    let control = DaemonClient::connect(&paths).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = control.status(&cancel).await.unwrap();
+        assert!(status.pooled_sessions >= 1, "the leased browser is gone");
+        if status.pooled_sessions == 1 {
+            assert!(status.sessions[0].leased);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    active.ensure_session(&cancel).await.unwrap();
+    active.shutdown().await.unwrap();
+    stop.cancel();
+    task.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// DEJA-91: files, environment and temporary directory of the daemon
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn deja91_files_that_no_daemon_wrote_are_never_deleted() {
+    let foreign_json = r#"{"version": "1.0", "name": "someone else's settings"}"#;
+    for (name, content) in [
+        ("deja.tmp", "notes"),
+        ("deja.sock", "notes"),
+        ("daemon.json", "notes"),
+        ("daemon.json", foreign_json),
+        ("daemon.json", ""),
+    ] {
+        let dir = ShortDaemonDir::new("d91-keep");
+        let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+        fs::create_dir(dir.path()).unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join(name);
+        fs::write(&file, content).unwrap();
+        // A real leftover next to it.
+        let stale_socket = dir.path().join("deja.sock");
+        if name != "deja.sock" {
+            drop(StdUnixListener::bind(&stale_socket).unwrap());
+            fs::set_permissions(&stale_socket, Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+        let err = DaemonServer::bind(
+            paths.clone(),
+            factory as Arc<dyn DriverFactory>,
+            Duration::from_secs(60),
+        )
+        .err()
+        .expect("must not start");
+        assert!(err.to_string().contains(name), "{name}: {err}");
+        for command in ["start", "status", "stop"] {
+            let out = deja_bin_with_daemon(dir.path())
+                .args(["daemon", command, "--json"])
+                .output()
+                .unwrap();
+            // Only a starting daemon uses `deja.tmp`.
+            if name == "deja.tmp" && command != "start" {
+                assert_eq!(out.status.code(), Some(0), "{command}: {out:?}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(1), "{name} {command}: {out:?}");
+            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains(name), "{name} {command}: {message}");
+            assert!(stale_socket.exists(), "{name} {command}: partly cleaned up");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), content, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn deja91_leftovers_of_a_killed_daemon_are_replaced() {
+    let dir = ShortDaemonDir::new("d91-stale");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let lock = acquire_daemon_lock(&paths).unwrap().expect("lock");
+    for name in ["deja.tmp", "deja.sock"] {
+        drop(StdUnixListener::bind(dir.path().join(name)).unwrap());
+    }
+    fs::set_permissions(&paths.socket, Permissions::from_mode(0o600)).unwrap();
+    let meta = DaemonMetadata {
+        version: "0.1.0".to_string(),
+        pid: 999_999,
+        uid: current_uid().unwrap(),
+        socket_path: paths.socket.to_string_lossy().into_owned(),
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        idle_timeout_secs: 300,
+        proc_start_time: None,
+        build_id: None,
+    };
+    write_daemon_metadata(&paths, &meta).unwrap();
+    drop(lock);
+
+    let info = start_deja_daemon(&paths, &BTreeMap::new()).await.unwrap();
+    assert!(info.started);
+    assert!(!dir.path().join("deja.tmp").exists());
+    assert_eq!(read_daemon_metadata(&paths).unwrap().pid, info.pid);
+}
+
+#[tokio::test]
+async fn deja91_every_caller_sends_its_own_deja_home() {
+    let dir = ShortDaemonDir::new("d91-home");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths,
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(server.run(stop.clone()));
+    let client = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let mut with_home = sample_ctx(
+        "ios",
+        "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+        "dev.deja.app",
+    );
+    with_home
+        .env
+        .insert("DEJA_HOME".to_string(), "/caller/a".to_string());
+    // The second caller has no `DEJA_HOME`, so it must get its default, not that of the daemon.
+    let mut without_home = with_home.clone();
+    without_home.env.remove("DEJA_HOME");
+    for ctx in [&with_home, &without_home] {
+        let driver = client.create(ctx, &CancellationToken::new()).await.unwrap();
+        driver.shutdown().await.unwrap();
+    }
+    stop.cancel();
+    task.await.unwrap();
+
+    let homes: Vec<_> = factory
+        .received_contexts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|ctx| ctx.deja_home.clone())
+        .collect();
+    let default_home = deja_driver_ios::resolve_deja_home(None).unwrap();
+    assert_eq!(
+        homes,
+        [Some(PathBuf::from("/caller/a")), Some(default_home)]
+    );
+}
+
+/// Chromium binds `$TMPDIR/.org.chromium.Chromium.XXXXXX/SingletonSocket`, which does not fit below the
+/// longest daemon directories.
+#[tokio::test]
+async fn deja91_long_daemon_directories_give_browsers_a_short_temp_dir() {
+    let base = ShortDaemonDir::new("d91-tmp");
+    fs::create_dir(base.path()).unwrap();
+    let chrome = base.path().join("chrome.sh");
+    let seen = base.path().join("seen");
+    fs::write(
+        &chrome,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'Chromium 158.0.0.1'; exit 0; }}\n\
+             printf '%s\\n' \"$TMPDIR\" \"$@\" > '{seen}.new'\n\
+             ls -ld \"$TMPDIR\" >> '{seen}.new'\n\
+             mkdir \"$TMPDIR/.org.chromium.Chromium.abcdef\"\n\
+             mv '{seen}.new' '{seen}'\nexit 3\n",
+            seen = seen.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&chrome);
+
+    let dir_len = 90 - base.path().as_os_str().len() - 1;
+    for (dir, long) in [
+        (base.path().join("d".repeat(dir_len)), true),
+        (base.path().join("d"), false),
+    ] {
+        let paths = DaemonPaths::from_dir(dir.clone()).unwrap();
+        start_deja_daemon(&paths, &BTreeMap::new()).await.unwrap();
+        let client = DaemonDriverFactory::with_daemon_dir(
+            Arc::new(RealDriverFactory) as Arc<dyn DriverFactory>,
+            dir.clone(),
+            false,
+        );
+        let mut ctx = web_ctx(1280);
+        ctx.env.insert(
+            "DEJA_CHROME".to_string(),
+            chrome.to_string_lossy().into_owned(),
+        );
+        // A client cannot choose the directory.
+        ctx.env.insert(
+            "DEJA_BROWSER_TEMP_DIR".to_string(),
+            base.path().to_string_lossy().into_owned(),
+        );
+        let cancel = CancellationToken::new();
+        let driver = client.create(&ctx, &cancel).await.unwrap();
+        driver
+            .ensure_session(&cancel)
+            .await
+            .expect_err("the mock browser exits");
+        let seen_text = fs::read_to_string(&seen).unwrap();
+        fs::remove_file(&seen).unwrap();
+        let temp_dir = PathBuf::from(seen_text.lines().next().unwrap());
+        assert!(
+            seen_text.contains(&format!("--user-data-dir={}/", temp_dir.display())),
+            "{seen_text}"
+        );
+        if long {
+            assert_eq!(temp_dir.parent(), Some(Path::new("/tmp")));
+            assert!(temp_dir.as_os_str().len() <= 57, "{}", temp_dir.display());
+            assert!(seen_text.contains("drwx------"), "{seen_text}");
+            assert!(temp_dir.is_dir());
+        } else {
+            assert_eq!(temp_dir, dir);
+        }
+        drop(driver);
+
+        let stopped = deja_bin_with_daemon(&dir)
+            .args(["daemon", "stop"])
+            .output()
+            .unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+        assert_eq!(temp_dir.exists(), !long, "{}", temp_dir.display());
+    }
 }

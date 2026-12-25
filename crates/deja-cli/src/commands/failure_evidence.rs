@@ -3,6 +3,7 @@
 //!
 //! Saving is best effort. Nothing here changes how the attempt failed or how it is classified.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -300,26 +301,44 @@ fn redact_crash_json(value: &Value, redaction: &RedactionContext) -> Value {
             .collect(),
         Value::Object(fields) => {
             let mut redacted = Map::with_capacity(fields.len());
+            let mut next_copy = HashMap::new();
             for (key, field) in fields {
                 let field = if is_json_secret_key(key) && (field.is_string() || field.is_number()) {
                     "<redacted>".into()
                 } else {
                     redact_crash_json(field, redaction)
                 };
-                // Keys that differ only in the secret become equal; number them to keep every field.
-                let key = redaction.redact_str(key);
-                let mut unique = key.clone();
-                let mut copy = 2;
-                while redacted.contains_key(&unique) {
-                    unique = format!("{key} ({copy})");
-                    copy += 1;
-                }
-                redacted.insert(unique, field);
+                let key = unique_key(&redacted, redaction.redact_str(key), &mut next_copy);
+                redacted.insert(key, field);
             }
             Value::Object(redacted)
         }
         Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
     }
+}
+
+/// Keys that differ only in the secret become equal; this numbers them to keep every field.
+///
+/// `next_copy` holds the next number to try for each key that collided. Starting over at 2 every time
+/// would take quadratic time in a report with many such keys.
+fn unique_key(
+    fields: &Map<String, Value>,
+    key: String,
+    next_copy: &mut HashMap<String, usize>,
+) -> String {
+    if !fields.contains_key(&key) {
+        return key;
+    }
+    let mut copy = next_copy.get(&key).copied().unwrap_or(2);
+    let unique = loop {
+        let candidate = format!("{key} ({copy})");
+        copy += 1;
+        if !fields.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    next_copy.insert(key, copy);
+    unique
 }
 
 fn number_may_hold_secret(number: &Number, redaction: &RedactionContext) -> bool {
@@ -386,5 +405,180 @@ mod tests {
             report["harmless"],
             json!([0, 42, -7, 1.5, u64::MAX, true, null])
         );
+    }
+
+    #[test]
+    fn colliding_keys_continue_numbering_instead_of_starting_over() {
+        let mut next_copy = HashMap::new();
+        let mut fields = Map::new();
+        let mut add = |fields: &mut Map<String, Value>, key: &str| {
+            let unique = unique_key(fields, key.to_string(), &mut next_copy);
+            fields.insert(unique.clone(), Value::Null);
+            unique
+        };
+        fields.insert("k (3)".to_string(), Value::Null);
+        assert_eq!(add(&mut fields, "k"), "k");
+        assert_eq!(add(&mut fields, "k"), "k (2)");
+        assert_eq!(add(&mut fields, "k"), "k (4)", "taken by a real key");
+        // A search from 2 would find the gap again.
+        fields.remove("k (2)");
+        assert_eq!(add(&mut fields, "k"), "k (5)");
+        // Every key has its own numbers.
+        assert_eq!(add(&mut fields, "other"), "other");
+        assert_eq!(add(&mut fields, "other"), "other (2)");
+    }
+
+    #[test]
+    fn many_colliding_crash_report_keys_all_keep_their_fields() {
+        // Each key spells a number in two secrets that are masked alike.
+        const BITS: usize = 11;
+        let fields: Map<String, Value> = (0..1_usize << BITS)
+            .map(|n| {
+                let words: Vec<_> = (0..BITS)
+                    .map(|bit| ["hunter2-horse", "4815162342"][n >> bit & 1])
+                    .collect();
+                (words.join(" "), true.into())
+            })
+            .collect();
+        let report = redact(&Value::Object(fields).to_string());
+        let mask = ["<redacted-fixture-value>"; BITS].join(" ");
+        assert_eq!(report.as_object().unwrap().len(), 1 << BITS);
+        assert_eq!(report[&mask], true);
+        assert_eq!(report[format!("{mask} ({})", 1 << BITS)], true);
+    }
+
+    /// A workspace with the evidence of one run in `.deja/reports/failures/run/`.
+    #[cfg(unix)]
+    struct EvidenceWorkspace {
+        base: std::path::PathBuf,
+        root: std::path::PathBuf,
+        evidence: RunEvidence,
+    }
+
+    #[cfg(unix)]
+    impl EvidenceWorkspace {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "deja-evidence-{tag}-{}",
+                crate::fs_safe::temp_nonce()
+            ));
+            std::fs::create_dir_all(base.join("workspace")).unwrap();
+            let base = base.canonicalize().unwrap();
+            let root = base.join("workspace");
+            let evidence = RunEvidence::new(&root, ".deja/reports/run.json", None);
+            evidence
+                .files
+                .create("failure-attempt-1-trace.json", b"{}")
+                .unwrap();
+            Self {
+                base,
+                root,
+                evidence,
+            }
+        }
+
+        /// Cancels the run and returns what was logged.
+        fn cancel(&mut self) -> String {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = Arc::clone(&log);
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || LogWriter(Arc::clone(&writer)))
+                .finish();
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            tracing::subscriber::with_default(subscriber, || {
+                self.evidence.settle(&mut [], &cancel);
+            });
+            let bytes = log.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EvidenceWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[cfg(unix)]
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(unix)]
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_removes_the_evidence_and_its_directory() {
+        let mut ws = EvidenceWorkspace::new("clean");
+        assert!(ws.root.join(EVIDENCE_ROOT).join("run").is_dir());
+        assert_eq!(ws.cancel(), "");
+        assert!(ws.root.join(EVIDENCE_ROOT).is_dir());
+        assert!(!ws.root.join(EVIDENCE_ROOT).join("run").exists());
+
+        // Someone else's file keeps the directory, silently.
+        let mut ws = EvidenceWorkspace::new("shared");
+        let other = ws.root.join(EVIDENCE_ROOT).join("run/notes.txt");
+        std::fs::write(&other, "mine").unwrap();
+        assert_eq!(ws.cancel(), "");
+        assert_eq!(
+            std::fs::read_dir(other.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_never_removes_a_directory_behind_a_swapped_ancestor() {
+        let mut ws = EvidenceWorkspace::new("swap");
+        let outside = ws.base.join("outside");
+        std::fs::create_dir_all(outside.join("run")).unwrap();
+        let failures = ws.root.join(EVIDENCE_ROOT);
+        std::fs::rename(&failures, ws.base.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &failures).unwrap();
+
+        let log = ws.cancel();
+        assert!(outside.join("run").is_dir(), "deleted outside: {log}");
+        assert!(log.contains("leaves the workspace"), "{log}");
+        assert!(!log.contains(ws.base.to_str().unwrap()), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_keeps_replaced_entries_and_logs_no_paths() {
+        let mut ws = EvidenceWorkspace::new("replaced");
+        let run = ws.root.join(EVIDENCE_ROOT).join("run");
+        std::fs::rename(&run, ws.base.join("moved")).unwrap();
+        // The same names, but not what this run created.
+        std::fs::create_dir(&run).unwrap();
+
+        let log = ws.cancel();
+        assert!(run.is_dir(), "deleted a directory of someone else: {log}");
+        assert!(log.contains("replaced by something else"), "{log}");
+
+        std::fs::remove_dir(&run).unwrap();
+        let mut ws = EvidenceWorkspace::new("replaced-file");
+        let file = ws
+            .root
+            .join(EVIDENCE_ROOT)
+            .join("run/failure-attempt-1-trace.json");
+        std::fs::rename(&file, ws.base.join("moved.json")).unwrap();
+        std::fs::write(&file, "someone else's").unwrap();
+        let log = ws.cancel();
+        assert!(file.is_file());
+        assert!(log.contains("could not delete a file"), "{log}");
+        for private in [ws.base.to_str().unwrap(), "/Users/", "/home/", "/Volumes/"] {
+            assert!(!log.contains(private), "{private} in {log}");
+        }
     }
 }
