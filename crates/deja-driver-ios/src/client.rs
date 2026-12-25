@@ -142,6 +142,8 @@ pub fn compute_hierarchy_hash(nodes: &[HierarchyNode]) -> String {
         value: n.value.as_deref(),
         placeholder_value: n.placeholder_value.as_deref(),
         enabled: n.enabled,
+        // XCTest reports it only in `value`, which is hashed.
+        checked: false,
         selected: n.selected,
         has_focus: n.has_focus,
         hittable: n.hittable,

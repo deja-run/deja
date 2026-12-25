@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,9 @@ pub fn is_wireless_or_tcp_serial(serial: &str) -> bool {
         || serial.contains("._adb._tcp.")
 }
 
+/// Start of an `ADB_SERVER_SOCKET` that names a Unix socket file.
+pub const ADB_SOCKET_FILE_PREFIX: &str = "localfilesystem:";
+
 static MEDIA_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Parsed device line from `adb devices -l`, optionally enriched with verified `ro.serialno`.
@@ -78,57 +82,148 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
 }
 
 /// `path` without symlinks. The socket may not exist yet, so this resolves the nearest directory that does
-/// and keeps the rest of the path.
+/// and keeps the rest of the path. A symlink to a missing file is followed too: the path must not change
+/// once the server creates the socket.
 fn resolve_socket_path(path: &Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    path.ancestors()
-        .find_map(|ancestor| {
-            let resolved = fs::canonicalize(ancestor).ok()?;
+    // As in the kernel, which gives up on a symlink loop.
+    const MAX_DANGLING_LINKS: usize = 40;
+    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..MAX_DANGLING_LINKS {
+        let Some((dir, rest)) = path.ancestors().find_map(|ancestor| {
             let rest = path.strip_prefix(ancestor).ok()?;
-            // Joining an empty path would add a trailing slash.
-            Some(if rest.as_os_str().is_empty() {
-                resolved
-            } else {
-                resolved.join(rest)
-            })
-        })
-        .unwrap_or(path)
+            Some((fs::canonicalize(ancestor).ok()?, rest))
+        }) else {
+            break;
+        };
+        let mut below = rest.components();
+        let Some(first) = below.next() else {
+            return dir;
+        };
+        let Ok(target) = fs::read_link(dir.join(first)) else {
+            return dir.join(rest);
+        };
+        let mut next = dir.join(target);
+        // Joining an empty path would add a trailing slash.
+        if !below.as_path().as_os_str().is_empty() {
+            next.push(below.as_path());
+        }
+        path = next;
+    }
+    path
 }
 
-/// The ADB server that `env` selects, or `None` for the default one on this computer. Different spellings
-/// of one endpoint give the same result.
-fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
-    const DEFAULT_PORT: &str = "5037";
+const DEFAULT_ADB_PORT: &str = "5037";
+
+/// The ADB server that the variables of an environment select, as `adb` reads them.
+#[derive(Debug, PartialEq, Eq)]
+enum AdbServer<'a> {
+    Tcp { host: &'a str, port: &'a str },
+    SocketFile(&'a str),
+    Other(&'a str),
+}
+
+fn selected_adb_server(env: &BTreeMap<String, String>) -> AdbServer<'_> {
     let var = |name: &str| env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
     // Like `adb`, which ignores the other two variables if this one is set.
     let (host, port) = match var("ADB_SERVER_SOCKET") {
         Some(socket) => {
-            if let Some(path) = socket.strip_prefix("localfilesystem:") {
-                let path = resolve_socket_path(Path::new(path));
-                return Some(format!("localfilesystem:{}", path.display()));
+            if let Some(path) = socket.strip_prefix(ADB_SOCKET_FILE_PREFIX) {
+                return AdbServer::SocketFile(path);
             }
             let Some(address) = socket.strip_prefix("tcp:") else {
-                return Some(socket.to_string());
+                return AdbServer::Other(socket);
             };
             let is_port = |text: &str| text.parse::<u16>().is_ok();
             match address.rsplit_once(':') {
                 Some((host, port)) if is_port(port) => (host, port),
                 None if is_port(address) => ("localhost", address),
-                _ => (address, DEFAULT_PORT),
+                _ => (address, DEFAULT_ADB_PORT),
             }
         }
         None => (
             var("ANDROID_ADB_SERVER_ADDRESS").unwrap_or("localhost"),
-            var("ANDROID_ADB_SERVER_PORT").unwrap_or(DEFAULT_PORT),
+            var("ANDROID_ADB_SERVER_PORT").unwrap_or(DEFAULT_ADB_PORT),
         ),
     };
-    // `adb` tries IPv4 first for `localhost`. A server on `::1` is a different one, even on the same port.
-    let host = match host.to_ascii_lowercase().as_str() {
-        "127.0.0.1" => "localhost".to_string(),
-        "::1" => "[::1]".to_string(),
-        host => host.to_string(),
+    AdbServer::Tcp { host, port }
+}
+
+/// Whether only an IPv6 server answers on `port` of this computer. `adb` tries IPv4 first for `localhost`,
+/// and then uses that server.
+fn is_ipv6_only_localhost(port: &str) -> bool {
+    const TIMEOUT: Duration = Duration::from_millis(200);
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
     };
-    (host != "localhost" || port != DEFAULT_PORT).then(|| format!("tcp:{host}:{port}"))
+    let answers = |ip: IpAddr| TcpStream::connect_timeout(&(ip, port).into(), TIMEOUT).is_ok();
+    !answers(Ipv4Addr::LOCALHOST.into()) && answers(Ipv6Addr::LOCALHOST.into())
+}
+
+/// The ADB server that `env` selects, or `None` for the default one on this computer. Different spellings
+/// of one endpoint give the same result. It is made of bytes because a socket path may not be UTF-8.
+fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<Vec<u8>> {
+    let (host, port) = match selected_adb_server(env) {
+        AdbServer::SocketFile(path) => {
+            let mut server = ADB_SOCKET_FILE_PREFIX.as_bytes().to_vec();
+            let path = resolve_socket_path(Path::new(path));
+            server.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            return Some(server);
+        }
+        AdbServer::Other(socket) => return Some(socket.as_bytes().to_vec()),
+        AdbServer::Tcp { host, port } => (host.to_ascii_lowercase(), port),
+    };
+    // A server on `::1` is a different one than on `127.0.0.1`, even on the same port.
+    let host = match host.as_str() {
+        "" | "localhost" if is_ipv6_only_localhost(port) => "[::1]",
+        "" | "127.0.0.1" => "localhost",
+        "::1" => "[::1]",
+        host => host,
+    };
+    (host != "localhost" || port != DEFAULT_ADB_PORT)
+        .then(|| format!("tcp:{host}:{port}").into_bytes())
+}
+
+/// Whether `addr` belongs to this computer: `can_bind` tells if a socket can be bound to an address, which
+/// only works for one of its own. A link-local IPv6 address needs its scope for that.
+fn is_local_socket_addr(mut addr: SocketAddr, can_bind: impl Fn(SocketAddr) -> bool) -> bool {
+    addr.set_port(0);
+    addr.ip().is_loopback() || can_bind(addr)
+}
+
+/// Whether a host with these addresses is this computer. `adb` can connect to any of them, so a single
+/// remote one is too many.
+fn are_all_local(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    can_bind: impl Fn(SocketAddr) -> bool,
+) -> bool {
+    let mut addrs = addrs.into_iter().peekable();
+    addrs.peek().is_some() && addrs.all(|addr| is_local_socket_addr(addr, &can_bind))
+}
+
+/// Fails if `env` selects an ADB server on another computer. `adb forward` opens its port on the loopback
+/// interface of the server, so the driver could never reach the agent.
+pub(crate) async fn ensure_forwards_are_reachable(env: &BTreeMap<String, String>) -> Result<()> {
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+    let AdbServer::Tcp { host, .. } = selected_adb_server(env) else {
+        return Ok(());
+    };
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    if name.is_empty() || name.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    // An IP address needs no lookup, and comes back as it is.
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, 0))).await;
+    if let Ok(Ok(addrs)) = found
+        && are_all_local(addrs, |addr| UdpSocket::bind(addr).is_ok())
+    {
+        return Ok(());
+    }
+    Err(AndroidDriverError::InvalidArgument(format!(
+        "the ADB server host `{host}` is not this computer, or has an address of another one, and Déjà \
+         cannot reach the ports that a server there forwards. \
+         Run Déjà on that computer, or unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS and add the \
+         device here with `adb connect`"
+    )))
 }
 
 /// `serial` with the ADB server it belongs to, for use in locks. Every server can have its own
@@ -136,12 +231,15 @@ fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<String> {
 /// result is `serial` itself.
 #[must_use]
 pub fn server_scoped_serial(serial: &str, env: &BTreeMap<String, String>) -> String {
+    if !serial.starts_with("emulator-") {
+        return serial.to_string();
+    }
     match custom_adb_server(env) {
-        Some(server) if serial.starts_with("emulator-") => {
-            let digest = hex::encode(Sha256::digest(server.as_bytes()));
+        Some(server) => {
+            let digest = hex::encode(Sha256::digest(&server));
             format!("{serial}@{}", &digest[..16])
         }
-        _ => serial.to_string(),
+        None => serial.to_string(),
     }
 }
 
@@ -842,7 +940,8 @@ impl Adb {
     pub fn discover(env: BTreeMap<String, String>) -> Result<Self> {
         let path = discover_adb(&env)?;
         Ok(Self {
-            path,
+            // `apply_adb_env` can change the directory that `adb` starts in.
+            path: std::path::absolute(&path).unwrap_or(path),
             env,
             command_timeout: DEFAULT_ADB_COMMAND_TIMEOUT,
             transfer_timeout: DEFAULT_ADB_TRANSFER_TIMEOUT,
@@ -1194,6 +1293,7 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let canonical = validate_serial(serial)?;
+        let apk_path = std::path::absolute(apk_path).unwrap_or_else(|_| apk_path.to_path_buf());
         let apk_str = apk_path.to_str().ok_or_else(|| {
             AndroidDriverError::InvalidPath(format!("non-UTF-8 APK path: {}", apk_path.display()))
         })?;
@@ -1645,6 +1745,7 @@ impl Adb {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let remote = format!("/sdcard/Pictures/deja-{nanos:x}-{nonce}-{safe_name}");
+            let path = std::path::absolute(&path).unwrap_or(path);
             let local_str = path.to_str().ok_or_else(|| {
                 AndroidDriverError::InvalidPath(format!("non-UTF-8 media path: {}", path.display()))
             })?;
@@ -2096,25 +2197,33 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn aliases_of_one_adb_socket_path_share_the_emulator_lock() {
-        let dir = std::env::temp_dir().join(format!(
-            "deja-android-adb-socket-{}-{}",
+    fn socket_test_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "deja-android-adb-socket-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    #[cfg(unix)]
+    fn socket_key(path: &std::path::Path) -> String {
+        let socket = format!("localfilesystem:{}", path.display());
+        let env = [("ADB_SERVER_SOCKET".to_string(), socket)].into();
+        super::server_scoped_serial("emulator-5554", &env)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_of_one_adb_socket_path_share_the_emulator_lock() {
+        let dir = socket_test_dir("aliases");
         let real = dir.join("real");
         let alias = dir.join("alias");
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let key = |path: &std::path::Path| {
-            let socket = format!("localfilesystem:{}", path.display());
-            let env = [("ADB_SERVER_SOCKET".to_string(), socket)].into();
-            super::server_scoped_serial("emulator-5554", &env)
-        };
+        let key = socket_key;
 
         // Neither the socket nor its directory exists yet.
         let before = key(&real.join("run/adb.sock"));
@@ -2127,6 +2236,147 @@ mod tests {
         assert_eq!(key(&real.join("run/adb.sock")), before);
         assert_eq!(key(&alias.join("run/adb.sock")), before);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_socket_locks_follow_symlinks_to_a_socket_that_does_not_exist_yet() {
+        use std::os::unix::fs::symlink;
+
+        let dir = socket_test_dir("dangling");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        // The second link leads to the first one, and `later` is a directory that is missing too.
+        symlink("real/adb.sock", dir.join("link")).unwrap();
+        symlink(dir.join("link"), dir.join("second")).unwrap();
+        symlink("real/later", dir.join("dir-link")).unwrap();
+        symlink("loop", dir.join("loop")).unwrap();
+
+        let socket = socket_key(&real.join("adb.sock"));
+        let nested = socket_key(&real.join("later/adb.sock"));
+        let check = || {
+            assert_eq!(socket_key(&real.join("adb.sock")), socket);
+            assert_eq!(socket_key(&dir.join("link")), socket);
+            assert_eq!(socket_key(&dir.join("second")), socket);
+            assert_eq!(socket_key(&dir.join("dir-link/adb.sock")), nested);
+        };
+        check();
+        assert_ne!(socket, nested);
+        assert_ne!(socket_key(&dir.join("loop")), socket);
+
+        std::fs::write(real.join("adb.sock"), "").unwrap();
+        std::fs::create_dir(real.join("later")).unwrap();
+        std::fs::write(real.join("later/adb.sock"), "").unwrap();
+        check();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_socket_paths_that_are_not_utf8_have_separate_emulator_locks() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // The names exist only as symlink targets, because macOS refuses to create such files.
+        let dir = socket_test_dir("raw-bytes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (link, target) in [("a", &b"adb-\xfe.sock"[..]), ("b", b"adb-\xff.sock")] {
+            std::os::unix::fs::symlink(OsStr::from_bytes(target), dir.join(link)).unwrap();
+        }
+        let resolve = |link: &str| super::resolve_socket_path(&dir.join(link));
+        assert_eq!(
+            resolve("a").to_string_lossy(),
+            resolve("b").to_string_lossy()
+        );
+        assert_ne!(socket_key(&dir.join("a")), socket_key(&dir.join("b")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn localhost_names_the_ipv6_adb_server_if_there_is_no_ipv4_one() {
+        use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+
+        let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return; // This computer has no IPv6.
+        };
+        let port = v6.local_addr().unwrap().port();
+        let key = |host: &str| {
+            let socket = format!("tcp:{host}{port}");
+            let env = [("ADB_SERVER_SOCKET".to_string(), socket)].into();
+            super::server_scoped_serial("emulator-5554", &env)
+        };
+        let Ok(v4) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
+            return; // Another program has the port.
+        };
+        for local in ["", "localhost:"] {
+            assert_eq!(key(local), key("127.0.0.1:"));
+            assert_ne!(key(local), key("[::1]:"));
+        }
+        drop(v4);
+        for local in ["", "localhost:"] {
+            assert_eq!(key(local), key("[::1]:"));
+            assert_ne!(key(local), key("127.0.0.1:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn adb_servers_on_other_computers_are_refused() {
+        let check = async |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())].into();
+            super::ensure_forwards_are_reachable(&env).await
+        };
+        super::ensure_forwards_are_reachable(&BTreeMap::new())
+            .await
+            .unwrap();
+        for (name, value) in [
+            ("ANDROID_ADB_SERVER_ADDRESS", "localhost"),
+            ("ANDROID_ADB_SERVER_ADDRESS", "127.0.0.1"),
+            ("ANDROID_ADB_SERVER_ADDRESS", "::1"),
+            ("ANDROID_ADB_SERVER_PORT", "5038"),
+            ("ADB_SERVER_SOCKET", "tcp:5038"),
+            ("ADB_SERVER_SOCKET", "tcp:[::1]:5038"),
+            ("ADB_SERVER_SOCKET", "localfilesystem:/tmp/adb.sock"),
+        ] {
+            check(name, value).await.unwrap();
+        }
+        // Addresses that RFC 5737 and RFC 3849 reserve for documentation.
+        for (name, value) in [
+            ("ANDROID_ADB_SERVER_ADDRESS", "192.0.2.1"),
+            ("ADB_SERVER_SOCKET", "tcp:192.0.2.1:5037"),
+            ("ADB_SERVER_SOCKET", "tcp:[2001:db8::1]:5037"),
+        ] {
+            let err = check(name, value).await.unwrap_err().to_string();
+            assert!(err.contains("is not this computer"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_locality_check_keeps_the_scope_of_an_ipv6_address() {
+        use std::net::{SocketAddr, SocketAddrV6};
+
+        let link_local = |port, scope| -> SocketAddr {
+            SocketAddrV6::new("fe80::1".parse().unwrap(), port, 0, scope).into()
+        };
+        // As in the kernel, the address exists on interface 7 only.
+        let can_bind = |addr| addr == link_local(0, 7);
+        assert!(super::is_local_socket_addr(link_local(5037, 7), can_bind));
+        assert!(!super::is_local_socket_addr(link_local(5037, 8), can_bind));
+        assert!(!super::is_local_socket_addr(link_local(5037, 0), can_bind));
+    }
+
+    #[test]
+    fn a_host_is_local_only_if_all_its_addresses_are() {
+        let is_local = |ips: &[&str]| {
+            let addrs = ips
+                .iter()
+                .map(|ip| (ip.parse::<std::net::IpAddr>().unwrap(), 0).into());
+            super::are_all_local(addrs, |_| false)
+        };
+        assert!(is_local(&["127.0.0.1", "::1"]));
+        // 203.0.113.0/24 is reserved for documentation by RFC 5737.
+        assert!(!is_local(&["127.0.0.1", "203.0.113.10"]));
+        assert!(!is_local(&["203.0.113.10", "127.0.0.1"]));
+        assert!(!is_local(&[]));
     }
 
     #[test]

@@ -61,6 +61,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Relative `DEJA_CHROME`, `CHROME_PATH`, `DEJA_HOME`, Android tool and `PATH` entries that go through a symlink name the same file with and without the daemon.
 - Chromium starts when the path of the daemon directory is long.
 - Runs that share a `DEJA_DAEMON_DIR` each use their own `DEJA_HOME`, also when it is not set.
+- Android: `inputText` with text outside ASCII fails if no input field has the focus. Before, it could replace the text of another field.
+- Android: `hideKeyboard` fails if the keyboard stays open.
+- Android: `retryTapIfNoChange` no longer taps a checkbox twice on Android 7 to 10, which undid the first tap.
+- Android: an ADB server on another computer is refused with a clear error, because Déjà cannot reach the ports it forwards.
+- Android: a relative `ADB_SERVER_SOCKET=localfilesystem:` path names the same socket with and without the daemon. Runs that name one ADB server in different ways, such as `[::1]` and a `localhost` that only answers on IPv6, or a symlink to its socket, no longer use an emulator at the same time.
 
 ## [0.4.0] - 2026-12-23
 

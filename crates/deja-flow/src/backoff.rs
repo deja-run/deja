@@ -153,6 +153,7 @@ pub struct HashableNode<'a> {
     pub value: Option<&'a str>,
     pub placeholder_value: Option<&'a str>,
     pub enabled: bool,
+    pub checked: bool,
     pub selected: bool,
     pub has_focus: bool,
     pub hittable: bool,
@@ -196,7 +197,10 @@ enum ChromeStatus {
 /// (e.g. a `StaticText` clock under a `StatusBar`) do not invalidate settle detection or
 /// `knownHash` short-circuit caches. Retained nodes hash their structural ancestry (`depth` and
 /// normalized parent ordinal), text fields (`identifier`, `label`, `title`, `value`), state flags
-/// (`enabled`, `selected`, `has_focus`, `hittable`), and bounds.
+/// (`enabled`, `checked`, `selected`, `has_focus`, `hittable`), and bounds.
+///
+/// `checked` only adds a flag bit when set, so hierarchies without a checked node keep the hash of
+/// agents that do not know the field.
 pub fn hash_hierarchy_nodes<'a>(nodes: impl IntoIterator<Item = HashableNode<'a>>) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -291,7 +295,8 @@ pub fn hash_hierarchy_nodes<'a>(nodes: impl IntoIterator<Item = HashableNode<'a>
         let flags: u8 = u8::from(node.enabled)
             | (u8::from(node.selected) << 1)
             | (u8::from(node.has_focus) << 2)
-            | (u8::from(node.hittable) << 3);
+            | (u8::from(node.hittable) << 3)
+            | (u8::from(node.checked) << 4);
         write_bytes(&mut hash, &[flags]);
         write_bytes(&mut hash, &node.x.to_le_bytes());
         write_bytes(&mut hash, &node.y.to_le_bytes());
@@ -333,6 +338,7 @@ mod tests {
             value: None,
             placeholder_value: None,
             enabled: true,
+            checked: false,
             selected: false,
             has_focus: false,
             hittable: true,

@@ -3865,9 +3865,9 @@ async fn round2_known_hash_bypassed_for_unhashed_checked_and_system_ui() {
 
     let screen_unchecked = hierarchy_of(vec![unchecked_node]);
     let screen_checked = hierarchy_of(vec![checked_node]);
-    assert_eq!(
+    assert_ne!(
         screen_unchecked.hierarchy_hash, screen_checked.hierarchy_hash,
-        "checked-only flip intentionally produces identical FNV-1a hierarchyHash"
+        "a checked-only flip must change the hierarchyHash"
     );
 
     driver.set_screen(screen_unchecked);
@@ -3957,6 +3957,46 @@ appId: dev.deja.checkout
         sys_hashes.iter().all(Option::is_none),
         "include_system_ui must always bypass known_hash: {sys_hashes:?}"
     );
+}
+
+/// Before API 30, Android reports a toggled checkbox only in `checked`.
+#[tokio::test]
+async fn retry_tap_if_no_change_does_not_toggle_a_checkbox_twice() {
+    let ws = TempDir::new("retry-tap-checked-only");
+    let driver = MockDriver::full();
+    driver.state.lock().unwrap().honour_known_hash = true;
+    let unchecked = node(
+        0,
+        None,
+        "agree_chk",
+        "Accept terms",
+        UiRect::new(20.0, 200.0, 240.0, 44.0),
+    );
+    let mut checked = unchecked.clone();
+    checked.checked = true;
+    driver.set_screen(hierarchy_of(vec![unchecked]));
+    driver.push_tap_screen(hierarchy_of(vec![checked]));
+
+    let yaml = r#"
+appId: dev.deja.checkout
+---
+- tapOn:
+    id: agree_chk
+    retryTapIfNoChange: true
+- assertVisible:
+    id: agree_chk
+    checked: true
+"#;
+    let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let taps = driver
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, DriverEvent::Tap(..)))
+        .count();
+    assert_eq!(taps, 1, "the first tap changed the checkbox");
 }
 
 #[tokio::test]

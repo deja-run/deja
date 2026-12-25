@@ -173,6 +173,7 @@ pub fn compute_hierarchy_hash(nodes: &[HierarchyNode]) -> String {
         value: n.value.as_deref(),
         placeholder_value: n.placeholder_value.as_deref(),
         enabled: n.enabled,
+        checked: n.checked,
         selected: n.selected,
         has_focus: n.has_focus,
         hittable: n.hittable,
@@ -612,7 +613,7 @@ mod tests {
     #[test]
     fn fnv1a_hierarchy_hash_matches_java_golden_vector_bit_for_bit() {
         // Golden vector produced directly by compiled `HierarchySnapshot.java`:
-        // base=28940cf4aa2f4599, withSystemUi=28940cf4aa2f4599
+        // base=28940cf4aa2f4599, withSystemUi=28940cf4aa2f4599, checked button=25436c18ee2a9bc9
         let base = vec![
             HierarchyNode {
                 index: 0,
@@ -733,6 +734,9 @@ mod tests {
 
         assert_eq!(compute_hierarchy_hash(&base), "28940cf4aa2f4599");
         assert_eq!(compute_hierarchy_hash(&with_system_ui), "28940cf4aa2f4599");
+        let mut checked = base;
+        checked[1].checked = true;
+        assert_eq!(compute_hierarchy_hash(&checked), "25436c18ee2a9bc9");
     }
 
     #[test]

@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use crate::adb::{
     Adb, AdbForwardGuard, AnimationScaleGuard, apply_clock_offset_ms, device_lock_key,
-    server_scoped_serial, validate_package_id,
+    ensure_forwards_are_reachable, server_scoped_serial, validate_package_id,
 };
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
@@ -601,6 +601,9 @@ impl AndroidDriver {
 
         let adb = self
             .resolve_adb()
+            .map_err(|err| map_android_err("ensure_session", err))?;
+        ensure_forwards_are_reachable(&self.config.env)
+            .await
             .map_err(|err| map_android_err("ensure_session", err))?;
 
         // 1. Fail-closed target device & `ro.serialno` verification BEFORE acquiring the device
@@ -3182,6 +3185,28 @@ esac
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_is_refused_before_adb_runs_if_its_server_is_on_another_computer() {
+        let mut config = AndroidDriverConfig::new("emulator-5554");
+        // Reserved for documentation by RFC 5737.
+        config.env = BTreeMap::from([(
+            "ANDROID_ADB_SERVER_ADDRESS".to_string(),
+            "192.0.2.1".to_string(),
+        )]);
+        let driver = AndroidDriver::new(config).unwrap();
+        // Running this one would fail with another error.
+        let missing_adb = std::env::temp_dir().join("deja-android-no-such-adb");
+        *driver.adb.lock().unwrap() = Some(Adb::from_path(missing_adb, BTreeMap::new()));
+        let err = driver
+            .ensure_session(&CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DriverError::InvalidArgument(ref detail) if detail.contains("192.0.2.1")),
+            "{err:?}"
+        );
     }
 
     #[cfg(unix)]

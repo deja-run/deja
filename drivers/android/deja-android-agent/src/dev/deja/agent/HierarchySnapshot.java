@@ -790,7 +790,8 @@ public final class HierarchySnapshot {
             int flags = (node.enabled ? 1 : 0)
                     | (node.selected ? 2 : 0)
                     | (node.hasFocus ? 4 : 0)
-                    | (node.hittable ? 8 : 0);
+                    | (node.hittable ? 8 : 0)
+                    | (node.checked ? 16 : 0);
             hash = writeByte(hash, flags);
             hash = writeI32LE(hash, node.x);
             hash = writeI32LE(hash, node.y);

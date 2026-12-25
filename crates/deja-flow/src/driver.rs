@@ -302,7 +302,7 @@ impl UiNode {
         self.frame.visible_fraction_in(viewport)
     }
 
-    /// Projects this node into a [`HashableNode`] matching Swift↔Rust FNV-1a parity.
+    /// Projects this node into a [`HashableNode`] for [`hash_hierarchy_nodes`].
     pub fn as_hashable(&self) -> HashableNode<'_> {
         HashableNode {
             index: self.index,
@@ -316,6 +316,7 @@ impl UiNode {
             value: self.value.as_deref(),
             placeholder_value: self.placeholder_value.as_deref(),
             enabled: self.enabled,
+            checked: self.checked,
             selected: self.selected,
             has_focus: self.has_focus,
             hittable: self.hittable,
@@ -363,9 +364,13 @@ impl UiHierarchy {
 
     /// Computes the deterministic chrome-stripped 64-bit FNV-1a hierarchy hash.
     ///
-    /// Delegates to [`hash_hierarchy_nodes`] whenever nodes are present (or `unchanged == false`),
-    /// preserving bit-for-bit Swift↔Rust parity. When `unchanged == true` and `nodes` is empty,
-    /// parses the driver-supplied 16-hex `hierarchy_hash` if valid.
+    /// Delegates to [`hash_hierarchy_nodes`] whenever nodes are present (or `unchanged == false`).
+    /// When `unchanged == true` and `nodes` is empty, parses the driver-supplied 16-hex
+    /// `hierarchy_hash` if valid.
+    ///
+    /// Equals `hierarchy_hash` bit for bit, except on iOS while a switch is on: the runner hashes only
+    /// the `value` that `checked` is derived from. So compare results of this method with each other,
+    /// and send `hierarchy_hash` as the `knownHash`.
     pub fn hierarchy_hash_u64(&self) -> u64 {
         if self.unchanged
             && self.nodes.is_empty()

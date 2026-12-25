@@ -208,9 +208,11 @@ fi
   --output "$TMP_WORK/dex" \
   "${CLASS_FILES[@]}"
 
-# 4. Pack classes.dex into the APK archive.
+# 4. Pack classes.dex into the APK archive. The fixed time makes the unsigned APK the same in every build
+#    with the same tools; only the signature differs (a new key unless `--keystore` is given).
+TZ=UTC touch -t 198001010000 "$TMP_WORK/dex/classes.dex"
 if command -v zip >/dev/null 2>&1; then
-  (cd "$TMP_WORK/dex" && zip -q -X "$TMP_WORK/unaligned.apk" classes.dex)
+  (cd "$TMP_WORK/dex" && TZ=UTC zip -q -X "$TMP_WORK/unaligned.apk" classes.dex)
 elif [[ -n "$JAR_BIN" && -x "$JAR_BIN" ]]; then
   "$JAR_BIN" uf "$TMP_WORK/unaligned.apk" -C "$TMP_WORK/dex" classes.dex
 else

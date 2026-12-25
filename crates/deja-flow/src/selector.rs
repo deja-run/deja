@@ -258,9 +258,9 @@ impl Selector {
     }
 
     /// Returns `true` when this selector (or any nested relational/descendant selector)
-    /// inspects attributes or nodes excluded from [`crate::backoff::hash_hierarchy_nodes`]
-    /// (such as `checked` or volatile system-chrome identifiers), so `knownHash` caching
-    /// must be bypassed.
+    /// inspects attributes or nodes that a driver's hierarchy hash may leave out, so `knownHash`
+    /// caching must be bypassed: volatile system-chrome identifiers, and `checked`, which an agent
+    /// other than the bundled one may not hash.
     pub fn uses_unhashed_fields(&self) -> bool {
         if self.checked.is_some() {
             return true;

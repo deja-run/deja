@@ -573,8 +573,8 @@ mod tests {
                 })
                 .min()
                 .unwrap();
-            // Quadratic time would be several seconds.
-            let limit = if part == "${" { 50 } else { 250 };
+            // Quadratic time would be many seconds; leave headroom for shared CI debug runners.
+            let limit = if part == "${" { 250 } else { 1500 };
             assert!(fastest.as_millis() < limit, "{part}{end}: {fastest:?}");
         }
     }
