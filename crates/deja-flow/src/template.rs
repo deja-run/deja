@@ -144,15 +144,31 @@ impl Row {
 ///
 /// One pass from the end of the text to its start finds it for all expressions together. Looking for
 /// each one alone could read the same text again for every `${` that is never closed.
+///
+/// Only braces take memory, so a long script with few of them needs little.
 struct Expressions {
-    /// The first `${`. No text before it matters.
-    start: usize,
-    /// For every `{` from `start` to the last `}` of the text, what closes it when it is code.
-    closes: Vec<Close>,
-    /// The same when only the braces count.
-    braces: Vec<Option<usize>>,
-    /// Every `{` of a `${` that has an end, in order.
+    /// Every `${` that has a `}` somewhere after it, in order.
+    found: Vec<Expression>,
+    /// The `open` of every one that has an end, in order.
     complete: Vec<usize>,
+}
+
+struct Expression {
+    /// The index of the `{`.
+    open: usize,
+    /// What closes it when it is code.
+    close: Close,
+    /// The same when only the braces count.
+    brace: Option<usize>,
+}
+
+/// A `}`, and how to go on after it when it closes something nested.
+struct ClosingBrace {
+    index: usize,
+    /// [`Row::after_value`] of the next byte.
+    after_value: Close,
+    /// [`Row::template`] of the next byte.
+    template: Close,
 }
 
 impl Expressions {
@@ -161,43 +177,42 @@ impl Expressions {
         // Nothing after the last `}` can be closed.
         let end = input.rfind('}').map_or(0, |last| last + 1);
         let mut expressions = Self {
-            start,
-            closes: Vec::new(),
-            braces: Vec::new(),
+            found: Vec::new(),
             complete: Vec::new(),
         };
         if start < end {
-            let last_line_break = input.rfind('\n');
-            expressions.find_closes(&input.as_bytes()[..end], last_line_break);
-            expressions.find_braces(&input.as_bytes()[..end]);
+            let bytes = &input.as_bytes()[..end];
+            expressions.find_closes(bytes, start, input.rfind('\n'));
+            expressions.find_braces(bytes, start);
         }
         expressions
     }
 
     /// The end of the expression whose `{` is at `open`.
     fn end(&self, open: usize) -> Option<usize> {
-        let index = open.checked_sub(self.start)?;
-        let close = *self.closes.get(index)?;
-        if let Close::At(end) = close {
+        let index = self.found.binary_search_by_key(&open, |found| found.open);
+        let expression = &self.found[index.ok()?];
+        if let Close::At(end) = expression.close {
             return Some(end);
         }
         // Not valid JavaScript, for example with an open string. The error should still name all of
         // it. But a `${` that is only text must not hide a complete expression after it.
-        let end = self.braces[index]?;
+        let end = expression.brace?;
         let next = self.complete.partition_point(|other| *other <= open);
         let hides_another = self.complete.get(next).is_some_and(|other| *other < end);
-        (close == Close::Broken || !hides_another).then_some(end)
+        (expression.close == Close::Broken || !hides_another).then_some(end)
     }
 
-    fn find_braces(&mut self, bytes: &[u8]) {
-        self.braces = vec![None; bytes.len() - self.start];
+    fn find_braces(&mut self, bytes: &[u8], start: usize) {
+        let mut found = self.found.iter_mut().peekable();
+        // For every open `{`, its expression if it is the one of a `${`.
         let mut open = Vec::new();
-        for (i, byte) in bytes.iter().enumerate().skip(self.start) {
+        for (i, byte) in bytes.iter().enumerate().skip(start) {
             match byte {
-                b'{' => open.push(i),
+                b'{' => open.push(found.next_if(|expression| expression.open == i)),
                 b'}' => {
-                    if let Some(start) = open.pop() {
-                        self.braces[start - self.start] = Some(i);
+                    if let Some(Some(expression)) = open.pop() {
+                        expression.brace = Some(i);
                     }
                 }
                 _ => {}
@@ -206,16 +221,19 @@ impl Expressions {
     }
 
     /// `last_line_break` is the last one of the whole text, which can be longer than `bytes`.
-    fn find_closes(&mut self, bytes: &[u8], last_line_break: Option<usize>) {
-        let start = self.start;
-        self.closes = vec![Close::Missing; bytes.len() - start];
-        // `after_value()` and `template` of every row, to go on after a nested `}`.
-        let mut values = vec![Close::Missing; bytes.len() - start + 1];
-        let mut templates = vec![Close::Broken; bytes.len() - start + 1];
-        let go_on = |close: Close, rows: &[Close]| match close {
-            Close::At(end) => rows[end + 1 - start],
-            other => other,
+    fn find_closes(&mut self, bytes: &[u8], start: usize, last_line_break: Option<usize>) {
+        // Every `}` so far, from the last one of the text to the first.
+        let mut braces: Vec<ClosingBrace> = Vec::new();
+        // What `go_on` reads after a nested expression that `close` closes.
+        let after = |close: Close, braces: &[ClosingBrace], go_on: fn(&ClosingBrace) -> Close| {
+            let Close::At(end) = close else {
+                return close;
+            };
+            let index = braces.binary_search_by(|brace| end.cmp(&brace.index));
+            index.map_or(Close::Missing, |index| go_on(&braces[index]))
         };
+        // What closes the last `{` that was read.
+        let mut last_close = Close::Missing;
         // The rows of the next byte, of the one after it, and of the end of the word at the next byte.
         let (mut next, mut second, mut word) = (Row::END, Row::END, Row::END);
         let mut word_end = bytes.len();
@@ -237,10 +255,16 @@ impl Expressions {
                         [word.code[usize::from(operator)][0], word.after_value()]
                     });
                     if byte == b'$' && next_byte == Some(b'{') {
-                        row.template = go_on(second.before_value(), &templates);
-                        if matches!(self.closes[i + 1 - start], Close::At(_)) {
-                            self.complete.push(i + 1);
+                        let open = i + 1;
+                        row.template = after(last_close, &braces, |brace| brace.template);
+                        if matches!(last_close, Close::At(_)) {
+                            self.complete.push(open);
                         }
+                        self.found.push(Expression {
+                            open,
+                            close: last_close,
+                            brace: None,
+                        });
                     }
                 }
                 b'\n' => {
@@ -270,11 +294,17 @@ impl Expressions {
                     row.template = next.after_value();
                 }
                 b'{' => {
-                    let close = next.before_value();
-                    self.closes[i - start] = close;
-                    row.code = [[go_on(close, &values); 2]; 2];
+                    last_close = next.before_value();
+                    row.code = [[after(last_close, &braces, |brace| brace.after_value); 2]; 2];
                 }
-                b'}' => row.code = [[Close::At(i); 2]; 2],
+                b'}' => {
+                    row.code = [[Close::At(i); 2]; 2];
+                    braces.push(ClosingBrace {
+                        index: i,
+                        after_value: next.after_value(),
+                        template: next.template,
+                    });
+                }
                 b'/' => {
                     row.code = match next_byte {
                         Some(b'*') => second.block_comment,
@@ -309,12 +339,11 @@ impl Expressions {
                 }
                 _ => row.code = [[next.before_value(); 2]; 2],
             }
-            values[i - start] = row.after_value();
-            templates[i - start] = row.template;
             second = next;
             next = row;
         }
         self.complete.reverse();
+        self.found.reverse();
     }
 }
 
@@ -325,7 +354,8 @@ fn is_word_byte(byte: u8) -> bool {
 
 /// Whether `word` is a keyword that a value follows. `after_value` is whether a value is before it.
 fn is_operator_word(word: &[u8], after_value: bool) -> bool {
-    // A name in most places. Only in `for (const a of b)` it comes directly after another name.
+    // A name in most places. Only in `for (const a of b)` it comes directly after another name. In
+    // `for (const of of b)` the first one is the name, because `const` counts as an operator below.
     if word == b"of" {
         return after_value;
     }
@@ -344,6 +374,10 @@ fn is_operator_word(word: &[u8], after_value: bool) -> bool {
             | b"else"
             | b"await"
             | b"yield"
+            // Not a value, but a new name follows, and never a division.
+            | b"const"
+            | b"let"
+            | b"var"
     )
 }
 
@@ -414,6 +448,19 @@ mod tests {
             "of / 2 + '/}'.length",
             "(of) + of / 2 + '/}'.length",
             "((a) => { for (const b of /}/.exec(a)) return b })('}')",
+            // It can also be the name of the loop variable.
+            "(() => { for (const of of /}/.exec('}')) return of })()",
+            "(() => { for (let of of /}/.exec('}')) return of })()",
+            "(() => { for (var of of /[}]/.exec('}')) return of / 2 + '/}' })()",
+            "(() => { let of; for (of of /}/.exec('}')) return of })()",
+            "(() => { for (const /* } */ of /* } */ of /}/.exec('}')) return of })()",
+            "(() => { for (const of of of / 2 + '/}') return of })()",
+            "(() => { for (const {of} of /}/.exec('}')) return of })()",
+            "(() => { for (const [of] of /}/.exec('}')) return of })()",
+            "(() => { for (var of in /}/) return of })()",
+            "(() => { const of = 4; return of / 2 + '/}' })()",
+            "a.const / 2 + '/}'",
+            "a.let / 2 + '/}'",
         ] {
             assert_eq!(expression(&format!("${{{source}}}")), source);
         }
@@ -521,6 +568,34 @@ mod tests {
             // Quadratic time would be several seconds.
             let limit = if part == "${" { 50 } else { 250 };
             assert!(fastest.as_millis() < limit, "{part}{end}: {fastest:?}");
+        }
+    }
+
+    #[test]
+    fn long_wrapped_scripts_need_memory_only_for_their_braces() {
+        // Without `${`, with braces in strings, comments, templates, and regular expressions.
+        let part = "const a = '}' + `{` + b / 2; // it's }\n/* { */ f(/[}'/]/, `x${{a}.a}`);\n";
+        let plain = "output.value = output.value + 1 / 2; // it's one more\n";
+        for (script, templates) in [
+            (plain.repeat(20_000), 0),
+            (
+                format!("{}{part}{}", plain.repeat(10_000), plain.repeat(10_000)),
+                1,
+            ),
+            (part.repeat(100), 100),
+        ] {
+            let text = format!("${{{script}}}");
+            assert_eq!(strip_wrapper(&text), script);
+            assert_eq!(expression(&text), script);
+            assert_eq!(
+                strip_wrapper(&format!("{text} + {text}")).len(),
+                2 * text.len() + 3
+            );
+
+            let expressions = Expressions::new(&text);
+            assert_eq!(expressions.end(1), Some(text.len() - 1));
+            assert_eq!(expressions.found.len(), templates + 1);
+            assert_eq!(expressions.complete.len(), templates + 1);
         }
     }
 

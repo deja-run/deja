@@ -20,10 +20,11 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use boa_engine::builtins::promise::PromiseState;
+use boa_engine::builtins::typed_array::TypedArrayKind;
 use boa_engine::context::{ContextBuilder, HostHooks};
 use boa_engine::module::IdleModuleLoader;
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::object::builtins::{JsPromise, JsProxy};
+use boa_engine::object::builtins::{JsPromise, JsProxy, JsTypedArray};
 use boa_engine::property::PropertyKey;
 use boa_engine::realm::Realm;
 use boa_engine::{
@@ -612,14 +613,19 @@ impl Engine {
         let result = self.run(job);
 
         // `output = {...}` replaces the shared object. Also after an error, which can show its values.
-        let output = data_property(&global, &PropertyKey::from(JsString::from("output")));
-        if output.is_none() {
+        let replacement = match own_property(&global, &PropertyKey::from(JsString::from("output")))
+        {
+            OwnProperty::Value(output) => output
+                .as_object()
+                .filter(|output| !JsObject::equals(output, &self.output)),
+            // The script deleted it, so it cannot show anything that is not in the shared object.
+            OwnProperty::Missing => None,
             // A getter, which could return anything.
-            let _ = with_host(|host| host.incomplete_scan = true);
-        }
-        let replacement = output
-            .and_then(|output| output.as_object())
-            .filter(|output| !JsObject::equals(output, &self.output));
+            OwnProperty::Unreadable => {
+                let _ = with_host(|host| host.incomplete_scan = true);
+                None
+            }
+        };
         self.collect_secrets(&self.output.clone());
         if let Some(output) = replacement {
             self.collect_secrets(&output);
@@ -748,11 +754,27 @@ impl Engine {
     }
 }
 
-/// The value of an own property, without running any JavaScript. `None` for a getter, and for every
-/// property of a proxy.
-fn data_property(object: &JsObject, key: &PropertyKey) -> Option<JsValue> {
-    let object = object.try_borrow().ok()?;
-    object.properties().get(key)?.value().cloned()
+/// An own property, looked up without running any JavaScript.
+enum OwnProperty {
+    /// Also for properties that exist only by the rules of a built-in, such as the elements of a typed
+    /// array, and for every property of a proxy.
+    Missing,
+    Value(JsValue),
+    /// A getter or setter.
+    Unreadable,
+}
+
+fn own_property(object: &JsObject, key: &PropertyKey) -> OwnProperty {
+    let Ok(object) = object.try_borrow() else {
+        return OwnProperty::Unreadable;
+    };
+    match object.properties().get(key) {
+        None => OwnProperty::Missing,
+        Some(property) => property
+            .value()
+            .cloned()
+            .map_or(OwnProperty::Unreadable, OwnProperty::Value),
+    }
 }
 
 /// Maestro decides `assertTrue` and `true:` conditions by the text of the value.
@@ -973,6 +995,48 @@ impl SecretScan {
         }
     }
 
+    /// Adds a string or number. Does nothing for other values, whose text is no secret.
+    fn add_primitive(&mut self, value: &JsValue, floor: Option<usize>, context: &mut Context) {
+        if floor.is_some()
+            && (value.is_string() || value.is_number() || value.is_bigint())
+            && let Ok(text) = value.to_string(context)
+        {
+            self.add(&text.to_std_string_lossy(), floor);
+        }
+    }
+
+    /// Adds the elements of `array`, and returns how many there are. Reading them runs no JavaScript.
+    fn visit_typed_array(
+        &mut self,
+        array: &JsTypedArray,
+        floor: Option<usize>,
+        queued: &mut usize,
+        context: &mut Context,
+    ) -> usize {
+        let length = array.length(context).unwrap_or(0);
+        let too_short = matches!(
+            array.kind(),
+            Some(TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped)
+        );
+        // Without a secret name, or with at most three digits each, the elements cannot be secrets. So
+        // they do not count against the limit, however many there are.
+        if floor.is_none() || too_short {
+            return length;
+        }
+        for index in 0..length {
+            if *queued == MAX_SECRET_SCAN_VALUES {
+                self.incomplete = true;
+                break;
+            }
+            *queued += 1;
+            match array.at(index as i64, context) {
+                Ok(value) => self.add_primitive(&value, floor, context),
+                Err(_) => self.incomplete = true,
+            }
+        }
+        length
+    }
+
     fn visit_json(&mut self, value: &serde_json::Value, floor: Option<usize>) {
         match value {
             serde_json::Value::String(text) => self.add(text, floor),
@@ -1001,11 +1065,7 @@ impl SecretScan {
         let mut searched = HashMap::<JsObject, Option<usize>>::new();
         while let Some((value, floor, depth)) = queue.pop_front() {
             let Some(object) = value.as_object() else {
-                if (value.is_string() || value.is_number())
-                    && let Ok(text) = value.to_string(context)
-                {
-                    self.add(&text.to_std_string_lossy(), floor);
-                }
+                self.add_primitive(&value, floor, context);
                 continue;
             };
             if let Some(before) = searched.get(&object)
@@ -1018,16 +1078,30 @@ impl SecretScan {
                 self.incomplete = true;
                 continue;
             }
+            // The characters of a `String` object and the elements of a typed array have keys, but they
+            // are not stored as properties.
+            let built_in = if let Some(text) = object.downcast_ref::<JsString>() {
+                self.add(&text.to_std_string_lossy(), floor);
+                text.len()
+            } else if let Ok(array) = JsTypedArray::from_object(object.clone()) {
+                self.visit_typed_array(&array, floor, &mut queued, context)
+            } else {
+                0
+            };
             let Ok(keys) = object.own_property_keys(context) else {
                 self.incomplete = true;
                 continue;
             };
-            for key in keys {
+            let is_stored = |key: &PropertyKey| match key {
+                PropertyKey::Index(index) => index.get() as usize >= built_in,
+                _ => true,
+            };
+            for key in keys.into_iter().filter(is_stored) {
                 if depth == MAX_SECRET_SCAN_DEPTH || queued == MAX_SECRET_SCAN_VALUES {
                     self.incomplete = true;
                     break;
                 }
-                let Some(field) = data_property(&object, &key) else {
+                let OwnProperty::Value(field) = own_property(&object, &key) else {
                     self.incomplete = true;
                     continue;
                 };
@@ -1595,5 +1669,134 @@ mod tests {
             Err(ScriptError::Failed("Error: a reason".to_string()))
         );
         assert_eq!(redacted(&js, "secret_shared_12345"), "<redacted-secret>");
+    }
+
+    #[tokio::test]
+    async fn typed_arrays_and_boxed_strings_in_output_do_not_hide_diagnostics() {
+        let mut js = Scripts::new();
+        let source = "output.bytes = new Uint8Array(20000);
+            output.token = { bytes: new Uint8ClampedArray(20000), none: new Int16Array(0) };
+            output.lists = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+                Int32Array, Uint32Array, Float32Array, Float64Array].map((List) => List.of(1, 2, 3));
+            output.big = BigInt64Array.of(1n, 2n);
+            output.title = new String('visible-title');
+            output.long = new String('x'.repeat(20000));
+            output.apiToken = new String('secret_boxed_12345');
+            output.accessToken = Int32Array.of(5, 1234567890);
+            output.sessionToken = new BigUint64Array([9876543210987n]);
+            output.bytes.password = 'secret_on_array';
+            output.title.password = 'secret_on_string';
+            output.title[50] = { password: 'secret_at_index' };
+            console.log('a line', output.apiToken, output.accessToken);
+            throw new Error('a reason')";
+        let evaluation = js.run_file(source, None).await;
+        assert_eq!(
+            evaluation.logs,
+            [r#"a line "secret_boxed_12345" {"0":5,"1":1234567890}"#]
+        );
+        assert_eq!(
+            evaluation.result,
+            Err(ScriptError::Failed("Error: a reason".to_string()))
+        );
+        assert_eq!(
+            redacted(&js, &evaluation.logs[0]),
+            r#"a line "<redacted-secret>" {"0":5,"1":<redacted-secret>}"#
+        );
+        for secret in [
+            "9876543210987",
+            "secret_on_array",
+            "secret_on_string",
+            "secret_at_index",
+        ] {
+            assert_eq!(redacted(&js, secret), "<redacted-secret>");
+        }
+        assert_eq!(redacted(&js, "visible-title"), "visible-title");
+
+        // Too many numbers that could be secrets.
+        let mut js = Scripts::new();
+        let source =
+            "output.token = new Int32Array(20000).fill(1234567890); console.log(1); throw 1";
+        assert_hides_the_secret(&mut js, source).await;
+    }
+
+    #[tokio::test]
+    async fn looking_into_typed_arrays_and_boxed_strings_never_runs_javascript() {
+        let setup = "globalThis.calls = output.calls = { count: 0 };
+            const trap = () => { calls.count++; throw new Error('trap') };
+            const traps = { get: trap, has: trap, ownKeys: trap, getOwnPropertyDescriptor: trap,
+                getPrototypeOf: trap };
+            const proxy = new Proxy({}, traps);
+            const own = { get: trap };
+            const methods = { value: trap };
+            const values = [Int32Array.of(1234567890), new String('secret_boxed_12345')];
+            for (const value of values) {
+                for (const name of ['toString', 'valueOf', 'at', 'constructor', Symbol.toPrimitive]) {
+                    Object.defineProperty(value, name, methods);
+                }
+            }";
+        for (more, is_complete) in [
+            // The search does not look at prototypes.
+            ("Object.setPrototypeOf(value, proxy)", true),
+            ("Object.defineProperty(value, 'length', own)", false),
+            ("Object.defineProperty(value, 'extra', own)", false),
+            ("value.extra = proxy", false),
+        ] {
+            // The `length` of a `String` object cannot change.
+            let values = if more.contains("length") {
+                "values.slice(0, 1)"
+            } else {
+                "values"
+            };
+            let mut js = Scripts::new();
+            let source = format!(
+                "{setup} for (const value of {values}) {{ {more} }}
+                output.token = values; console.log('a line'); 1"
+            );
+            let evaluation = js.run_file(&source, None).await;
+            assert!(evaluation.result.is_ok(), "{more}: {evaluation:?}");
+            let line = if is_complete {
+                "a line"
+            } else {
+                OMITTED_DIAGNOSTIC
+            };
+            assert_eq!(evaluation.logs, [line], "{more}");
+            assert_eq!(js.text("output.calls.count").await, "0", "{more}");
+            assert_eq!(
+                redacted(&js, "1234567890 secret_boxed_12345"),
+                "<redacted-secret> <redacted-secret>",
+                "{more}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_unreadable_output_binding_hides_diagnostics() {
+        let mut js = Scripts::new();
+        let source = "output.apiToken = 'secret_deleted_12345';
+            console.log(output.apiToken);
+            delete globalThis.output;
+            console.log(typeof output);
+            throw new Error('a reason')";
+        let evaluation = js.run_file(source, None).await;
+        assert_eq!(evaluation.logs, ["secret_deleted_12345", "undefined"]);
+        assert_eq!(
+            evaluation.result,
+            Err(ScriptError::Failed("Error: a reason".to_string()))
+        );
+        // The shared object is still searched and kept.
+        assert_eq!(redacted(&js, "secret_deleted_12345"), "<redacted-secret>");
+        assert_eq!(js.text("delete globalThis.output; 1").await, "1");
+        assert_eq!(js.text("output.apiToken").await, "secret_deleted_12345");
+
+        for accessor in ["get() { shared.calls++; return {} }", "set(_) {}"] {
+            let mut js = Scripts::new();
+            let source = format!(
+                "const shared = output; shared.calls = 0; delete globalThis.output;
+                Object.defineProperty(globalThis, 'output', {{ {accessor} }}); console.log('a line')"
+            );
+            let logs = js.run_file(&source, None).await.logs;
+            assert_eq!(logs, [OMITTED_DIAGNOSTIC], "{accessor}");
+            assert_eq!(js.text("output.calls").await, "0", "{accessor}");
+        }
     }
 }

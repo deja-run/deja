@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -188,12 +189,12 @@ fn is_ignorable(kind: StepFailureKind) -> bool {
 /// Scoped environment variable stack supporting single-pass, non-recursive `${VAR}` interpolation.
 ///
 /// Child frames pushed for `runFlow`/`retry` are popped on exit so child variables never leak
-/// back into the parent scope.
+/// back into the parent scope. Clones share the frames.
 #[derive(Debug, Clone, Default)]
 pub struct EnvStack {
-    frames: Vec<BTreeMap<String, String>>,
+    frames: Vec<Arc<BTreeMap<String, String>>>,
     /// Shadow every frame, whatever is pushed later.
-    overrides: BTreeMap<String, String>,
+    overrides: Arc<BTreeMap<String, String>>,
 }
 
 impl EnvStack {
@@ -207,16 +208,16 @@ impl EnvStack {
         overrides: BTreeMap<String, String>,
     ) -> Self {
         Self {
-            frames: vec![base],
-            overrides,
+            frames: vec![Arc::new(base)],
+            overrides: Arc::new(overrides),
         }
     }
 
     pub fn push(&mut self, frame: BTreeMap<String, String>) {
-        self.frames.push(frame);
+        self.frames.push(Arc::new(frame));
     }
 
-    pub fn pop(&mut self) -> Option<BTreeMap<String, String>> {
+    pub fn pop(&mut self) -> Option<Arc<BTreeMap<String, String>>> {
         self.frames.pop()
     }
 
@@ -234,14 +235,30 @@ impl EnvStack {
 
     /// Flattens the stack into a single map (innermost frames shadow outer frames).
     pub fn merged(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for frame in &self.frames {
-            for (k, v) in frame {
-                out.insert(k.clone(), v.clone());
-            }
+        self.visible()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// [`Self::merged`] without copying any text.
+    fn visible(&self) -> BTreeMap<&str, &str> {
+        self.frames
+            .iter()
+            .chain([&self.overrides])
+            .flat_map(|frame| frame.iter())
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    /// The variables that are visible now, as a key for sets and maps.
+    pub(crate) fn snapshot(&self) -> EnvSnapshot {
+        let mut hasher = DefaultHasher::new();
+        self.visible().hash(&mut hasher);
+        EnvSnapshot {
+            stack: self.clone(),
+            hash: hasher.finish(),
         }
-        out.extend(self.overrides.clone());
-        out
     }
 
     /// Performs single-pass, non-recursive `${VAR}` interpolation over `input`.
@@ -277,6 +294,39 @@ impl EnvStack {
             *text = self.interpolate(text)?;
         }
         Ok(out)
+    }
+}
+
+/// The variables of an [`EnvStack`] at one moment.
+///
+/// Two snapshots are equal when [`EnvStack::merged`] is, no matter which frames the values come from.
+/// But the frames are shared with the stack and all its other snapshots, so many snapshots of a large
+/// environment need little memory.
+#[derive(Debug, Clone)]
+pub(crate) struct EnvSnapshot {
+    stack: EnvStack,
+    /// Of the visible variables.
+    hash: u64,
+}
+
+#[cfg(test)]
+impl EnvSnapshot {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        self.stack.get(key)
+    }
+}
+
+impl PartialEq for EnvSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.stack.visible() == other.stack.visible()
+    }
+}
+
+impl Eq for EnvSnapshot {}
+
+impl Hash for EnvSnapshot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
     }
 }
 
