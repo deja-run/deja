@@ -3256,11 +3256,14 @@ mod tests {
             stack.pop();
         }
         assert_eq!(stack.snapshot(), base);
-        let flat = EnvStack::new(env(&[("A", "1"), ("B", "2"), ("O", "9")]));
-        assert_eq!(flat.snapshot(), base);
+        // An inner frame that restores the value of the base.
+        stack.push(env(&[("A", "2")]));
+        stack.push(env(&[("A", "1")]));
+        assert_eq!(stack.snapshot(), base);
     }
 
-    /// The large values are inherited from the run and from the main flow, and each call adds a small one.
+    /// The large values are inherited from the run and from the main flow, and each call adds a small
+    /// one, and a large one that an override shadows.
     #[test]
     fn preflight_visits_share_inherited_env_and_skip_repeated_ones() {
         const CALLS: usize = 200;
@@ -3270,7 +3273,7 @@ mod tests {
             // Every call twice, the second time with a value that is inherited anyway.
             main += &format!("- runFlow: {{ file: sub.yaml, env: {{ N: '{call}' }} }}\n");
             main += &format!(
-                "- runFlow: {{ file: sub.yaml, env: {{ N: '{call}', SAME: '1', FIXED: 'no' }} }}\n"
+                "- runFlow: {{ file: sub.yaml, env: {{ N: '{call}', SAME: '1', FIXED: '${{HEADER}}{call}' }} }}\n"
             );
         }
         let flows = [
@@ -3316,6 +3319,12 @@ mod tests {
                 assert_eq!(copies.len(), users, "{name}");
                 assert_eq!(copies.iter().collect::<HashSet<_>>().len(), 1, "{name}");
             }
+            let kept: BTreeMap<*const u8, usize> = visited
+                .iter()
+                .flat_map(|(_, env)| env.kept())
+                .map(|value| (value.as_ptr(), value.len()))
+                .collect();
+            assert!(kept.values().sum::<usize>() < 3 * big.len());
         }
         const { assert!(CALLS < MAX_PREFLIGHT_VISITS) };
     }

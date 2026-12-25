@@ -73,8 +73,8 @@ const MAX_SECRET_SCAN_DEPTH: usize = 16;
 
 /// Replaces the log lines and the error message of a script when `output` may hold secrets that the
 /// search did not see, so that redaction would not find them.
-const OMITTED_DIAGNOSTIC: &str = "script diagnostic omitted: output contains a Proxy, a getter, or \
-    too many values, so it cannot be scanned for secrets without side effects";
+const OMITTED_DIAGNOSTIC: &str = "script diagnostic omitted: output was deleted, or contains a \
+    Proxy, a getter, or too many values, so it cannot be scanned for secrets without side effects";
 
 const PRELUDE: &str = include_str!("js_prelude.js");
 
@@ -186,15 +186,27 @@ impl RuntimeSecrets {
         self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `redactor`, which also hides these secrets.
+    /// `redactor`, which also hides these secrets, as they are and as they look inside of JSON, which is
+    /// how `console.log` shows objects.
     #[must_use]
     pub fn add_to(&self, redactor: &ProviderKeyRedactor) -> ProviderKeyRedactor {
         let values = self.values();
         if values.is_empty() {
             return redactor.clone();
         }
-        redactor.with_secrets(values.iter().map(String::as_str))
+        let escaped: Vec<String> = values
+            .iter()
+            .filter_map(|value| json_escaped(value))
+            .collect();
+        redactor.with_secrets(values.iter().chain(&escaped).map(String::as_str))
     }
+}
+
+/// `value` as it looks between the quotes of a JSON string, if that is different.
+fn json_escaped(value: &str) -> Option<String> {
+    let quoted = serde_json::to_string(value).ok()?;
+    let escaped = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    (escaped != value).then(|| escaped.to_string())
 }
 
 fn is_long_enough(value: &str, floor: usize) -> bool {
@@ -618,10 +630,10 @@ impl Engine {
             OwnProperty::Value(output) => output
                 .as_object()
                 .filter(|output| !JsObject::equals(output, &self.output)),
-            // The script deleted it, so it cannot show anything that is not in the shared object.
-            OwnProperty::Missing => None,
-            // A getter, which could return anything.
-            OwnProperty::Unreadable => {
+            // Security: `output` existed before the script ran, so the script deleted it. It could have
+            // replaced it before that, and shown secrets of an object that nobody can find anymore. So
+            // this must count as incomplete, like a getter, which could return anything.
+            OwnProperty::Missing | OwnProperty::Unreadable => {
                 let _ = with_host(|host| host.incomplete_scan = true);
                 None
             }
@@ -1770,22 +1782,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_unreadable_output_binding_hides_diagnostics() {
-        let mut js = Scripts::new();
-        let source = "output.apiToken = 'secret_deleted_12345';
-            console.log(output.apiToken);
-            delete globalThis.output;
-            console.log(typeof output);
-            throw new Error('a reason')";
-        let evaluation = js.run_file(source, None).await;
-        assert_eq!(evaluation.logs, ["secret_deleted_12345", "undefined"]);
+    async fn secrets_are_hidden_in_json_too() {
+        let raw = "sec\"ret\\1\n\u{1}\u{e9}";
+        for value in [
+            r#"new String('sec"ret\\1\n\x01\xe9')"#,
+            r#"'sec"ret\\1\n\x01\xe9'"#,
+        ] {
+            let mut js = Scripts::new();
+            let source = format!(
+                "output.token = {value}; console.log(output.token); console.log(output);
+                console.log(String(output.token)); throw new Error(JSON.stringify(output))"
+            );
+            let Evaluation { result, logs } = js.run_file(&source, None).await;
+            let Err(ScriptError::Failed(error)) = result else {
+                panic!("{result:?}");
+            };
+            assert!(logs[1].contains(r#"sec\"ret\\1\n\u0001"#), "{logs:?}");
+            let shown: Vec<String> = logs.iter().map(|line| redacted(&js, line)).collect();
+            let json = r#"{"token":"<redacted-secret>"}"#;
+            let first = if value.starts_with("new") {
+                r#""<redacted-secret>""#
+            } else {
+                "<redacted-secret>"
+            };
+            assert_eq!(shown, [first, json, "<redacted-secret>"], "{value}");
+            assert_eq!(redacted(&js, &error), format!("Error: {json}"), "{value}");
+        }
+
+        // The same for values that did not come from `output`.
+        let secrets = RuntimeSecrets::default();
+        secrets.record("API_TOKEN", raw);
+        secrets.record("NAME", "not \"secret\"");
+        let redactor = deja_core::provider_key_redactor(std::iter::empty::<(&str, &str)>());
+        let text = serde_json::json!([raw, "not \"secret\""]).to_string();
         assert_eq!(
-            evaluation.result,
-            Err(ScriptError::Failed("Error: a reason".to_string()))
+            secrets.add_to(&redactor).redact(&text),
+            r#"["<redacted-secret>","not \"secret\""]"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_or_unreadable_output_binding_hides_diagnostics() {
+        // The search can no longer find the object that `output` was before.
+        for ending in [
+            "delete globalThis.output",
+            "Reflect.deleteProperty(globalThis, 'output')",
+        ] {
+            let mut js = Scripts::new();
+            let source = format!(
+                "output = {{ token: 'secret_proxy_12345' }}; const {{ token }} = output;
+                console.log(output.token); {ending}; throw new Error(token)"
+            )
+            .replace('\n', " ");
+            assert_hides_the_secret(&mut js, &source).await;
+        }
+
         // The shared object is still searched and kept.
+        let mut js = Scripts::new();
+        let source = "output.apiToken = 'secret_deleted_12345'; delete globalThis.output; 1";
+        assert_eq!(js.text(source).await, "1");
         assert_eq!(redacted(&js, "secret_deleted_12345"), "<redacted-secret>");
-        assert_eq!(js.text("delete globalThis.output; 1").await, "1");
         assert_eq!(js.text("output.apiToken").await, "secret_deleted_12345");
 
         for accessor in ["get() { shared.calls++; return {} }", "set(_) {}"] {

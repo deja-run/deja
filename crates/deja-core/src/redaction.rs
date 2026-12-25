@@ -491,8 +491,12 @@ fn replace_secrets(text: &str, fixtures: &[Literal], secrets: &[Literal]) -> Opt
     for view in iter::once(text).chain(without_one_kind.iter().map(String::as_str)) {
         sources.extend(PROVIDER_PATTERNS.map(|pattern| SpanSource::Pattern(pattern(view))));
     }
-    if let Some(ref hidden) = without_literals {
-        sources.push(SpanSource::Pattern(url_passwords(text, hidden)));
+    if let Some(ref blanked) = without_literals {
+        let masked = Masked {
+            blanked,
+            literals: [fixtures, secrets],
+        };
+        sources.push(SpanSource::Pattern(url_passwords(text, Some(masked))));
     }
     replace_spans(text, sources)
 }
@@ -598,29 +602,64 @@ fn is_ascii_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Longest scheme of a URL whose password is hidden.
+const MAX_SCHEME_LEN: usize = 32;
+
 /// Whether `run`, which has only scheme characters, is short enough and starts with a letter.
 fn is_scheme(run: &[u8]) -> bool {
-    run.len() <= 32 && run.first().is_some_and(u8::is_ascii_alphabetic)
+    run.len() <= MAX_SCHEME_LEN && run.first().is_some_and(u8::is_ascii_alphabetic)
 }
 
-/// Whether [`BLANK`]s in `run`, the scheme characters before a `://`, hide where a scheme starts or ends.
-///
-/// A value can be glued to a valid scheme, or cover a part of it. But a value somewhere inside of
-/// something that is no scheme, such as `test` in `1-test-42://`, does not make it one.
-fn is_scheme_obscured(run: &[u8]) -> bool {
-    let is_blank = |byte: &u8| *byte == BLANK as u8;
-    run.iter().rposition(is_blank).is_some_and(|last| {
-        let rest = &run[last + 1..];
-        is_blank(&run[0]) || rest.is_empty() || is_scheme(rest)
-    })
+/// A text with literals in it that will be hidden.
+#[derive(Clone, Copy)]
+struct Masked<'a> {
+    /// The text with [`BLANK`]s in place of the literals.
+    blanked: &'a str,
+    literals: [&'a [Literal]; 2],
+}
+
+impl Masked<'_> {
+    /// Whether a literal hides where the scheme in `text[start..sep]`, all scheme characters before a
+    /// `://`, starts or ends.
+    ///
+    /// A value can be glued to a valid scheme, or cover a part of it. But a value somewhere inside of
+    /// something that is no scheme, such as `test` in `1-test-42://`, does not make it one.
+    fn obscures_scheme(self, text: &str, start: usize, sep: usize) -> bool {
+        let is_blank = |index: usize| self.blanked.as_bytes()[index] == BLANK as u8;
+        let Some(last) = (start..sep).rfind(|&index| is_blank(index)) else {
+            return false;
+        };
+        if is_blank(start) || last + 1 == sep {
+            return true;
+        }
+        // The scheme can start after any literal, also when the next one covers it: `test-` and `postgres`
+        // in `1-test-postgres+ssh://`. Where the blanks go on, only the literals know where one ends.
+        let first = (start + 1).max(sep.saturating_sub(MAX_SCHEME_LEN));
+        (first..=last + 1).any(|from| {
+            is_blank(from - 1)
+                && is_scheme(&text.as_bytes()[from..sep])
+                && (!is_blank(from) || self.has_literal_before(text, from))
+        })
+    }
+
+    /// Whether a literal ends right before `end`.
+    fn has_literal_before(self, text: &str, end: usize) -> bool {
+        let before = &text.as_bytes()[..end];
+        let mut literals = self.literals.into_iter().flatten();
+        literals.any(|literal| before.ends_with(literal.value.as_bytes()))
+    }
 }
 
 /// The first URL password in `input` from `search_from` on, found in linear time. Matches:
 /// `/(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]{1,1024}(?=@)/g`
 ///
-/// `hidden` is `input` or the same text with [`BLANK`]s. The limits for a scheme do not apply where these
-/// hide its start or its end, see [`is_scheme_obscured`].
-fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Option<Span> {
+/// The limits for a scheme do not apply where `masked`, which belongs to `input`, hides its start or its
+/// end, see [`Masked::obscures_scheme`].
+fn next_url_password(
+    input: &str,
+    masked: Option<Masked<'_>>,
+    mut search_from: usize,
+) -> Option<Span> {
     let bytes = input.as_bytes();
 
     while let Some(rel_sep) = input[search_from..].find("://") {
@@ -633,7 +672,7 @@ fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Optio
         }
         if !is_scheme(&bytes[scheme_start..sep])
             && !input[..sep].ends_with(BLANK)
-            && !is_scheme_obscured(&hidden.as_bytes()[scheme_start..sep])
+            && !masked.is_some_and(|masked| masked.obscures_scheme(input, scheme_start, sep))
         {
             search_from = sep + 3;
             continue;
@@ -689,7 +728,7 @@ fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Optio
 type Pattern = fn(&str) -> Spans<'_>;
 
 const PROVIDER_PATTERNS: [Pattern; 7] = [
-    |text| url_passwords(text, text),
+    |text| url_passwords(text, None),
     |text| keys(text, sk_pk_rk_regex(), is_token_word_char, None),
     |text| keys(text, gh_token_regex(), is_token_word_char, None),
     |text| keys(text, github_pat_regex(), is_token_word_char, None),
@@ -710,10 +749,10 @@ const PROVIDER_PATTERNS: [Pattern; 7] = [
     },
 ];
 
-fn url_passwords<'a>(text: &'a str, hidden: &'a str) -> Spans<'a> {
-    let first = next_url_password(text, hidden, 0);
+fn url_passwords<'a>(text: &'a str, masked: Option<Masked<'a>>) -> Spans<'a> {
+    let first = next_url_password(text, masked, 0);
     Box::new(iter::successors(first, move |password| {
-        next_url_password(text, hidden, password.end)
+        next_url_password(text, masked, password.end)
     }))
 }
 
@@ -842,23 +881,43 @@ mod tests {
 
     #[test]
     fn only_a_hidden_boundary_obscures_a_scheme() {
-        for (run, obscured) in [
+        let obscures = |values: &[&str], run: &str| {
+            let values = values.iter().map(ToString::to_string).collect();
+            let literals = Literal::all(values, SpanKind::Fixture);
+            let blanked = blank_spans(run, literal_sources(&literals));
+            let masked = Masked {
+                blanked: blanked.as_deref().unwrap_or(run),
+                literals: [&literals, &[]],
+            };
+            masked.obscures_scheme(run, 0, run.len())
+        };
+        for (values, run, obscured) in [
             // A value before, at the start of, and at the end of a scheme, or all of it.
-            ("#postgres", true),
-            ("1-#postgres", true),
-            ("##2", true),
-            ("1-postg##", true),
-            ("###", true),
+            (&["blue-"][..], "blue-postgres", true),
+            (&["blue-"], "1-blue-postgres", true),
+            (&["1-h"], "1-h2", true),
+            (&["gres"], "1-postgres", true),
+            (&["postgres"], "postgres", true),
+            // The next value covers the start of the scheme, and can overlap the one before.
+            (&["test-", "postgres"], "1-test-postgres+ssh", true),
+            (&["test-p", "postgres"], "1-test-postgres+ssh", true),
+            (&["test-", "gres"], "1-test-postgres+ssh", true),
             // Values inside of something that is no scheme.
-            ("1-####-42", false),
-            ("1-##-x-##-42", false),
-            ("1-test-42", false),
-            ("", false),
+            (&["test"], "1-test-42", false),
+            (&["test-"], "1-test-42", false),
+            (&["test-", "4"], "1-test-42", false),
+            (&["test-postgres"], "1-test-postgres+ssh", false),
+            (&["blue", "test"], "1-blue-x-test-42", false),
+            (&["other"], "1-test-42", false),
+            (&["other"], "", false),
         ] {
-            let run = run.replace('#', "\0");
-            assert_eq!(is_scheme_obscured(run.as_bytes()), obscured, "{run:?}");
+            assert_eq!(obscures(values, run), obscured, "{values:?} {run:?}");
         }
-        let long = format!("1-\0{}", "a".repeat(33));
-        assert!(!is_scheme_obscured(long.as_bytes()));
+        for (len, obscured) in [(MAX_SCHEME_LEN, true), (MAX_SCHEME_LEN + 1, false)] {
+            let scheme = format!("ab{}", "1".repeat(len - 2));
+            for values in [&["-"][..], &["-", "ab"]] {
+                assert_eq!(obscures(values, &format!("1-{scheme}")), obscured);
+            }
+        }
     }
 }

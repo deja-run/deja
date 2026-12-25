@@ -327,7 +327,8 @@ impl Expressions {
                 b'+' | b'-' if next_byte == Some(byte) => {
                     row.code = second.code.map(|[code, _]| [code; 2]);
                 }
-                b'.' => row.code = [[next.code[0][1]; 2]; 2],
+                // A name follows, also when it looks like a keyword: `a.in`, or the private `this.#in`.
+                b'.' | b'#' => row.code = [[next.code[0][1]; 2]; 2],
                 b')' => row.code = [[next.after_value(); 2]; 2],
                 b']' => {
                     row.code = [[next.after_value(); 2]; 2];
@@ -461,6 +462,13 @@ mod tests {
             "(() => { const of = 4; return of / 2 + '/}' })()",
             "a.const / 2 + '/}'",
             "a.let / 2 + '/}'",
+            // Private names are no keywords.
+            "this.#let / /}/.source.length",
+            "this.#const / /}/.source.length",
+            "this.#var / /}/.source.length",
+            "this.#return / /}/.source.length",
+            "this.#of / /}/.source.length",
+            "#let in a / /}/.source.length",
         ] {
             assert_eq!(expression(&format!("${{{source}}}")), source);
         }

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -192,9 +192,17 @@ fn is_ignorable(kind: StepFailureKind) -> bool {
 /// back into the parent scope. Clones share the frames.
 #[derive(Debug, Clone, Default)]
 pub struct EnvStack {
-    frames: Vec<Arc<BTreeMap<String, String>>>,
+    frames: Vec<Arc<EnvFrame>>,
     /// Shadow every frame, whatever is pushed later.
-    overrides: Arc<BTreeMap<String, String>>,
+    overrides: Arc<EnvFrame>,
+}
+
+/// Names and values that an [`EnvSnapshot`] can share.
+type EnvFrame = BTreeMap<Arc<str>, Arc<str>>;
+
+fn env_frame(vars: BTreeMap<String, String>) -> Arc<EnvFrame> {
+    let shared = |(name, value): (String, String)| (name.into(), value.into());
+    Arc::new(vars.into_iter().map(shared).collect())
 }
 
 impl EnvStack {
@@ -208,57 +216,47 @@ impl EnvStack {
         overrides: BTreeMap<String, String>,
     ) -> Self {
         Self {
-            frames: vec![Arc::new(base)],
-            overrides: Arc::new(overrides),
+            frames: vec![env_frame(base)],
+            overrides: env_frame(overrides),
         }
     }
 
     pub fn push(&mut self, frame: BTreeMap<String, String>) {
-        self.frames.push(Arc::new(frame));
+        self.frames.push(env_frame(frame));
     }
 
-    pub fn pop(&mut self) -> Option<Arc<BTreeMap<String, String>>> {
-        self.frames.pop()
+    /// Removes the frame that was pushed last.
+    pub fn pop(&mut self) {
+        self.frames.pop();
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        if let Some(val) = self.overrides.get(key) {
-            return Some(val.as_str());
-        }
-        for frame in self.frames.iter().rev() {
-            if let Some(val) = frame.get(key) {
-                return Some(val.as_str());
-            }
-        }
-        None
+        self.shared(key).map(|value| &**value)
+    }
+
+    fn shared(&self, key: &str) -> Option<&Arc<str>> {
+        self.overrides
+            .get(key)
+            .or_else(|| self.frames.iter().rev().find_map(|frame| frame.get(key)))
     }
 
     /// Flattens the stack into a single map (innermost frames shadow outer frames).
     pub fn merged(&self) -> BTreeMap<String, String> {
-        self.visible()
+        visible(self.frames.iter().chain([&self.overrides]))
             .into_iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect()
     }
 
-    /// [`Self::merged`] without copying any text.
-    fn visible(&self) -> BTreeMap<&str, &str> {
-        self.frames
-            .iter()
-            .chain([&self.overrides])
-            .flat_map(|frame| frame.iter())
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect()
-    }
-
     /// The variables that are visible now, as a key for sets and maps.
     pub(crate) fn snapshot(&self) -> EnvSnapshot {
-        let mut hasher = DefaultHasher::new();
-        self.visible().hash(&mut hasher);
-        EnvSnapshot {
-            stack: self.clone(),
-            hash: hasher.finish(),
-        }
+        let base = self.frames.first().cloned().unwrap_or_default();
+        let changed = visible(self.frames.iter().skip(1).chain([&self.overrides]))
+            .into_iter()
+            .filter(|(name, value)| base.get(*name) != Some(*value))
+            .map(|(name, value)| (Arc::clone(name), Arc::clone(value)))
+            .collect();
+        EnvSnapshot { base, changed }
     }
 
     /// Performs single-pass, non-recursive `${VAR}` interpolation over `input`.
@@ -297,36 +295,80 @@ impl EnvStack {
     }
 }
 
+/// All variables of `frames`, where later ones shadow earlier ones.
+fn visible<'a>(
+    frames: impl Iterator<Item = &'a Arc<EnvFrame>>,
+) -> BTreeMap<&'a Arc<str>, &'a Arc<str>> {
+    frames.flat_map(|frame| frame.iter()).collect()
+}
+
 /// The variables of an [`EnvStack`] at one moment.
 ///
-/// Two snapshots are equal when [`EnvStack::merged`] is, no matter which frames the values come from.
-/// But the frames are shared with the stack and all its other snapshots, so many snapshots of a large
-/// environment need little memory.
-#[derive(Debug, Clone)]
+/// Snapshots of stacks with the same base are equal when [`EnvStack::merged`] is, no matter which frames
+/// the values come from. They share the base and all texts with the stack, and do not keep values of
+/// other frames that are shadowed. So many snapshots of a large environment need little memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnvSnapshot {
-    stack: EnvStack,
-    /// Of the visible variables.
-    hash: u64,
+    base: Arc<EnvFrame>,
+    /// The visible variables that are not the same in `base`.
+    changed: EnvFrame,
+}
+
+impl Hash for EnvSnapshot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Snapshots in one set usually have the same base.
+        self.changed.hash(state);
+    }
 }
 
 #[cfg(test)]
 impl EnvSnapshot {
-    pub(crate) fn get(&self, key: &str) -> Option<&str> {
-        self.stack.get(key)
+    pub(crate) fn get(&self, key: &str) -> Option<&Arc<str>> {
+        self.changed.get(key).or_else(|| self.base.get(key))
+    }
+
+    /// Every value that this keeps in memory.
+    pub(crate) fn kept(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.base.values().chain(self.changed.values())
     }
 }
 
-impl PartialEq for EnvSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.stack.visible() == other.stack.visible()
-    }
-}
+#[cfg(test)]
+mod env_tests {
+    use super::*;
 
-impl Eq for EnvSnapshot {}
+    #[test]
+    fn a_snapshot_shares_visible_values_and_drops_shadowed_ones() {
+        let frame = |vars: &[(&str, &str)]| -> BTreeMap<String, String> {
+            vars.iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let mut stack = EnvStack::with_overrides(
+            frame(&[("BASE", "base")]),
+            frame(&[("FIXED", "from the command line")]),
+        );
+        stack.push(frame(&[("OUTER", "outer"), ("A", "shadowed by a frame")]));
+        stack.push(frame(&[("A", "a"), ("FIXED", "shadowed by an override")]));
 
-impl Hash for EnvSnapshot {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
+        let value = |stack: &EnvStack, frame: usize, name| Arc::clone(&stack.frames[frame][name]);
+        let visible = [
+            ("BASE", value(&stack, 0, "BASE")),
+            ("OUTER", value(&stack, 1, "OUTER")),
+            ("A", value(&stack, 2, "A")),
+            ("FIXED", Arc::clone(&stack.overrides["FIXED"])),
+        ];
+        let shadowed =
+            [value(&stack, 1, "A"), value(&stack, 2, "FIXED")].map(|value| Arc::downgrade(&value));
+
+        let snapshot = stack.snapshot();
+        for (name, value) in &visible {
+            assert!(Arc::ptr_eq(snapshot.get(name).unwrap(), value), "{name}");
+        }
+        assert!(shadowed.iter().all(|value| value.upgrade().is_some()));
+        drop(stack);
+        assert!(shadowed.iter().all(|value| value.upgrade().is_none()));
+        assert_eq!(snapshot.kept().count(), visible.len());
     }
 }
 

@@ -441,6 +441,25 @@ fn combined_redaction_finds_everything_before_it_hides_anything() {
             "1-test-secret-42://user:not-a-password@db",
             "1-$-42://user:not-a-password@db",
         ),
+        (
+            &["test-"],
+            "",
+            "1-test-42://user:example_only@db",
+            "1-#42://user:example_only@db",
+        ),
+        // Two values that touch: the second one covers the start of the scheme after the first one.
+        (
+            &["test-", "postgres"],
+            "",
+            "1-test-postgres+ssh://user:example_only@db",
+            "1-##+ssh://user:$@db",
+        ),
+        (
+            &["postgres"],
+            "test-only-",
+            "1-test-only-postgres+ssh://user:example_only@db",
+            "1-$#+ssh://user:$@db",
+        ),
         // But one that hides where a scheme starts or ends can be glued to a valid one.
         (
             &["test-"],
