@@ -37,12 +37,14 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
 - Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
 - The daemon keeps at most 4 idle browsers, and closes one that was idle for its `--idle-timeout` even while other sessions keep the daemon running.
+- `--checkpoints` never silently runs a step twice (DEJA-94). Only a restore that fails before the first step is replayed cold. If a checkpoint cannot be made after the prefix ran, or a later step fails, the run fails at once. With `--retries` or `--rerun-failed` the retry runs without checkpoints, so a failure caused by a checkpoint shows as `flaky`. JSON reports, JUnit failures and the text output of suites now say how a run used checkpoints.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed
 
 - On iOS, a slow screen capture before a tap no longer restarts the test runner. The tap waits for the capture and uses the position it shows.
 - `--checkpoints` no longer overwrites or deletes existing screenshots when a run is discarded and replayed.
+- A failed app launch after restoring a checkpoint no longer runs `onFlowComplete` hooks twice.
 - `deja heal --apply` never replaces a file that appears at the path of its patch while it is being written.
 - `deja serve` refuses files over its size limit before it reads them.
 - `deja test` hides configured secrets in errors about finding the suite.

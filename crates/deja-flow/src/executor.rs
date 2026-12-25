@@ -30,8 +30,8 @@ use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
     ActiveCheckpoint, ActivePhase, AttemptAbort, AttemptInfo, AttemptMode, CheckpointReport,
     CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, PrefixAudit,
-    STATE_DIR, ScreenMatch, StagedScreenshot, StagedScreenshots, checkpoint_key, match_prefix,
-    ready_manifest, relaunch_steps, screen_signature, snapshot_subflow_files,
+    STATE_DIR, ScreenMatch, checkpoint_key, match_prefix, ready_manifest, relaunch_steps,
+    screen_signature, snapshot_subflow_files,
 };
 use crate::classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind, StepSource,
@@ -685,6 +685,9 @@ struct RuntimeState {
     checkpoint_mode: AttemptMode,
     checkpoint: Option<ActiveCheckpoint>,
     checkpoint_info: AttemptInfo,
+    /// Fires only when the caller cancels, while the token of the attempt also fires on the flow
+    /// timeout.
+    caller_cancel: CancellationToken,
     scripts: ScriptRuntime,
     script_logs: Vec<String>,
     random: Random,
@@ -698,15 +701,6 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
-    /// Whether this attempt can still be discarded and replayed cold, so that its screenshots must not
-    /// reach their configured paths yet. Once one is staged, all later ones are too, which keeps
-    /// their order.
-    fn stages_screenshots(&self) -> bool {
-        self.checkpoint.is_some()
-            || self.checkpoint_info.used_checkpoint()
-            || !self.checkpoint_info.staged_screenshots.shots.is_empty()
-    }
-
     /// The current screen, if it was captured in full since the last action.
     fn fresh_hierarchy(&self) -> Option<&UiHierarchy> {
         self.last_hierarchy
@@ -998,14 +992,16 @@ impl FlowExecutor {
                 .await;
         };
 
-        // Each fallback strictly lowers the mode (Auto -> CreateOnly -> Off), so at most three
-        // attempts run. Fallback attempts replay the whole flow from its clean launch.
+        // At most two attempts run. Only a restore that failed before the first step of the flow is
+        // followed by a cold replay, so no step is ever silently executed twice.
+        let invalidate = |key: Option<&str>| {
+            if let (Some(key), Ok(store)) = (key, CheckpointStore::open(&settings.dir)) {
+                store.invalidate(key);
+            }
+        };
         let mut mode = AttemptMode::Auto;
         let mut fallback_reason: Option<String> = None;
-        // Key whose checkpoint was in use when an attempt failed. It is invalidated only when
-        // the cold rerun passes, so a genuinely failing flow keeps the checkpoint its sibling
-        // flows share.
-        let mut suspect_key: Option<String> = None;
+        let mut fallback_invalidated = false;
         loop {
             let mut info = AttemptInfo::default();
             let mut outcome = self
@@ -1021,87 +1017,36 @@ impl FlowExecutor {
                     &mut info,
                 )
                 .await;
-            let invalidate = |key: &Option<String>| {
-                if let (Some(key), Ok(store)) = (key, CheckpointStore::open(&settings.dir)) {
-                    store.invalidate(key);
-                }
-            };
-            let next_mode = match (&info.abort, mode) {
-                (Some(AttemptAbort::VerifyMismatch), AttemptMode::Auto) => {
-                    invalidate(&info.key);
-                    fallback_reason =
-                        Some("the restored app did not land on the recorded screen".to_string());
-                    Some(AttemptMode::CreateOnly)
-                }
-                (Some(AttemptAbort::VerifyMismatch), _) => {
-                    invalidate(&info.key);
-                    Some(AttemptMode::Off)
-                }
-                (Some(AttemptAbort::CreateFailed(reason)), _) => {
-                    fallback_reason = Some(reason.clone());
-                    Some(AttemptMode::Off)
-                }
-                (Some(AttemptAbort::Inconclusive), _) => {
-                    fallback_reason =
-                        Some("the screen could not be read to verify the checkpoint".to_string());
-                    Some(AttemptMode::Off)
-                }
-                (Some(AttemptAbort::OutOfTime), _) => {
-                    fallback_reason = Some("checkpoint work ran into the flow timeout".to_string());
-                    Some(AttemptMode::Off)
-                }
-                (None, AttemptMode::Off) => {
-                    if outcome.passed && suspect_key.is_some() {
-                        invalidate(&suspect_key);
+            let cancelled = parent_cancel.is_cancelled();
+            if let Some(abort) = info.abort.take() {
+                if !cancelled {
+                    fallback_invalidated = abort.invalidates();
+                    if fallback_invalidated {
+                        invalidate(info.key.as_deref());
                     }
-                    None
+                    fallback_reason = Some(abort.into_reason());
+                    mode = AttemptMode::Off;
+                    continue;
                 }
-                (None, _)
-                    if !outcome.passed
-                        && !parent_cancel.is_cancelled()
-                        && info.used_checkpoint() =>
-                {
-                    suspect_key = info.key.clone();
-                    fallback_reason = Some(
-                        "the run failed after using a checkpoint, so it was replayed cold"
-                            .to_string(),
-                    );
-                    Some(AttemptMode::Off)
-                }
-                (None, _) => None,
+                fallback_reason =
+                    Some("the run was cancelled while restoring the checkpoint".to_string());
+            }
+            let mut report = CheckpointReport {
+                status: info.status.unwrap_or(CheckpointStatus::Replayed),
+                invalidated: info.invalidated || fallback_invalidated,
+                reason: info.reason.take().or(fallback_reason),
             };
-            if let Some(next) = next_mode
-                && !parent_cancel.is_cancelled()
-            {
-                // `info` drops the staged screenshots of the discarded attempt.
-                mode = next;
-                continue;
+            if !outcome.passed && !cancelled && info.used_checkpoint() {
+                // The saved state may have caused the failure, but the steps that ran must not be
+                // repeated here. The next run starts cold and creates the checkpoint again.
+                invalidate(info.key.as_deref());
+                report.invalidated = true;
+                report.reason.get_or_insert_with(|| {
+                    "the run failed after using a checkpoint; invalidated without replaying cold"
+                        .to_string()
+                });
             }
-            if next_mode.is_none() && !info.staged_screenshots.shots.is_empty() {
-                match self.publish_screenshots(&canonical_workspace, &info.staged_screenshots) {
-                    Ok(paths) => outcome.screenshots = paths,
-                    Err(message) => {
-                        warn!(error = %self.scrub(&message), "the screenshots of a checkpoint run could not be saved");
-                        // A failed run stays failed. A passed one must not hide the missing files,
-                        // and a cold replay shows whether they are needed.
-                        if outcome.passed {
-                            suspect_key = info.key.clone();
-                            fallback_reason = Some(
-                                "the screenshots of the run that used a checkpoint could not be \
-                                 saved, so it was replayed cold"
-                                    .to_string(),
-                            );
-                            mode = AttemptMode::Off;
-                            continue;
-                        }
-                    }
-                }
-            }
-            let status = info.status.unwrap_or(CheckpointStatus::Replayed);
-            outcome.checkpoint = Some(CheckpointReport {
-                status,
-                reason: info.reason.or(fallback_reason),
-            });
+            outcome.checkpoint = Some(report);
             return outcome;
         }
     }
@@ -1165,6 +1110,7 @@ impl FlowExecutor {
             checkpoint_mode: mode,
             checkpoint: None,
             checkpoint_info: AttemptInfo::default(),
+            caller_cancel: parent_cancel.clone(),
             scripts: ScriptRuntime::new(
                 Arc::clone(&self.config.script_http),
                 self.config.script_timeout,
@@ -1921,7 +1867,6 @@ impl FlowExecutor {
                 && !is_child_flow
                 && primary_result.is_ok()
                 && state.screenshots.is_empty()
-                && state.checkpoint_info.staged_screenshots.shots.is_empty()
                 && !cancel.is_cancelled()
             {
                 state.final_screenshot =
@@ -2236,21 +2181,18 @@ impl FlowExecutor {
             }
         };
         let relaunch = relaunch_steps(&shape, Some(subflow));
-        match (state.checkpoint_mode, store.lookup(&key)) {
-            (_, Lookup::Unverifiable) => {
+        match store.lookup(&key) {
+            Lookup::Unverifiable => {
                 state.checkpoint_info.set(
                     CheckpointStatus::Replayed,
                     Some("this prefix was marked as not checkpointable".to_string()),
                 );
                 None
             }
-            (
-                AttemptMode::Auto,
-                Lookup::Ready {
-                    screen_hash,
-                    state_dir,
-                },
-            ) => {
+            Lookup::Ready {
+                screen_hash,
+                state_dir,
+            } => {
                 // Clear the keychain first so a session another run left behind can never stand
                 // in for the restored one; an app whose session lives in the keychain then
                 // fails verification and replays cold.
@@ -2269,8 +2211,6 @@ impl FlowExecutor {
                 store.touch(&key);
                 match driver.restore_app_state(&app_id, &state_dir, cancel).await {
                     Ok(()) => {
-                        // From here the app runs on restored state, so any failure reruns cold.
-                        state.checkpoint_info.relaunched = true;
                         state.last_hierarchy = None;
                         state.last_hierarchy_is_fresh = false;
                         state.checkpoint = Some(ActiveCheckpoint {
@@ -2300,6 +2240,7 @@ impl FlowExecutor {
                         // The cold replay starts with its own clean launch, so a partial restore
                         // cannot leak into it.
                         store.invalidate(&key);
+                        state.checkpoint_info.invalidated = true;
                         state.checkpoint_info.set(
                             CheckpointStatus::Replayed,
                             Some(self.scrub(&format!("restoring the checkpoint failed: {err}"))),
@@ -2308,8 +2249,7 @@ impl FlowExecutor {
                     }
                 }
             }
-            (AttemptMode::Off, _) => None,
-            (_, Lookup::Missing | Lookup::Ready { .. }) => {
+            Lookup::Missing => {
                 state.checkpoint = Some(ActiveCheckpoint {
                     key,
                     app_id,
@@ -2339,8 +2279,27 @@ impl FlowExecutor {
         // synthetic inline relaunch of a subflow-owned launch must do the same.
         let parent_app_id = state.app_id.clone();
         for (index, step) in steps.iter().enumerate() {
-            self.execute_located_step(driver, step, lines.get(index), flow_dir, state, cancel)
-                .await?;
+            let result = self
+                .execute_located_step(driver, step, lines.get(index), flow_dir, state, cancel)
+                .await;
+            if let Err(err) = result {
+                // While a restore is unverified, only the synthetic relaunch has run.
+                let is_restoring = state
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|active| matches!(active.phase, ActivePhase::Verify { .. }));
+                return Err(if !is_restoring {
+                    err
+                } else if cancel.is_cancelled() {
+                    self.checkpoint_abort(state, AttemptAbort::OutOfTime)
+                } else {
+                    let reason = self.scrub(&format!(
+                        "relaunching on the restored state failed: {}",
+                        err.message
+                    ));
+                    self.checkpoint_abort(state, AttemptAbort::RestoreRelaunchFailed(reason))
+                });
+            }
             if state
                 .checkpoint
                 .as_ref()
@@ -2359,6 +2318,7 @@ impl FlowExecutor {
         Ok(())
     }
 
+    /// Ends an attempt in which no step of the flow has run, so that the caller replays it cold.
     fn checkpoint_abort(
         &self,
         state: &mut RuntimeState,
@@ -2378,11 +2338,45 @@ impl FlowExecutor {
         })
     }
 
-    /// Cancellation inside checkpoint work. When the flow timeout (not the caller) fired, the
-    /// extra checkpoint work may be what used up the budget, so the attempt is replayed cold
-    /// with a fresh timeout; a caller cancellation still ends the run as cancelled.
-    fn checkpoint_cancelled(&self, state: &mut RuntimeState) -> Box<FailedStepContext> {
-        self.checkpoint_abort(state, AttemptAbort::OutOfTime)
+    /// Ends a run whose prefix ran but whose app was then stopped for a checkpoint that could not be
+    /// made. The attempt is not discarded, because replaying it would repeat the prefix.
+    fn checkpoint_create_failed(
+        &self,
+        state: &mut RuntimeState,
+        app_id: String,
+        reason: String,
+        cancel: &CancellationToken,
+    ) -> Box<FailedStepContext> {
+        let (kind, reason) = if state.caller_cancel.is_cancelled() {
+            (
+                StepFailureKind::Cancelled,
+                "checkpoint creation was cancelled".to_string(),
+            )
+        } else if cancel.is_cancelled() {
+            (
+                StepFailureKind::Timeout,
+                "checkpoint creation ran into the flow timeout".to_string(),
+            )
+        } else {
+            (StepFailureKind::Transport, reason)
+        };
+        let message = format!(
+            "{reason}; prefix was not replayed automatically to avoid repeating side effects"
+        );
+        state
+            .checkpoint_info
+            .set(CheckpointStatus::CreateFailed, Some(reason));
+        Box::new(FailedStepContext {
+            step_index: state.step_counter,
+            command: "checkpoint".to_string(),
+            label: "Checkpoint creation".to_string(),
+            kind,
+            message,
+            failed_app_id: Some(app_id),
+            visible_context: None,
+            crash_signal: None,
+            source: None,
+        })
     }
 
     /// Verifies a restored checkpoint, or snapshots and verifies a new one after the prefix.
@@ -2397,16 +2391,17 @@ impl FlowExecutor {
         let Some(settings) = self.config.checkpoints.as_ref() else {
             return Ok(());
         };
-        match active.phase {
+        match active.phase.clone() {
             ActivePhase::Verify { expected } => {
                 let matched = self
                     .wait_for_screen_signature(driver, &active.app_id, &expected, cancel)
                     .await;
                 if cancel.is_cancelled() {
-                    return Err(self.checkpoint_cancelled(state));
+                    return Err(self.checkpoint_abort(state, AttemptAbort::OutOfTime));
                 }
                 match matched {
                     ScreenMatch::Matched => {
+                        state.checkpoint_info.verified = true;
                         state.checkpoint_info.set(CheckpointStatus::Hit, None);
                         Ok(())
                     }
@@ -2432,7 +2427,13 @@ impl FlowExecutor {
                     .settled_screen_signature(driver, &active.app_id, cancel)
                     .await;
                 if cancel.is_cancelled() {
-                    return Err(self.checkpoint_cancelled(state));
+                    let reason = "checkpoint creation was interrupted".to_string();
+                    return Err(self.checkpoint_create_failed(
+                        state,
+                        active.app_id,
+                        reason,
+                        cancel,
+                    ));
                 }
                 let Some(before) = before else {
                     // Nothing was touched yet, so the run continues exactly like a cold replay.
@@ -2452,101 +2453,112 @@ impl FlowExecutor {
                         return Ok(());
                     }
                 };
-                let snapshot = driver
-                    .snapshot_app_state(&active.app_id, &staging.join(STATE_DIR), cancel)
+                // From here the app is stopped or relaunched, so the run cannot go on like a cold
+                // replay unless the checkpoint is verified.
+                let created = self
+                    .snapshot_and_relaunch(
+                        driver,
+                        &active,
+                        &relaunch_steps,
+                        &before,
+                        &staging,
+                        flow_dir,
+                        state,
+                        cancel,
+                    )
                     .await;
-                if let Err(err) = snapshot {
-                    CheckpointStore::discard(&staging);
-                    if cancel.is_cancelled() {
-                        return Err(self.checkpoint_cancelled(state));
-                    }
-                    // Not remembered: a failed copy may be transient. The app was stopped, so
-                    // the attempt is replayed cold.
-                    let reason = self.scrub(&format!("snapshotting app state failed: {err}"));
-                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
-                }
-                // Relaunch exactly as a hit will: on saved state with a cleared keychain, so an
-                // app that keeps its session in the keychain is never checkpointed.
-                if let Err(err) = driver.clear_keychain(cancel).await {
-                    CheckpointStore::discard(&staging);
-                    if cancel.is_cancelled() {
-                        return Err(self.checkpoint_cancelled(state));
-                    }
-                    let reason = self.scrub(&format!("clearing the keychain failed: {err}"));
-                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
-                }
-                state.last_hierarchy = None;
-                state.last_hierarchy_is_fresh = false;
-                let parent_app_id = state.app_id.clone();
-                let relaunched = self
-                    .execute_steps(driver, &relaunch_steps, &[], flow_dir, state, cancel)
-                    .await;
-                if active.restore_parent_app_id {
-                    state.app_id = parent_app_id;
-                }
-                if let Err(err) = relaunched {
-                    CheckpointStore::discard(&staging);
-                    if cancel.is_cancelled() {
-                        drop(err);
-                        return Err(self.checkpoint_cancelled(state));
-                    }
-                    let reason = self.scrub(&format!(
-                        "relaunching after the snapshot failed: {}",
-                        err.message
-                    ));
-                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
-                }
-                state.checkpoint_info.relaunched = true;
-                let matched = self
-                    .wait_for_screen_signature(driver, &active.app_id, &before, cancel)
-                    .await;
-                if cancel.is_cancelled() {
-                    CheckpointStore::discard(&staging);
-                    return Err(self.checkpoint_cancelled(state));
-                }
-                match matched {
-                    ScreenMatch::Matched => {
-                        match store.commit(
-                            &active.key,
-                            &staging,
-                            &ready_manifest(&active.app_id, &before),
-                        ) {
-                            Ok(()) => {
-                                state.checkpoint_info.set(CheckpointStatus::Created, None);
-                                let limits = settings.limits;
-                                let evicted = tokio::task::spawn_blocking(move || {
-                                    store.evict(limits, &active.key)
-                                })
-                                .await;
-                                match evicted {
-                                    Ok(Ok(report)) => debug!(?report, "checkpoint eviction"),
-                                    Ok(Err(reason)) => debug!(%reason, "checkpoint eviction"),
-                                    Err(err) => debug!(%err, "checkpoint eviction"),
-                                }
-                            }
-                            Err(reason) => state
-                                .checkpoint_info
-                                .set(CheckpointStatus::Replayed, Some(self.scrub(&reason))),
-                        }
-                        Ok(())
-                    }
-                    ScreenMatch::Inconclusive => {
-                        // Not remembered: the driver may recover on a later run.
-                        CheckpointStore::discard(&staging);
-                        Err(self.checkpoint_abort(state, AttemptAbort::Inconclusive))
-                    }
-                    ScreenMatch::Mismatch => {
-                        CheckpointStore::discard(&staging);
+                let failure = match created {
+                    // The last capture can match just as the time runs out.
+                    Ok(ScreenMatch::Matched) if !cancel.is_cancelled() => None,
+                    // Not remembered: the driver may recover on a later run.
+                    Ok(ScreenMatch::Matched | ScreenMatch::Inconclusive) => Some(
+                        "the screen could not be read to verify the new checkpoint".to_string(),
+                    ),
+                    Ok(ScreenMatch::Mismatch) => {
                         let reason = "relaunching with the saved state lands on a different screen";
-                        store.mark_unverifiable(&active.key, &active.app_id, reason);
-                        Err(self.checkpoint_abort(
-                            state,
-                            AttemptAbort::CreateFailed(reason.to_string()),
-                        ))
+                        if !cancel.is_cancelled() {
+                            store.mark_unverifiable(&active.key, &active.app_id, reason);
+                        }
+                        Some(reason.to_string())
                     }
+                    // Not remembered: a failed copy or launch may be transient.
+                    Err(reason) => Some(reason),
+                };
+                if let Some(reason) = failure {
+                    CheckpointStore::discard(&staging);
+                    return Err(self.checkpoint_create_failed(
+                        state,
+                        active.app_id,
+                        reason,
+                        cancel,
+                    ));
                 }
+                state.checkpoint_info.verified = true;
+                let manifest = ready_manifest(&active.app_id, &before);
+                match store.commit(&active.key, &staging, &manifest) {
+                    Ok(()) => {
+                        state.checkpoint_info.set(CheckpointStatus::Created, None);
+                        let limits = settings.limits;
+                        let evicted =
+                            tokio::task::spawn_blocking(move || store.evict(limits, &active.key))
+                                .await;
+                        match evicted {
+                            Ok(Ok(report)) => debug!(?report, "checkpoint eviction"),
+                            Ok(Err(reason)) => debug!(%reason, "checkpoint eviction"),
+                            Err(err) => debug!(%err, "checkpoint eviction"),
+                        }
+                    }
+                    Err(reason) => state
+                        .checkpoint_info
+                        .set(CheckpointStatus::Replayed, Some(self.scrub(&reason))),
+                }
+                Ok(())
             }
         }
+    }
+
+    /// Saves the state of the app in `staging` and relaunches on it exactly as a hit will, then waits
+    /// for the screen `before`. An error is scrubbed.
+    #[allow(clippy::too_many_arguments)]
+    async fn snapshot_and_relaunch<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        active: &ActiveCheckpoint,
+        relaunch_steps: &[FlowStep],
+        before: &str,
+        staging: &Path,
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Result<ScreenMatch, String> {
+        driver
+            .snapshot_app_state(&active.app_id, &staging.join(STATE_DIR), cancel)
+            .await
+            .map_err(|err| self.scrub(&format!("snapshotting app state failed: {err}")))?;
+        // A hit clears the keychain too, so an app that keeps its session there is never
+        // checkpointed.
+        driver
+            .clear_keychain(cancel)
+            .await
+            .map_err(|err| self.scrub(&format!("clearing the keychain failed: {err}")))?;
+        state.last_hierarchy = None;
+        state.last_hierarchy_is_fresh = false;
+        let parent_app_id = state.app_id.clone();
+        let relaunched = self
+            .execute_steps(driver, relaunch_steps, &[], flow_dir, state, cancel)
+            .await;
+        if active.restore_parent_app_id {
+            state.app_id = parent_app_id;
+        }
+        relaunched.map_err(|err| {
+            self.scrub(&format!(
+                "relaunching after the snapshot failed: {}",
+                err.message
+            ))
+        })?;
+        Ok(self
+            .wait_for_screen_signature(driver, &active.app_id, before, cancel)
+            .await)
     }
 
     /// Reads the screen signature until two consecutive reads agree, tolerating hierarchy
@@ -5732,11 +5744,7 @@ impl FlowExecutor {
             .resolve_screenshot_target(&state.canonical_workspace, &with_ext)
             .map_err(fail)?;
 
-        let staged = &state.checkpoint_info.staged_screenshots.shots;
-        if self.config.screenshot_no_clobber
-            && (fs::symlink_metadata(&target).is_ok()
-                || staged.iter().any(|shot| shot.target == target))
-        {
+        if self.config.screenshot_no_clobber && fs::symlink_metadata(&target).is_ok() {
             return Err(fail((
                 StepFailureKind::ParseOrConfinement,
                 format!(
@@ -5752,29 +5760,6 @@ impl FlowExecutor {
             .map_err(|err| {
                 self.driver_err_to_failed_step(step_index, "takeScreenshot", label.clone(), err)
             })?;
-
-        if state.stages_screenshots() {
-            self.check_screenshot_destination(&state.canonical_workspace, &target)
-                .map_err(fail)?;
-            let staged = &mut state.checkpoint_info.staged_screenshots;
-            return match staged.write(&png_bytes) {
-                Ok(file) => {
-                    staged.shots.push(StagedScreenshot {
-                        raw_path: with_ext,
-                        target,
-                        file,
-                    });
-                    Ok(())
-                }
-                // A cold replay needs no staging, so this must not decide the result.
-                Err(err) => Err(self.checkpoint_abort(
-                    state,
-                    AttemptAbort::CreateFailed(
-                        self.scrub(&format!("a screenshot could not be staged: {err}")),
-                    ),
-                )),
-            };
-        }
 
         let written = self
             .write_screenshot(
@@ -5874,7 +5859,7 @@ impl FlowExecutor {
             target
         };
 
-        if self.creates_new_screenshots() {
+        if self.config.screenshot_confine_to_dir || self.config.screenshot_no_clobber {
             create_new_screenshot(&target, png).map_err(|err| {
                 let kind = if err.kind() == std::io::ErrorKind::AlreadyExists {
                     StepFailureKind::ParseOrConfinement
@@ -5888,132 +5873,6 @@ impl FlowExecutor {
             fs::write(&target, png).map_err(|err| (StepFailureKind::Transport, err.to_string()))?;
         }
         Ok(target)
-    }
-
-    /// Fails if a screenshot cannot be written to `target`, without changing anything on disk. A staged
-    /// screenshot thereby fails at its own step, as a direct write does.
-    fn check_screenshot_destination(
-        &self,
-        canonical_workspace: &Path,
-        target: &Path,
-    ) -> Result<(), ScreenshotError> {
-        let refuse = |kind, reason: String| {
-            let message = format!(
-                "refusing to write screenshot {}: {reason}",
-                target.display()
-            );
-            Err((kind, message))
-        };
-        let mut path = canonical_workspace.to_path_buf();
-        let relative = target.strip_prefix(canonical_workspace).unwrap_or(target);
-        let mut components = relative.components().peekable();
-        while let Some(component) = components.next() {
-            path.push(component);
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return refuse(StepFailureKind::Transport, err.to_string()),
-            };
-            if meta.file_type().is_symlink() {
-                return refuse(
-                    StepFailureKind::ParseOrConfinement,
-                    "its path contains a symlink".to_string(),
-                );
-            }
-            let is_parent = components.peek().is_some();
-            if is_parent && !meta.is_dir() {
-                return refuse(
-                    StepFailureKind::Transport,
-                    "a parent is not a directory".to_string(),
-                );
-            }
-            if !is_parent && !meta.is_file() {
-                return refuse(
-                    StepFailureKind::Transport,
-                    "it is not a regular file".to_string(),
-                );
-            }
-        }
-        if self.creates_new_screenshots() {
-            return refuse(
-                StepFailureKind::ParseOrConfinement,
-                "it already exists".to_string(),
-            );
-        }
-        // Opening does not change the file.
-        match fs::OpenOptions::new().write(true).open(target) {
-            Ok(_) => Ok(()),
-            Err(err) => refuse(StepFailureKind::Transport, err.to_string()),
-        }
-    }
-
-    /// Whether screenshots never replace a file.
-    fn creates_new_screenshots(&self) -> bool {
-        self.config.screenshot_confine_to_dir || self.config.screenshot_no_clobber
-    }
-
-    /// Writes the staged screenshots to their configured paths, with the same checks as a direct
-    /// write, and returns those paths. Writes either all of them or, on an error, none: the cold
-    /// replay that follows may skip these steps.
-    fn publish_screenshots(
-        &self,
-        canonical_workspace: &Path,
-        staged: &StagedScreenshots,
-    ) -> Result<Vec<PathBuf>, String> {
-        // Finds nearly every problem before anything is written.
-        let mut targets = Vec::with_capacity(staged.shots.len());
-        for shot in &staged.shots {
-            let target = self
-                .resolve_screenshot_target(canonical_workspace, &shot.raw_path)
-                .and_then(|target| {
-                    self.check_screenshot_destination(canonical_workspace, &target)?;
-                    Ok(target)
-                })
-                .map_err(|(_, message)| message)?;
-            targets.push(target);
-        }
-
-        let mut created_strict_dir = false;
-        let mut undo = Vec::with_capacity(targets.len());
-        let mut publish = |shot: &StagedScreenshot, target: PathBuf| -> Result<PathBuf, String> {
-            let png = fs::read(&shot.file).map_err(|err| err.to_string())?;
-            let backup = shot.file.with_extension("old");
-            let backup = match fs::copy(&target, &backup) {
-                Ok(_) => Some(backup),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err.to_string()),
-            };
-            let created_dirs = target
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| !dir.exists())
-                .map(Path::to_path_buf)
-                .collect();
-            let written = self.write_screenshot(
-                canonical_workspace,
-                target.clone(),
-                &png,
-                &mut created_strict_dir,
-            );
-            undo.push(UndoScreenshot {
-                // When only new files are created, a file that got in the way is not ours.
-                written: written.is_ok() || !self.creates_new_screenshots(),
-                target,
-                backup,
-                created_dirs,
-            });
-            written.map_err(|(_, message)| message)
-        };
-        let published: Result<Vec<PathBuf>, String> = staged
-            .shots
-            .iter()
-            .zip(targets)
-            .map(|(shot, target)| publish(shot, target))
-            .collect();
-        if published.is_err() {
-            undo.iter().rev().for_each(UndoScreenshot::apply);
-        }
-        published
     }
 
     async fn exec_assert_visible<D: PlatformDriver + ?Sized>(
@@ -7152,33 +7011,6 @@ fn create_new_screenshot(target: &Path, png: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(target);
     }
     written
-}
-
-/// How to take back one published screenshot.
-struct UndoScreenshot {
-    target: PathBuf,
-    written: bool,
-    /// A copy of the file that was at `target` before.
-    backup: Option<PathBuf>,
-    /// Directories that did not exist before, innermost first.
-    created_dirs: Vec<PathBuf>,
-}
-
-impl UndoScreenshot {
-    fn apply(&self) {
-        let undone = match self.backup {
-            _ if !self.written => Ok(()),
-            Some(ref backup) => fs::copy(backup, &self.target).map(|_| ()),
-            None => fs::remove_file(&self.target),
-        };
-        if let Err(err) = undone {
-            warn!(%err, "a published screenshot could not be taken back");
-        }
-        for dir in &self.created_dirs {
-            // Fails when someone else has put a file there.
-            let _ = fs::remove_dir(dir);
-        }
-    }
 }
 
 /// The file a `takeScreenshot` path names: `.png` is appended, as in Maestro, unless the path already

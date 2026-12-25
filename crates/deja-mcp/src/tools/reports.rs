@@ -218,6 +218,7 @@ pub(super) fn build_core_run_result(
         replayed_on_new_build,
         engine: Some(native_engine_report()),
         attempts,
+        checkpoint: None,
     }
 }
 

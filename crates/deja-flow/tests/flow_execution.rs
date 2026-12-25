@@ -2419,6 +2419,7 @@ fn junit_single_attempts_merged_redaction_and_errored_fallback() {
                 }),
             }),
             artifacts: Vec::new(),
+            checkpoint: None,
         },
         RunAttempt {
             attempt: 2,
@@ -2428,6 +2429,7 @@ fn junit_single_attempts_merged_redaction_and_errored_fallback() {
             duration_ms: 800,
             failure: None,
             artifacts: Vec::new(),
+            checkpoint: None,
         },
     ];
     let attempts_xml = synthesized_attempts_junit(&SynthesizedAttemptsJunitInput {

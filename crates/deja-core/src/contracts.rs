@@ -547,6 +547,71 @@ pub enum RunOutcome {
     ClosureError,
 }
 
+/// How a run used app-state checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckpointStatus {
+    /// The prefix was skipped by restoring a verified checkpoint.
+    Hit,
+    /// The prefix was replayed and a new verified checkpoint was saved.
+    Created,
+    /// The prefix ran, but saving or verifying the checkpoint after it failed. The run ends there: the
+    /// app was already stopped, and the prefix is never replayed silently.
+    CreateFailed,
+    /// The prefix was replayed cold (no usable checkpoint, or a restore that failed before any step).
+    Replayed,
+    /// The flow does not start with a qualifying clean-launch prefix.
+    Ineligible,
+    /// The driver cannot snapshot and restore app state.
+    Unsupported,
+}
+
+/// Checkpoint use of one run or attempt. Only present when checkpoints are enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointReport {
+    pub status: CheckpointStatus,
+    /// `true` when the run removed the checkpoint, so the next one creates it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalidated: bool,
+    /// Short human-readable explanation of anything but a plain `hit` or `created`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CheckpointReport {
+    /// One-line human summary, such as `created` or `restored (prefix skipped)`, with the reason.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let status = match (self.status, self.invalidated) {
+            (CheckpointStatus::Hit, false) => "restored (prefix skipped)",
+            (CheckpointStatus::Hit, true) => "restored (prefix skipped; invalidated after failure)",
+            (CheckpointStatus::Created, false) => "created",
+            (CheckpointStatus::Created, true) => "created (invalidated after failure)",
+            (CheckpointStatus::CreateFailed, _) => "creation failed (prefix not replayed)",
+            (CheckpointStatus::Replayed, false) => "not used (prefix replayed)",
+            (CheckpointStatus::Replayed, true) => "not used (invalidated; prefix replayed)",
+            (CheckpointStatus::Ineligible, _) => "not applicable",
+            (CheckpointStatus::Unsupported, _) => "unsupported",
+        };
+        match self.reason.as_deref() {
+            Some(reason) => format!("{status}: {reason}"),
+            None => status.to_string(),
+        }
+    }
+
+    /// Whether checkpoint work may have caused a failure of the run, so a report of that failure should
+    /// mention it and a retry should run without checkpoints.
+    #[must_use]
+    pub const fn may_explain_failure(&self) -> bool {
+        self.invalidated
+            || matches!(
+                self.status,
+                CheckpointStatus::Hit | CheckpointStatus::Created | CheckpointStatus::CreateFailed
+            )
+    }
+}
+
 /// One replay attempt of the same stored bytes (opt-in rerun).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -558,6 +623,9 @@ pub struct RunAttempt {
     pub duration_ms: u64,
     pub failure: Option<WalkFailure>,
     pub artifacts: Vec<RunArtifact>,
+    /// How this attempt used app-state checkpoints; absent when they are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointReport>,
 }
 
 /// Opt-in policy for replaying the latest verified walk on a new build.
@@ -645,6 +713,10 @@ pub struct RunResult {
     pub engine: Option<EngineReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<Vec<RunAttempt>>,
+    /// How this run used app-state checkpoints. With several attempts, this is the
+    /// first one. Absent when they are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointReport>,
 }
 
 /// Release gate outcome for one goal on one exact build fingerprint.

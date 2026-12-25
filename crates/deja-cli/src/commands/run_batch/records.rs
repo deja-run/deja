@@ -14,7 +14,8 @@ use crate::exit_codes::{
     exit_code_for_outcome,
 };
 use crate::output::{
-    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire, outcome_wire_name,
+    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire,
+    failure_checkpoint_detail, outcome_wire_name,
 };
 
 #[derive(Debug, Clone)]
@@ -161,6 +162,7 @@ pub(super) fn make_report_goal_record(
     for err in &report.core.errors {
         detail_parts.push(err.clone());
     }
+    detail_parts.extend(failure_checkpoint_detail(&report.core));
     let detail = if detail_parts.is_empty() {
         None
     } else {
@@ -190,6 +192,7 @@ pub(super) fn make_report_goal_record(
     };
 
     let errors = report.core.errors.clone();
+    let checkpoint = report.core.checkpoint.clone();
     let safe_goal_key = redaction.redact_goal_key(&bg.goal.text);
 
     BatchGoalOutcomeRecord {
@@ -209,6 +212,7 @@ pub(super) fn make_report_goal_record(
             selection_reason: bg.selection_reason,
             report: Some(report),
             errors,
+            checkpoint,
         },
         junit_case,
     }
@@ -242,6 +246,7 @@ pub(super) fn make_cancelled_goal_record(
             selection_reason: bg.selection_reason,
             report: None,
             errors: vec![safe_detail.clone()],
+            checkpoint: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),
@@ -280,6 +285,7 @@ pub(super) fn make_skipped_goal_record(
             selection_reason: bg.selection_reason,
             report: None,
             errors: vec![reason.clone()],
+            checkpoint: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),
@@ -324,6 +330,7 @@ pub(super) fn make_error_goal_record(
             selection_reason: bg.selection_reason,
             report: None,
             errors: vec![safe_detail.clone()],
+            checkpoint: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),

@@ -10,9 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::AuditReport;
 use deja_core::{
-    ArtifactKind, CacheStatus, EngineReport, EngineSource, FailureCategory, ProviderKeyRedactor,
-    Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult, create_redactor,
-    normalize_goal, provider_key_redactor, redact_combined, redact_json_combined, secret_floor,
+    ArtifactKind, CacheStatus, CheckpointReport, EngineReport, EngineSource, FailureCategory,
+    ProviderKeyRedactor, Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult,
+    create_redactor, normalize_goal, provider_key_redactor, redact_combined, redact_json_combined,
+    secret_floor,
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
@@ -225,6 +226,9 @@ pub struct BatchGoalResult {
     pub report: Option<CliRunReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Same as `report.checkpoint`; absent when checkpoints are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointReport>,
 }
 
 /// Which suite a `deja test` report is about.
@@ -560,6 +564,17 @@ pub fn prepare_safe_junit(path: &Path) -> io::Result<()> {
     prepare_junit(path)
 }
 
+/// `checkpoint: <summary>` for the failure detail in JUnit, when a checkpoint may have caused the failure
+/// of the run.
+#[must_use]
+pub fn failure_checkpoint_detail(result: &RunResult) -> Option<String> {
+    result
+        .checkpoint
+        .as_ref()
+        .filter(|checkpoint| !result.passed && checkpoint.may_explain_failure())
+        .map(|checkpoint| format!("checkpoint: {}", checkpoint.summary()))
+}
+
 /// Write a redacted JUnit XML report for `report` to `path` and attach it as an artifact.
 pub fn write_report_junit(
     path: &Path,
@@ -610,6 +625,7 @@ pub fn write_report_junit(
         for err in &report.core.errors {
             parts.push(err.clone());
         }
+        parts.extend(failure_checkpoint_detail(&report.core));
         let reason = parts.join("; ");
         synthesized_junit(&SynthesizedJunitInput {
             goal: &report.core.identity.goal,
@@ -982,6 +998,11 @@ pub fn print_human_batch_report(
                 out.writeln_stdout(&format!("    {}", redaction.redact_str(&line)));
             }
         }
+        if let Some(ref checkpoint) = entry.checkpoint {
+            out.writeln_stderr(
+                &redaction.redact_str(&format!("    Checkpoint {}", checkpoint.summary())),
+            );
+        }
         for err in &entry.errors {
             out.writeln_stderr(&format!("    error: {}", redaction.redact_str(err)));
         }
@@ -1175,6 +1196,7 @@ mod tests {
             replayed_on_new_build: None,
             engine: Some(native_engine_report()),
             attempts: None,
+            checkpoint: None,
         }
     }
 
@@ -1213,6 +1235,7 @@ mod tests {
                 duration_ms: 500,
                 failure: Some(fail),
                 artifacts: Vec::new(),
+                checkpoint: None,
             },
             RunAttempt {
                 attempt: 2,
@@ -1222,6 +1245,7 @@ mod tests {
                 duration_ms: 400,
                 failure: None,
                 artifacts: Vec::new(),
+                checkpoint: None,
             },
         ]);
         let flaky_line = format_summary_line(&flaky, &redaction);
@@ -1381,6 +1405,7 @@ mod tests {
                 historical_median_ms: None,
                 report: Some(with),
                 errors: Vec::new(),
+                checkpoint: None,
                 selection_reason: None,
             }],
             suite: None,

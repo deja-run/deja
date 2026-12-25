@@ -1,16 +1,25 @@
 //! A small simulated app, shared by the heal tests of several crates.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use deja_flow::{
-    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture,
-    KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode,
-    UiPoint, UiRect, UiSize,
+    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
+    DriverFuture, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
 };
 
 pub const APP: &str = "com.example.notes";
+
+/// How the simulated device handles saved app states.
+#[derive(Clone, Copy, Default)]
+pub struct SavedStates {
+    /// Saving fails with this message.
+    pub save_error: Option<&'static str>,
+    /// On a saved state, the app opens but ignores taps.
+    pub are_stale: bool,
+}
 
 /// Screens of `(id, label)` buttons. Tapping a button named in `links` opens another screen.
 #[derive(Clone)]
@@ -19,6 +28,9 @@ pub struct App {
     screens: Vec<Vec<(&'static str, &'static str)>>,
     links: Vec<(usize, &'static str, usize)>,
     pub crash: Option<DriverCrashSignal>,
+    /// `None` when the device cannot save app states.
+    pub saved_states: Option<SavedStates>,
+    ignores_taps: Arc<Mutex<bool>>,
     screen: Arc<Mutex<usize>>,
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -38,6 +50,8 @@ impl App {
             screens,
             links,
             crash: None,
+            saved_states: None,
+            ignores_taps: Arc::default(),
             screen: Arc::default(),
             calls: Arc::default(),
         }
@@ -89,9 +103,11 @@ impl PlatformDriver for App {
     fn launch_app<'a>(
         &'a self,
         _: &'a str,
-        _: &'a LaunchOptions,
+        options: &'a LaunchOptions,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
+        *self.ignores_taps.lock().unwrap() =
+            !options.clear_state && self.saved_states.is_some_and(|states| states.are_stale);
         *self.screen.lock().unwrap() = 0;
         self.act("launch")
     }
@@ -163,6 +179,9 @@ impl PlatformDriver for App {
         point: UiPoint,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
+        if *self.ignores_taps.lock().unwrap() {
+            return self.act("tap");
+        }
         let mut screen = self.screen.lock().unwrap();
         let tapped = self.screens[*screen].iter().enumerate().find(|(i, _)| {
             let frame = Self::frame(*i);
@@ -234,7 +253,31 @@ impl PlatformDriver for App {
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, Option<String>> {
         self.calls.lock().unwrap().push("checkpoint");
-        Box::pin(async { Ok(None) })
+        let scope = self.saved_states.map(|_| "simulated".to_string());
+        Box::pin(async move { Ok(scope) })
+    }
+    fn snapshot_app_state<'a>(
+        &'a self,
+        _: &'a str,
+        dest: &'a Path,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.calls.lock().unwrap().push("snapshot");
+        Box::pin(async move {
+            if let Some(error) = self.saved_states.and_then(|states| states.save_error) {
+                return Err(DriverError::InvalidArgument(error.to_string()));
+            }
+            std::fs::create_dir_all(dest)?;
+            Ok(())
+        })
+    }
+    fn restore_app_state<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Path,
+        _: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        self.act("restore")
     }
     fn take_screenshot<'a>(
         &'a self,

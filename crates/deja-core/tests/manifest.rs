@@ -477,6 +477,7 @@ fn contracts_normalize_goal_serde_and_gate_evaluation() {
         replayed_on_new_build: None,
         engine: None,
         attempts: None,
+        checkpoint: None,
     };
     let wire = serde_json::to_value(&run).expect("serialize RunResult");
     assert_eq!(wire["schemaVersion"], 1);
@@ -598,4 +599,76 @@ fn contracts_normalize_goal_serde_and_gate_evaluation() {
     assert!(!gate_passed(&gate_results));
     assert!(gate_passed(&gate_results[..1]));
     assert!(!gate_passed(&[]));
+}
+
+#[test]
+fn checkpoint_reports_are_additive_and_explain_themselves() {
+    use deja_core::{CheckpointReport, CheckpointStatus};
+    let report = |status, invalidated, reason: Option<&str>| CheckpointReport {
+        status,
+        invalidated,
+        reason: reason.map(str::to_string),
+    };
+    for (report, wire, summary, may_explain_failure) in [
+        (
+            report(CheckpointStatus::Hit, false, None),
+            serde_json::json!({"status": "hit"}),
+            "restored (prefix skipped)",
+            true,
+        ),
+        (
+            report(CheckpointStatus::Hit, true, Some("why")),
+            serde_json::json!({"status": "hit", "invalidated": true, "reason": "why"}),
+            "restored (prefix skipped; invalidated after failure): why",
+            true,
+        ),
+        (
+            report(CheckpointStatus::Created, false, None),
+            serde_json::json!({"status": "created"}),
+            "created",
+            true,
+        ),
+        (
+            report(CheckpointStatus::Created, true, None),
+            serde_json::json!({"status": "created", "invalidated": true}),
+            "created (invalidated after failure)",
+            true,
+        ),
+        (
+            report(CheckpointStatus::CreateFailed, false, Some("why")),
+            serde_json::json!({"status": "createFailed", "reason": "why"}),
+            "creation failed (prefix not replayed): why",
+            true,
+        ),
+        (
+            report(CheckpointStatus::Replayed, false, None),
+            serde_json::json!({"status": "replayed"}),
+            "not used (prefix replayed)",
+            false,
+        ),
+        (
+            report(CheckpointStatus::Replayed, true, None),
+            serde_json::json!({"status": "replayed", "invalidated": true}),
+            "not used (invalidated; prefix replayed)",
+            true,
+        ),
+        (
+            report(CheckpointStatus::Ineligible, false, None),
+            serde_json::json!({"status": "ineligible"}),
+            "not applicable",
+            false,
+        ),
+        (
+            report(CheckpointStatus::Unsupported, false, None),
+            serde_json::json!({"status": "unsupported"}),
+            "unsupported",
+            false,
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&report).unwrap(), wire);
+        let parsed: CheckpointReport = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed, report);
+        assert_eq!(report.summary(), summary);
+        assert_eq!(report.may_explain_failure(), may_explain_failure);
+    }
 }

@@ -235,6 +235,13 @@ pub fn synthesized_attempts_junit(input: &SynthesizedAttemptsJunitInput<'_>) -> 
                     ));
                 }
             }
+            if let Some(checkpoint) = attempt
+                .checkpoint
+                .as_ref()
+                .filter(|checkpoint| checkpoint.may_explain_failure())
+            {
+                parts.push(format!("checkpoint: {}", checkpoint.summary()));
+            }
             let detail = parts.join("; ");
             let short_msg = escape_xml(&collapse_whitespace_and_truncate(&detail, 300));
             let body = escape_xml(&detail);

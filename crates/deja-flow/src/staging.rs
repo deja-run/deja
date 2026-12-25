@@ -1,4 +1,4 @@
-//! Private temporary directories for files that are handed to a device or published later.
+//! Private temporary directories for files that are handed to a device.
 
 use std::fs;
 use std::io::{self, Write};

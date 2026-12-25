@@ -1077,7 +1077,23 @@ with APFS copy-on-write into `$DEJA_HOME/checkpoints`, relaunches the app with t
 matches the screen the prefix ended on. Later runs restore it and relaunch instead of replaying the
 prefix, and continue only when the screen matches again.
 
-Checkpoints change speed, never outcomes:
+Déjà never silently runs a step of the flow twice. What happens after a failure depends on when it occurs:
+
+| Failure | Result | Checkpoint |
+| --- | --- | --- |
+| The restore fails, the restored app does not launch, or it shows another screen | One cold replay decides the result. No step of the flow had run yet. | Removed |
+| Before the first step, the keychain cannot be cleared, the screen cannot be read, or the time runs out | One cold replay, as above | Kept |
+| After the prefix, the screen never settles or the checkpoint directory cannot be written | The run goes on. The app was not touched yet. | Not saved |
+| After the prefix, the app was stopped to save it, but saving, relaunching or comparing the screen fails, or the time runs out | The run fails with `checkpoint` as the failing step. The prefix is not replayed. | Not saved |
+| A later step fails after a restore or a save | The run fails at once. No step is repeated. | Removed |
+
+- After a failed creation, `onFlowComplete` hooks still run, unless the time ran out. When the relaunch landed on
+  a different screen, Déjà remembers the prefix as not checkpointable, and all later runs replay it cold.
+- **Use `--checkpoints` with `--rerun-failed` or `--retries`.** After a failure in a run that used, saved or could not
+  save a checkpoint, the retries run without checkpoints. A failure that only the checkpoint caused then ends as
+  `flaky` (exit `7`), and not as `failed`. A retry does run the whole flow again, including its side effects.
+
+More rules:
 
 - The key covers the engine version, platform, app id, build fingerprint, simulator and runtime, the
   prefix steps with their launch permissions, every file the prefix subflow references, the run's
@@ -1087,31 +1103,22 @@ Checkpoints change speed, never outcomes:
 - With `--record-net`, checkpoints are off, because the cassette would miss the skipped requests. With
   `--replay-net`, they are off when the cassette has different answers to the same request, because
   skipped requests would shift them.
-- A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
-  checkpoint and replays the whole flow cold; that replay decides the result.
-- `takeScreenshot` files of a run that uses a checkpoint are written when the run ends. A path that
-  cannot be written fails its step at once, and if the files cannot be written at the end, the flow is
-  replayed cold. Under `--checkpoints` a path through a symlinked directory always leads to a cold
-  replay. A discarded run leaves the files at their paths as they were.
+- `takeScreenshot` works as in a cold run.
 - Snapshots never include the keychain. Every relaunch on saved state (when creating and when
   restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
   session left by another run can never stand in for the saved one. That is why the clean launch
   must set `clearKeychain: true`: checkpoints never reset a keychain the flow keeps. An app that
   keeps its session in the keychain lands on a different screen and is never checkpointed.
-- A prefix whose relaunch lands on a different screen is remembered as not checkpointable and always
-  replays cold.
 - `--verify`, `deja verify`, `deja heal` and `deja remember` always replay cold.
 - A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
   checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change
   outside it, such as a sign-in backend that broke after the checkpoint was saved; replay cold
   (without `--checkpoints`) when the prefix itself is under test.
-- A failure after restoring reruns the whole flow cold. Flows whose later steps make server-side
-  writes that cannot be repeated should not use `--checkpoints` yet.
 - Checkpoints are stored owner-only (`0700`), since they hold real app data such as sessions.
 - Verification compares everything selectors can read on elements with any selector-visible text
   (types, identifiers, labels, titles, values, placeholders, states, rounded frames, and nesting),
   ignoring only subtrees with no such text, and waits
-  up to 10 s for splash or loading screens to pass. Truncated or unreadable screens replay cold.
+  up to 10 s for splash or loading screens to pass. Truncated or unreadable screens never match.
   On a screen with fewer than five labelled elements, visible elements without text count too: their
   type, state, index among siblings of the same type, and position in steps of 8 points.
 
@@ -1120,8 +1127,28 @@ app more than once, takes screenshots, adds media, runs JavaScript, or uses a cl
 device command, since a hit could not reproduce those.
 
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their own or the workspace's), and a `runFlow` with `when`
-or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
-are unchanged.
+or `optional`.
+
+**In reports.** With checkpoints on, JSON run reports, each entry of `attempts`, and the goals of batch and suite
+reports have a `checkpoint` object. With several attempts, the one of the run is that of the first attempt:
+
+```json
+"checkpoint": { "status": "hit", "invalidated": true, "reason": "the run failed after using a checkpoint; ..." }
+```
+
+| `status` | Meaning |
+| --- | --- |
+| `hit` | Restored; the prefix was skipped |
+| `created` | The prefix ran and a checkpoint was saved |
+| `createFailed` | The prefix ran, but no checkpoint could be made, and the run failed |
+| `replayed` | The flow ran cold |
+| `ineligible` | The flow has no prefix that qualifies |
+| `unsupported` | The driver cannot save app states |
+
+`invalidated` is only present when it is `true`: the run removed the checkpoint. `reason` is redacted. Human output
+prints the same as one `Checkpoint ...` line on stderr, for each flow in a suite. In JUnit, a failure that a
+checkpoint may have caused has `checkpoint: ...` in its text. Without checkpoints the field is absent, and
+`deja-summary` never changes.
 
 #### Checkpoint storage
 

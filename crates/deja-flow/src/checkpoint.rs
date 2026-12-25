@@ -10,8 +10,13 @@
 //! relaunches it with the same `launchApp` options (without `clearState`), and keeps the
 //! snapshot only when the relaunched screen matches the screen the prefix ended on. Later runs
 //! restore the snapshot and relaunch instead of replaying the prefix, and continue only when
-//! the screen again matches. Every mismatch or failure falls back to an ordinary cold replay,
-//! so checkpoints change speed, never pass/fail outcomes.
+//! the screen again matches.
+//!
+//! No step of a flow is ever silently executed twice. A restore that fails before the first step of the
+//! flow falls back to one ordinary cold replay. Once a step ran, whether of the prefix or after it, a
+//! failure ends the run: when saving a new checkpoint fails after the app was stopped, and when a
+//! later step fails on verified state, which also invalidates the checkpoint. Callers that want a cold
+//! second opinion retry the run without checkpoints.
 //!
 //! Checkpoints are keyed by the caller's salt (engine version, platform, build fingerprint),
 //! the driver's device/runtime scope, the app id, the prefix steps, every file the prefix
@@ -28,12 +33,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::FlowReferenceKind;
+pub use deja_core::{CheckpointReport, CheckpointStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::driver::{UiHierarchy, UiNode};
 use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
-use crate::staging::{StagingDir, create_private_file};
 use crate::template::has_expression;
 
 /// Opt-in checkpoint configuration supplied by the composition root.
@@ -102,54 +107,46 @@ impl CheckpointSettings {
     }
 }
 
-/// How a run used checkpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CheckpointStatus {
-    /// The prefix was skipped by restoring a verified checkpoint.
-    Hit,
-    /// The prefix was replayed and a new verified checkpoint was saved.
-    Created,
-    /// The prefix was replayed cold (no usable checkpoint, or a fallback after a mismatch or failure).
-    Replayed,
-    /// The flow does not start with a qualifying clean-launch prefix.
-    Ineligible,
-    /// The driver cannot snapshot and restore app state.
-    Unsupported,
-}
-
-/// Checkpoint summary attached to [`crate::FlowExecutionOutcome`] when checkpoints are enabled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CheckpointReport {
-    pub status: CheckpointStatus,
-    /// Short human-readable reason for `replayed`, `ineligible`, and `unsupported`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
 /// What a single execution attempt may do with checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttemptMode {
     /// Restore when a verified checkpoint exists, otherwise create one.
     Auto,
-    /// Never restore; create a checkpoint when none exists.
-    CreateOnly,
     /// Plain cold replay.
     Off,
 }
 
-/// Why an attempt stopped early so the caller can rerun cold.
+/// Why an attempt stopped before any step of the flow ran, so that a cold replay repeats nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttemptAbort {
     /// The restored app did not land on the recorded screen.
     VerifyMismatch,
-    /// Checkpoint creation changed app state in a way that differs from a cold run.
-    CreateFailed(String),
-    /// The flow timeout fired during checkpoint work; replay cold with a fresh timeout.
+    /// The app could not be launched on the restored state.
+    RestoreRelaunchFailed(String),
+    /// The flow timeout fired while restoring; replay cold with a fresh timeout.
     OutOfTime,
     /// The screen could not be read to verify; replay cold and keep the checkpoint.
     Inconclusive,
+}
+
+impl AttemptAbort {
+    /// Whether the checkpoint itself is at fault, so that later runs must not use it.
+    pub fn invalidates(&self) -> bool {
+        matches!(self, Self::VerifyMismatch | Self::RestoreRelaunchFailed(_))
+    }
+
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::VerifyMismatch => {
+                "the restored app did not land on the recorded screen".to_string()
+            }
+            Self::RestoreRelaunchFailed(reason) => reason,
+            Self::OutOfTime => "checkpoint work ran into the flow timeout".to_string(),
+            Self::Inconclusive => {
+                "the screen could not be read to verify the checkpoint".to_string()
+            }
+        }
+    }
 }
 
 /// Per-attempt checkpoint bookkeeping returned with the attempt outcome.
@@ -158,48 +155,19 @@ pub(crate) struct AttemptInfo {
     pub key: Option<String>,
     pub status: Option<CheckpointStatus>,
     pub reason: Option<String>,
+    /// The attempt removed the checkpoint and went on cold.
+    pub invalidated: bool,
+    /// Set only while no step of the flow has run. The caller then discards the attempt.
     pub abort: Option<AttemptAbort>,
-    /// `true` once the app was relaunched on restored or snapshotted state.
-    pub relaunched: bool,
-    /// Screenshots of an attempt that may still be discarded.
-    pub staged_screenshots: StagedScreenshots,
-}
-
-/// A `takeScreenshot` whose file is published only when its attempt is accepted.
-#[derive(Debug)]
-pub(crate) struct StagedScreenshot {
-    /// The path in the flow, with its extension. It is resolved and confined again on publishing.
-    pub raw_path: String,
-    /// The configured file, as resolved when the screenshot was taken.
-    pub target: PathBuf,
-    /// The PNG in the staging directory.
-    pub file: PathBuf,
-}
-
-/// Screenshots in a private temporary directory, which is removed on drop.
-#[derive(Debug, Default)]
-pub(crate) struct StagedScreenshots {
-    dir: Option<StagingDir>,
-    pub shots: Vec<StagedScreenshot>,
-}
-
-impl StagedScreenshots {
-    /// Writes `png` to a new private file and returns its path.
-    pub fn write(&mut self, png: &[u8]) -> std::io::Result<PathBuf> {
-        let dir = match self.dir {
-            Some(ref dir) => dir,
-            None => self.dir.insert(StagingDir::create("deja-shots")?),
-        };
-        let file = dir.path().join(format!("{}.png", self.shots.len()));
-        create_private_file(&file, png)?;
-        Ok(file)
-    }
+    /// See [`Self::used_checkpoint`].
+    pub verified: bool,
 }
 
 impl AttemptInfo {
-    /// `true` when this attempt's later steps ran on restored or relaunched state.
+    /// `true` once the app runs on restored or snapshotted state that was verified, so that later steps
+    /// may run on it. From then on the attempt decides the result and is never replayed.
     pub fn used_checkpoint(&self) -> bool {
-        self.relaunched
+        self.verified
     }
 
     pub fn set(&mut self, status: CheckpointStatus, reason: Option<String>) {
