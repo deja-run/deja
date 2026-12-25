@@ -1423,7 +1423,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
 
     // Verify TempProfileDir creates private 0o700 dir and cleans up on Drop.
     let profile_path = {
-        let dir = TempProfileDir::create().unwrap();
+        let dir = TempProfileDir::create(&std::env::temp_dir()).unwrap();
         let p = dir.path().to_path_buf();
         assert!(p.is_dir());
         use std::os::unix::fs::PermissionsExt;
@@ -1456,6 +1456,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
             startup_timeout: Duration::from_secs(5),
             env: BTreeMap::new(),
             isolate_network: false,
+            temp_dir: None,
         },
         &cancel,
     )
@@ -1527,6 +1528,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
                 startup_timeout: Duration::from_secs(5),
                 env: BTreeMap::new(),
                 isolate_network: false,
+                temp_dir: None,
             },
             &cancel,
         )
@@ -1563,6 +1565,7 @@ async fn an_exit_seen_before_the_startup_deadline_is_never_reported_as_a_timeout
         startup_timeout: Duration::from_millis(400),
         env: BTreeMap::new(),
         isolate_network: false,
+        temp_dir: None,
     };
     // On a busy computer the script itself can take too long to start, which is a real timeout.
     for _ in 0..10 {
@@ -2756,6 +2759,45 @@ fn codex_r3_f4_f5_f7_dom_script_scrollport_labelledby_and_native_disabled_invari
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_configured_temp_dir_holds_the_profile_and_is_the_tmpdir_of_the_browser() {
+    let dir = TempDir::new("browser-temp");
+    let temp_dir = dir.path().join("t");
+    fs::create_dir(&temp_dir).unwrap();
+    let tmpdir_file = dir.path().join("tmpdir");
+    let fake_chrome = dir.path().join("fake-chrome.sh");
+    write_executable(
+        &fake_chrome,
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > \"{}\"\necho \"DevTools listening on ws://127.0.0.1:45555/devtools/browser/x\" >&2\nexec /bin/sleep 60\n",
+            tmpdir_file.display()
+        ),
+    );
+    let mut browser = ManagedBrowser::launch(
+        &BrowserLaunchOptions {
+            executable: fake_chrome,
+            headless: true,
+            screen_size: ScreenSize::default(),
+            startup_timeout: Duration::from_secs(5),
+            env: BTreeMap::new(),
+            isolate_network: false,
+            temp_dir: Some(temp_dir.clone()),
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let profile = browser.profile_path().unwrap().to_path_buf();
+    assert_eq!(profile.parent(), Some(temp_dir.as_path()));
+    browser.terminate_now().await;
+    assert_eq!(
+        fs::read_to_string(&tmpdir_file).unwrap(),
+        temp_dir.to_str().unwrap()
+    );
+    assert_eq!(fs::read_dir(&temp_dir).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn with_a_proxy_the_browser_itself_has_no_network() {
     let dir = TempDir::new("proxy-args");
     let args_file = dir.path().join("args");
@@ -2776,6 +2818,7 @@ async fn with_a_proxy_the_browser_itself_has_no_network() {
                 startup_timeout: Duration::from_secs(5),
                 env: BTreeMap::new(),
                 isolate_network,
+                temp_dir: None,
             },
             &CancellationToken::new(),
         )

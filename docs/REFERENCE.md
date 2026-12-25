@@ -757,9 +757,21 @@ rest keep screen order. On-screen keyboards and system chrome are left out.
 down. With the warm daemon that is when the daemon drops the device or stops, not after each run. If
 Déjà is killed with `SIGKILL`, or cannot read the earlier value, the setting stays on.
 
-**Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares a
-digest of its own executable with that of the daemon: SHA-256 of the whole file up to 1 MiB, and of its
-size and five 64 KiB samples above that. If they differ and the daemon is idle,
+**Idle browsers.** The warm daemon keeps up to 4 idle browsers, one for each combination of settings
+such as the viewport. Above that it closes the least recently used one, and it closes a browser that
+was idle for the daemon's `--idle-timeout`, even if other sessions keep the daemon running. Browsers
+in use, simulators and Android devices are not affected.
+
+**Files of the daemon.** Before it starts or cleans up, the daemon checks that `deja.sock`, `deja.tmp`
+and `daemon.json` in its directory are its own. If you put another file there, it reports an error and
+deletes nothing. If the path of the directory is too long for Chromium's socket, browsers use a private
+directory in `/tmp` instead, which the daemon deletes when it stops.
+
+**Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares the
+build ID of its own executable with that of the daemon. It is a digest of the ID that the linker wrote
+(`LC_UUID` on macOS, `.note.gnu.build-id` on Linux), the file size, and the headers and loader data that
+tools such as `install_name_tool`, `codesign` or `patchelf` change. Without a linker ID, it is the
+SHA-256 of the whole file. If they differ and the daemon is idle,
 the client stops it and starts its own. It leaves the daemon alone if it is still in use after
 2 seconds, if it is too old to stop safely (it does not report a build), or if it started at the same
 moment as the client's own. Then a run prints a warning and uses the device directly, and

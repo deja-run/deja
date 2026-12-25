@@ -820,7 +820,7 @@ pub fn audit_flow_duration(
 #[must_use]
 pub fn exceeds_baseline(duration_ms: u64, baseline_ms: u64, budget_pct: f64) -> bool {
     exceeds_exactly(duration_ms, baseline_ms, budget_pct)
-        .unwrap_or_else(|| duration_ms as f64 > baseline_ms as f64 * (1.0 + budget_pct / 100.0))
+        .unwrap_or(duration_ms as f64 > baseline_ms as f64 * (1.0 + budget_pct / 100.0))
 }
 
 /// `None` if the percentage is negative or needs too many digits.

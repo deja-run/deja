@@ -66,6 +66,9 @@ pub struct WebDriverConfig {
     /// Proxy for every request of the app, also to loopback addresses. The browser's own background
     /// requests, such as update checks, then go nowhere.
     pub proxy_server: Option<String>,
+    /// Where the browser puts its profile and other temporary files, instead of `$TMPDIR`. Chromium
+    /// binds a Unix socket in there, so on Linux it can be at most 61 bytes long.
+    pub temp_dir: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) cdp_ws_url_override: Option<String>,
     #[cfg(test)]
@@ -94,6 +97,7 @@ impl WebDriverConfig {
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             env: BTreeMap::new(),
             proxy_server: None,
+            temp_dir: None,
             #[cfg(test)]
             cdp_ws_url_override: None,
             #[cfg(test)]
@@ -130,6 +134,12 @@ impl WebDriverConfig {
     #[must_use]
     pub fn with_proxy_server(mut self, proxy_server: Option<String>) -> Self {
         self.proxy_server = proxy_server;
+        self
+    }
+
+    #[must_use]
+    pub fn with_temp_dir(mut self, temp_dir: Option<PathBuf>) -> Self {
+        self.temp_dir = temp_dir;
         self
     }
 
@@ -631,6 +641,7 @@ impl WebDriver {
             startup_timeout: self.config.startup_timeout,
             env: self.config.env.clone(),
             isolate_network: self.config.proxy_server.is_some(),
+            temp_dir: self.config.temp_dir.clone(),
         };
         let browser = ManagedBrowser::launch(&launch_opts, cancel).await?;
         let ws_url = browser.ws_url().to_string();

@@ -15,6 +15,8 @@ pub mod protocol;
 pub mod client;
 #[cfg(unix)]
 pub mod server;
+#[cfg(unix)]
+pub mod temp_dir;
 
 /// Default daemon idle auto-shutdown timeout in seconds (5 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -57,9 +59,13 @@ pub const ALLOWED_WEB_HEADFUL_ENV_KEYS: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 
+/// Tells the Web driver of a daemon where to put the browser's temporary files. Only the daemon sets it:
+/// it is not in the allowlists above, so it never comes from a client.
+pub const BROWSER_TEMP_DIR_ENV: &str = "DEJA_BROWSER_TEMP_DIR";
+
 /// Safe environment variable allowlist inherited when auto-starting or spawning the background
 /// daemon process (`deja daemon start --foreground`). Deliberately excludes `TMPDIR` (the daemon
-/// uses its own per-start directory under `<daemon_dir>/tmp`), `DEJA_NO_DAEMON`, model API keys,
+/// uses its own directory), `DEJA_NO_DAEMON`, model API keys,
 /// and fixture secrets. Also excludes `DEVELOPER_DIR`: each lease supplies its own (or none), and
 /// `simctl`/`xcodebuild` would otherwise inherit the starter's Xcode for later callers that rely on
 /// the system-selected one.

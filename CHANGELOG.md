@@ -36,6 +36,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
 - Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
 - Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
+- The daemon keeps at most 4 idle browsers, and closes one that was idle for its `--idle-timeout` even while other sessions keep the daemon running.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed
@@ -53,6 +54,13 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja shots` keeps a `final` screenshot that a hook took, and deletes the screenshots of the last run in `--out`, unless they were edited. It never replaces a file that it did not write. `shots.json` has the SHA-256 of each.
 - `deja heal` refuses a second copy of a configured secret, and secrets never change the fixed words of its JSON report. `deja_heal` over MCP also hides secrets that a flow sets in `env:`.
 - Receipts name a browser only on Web, and can be checked if a goal holds a secret. `deja_verify` over MCP does not delete a file that is not a receipt.
+- A cancelled run never deletes an empty directory outside the workspace, and its warnings show no local paths.
+- Crash reports with many keys that differ only in a secret are saved in linear time.
+- The daemon recognizes a changed build by the linker's build ID and the headers, or else by the whole file. Before, a large executable that differed only between the sampled parts looked the same.
+- The daemon never deletes a file in its directory that it did not write.
+- Relative `DEJA_CHROME`, `CHROME_PATH`, `DEJA_HOME`, Android tool and `PATH` entries that go through a symlink name the same file with and without the daemon.
+- Chromium starts when the path of the daemon directory is long.
+- Runs that share a `DEJA_DAEMON_DIR` each use their own `DEJA_HOME`, also when it is not set.
 
 ## [0.4.0] - 2026-12-23
 

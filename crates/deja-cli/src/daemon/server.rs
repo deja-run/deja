@@ -18,18 +18,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::daemon::build_id::current_build_id;
-use crate::daemon::daemon_lock_owner_note;
 use crate::daemon::paths::{
     DaemonLock, DaemonMetadata, DaemonPathError, DaemonPaths, acquire_daemon_lock,
-    bind_daemon_socket, current_proc_start_time, current_uid, remove_if_not_symlink,
-    write_daemon_metadata,
+    bind_daemon_socket, check_reserved_files, current_proc_start_time, current_uid,
+    remove_daemon_metadata, remove_daemon_socket, write_daemon_metadata,
 };
-use crate::daemon::pool::{DriverPool, LeaseGuard};
+use crate::daemon::pool::{DriverPool, LeaseGuard, WebIdleLimits};
 use crate::daemon::protocol::{
     BoundedNdjsonReader, ClientMessage, DriverOp, PingResponse, ProtocolError, ServerMessage,
     WireDriverError, WireDriverResult, WireDriverValue, WireWaitSelectorOutcome,
     write_ndjson_frame,
 };
+use crate::daemon::temp_dir::ShortTempDir;
+use crate::daemon::{BROWSER_TEMP_DIR_ENV, daemon_lock_owner_note};
 use crate::driver_factory::DriverFactory;
 
 const ACTIVE_RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,6 +75,7 @@ pub struct DaemonServer {
     metadata: DaemonMetadata,
     idle_timeout: Duration,
     daemon_uid: u32,
+    browser_temp_dir: Option<ShortTempDir>,
 }
 
 impl DaemonServer {
@@ -103,9 +105,10 @@ impl DaemonServer {
         deja_driver_android::set_device_lock_owner_note(daemon_lock_owner_note(&paths));
         let daemon_uid = current_uid().map_err(DaemonPathError::Io)?;
 
+        check_reserved_files(&paths)?;
         // Remove any stale `daemon.json` BEFORE publishing the new socket so connecting clients
         // never observe a stale PID from a previous crash.
-        let _ = remove_if_not_symlink(&paths.metadata)?;
+        remove_daemon_metadata(&paths)?;
 
         let listener = bind_daemon_socket(&paths)?;
         let metadata = DaemonMetadata {
@@ -119,12 +122,24 @@ impl DaemonServer {
             build_id,
         };
         if let Err(err) = write_daemon_metadata(&paths, &metadata) {
-            let _ = remove_if_not_symlink(&paths.socket);
+            let _ = remove_daemon_socket(&paths.socket);
             return Err(DaemonStartError::Path(err));
         }
 
+        // iOS and Android work without it, so this never keeps the daemon from starting.
+        let browser_temp_dir =
+            ShortTempDir::if_needed(&std::env::temp_dir()).unwrap_or_else(|err| {
+                warn!("could not create a short temporary directory for browsers: {err}");
+                None
+            });
         let direct = direct_factory.without_daemon();
-        let pool = DriverPool::new(direct);
+        let pool = DriverPool::with_web_idle_limits(
+            direct,
+            WebIdleLimits {
+                ttl: idle_timeout,
+                ..WebIdleLimits::default()
+            },
+        );
         Ok(Self {
             paths,
             listener,
@@ -133,6 +148,7 @@ impl DaemonServer {
             metadata,
             idle_timeout,
             daemon_uid,
+            browser_temp_dir,
         })
     }
 
@@ -164,7 +180,11 @@ impl DaemonServer {
             metadata,
             idle_timeout,
             daemon_uid,
+            browser_temp_dir,
         } = self;
+        let browser_temp_path: Option<Arc<str>> = browser_temp_dir
+            .as_ref()
+            .map(|dir| dir.path().to_string_lossy().into());
 
         let tick_interval =
             (idle_timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(5));
@@ -203,6 +223,7 @@ impl DaemonServer {
                         );
                         break;
                     }
+                    pool.evict_idle_web_sessions();
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
@@ -212,12 +233,14 @@ impl DaemonServer {
                                     let pool_c = Arc::clone(&pool);
                                     let meta_c = Arc::clone(&metadata);
                                     let stx = shutdown_tx.clone();
+                                    let browser_temp = browser_temp_path.clone();
                                     conn_tasks.spawn(async move {
                                         handle_connection(
                                             stream,
                                             pool_c,
                                             meta_c,
                                             idle_timeout,
+                                            browser_temp,
                                             stx,
                                         )
                                         .await;
@@ -256,8 +279,8 @@ impl DaemonServer {
 
         // 2. Stop accepting new connections and remove published socket & metadata files.
         drop(listener);
-        let _ = remove_if_not_symlink(&paths.socket);
-        let _ = remove_if_not_symlink(&paths.metadata);
+        let _ = remove_daemon_socket(&paths.socket);
+        let _ = remove_daemon_metadata(&paths);
 
         // 3. Drain active non-shutdown connection tasks briefly so their leases release/evict.
         let non_shutdown_drain = async {
@@ -287,6 +310,9 @@ impl DaemonServer {
         })
         .await;
         conn_tasks.abort_all();
+
+        // The browsers that used it are down.
+        drop(browser_temp_dir);
 
         // 6. Drop `daemon.lock` LAST so `deja daemon stop` observes unlock only after complete cleanup.
         drop(lock);
@@ -323,6 +349,7 @@ async fn handle_connection(
     pool: Arc<DriverPool>,
     metadata: Arc<DaemonMetadata>,
     idle_timeout: Duration,
+    browser_temp_dir: Option<Arc<str>>,
     shutdown_tx: mpsc::Sender<oneshot::Sender<usize>>,
 ) {
     let (read_half, mut writer) = stream.into_split();
@@ -457,7 +484,12 @@ async fn handle_connection(
                                     continue;
                                 }
                                 client_supports_no_keyboard_focus = supports_no_keyboard_focus;
-                                let driver_ctx = ctx.into_driver_context();
+                                let mut driver_ctx = ctx.into_driver_context();
+                                if let Some(ref dir) = browser_temp_dir {
+                                    driver_ctx
+                                        .env
+                                        .insert(BROWSER_TEMP_DIR_ENV.to_string(), dir.to_string());
+                                }
                                 let acquire_cancel = shutdown_token.child_token();
                                 let acquire_res = tokio::select! {
                                     biased;

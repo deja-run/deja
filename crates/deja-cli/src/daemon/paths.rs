@@ -175,7 +175,7 @@ pub struct DaemonMetadata {
     /// process identity against PID reuse before any fallback `SIGTERM`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_start_time: Option<String>,
-    /// SHA-256 of the daemon's executable. Daemons older than this field omit it.
+    /// Identifies the daemon's executable, see [`crate::daemon::build_id`]. Daemons older than this field omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
 }
@@ -588,30 +588,8 @@ mod unix_impl {
         let tmp_sock = paths.dir.join(TEMP_SOCKET_NAME);
         validate_socket_path_len(&tmp_sock)?;
 
-        if let Ok(lmeta) = fs::symlink_metadata(&tmp_sock) {
-            if lmeta.file_type().is_symlink() {
-                return Err(DaemonPathError::InsecurePath(format!(
-                    "temporary daemon socket path must not be a symbolic link: {}",
-                    tmp_sock.display()
-                )));
-            }
-            fs::remove_file(&tmp_sock)?;
-        }
-
-        if let Ok(lmeta) = fs::symlink_metadata(&paths.socket) {
-            if lmeta.file_type().is_symlink() {
-                return Err(DaemonPathError::InsecurePath(format!(
-                    "daemon socket path must not be a symbolic link: {}",
-                    paths.socket.display()
-                )));
-            }
-            if !lmeta.file_type().is_socket() {
-                return Err(DaemonPathError::InsecurePath(format!(
-                    "existing daemon socket path is not a Unix socket: {}",
-                    paths.socket.display()
-                )));
-            }
-        }
+        socket_exists(&paths.socket)?;
+        remove_daemon_socket(&tmp_sock)?;
 
         let listener = UnixListener::bind(&tmp_sock)?;
         let mut guard = TempSocketGuard::new(tmp_sock.clone());
@@ -776,19 +754,55 @@ mod unix_impl {
         Ok((stream, meta))
     }
 
-    /// Safely remove a file or socket if it exists and is NOT a symlink.
-    pub fn remove_if_not_symlink(path: &Path) -> Result<bool, DaemonPathError> {
-        let lmeta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+    /// Whether there is a Unix socket at `path`. Anything else there is an error: Déjà did not put it
+    /// there, so it must not be replaced or deleted.
+    fn socket_exists(path: &Path) -> Result<bool, DaemonPathError> {
+        let file_type = match fs::symlink_metadata(path) {
+            Ok(meta) => meta.file_type(),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(DaemonPathError::Io(err)),
         };
-        if lmeta.file_type().is_symlink() {
+        if file_type.is_symlink() {
             return Err(DaemonPathError::InsecurePath(format!(
-                "refusing to unlink symbolic link: {}",
+                "daemon socket path must not be a symbolic link: {}",
                 path.display()
             )));
         }
+        if !file_type.is_socket() {
+            return Err(DaemonPathError::InsecurePath(format!(
+                "not a Unix socket, so Déjà did not create it: {}; move it, or set DEJA_DAEMON_DIR to another directory",
+                path.display()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Whether there is a `daemon.json` that a daemon wrote. As for [`socket_exists`], anything else
+    /// there is an error.
+    fn metadata_exists(paths: &DaemonPaths) -> Result<bool, DaemonPathError> {
+        match read_daemon_metadata(paths) {
+            Ok(_) => Ok(true),
+            Err(DaemonPathError::NotFound(_)) => Ok(false),
+            Err(DaemonPathError::Io(err)) if err.kind() == ErrorKind::InvalidData => {
+                Err(DaemonPathError::InsecurePath(format!(
+                    "not the metadata of a Déjà daemon: {} ({err}); move it, or set DEJA_DAEMON_DIR to another directory",
+                    paths.metadata.display()
+                )))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fails if a file that a starting daemon would replace is not one that a daemon left behind.
+    /// Changes nothing, so it is safe without [`DaemonLock`].
+    pub fn check_reserved_files(paths: &DaemonPaths) -> Result<(), DaemonPathError> {
+        socket_exists(&paths.dir.join(TEMP_SOCKET_NAME))?;
+        socket_exists(&paths.socket)?;
+        metadata_exists(paths)?;
+        Ok(())
+    }
+
+    fn remove_if_exists(path: &Path) -> Result<bool, DaemonPathError> {
         match fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
@@ -796,18 +810,30 @@ mod unix_impl {
         }
     }
 
+    /// Removes the socket at `path`, and returns whether there was one. Refuses anything else.
+    pub fn remove_daemon_socket(path: &Path) -> Result<bool, DaemonPathError> {
+        Ok(socket_exists(path)? && remove_if_exists(path)?)
+    }
+
+    /// Removes `daemon.json`, and returns whether there was one. Refuses a file no daemon wrote.
+    pub fn remove_daemon_metadata(paths: &DaemonPaths) -> Result<bool, DaemonPathError> {
+        Ok(metadata_exists(paths)? && remove_if_exists(&paths.metadata)?)
+    }
+
     /// Remove stale `deja.sock` and `daemon.json` files while holding [`DaemonLock`], returning
-    /// the names of removed files. Refuses to touch symlinks or insecure directories.
+    /// the names of removed files. Removes nothing if either is not one that a daemon left behind.
     pub fn cleanup_stale_files(
         paths: &DaemonPaths,
         _lock: &DaemonLock,
     ) -> Result<Vec<String>, DaemonPathError> {
         validate_daemon_dir_secure(&paths.dir)?;
+        socket_exists(&paths.socket)?;
+        metadata_exists(paths)?;
         let mut cleaned = Vec::new();
-        if remove_if_not_symlink(&paths.socket)? {
+        if remove_daemon_socket(&paths.socket)? {
             cleaned.push(DAEMON_SOCKET_NAME.to_string());
         }
-        if remove_if_not_symlink(&paths.metadata)? {
+        if remove_daemon_metadata(paths)? {
             cleaned.push(DAEMON_METADATA_NAME.to_string());
         }
         Ok(cleaned)
