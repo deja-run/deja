@@ -142,6 +142,7 @@ struct DaemonMockDriver {
     shutdown_completed: Arc<AtomicUsize>,
     /// If `true`, typing through `act_and_observe` fails with `NoKeyboardFocus`.
     no_keyboard_focus: bool,
+    can_drop_captures: bool,
 }
 
 impl DaemonMockDriver {
@@ -172,6 +173,7 @@ impl DaemonMockDriver {
             shutdown_delay_ms: Arc::new(AtomicU64::new(0)),
             shutdown_completed: Arc::new(AtomicUsize::new(0)),
             no_keyboard_focus: false,
+            can_drop_captures: true,
         }
     }
 
@@ -224,6 +226,10 @@ impl PlatformDriver for DaemonMockDriver {
 
     fn session_attach_count(&self) -> Option<u64> {
         Some(self.attach_count.load(Ordering::SeqCst))
+    }
+
+    fn can_drop_hierarchy_capture(&self) -> bool {
+        self.can_drop_captures
     }
 
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
@@ -3567,6 +3573,46 @@ async fn busy_daemon_of_another_build_is_left_alone() {
     let info = start_deja_daemon(&old.paths, &old.env).await.unwrap();
     assert_ne!(info.pid, std::process::id());
     old.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn deja101_daemon_driver_reports_whether_captures_can_be_dropped() {
+    let dir = ShortDaemonDir::new("drop-cap");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|ctx, _| {
+        let mut driver = DaemonMockDriver::new("ios");
+        driver.can_drop_captures = ctx.app_id == "dev.deja.droppable";
+        driver
+    })) as Arc<dyn DriverFactory>;
+    let server = DaemonServer::bind(paths, Arc::clone(&factory), Duration::from_secs(60)).unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(server.run(stop.clone()));
+    let client = DaemonDriverFactory::with_daemon_dir(factory, dir.path().to_path_buf(), false);
+    for (device, app_id, can_drop) in [
+        (
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            "dev.deja.droppable",
+            true,
+        ),
+        (
+            "bbbbbbbb-1111-2222-3333-444444444444",
+            "dev.deja.app",
+            false,
+        ),
+    ] {
+        let driver = client
+            .create(
+                &sample_ctx("ios", device, app_id),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(driver.is_daemon_backed());
+        assert_eq!(driver.can_drop_hierarchy_capture(), can_drop, "{app_id}");
+        driver.shutdown().await.unwrap();
+    }
+    stop.cancel();
+    server.await.unwrap();
 }
 
 /// Speaks only `ping`, as sent by daemons that predate build IDs: `Pong` has no lease count. Asking

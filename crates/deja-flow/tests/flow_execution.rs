@@ -167,6 +167,7 @@ struct MockDriver {
     caps: DriverCapabilities,
     state: Mutex<MockState>,
     server_wait_hits: AtomicUsize,
+    can_drop_captures: bool,
 }
 
 impl MockDriver {
@@ -190,6 +191,7 @@ impl MockDriver {
             caps,
             state: Mutex::new(MockState::default()),
             server_wait_hits: AtomicUsize::new(0),
+            can_drop_captures: true,
         }
     }
 
@@ -229,6 +231,10 @@ impl PlatformDriver for MockDriver {
 
     fn capabilities(&self) -> &DriverCapabilities {
         &self.caps
+    }
+
+    fn can_drop_hierarchy_capture(&self) -> bool {
+        self.can_drop_captures
     }
 
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
@@ -5576,6 +5582,77 @@ async fn deja98_hung_settle_capture_cannot_hold_the_tap() {
         "hung capture held the tap: {:?}",
         started.elapsed()
     );
+}
+
+/// Taps a target whose first settle capture outlasts the 2 s grace, and returns the taps and how many
+/// captures completed before the first one.
+async fn deja101_tap_with_slow_capture(driver: &MockDriver) -> (Vec<(f64, f64)>, usize) {
+    let ws = TempDir::new("deja101");
+    {
+        let mut st = driver.state.lock().unwrap();
+        st.hierarchy_delays.push_back(Duration::ZERO);
+        st.hierarchy_delays.push_back(Duration::from_millis(2_400));
+    }
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.tap_settle_timeout = Duration::from_millis(50);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: today.answer\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    let captures = driver
+        .events()
+        .iter()
+        .take_while(|e| !matches!(e, DriverEvent::Tap(..)))
+        .filter(|e| matches!(e, DriverEvent::Hierarchy { .. }))
+        .count();
+    (deja98_taps(driver), captures)
+}
+
+#[tokio::test]
+async fn deja101_only_a_droppable_capture_is_dropped_after_the_grace() {
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    for (can_drop, tap, captures) in [(true, (195.0, 220.0), 1), (false, (195.0, 620.0), 2)] {
+        let mut driver = MockDriver::full();
+        driver.can_drop_captures = can_drop;
+        driver.push_hierarchy(at(200.0)); // lookup
+        driver.set_screen(at(600.0)); // the slow capture sees where the target moved
+        assert_eq!(
+            deja101_tap_with_slow_capture(&driver).await,
+            (vec![tap], captures),
+            "can_drop: {can_drop}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deja101_a_late_capture_without_the_target_looks_it_up_again() {
+    let at = |y: f64| deja98_field(UiRect::new(0.0, y, 390.0, 40.0), None);
+    let spinner = node(
+        0,
+        None,
+        "spinner",
+        "Loading",
+        UiRect::new(0.0, 0.0, 10.0, 10.0),
+    );
+    // Without the target, and as failed as after the request timeout of the driver.
+    for late in [Ok(hierarchy_of(vec![spinner])), Err("request timed out")] {
+        let mut driver = MockDriver::full();
+        driver.can_drop_captures = false;
+        driver.push_hierarchy(at(200.0));
+        match late {
+            Ok(screen) => driver.push_hierarchy(screen),
+            Err(message) => driver.push_hierarchy_err(message),
+        }
+        driver.set_screen(at(600.0));
+        assert_eq!(
+            deja101_tap_with_slow_capture(&driver).await,
+            (vec![(195.0, 620.0)], 3)
+        );
+    }
 }
 
 #[tokio::test]

@@ -474,7 +474,7 @@ value when `verificationTimeoutMs` is not set. `DEJA_MAESTRO` is rejected (see [
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
 By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
 `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
-Once a tap target is found, the tap waits up to 3 s for the screen to settle (two identical hierarchy captures in a row), then taps the target where it sits on the settled screen, like Maestro (DEJA-98). A tap made during a launch or dialog animation could otherwise do nothing, such as leave a text field without keyboard focus. A screen that never settles is still tapped after 3 s (plus up to 2 s for a capture already in progress).
+Once a tap target is found, the tap waits up to 3 s for the screen to settle (two identical hierarchy captures in a row), then taps the target where it sits on the settled screen, like Maestro (DEJA-98). A tap made during a launch or dialog animation could otherwise do nothing, such as leave a text field without keyboard focus. A screen that never settles is still tapped after 3 s, plus up to 2 s for a capture already in progress. On iOS the tap waits for that capture to end, because dropping it would restart the runner (DEJA-101).
 
 On iOS, `inputText` waits up to 3 s for keyboard focus before it types. If nothing has focus and the previous action was a single tap on a text field, it taps that field once more and waits up to 1.5 s again. It never repeats a tap that landed outside a text field.
 
@@ -1077,6 +1077,8 @@ Checkpoints change speed, never outcomes:
   skipped requests would shift them.
 - A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
   checkpoint and replays the whole flow cold; that replay decides the result.
+- `takeScreenshot` files of a run that uses a checkpoint are written when the run ends. A discarded run
+  leaves the files at their paths as they were.
 - Snapshots never include the keychain. Every relaunch on saved state (when creating and when
   restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
   session left by another run can never stand in for the saved one. That is why the clean launch

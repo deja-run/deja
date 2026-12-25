@@ -1436,6 +1436,12 @@ impl PlatformDriver for IosDriver {
         Some(self.attach_count())
     }
 
+    /// Dropping an in-flight RPC leaves the session dirty, so the next action would have to recycle
+    /// the runner first. `request_timeout` bounds every capture instead.
+    fn can_drop_hierarchy_capture(&self) -> bool {
+        false
+    }
+
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.ensure_session_handle(cancel).await?;
@@ -5562,6 +5568,75 @@ exit 0
             "assertion VisibleContext leaked secret: {vis}"
         );
         assert!(vis.contains("<redacted-fixture-value>"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// DEJA-101: a capture that outlasts the settle deadline and its grace used to be dropped, so the
+    /// tap had to recycle the runner first.
+    #[tokio::test]
+    async fn slow_capture_before_a_tap_completes_and_keeps_the_session_clean() {
+        use deja_flow::{FlowExecutionConfig, FlowExecutor};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let captures = Arc::new(AtomicUsize::new(0));
+        let mock = MockAgent::start_async(Arc::new(move |req| {
+            let captures = Arc::clone(&captures);
+            Box::pin(async move {
+                if req.target == "/health" {
+                    let health =
+                        json!({"status": "ok", "agent": "DejaXCTestRunner", "version": "1", "pid": 88});
+                    (200, health.to_string())
+                } else if req.target.starts_with("/hierarchy") {
+                    let mut node = sample_hierarchy_node(0, "Button", "pay", "Pay");
+                    node.frame.height = 40.0;
+                    if captures.fetch_add(1, Ordering::SeqCst) > 0 {
+                        tokio::time::sleep(Duration::from_millis(2_400)).await;
+                        node.frame.y = 600.0;
+                    }
+                    let tree = json!({
+                        "appId": "dev.deja.ios.checkout",
+                        "state": "running_foreground",
+                        "stateCode": 4,
+                        "truncated": false,
+                        "hierarchyHash": "",
+                        "unchanged": false,
+                        "nodeCount": 1,
+                        "nodes": [node]
+                    });
+                    (200, tree.to_string())
+                } else {
+                    (200, json!({"ok": true, "elapsedMs": 5}).to_string())
+                }
+            })
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(IosDriverConfig::new(TEST_UDID), mock.client())
+                .expect("driver");
+        assert!(!driver.can_drop_hierarchy_capture());
+
+        let ws = unique_temp_dir("slow-capture");
+        let mut flow_cfg = FlowExecutionConfig::new(ws.clone());
+        flow_cfg.tap_settle_timeout = Duration::from_millis(50);
+        let outcome = FlowExecutor::new(flow_cfg)
+            .execute_yaml(
+                &driver,
+                // `enabled` keeps the lookup out of `/waitForSelector`.
+                "appId: dev.deja.ios.checkout\n---\n- tapOn:\n    id: pay\n    enabled: true\n",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(outcome.passed, "{:#?}", outcome.failed_step);
+        assert!(!driver.session_needs_quiesce());
+        assert!(!driver.is_detached());
+        let recorded = mock.recorded();
+        let act = recorded
+            .iter()
+            .find(|r| r.target == "/act")
+            .and_then(|r| r.body.as_ref())
+            .expect("the tap reached the same runner");
+        assert_eq!(act["y"], 620.0, "{act}");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 

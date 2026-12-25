@@ -483,6 +483,8 @@ async fn handle_connection(
                                             warm_hit: acquired.warm_hit(),
                                             checkpoints: true,
                                             device_commands: true,
+                                            can_drop_hierarchy_capture: driver
+                                                .can_drop_hierarchy_capture(),
                                         };
                                         lease = Some(acquired);
                                         if write_ndjson_frame(&mut writer, &msg).await.is_err() {
