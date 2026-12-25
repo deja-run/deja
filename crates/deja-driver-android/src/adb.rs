@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,6 +183,23 @@ fn custom_adb_server(env: &BTreeMap<String, String>) -> Option<Vec<u8>> {
         .then(|| format!("tcp:{host}:{port}").into_bytes())
 }
 
+/// Whether `addr` belongs to this computer: `can_bind` tells if a socket can be bound to an address, which
+/// only works for one of its own. A link-local IPv6 address needs its scope for that.
+fn is_local_socket_addr(mut addr: SocketAddr, can_bind: impl Fn(SocketAddr) -> bool) -> bool {
+    addr.set_port(0);
+    addr.ip().is_loopback() || can_bind(addr)
+}
+
+/// Whether a host with these addresses is this computer. `adb` can connect to any of them, so a single
+/// remote one is too many.
+fn are_all_local(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    can_bind: impl Fn(SocketAddr) -> bool,
+) -> bool {
+    let mut addrs = addrs.into_iter().peekable();
+    addrs.peek().is_some() && addrs.all(|addr| is_local_socket_addr(addr, &can_bind))
+}
+
 /// Fails if `env` selects an ADB server on another computer. `adb forward` opens its port on the loopback
 /// interface of the server, so the driver could never reach the agent.
 pub(crate) async fn ensure_forwards_are_reachable(env: &BTreeMap<String, String>) -> Result<()> {
@@ -194,19 +211,16 @@ pub(crate) async fn ensure_forwards_are_reachable(env: &BTreeMap<String, String>
     if name.is_empty() || name.eq_ignore_ascii_case("localhost") {
         return Ok(());
     }
-    // Only an address of this computer can be bound.
-    let is_local = |ip: IpAddr| ip.is_loopback() || UdpSocket::bind((ip, 0)).is_ok();
-    let is_reachable = match name.parse::<IpAddr>() {
-        Ok(ip) => is_local(ip),
-        Err(_) => tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, 0)))
-            .await
-            .is_ok_and(|found| found.is_ok_and(|mut found| found.any(|addr| is_local(addr.ip())))),
-    };
-    if is_reachable {
+    // An IP address needs no lookup, and comes back as it is.
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((name, 0))).await;
+    if let Ok(Ok(addrs)) = found
+        && are_all_local(addrs, |addr| UdpSocket::bind(addr).is_ok())
+    {
         return Ok(());
     }
     Err(AndroidDriverError::InvalidArgument(format!(
-        "the ADB server `{host}` is not on this computer, and Déjà cannot reach the ports that it forwards. \
+        "the ADB server host `{host}` is not this computer, or has an address of another one, and Déjà \
+         cannot reach the ports that a server there forwards. \
          Run Déjà on that computer, or unset ADB_SERVER_SOCKET and ANDROID_ADB_SERVER_ADDRESS and add the \
          device here with `adb connect`"
     )))
@@ -926,7 +940,8 @@ impl Adb {
     pub fn discover(env: BTreeMap<String, String>) -> Result<Self> {
         let path = discover_adb(&env)?;
         Ok(Self {
-            path,
+            // `apply_adb_env` can change the directory that `adb` starts in.
+            path: std::path::absolute(&path).unwrap_or(path),
             env,
             command_timeout: DEFAULT_ADB_COMMAND_TIMEOUT,
             transfer_timeout: DEFAULT_ADB_TRANSFER_TIMEOUT,
@@ -1278,6 +1293,7 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let canonical = validate_serial(serial)?;
+        let apk_path = std::path::absolute(apk_path).unwrap_or_else(|_| apk_path.to_path_buf());
         let apk_str = apk_path.to_str().ok_or_else(|| {
             AndroidDriverError::InvalidPath(format!("non-UTF-8 APK path: {}", apk_path.display()))
         })?;
@@ -1729,6 +1745,7 @@ impl Adb {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let remote = format!("/sdcard/Pictures/deja-{nanos:x}-{nonce}-{safe_name}");
+            let path = std::path::absolute(&path).unwrap_or(path);
             let local_str = path.to_str().ok_or_else(|| {
                 AndroidDriverError::InvalidPath(format!("non-UTF-8 media path: {}", path.display()))
             })?;
@@ -2329,8 +2346,37 @@ mod tests {
             ("ADB_SERVER_SOCKET", "tcp:[2001:db8::1]:5037"),
         ] {
             let err = check(name, value).await.unwrap_err().to_string();
-            assert!(err.contains("is not on this computer"), "{err}");
+            assert!(err.contains("is not this computer"), "{err}");
         }
+    }
+
+    #[test]
+    fn the_locality_check_keeps_the_scope_of_an_ipv6_address() {
+        use std::net::{SocketAddr, SocketAddrV6};
+
+        let link_local = |port, scope| -> SocketAddr {
+            SocketAddrV6::new("fe80::1".parse().unwrap(), port, 0, scope).into()
+        };
+        // As in the kernel, the address exists on interface 7 only.
+        let can_bind = |addr| addr == link_local(0, 7);
+        assert!(super::is_local_socket_addr(link_local(5037, 7), can_bind));
+        assert!(!super::is_local_socket_addr(link_local(5037, 8), can_bind));
+        assert!(!super::is_local_socket_addr(link_local(5037, 0), can_bind));
+    }
+
+    #[test]
+    fn a_host_is_local_only_if_all_its_addresses_are() {
+        let is_local = |ips: &[&str]| {
+            let addrs = ips
+                .iter()
+                .map(|ip| (ip.parse::<std::net::IpAddr>().unwrap(), 0).into());
+            super::are_all_local(addrs, |_| false)
+        };
+        assert!(is_local(&["127.0.0.1", "::1"]));
+        // 203.0.113.0/24 is reserved for documentation by RFC 5737.
+        assert!(!is_local(&["127.0.0.1", "203.0.113.10"]));
+        assert!(!is_local(&["203.0.113.10", "127.0.0.1"]));
+        assert!(!is_local(&[]));
     }
 
     #[test]

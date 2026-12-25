@@ -1496,4 +1496,74 @@ mod tests {
             assert!(!ios.env.contains_key(*key), "{key} leaked into iOS");
         }
     }
+
+    /// The absolute path of the socket does not fit into a Unix socket address here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_short_adb_socket_name_in_a_deep_directory_works_through_the_daemon() {
+        use crate::daemon::pool::GateKey;
+
+        let root = std::env::temp_dir().join(format!(
+            "deja-deep-adb-socket-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let deep = root.join("d".repeat(60)).join("e".repeat(60));
+        let other = root.join("d".repeat(60)).join("f".repeat(60));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let deep = std::fs::canonicalize(&deep).unwrap();
+        assert!(deep.as_os_str().len() > 110);
+        let adb = root.join("adb");
+        std::fs::write(
+            &adb,
+            "#!/bin/sh\n/bin/pwd -P > \"$0.log\"\necho \"$ADB_SERVER_SOCKET\" >> \"$0.log\"\n",
+        )
+        .unwrap();
+        crate::test_executable::make_executable(&adb);
+
+        // What the daemon gets from a caller in `cwd`.
+        let received = |cwd: &Path, socket: &str| {
+            let ctx = DriverContext {
+                platform: "android".to_string(),
+                device: "emulator-5554".to_string(),
+                app_id: "com.example.app".to_string(),
+                build_path: PathBuf::from("/tmp/app.apk"),
+                installed_app: false,
+                expected_build_fingerprint: None,
+                workspace_root: PathBuf::from("/tmp/ws"),
+                disable_animations: true,
+                crash_report_grace_ms: 0,
+                crash_report_dir: None,
+                deja_home: None,
+                headless: None,
+                screen_size: None,
+                timeout_ms: 30_000,
+                env: BTreeMap::from([("ADB_SERVER_SOCKET".to_string(), socket.to_string())]),
+                staged_build: None,
+                resolved_runtime: None,
+            };
+            WireDriverContext::from_driver_context_with_cwd(&ctx, cwd).into_driver_context()
+        };
+        let lock = |cwd: &Path, socket: &str| GateKey::for_context(&received(cwd, socket), "");
+        let short = "localfilesystem:adb.sock";
+
+        let env = received(&deep, short).env;
+        deja_driver_android::Adb::from_path(adb.clone(), env)
+            .list_devices(&tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("adb.log")).unwrap(),
+            format!("{}\n{short}\n", deep.display())
+        );
+
+        let absolute = format!("localfilesystem:{}/adb.sock", deep.display());
+        assert_eq!(lock(&deep, short), lock(&other, &absolute));
+        assert_ne!(lock(&deep, short), lock(&other, short));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::adb::ADB_SOCKET_FILE_PREFIX;
 use crate::error::{AndroidDriverError, Result};
 
 /// Package identifier of the on-device Déjà UiAutomator2 HTTP instrumentation APK.
@@ -669,6 +670,25 @@ pub(crate) fn apply_adb_env_std(cmd: &mut std::process::Command, env: &BTreeMap<
             None => cmd.env_remove(key),
         };
     }
+    if let Some((dir, socket)) = env.get("ADB_SERVER_SOCKET").and_then(|s| shorten_socket(s)) {
+        cmd.current_dir(dir).env("ADB_SERVER_SOCKET", socket);
+    }
+}
+
+/// The directory to run `adb` in, and the short name of `socket` there, if `socket` is a file whose path
+/// does not fit into a Unix socket address. The daemon gets every path as an absolute one, also if the
+/// caller used a short name in a deep directory.
+fn shorten_socket(socket: &str) -> Option<(&Path, String)> {
+    // `sun_path` has 104 bytes on macOS and 108 on Linux, with the NUL at the end.
+    const MAX_PATH_BYTES: usize = 103;
+    let path = Path::new(socket.trim().strip_prefix(ADB_SOCKET_FILE_PREFIX)?);
+    if !path.is_absolute() || path.as_os_str().len() <= MAX_PATH_BYTES {
+        return None;
+    }
+    let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
+    // Without the directory, `adb` itself gives the better error.
+    dir.is_dir()
+        .then(|| (dir, format!("{ADB_SOCKET_FILE_PREFIX}{name}")))
 }
 
 async fn drain_stream<R: AsyncRead + Unpin>(
