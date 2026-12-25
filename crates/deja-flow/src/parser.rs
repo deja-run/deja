@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::driver::{DeviceOrientation, GeoPoint};
-use crate::executor::{EnvStack, screenshot_file_path};
+use crate::executor::{EnvSnapshot, EnvStack, screenshot_file_path};
 use crate::selector::{PointSpec, Selector, SelectorError};
 use crate::template::strip_wrapper;
 use crate::workspace_config::WorkspaceHooks;
@@ -2489,17 +2489,14 @@ pub fn validate_flow_app_id_confinement(
     expected_app_id: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    check_flow_app_id_confinement(flow, expected_app_id, env, &BTreeMap::new())
+    check_flow_app_id_confinement(flow, expected_app_id, &mut EnvStack::new(env.clone()))
 }
 
 fn check_flow_app_id_confinement(
     flow: &ParsedFlow,
     expected_app_id: &str,
-    env: &BTreeMap<String, String>,
-    overrides: &BTreeMap<String, String>,
+    env_stack: &mut EnvStack,
 ) -> Result<(), String> {
-    let mut env_stack = EnvStack::with_overrides(env.clone(), overrides.clone());
-
     let mut header_frame = BTreeMap::new();
     for (k, v) in &flow.header.env {
         let interp = env_stack
@@ -2514,29 +2511,23 @@ fn check_flow_app_id_confinement(
 
     let result = (|| -> Result<(), String> {
         if let Some(ref raw_app_id) = flow.header.app_id {
-            check_confined_app_id(raw_app_id, expected_app_id, &env_stack, "header appId")?;
+            check_confined_app_id(raw_app_id, expected_app_id, env_stack, "header appId")?;
         }
         if let Some(ref raw_url) = flow.header.url {
-            check_confined_app_id(raw_url, expected_app_id, &env_stack, "header url")?;
+            check_confined_app_id(raw_url, expected_app_id, env_stack, "header url")?;
         }
         check_steps_app_id_confinement(
             &flow.header.on_flow_start,
             expected_app_id,
-            &mut env_stack,
+            env_stack,
             0,
             "onFlowStart",
         )?;
-        check_steps_app_id_confinement(
-            &flow.steps,
-            expected_app_id,
-            &mut env_stack,
-            0,
-            "flow step",
-        )?;
+        check_steps_app_id_confinement(&flow.steps, expected_app_id, env_stack, 0, "flow step")?;
         check_steps_app_id_confinement(
             &flow.header.on_flow_complete,
             expected_app_id,
-            &mut env_stack,
+            env_stack,
             0,
             "onFlowComplete",
         )?;
@@ -2831,17 +2822,18 @@ fn validate_parsed_closure(
     }
 
     let mut validated: HashSet<String> = HashSet::new();
-    let mut visited_states: HashSet<(String, BTreeMap<String, String>)> = HashSet::new();
+    let mut visited_states: HashSet<(String, EnvSnapshot)> = HashSet::new();
     let mut visits: usize = 0;
     let mut call_stack: Vec<String> = Vec::new();
+    // Clones share it.
+    let base = EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
 
     if parsed_by_path.contains_key(closure.main.as_str()) {
         validate_flow_tree(
             closure.main.as_str(),
             &parsed_by_path,
             expected_app_id,
-            base_env,
-            env_overrides,
+            &mut base.clone(),
             &mut validated,
             &mut visited_states,
             &mut visits,
@@ -2852,7 +2844,7 @@ fn validate_parsed_closure(
     // Belt-and-suspenders: ensure every YAML flow file in the closure was validated.
     for (path, parsed) in &parsed_by_path {
         if !validated.contains(*path) {
-            check_flow_app_id_confinement(parsed, expected_app_id, base_env, env_overrides)
+            check_flow_app_id_confinement(parsed, expected_app_id, &mut base.clone())
                 .map_err(|err| format!("flow `{path}` violates appId confinement: {err}"))?;
         }
     }
@@ -2908,13 +2900,14 @@ fn parsed_closure_env(
             walk.flows.insert(file.path.clone(), Rc::new(parsed));
         }
     }
-    let base = || EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
-    walk.flow(&closure.main, &mut base());
+    // Clones share it.
+    let base = EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
+    walk.flow(&closure.main, &mut base.clone());
     // Like the confinement check, also look at a flow file that no step seems to reach.
     let paths: Vec<String> = walk.flows.keys().cloned().collect();
     for path in paths {
         if !walk.reached.contains(&path) {
-            walk.flow(&path, &mut base());
+            walk.flow(&path, &mut base.clone());
         }
     }
     walk.found
@@ -2947,7 +2940,7 @@ struct EnvWalk {
     flows: BTreeMap<String, Rc<ParsedFlow>>,
     found: BTreeSet<(String, String)>,
     reached: HashSet<String>,
-    visited: HashSet<(String, BTreeMap<String, String>)>,
+    visited: HashSet<(String, EnvSnapshot)>,
     call_stack: Vec<String>,
 }
 
@@ -2956,7 +2949,7 @@ impl EnvWalk {
         // The confinement check has the same limits, and refuses to run a closure that exceeds them.
         if self.call_stack.iter().any(|caller| caller == path)
             || self.visited.len() >= MAX_PREFLIGHT_VISITS
-            || !self.visited.insert((path.to_string(), scope.merged()))
+            || !self.visited.insert((path.to_string(), scope.snapshot()))
         {
             return;
         }
@@ -3024,17 +3017,16 @@ fn validate_flow_tree(
     rel_path: &str,
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
-    env: &BTreeMap<String, String>,
-    overrides: &BTreeMap<String, String>,
+    stack: &mut EnvStack,
     validated: &mut HashSet<String>,
-    visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
+    visited_states: &mut HashSet<(String, EnvSnapshot)>,
     visits: &mut usize,
     call_stack: &mut Vec<String>,
 ) -> Result<(), String> {
     if call_stack.iter().any(|p| p == rel_path) {
         return Ok(());
     }
-    let state_key = (rel_path.to_string(), env.clone());
+    let state_key = (rel_path.to_string(), stack.snapshot());
     if !visited_states.insert(state_key) {
         return Ok(());
     }
@@ -3047,11 +3039,10 @@ fn validate_flow_tree(
     let Some(parsed) = parsed_by_path.get(rel_path) else {
         return Ok(());
     };
-    check_flow_app_id_confinement(parsed, expected_app_id, env, overrides)
+    check_flow_app_id_confinement(parsed, expected_app_id, stack)
         .map_err(|err| format!("flow `{rel_path}` violates appId confinement: {err}"))?;
     validated.insert(rel_path.to_string());
 
-    let mut stack = EnvStack::with_overrides(env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = stack
@@ -3059,9 +3050,7 @@ fn validate_flow_tree(
             .map_err(|err| format!("flow `{rel_path}` header env `{k}`: {err}"))?;
         header_frame.insert(k.clone(), interp);
     }
-    if !header_frame.is_empty() {
-        stack.push(header_frame);
-    }
+    stack.push(header_frame);
 
     call_stack.push(rel_path.to_string());
     let dir = Path::new(rel_path)
@@ -3077,8 +3066,7 @@ fn validate_flow_tree(
             steps,
             parsed_by_path,
             expected_app_id,
-            overrides,
-            &mut stack,
+            stack,
             validated,
             visited_states,
             visits,
@@ -3086,6 +3074,7 @@ fn validate_flow_tree(
         )?;
     }
     call_stack.pop();
+    stack.pop();
     Ok(())
 }
 
@@ -3095,10 +3084,9 @@ fn validate_referenced_subflows(
     steps: &[FlowStep],
     parsed_by_path: &BTreeMap<&str, ParsedFlow>,
     expected_app_id: &str,
-    overrides: &BTreeMap<String, String>,
     stack: &mut EnvStack,
     validated: &mut HashSet<String>,
-    visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
+    visited_states: &mut HashSet<(String, EnvSnapshot)>,
     visits: &mut usize,
     call_stack: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -3119,13 +3107,11 @@ fn validate_referenced_subflows(
                 let res = match &rf.target {
                     RunFlowTarget::File(sub) => {
                         let resolved = resolve_closure_rel_path(current_dir, sub);
-                        let merged = stack.merged();
                         validate_flow_tree(
                             &resolved,
                             parsed_by_path,
                             expected_app_id,
-                            &merged,
-                            overrides,
+                            stack,
                             validated,
                             visited_states,
                             visits,
@@ -3137,7 +3123,6 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
-                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -3165,13 +3150,11 @@ fn validate_referenced_subflows(
                 let res = match &rt.target {
                     RunFlowTarget::File(sub) => {
                         let resolved = resolve_closure_rel_path(current_dir, sub);
-                        let merged = stack.merged();
                         validate_flow_tree(
                             &resolved,
                             parsed_by_path,
                             expected_app_id,
-                            &merged,
-                            overrides,
+                            stack,
                             validated,
                             visited_states,
                             visits,
@@ -3183,7 +3166,6 @@ fn validate_referenced_subflows(
                         cmds,
                         parsed_by_path,
                         expected_app_id,
-                        overrides,
                         stack,
                         validated,
                         visited_states,
@@ -3202,7 +3184,6 @@ fn validate_referenced_subflows(
                     &rep.commands,
                     parsed_by_path,
                     expected_app_id,
-                    overrides,
                     stack,
                     validated,
                     visited_states,
@@ -3241,8 +3222,112 @@ pub(crate) fn resolve_closure_rel_path(current_dir: &Path, target: &str) -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{FlowStep, parse_flow, validate_flow_app_id_confinement};
+    use super::{
+        EnvStack, EnvWalk, FlowStep, HashSet, MAX_PREFLIGHT_VISITS, Rc, parse_flow,
+        validate_flow_app_id_confinement, validate_flow_tree,
+    };
     use std::collections::BTreeMap;
+
+    fn env(vars: &[(&str, &str)]) -> BTreeMap<String, String> {
+        vars.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn env_snapshots_compare_what_is_visible_and_share_the_frames() {
+        let mut stack =
+            EnvStack::with_overrides(env(&[("A", "1"), ("B", "2")]), env(&[("O", "9")]));
+        let base = stack.snapshot();
+        // The same values from another frame, or behind an override.
+        for frame in [&[][..], &[("A", "1")], &[("O", "ignored")]] {
+            stack.push(env(frame));
+            assert_eq!(stack.snapshot(), base, "{frame:?}");
+            stack.pop();
+        }
+        for frame in [
+            &[("A", "2")][..],
+            &[("A", "")],
+            &[("C", "")],
+            &[("AB", "1")],
+        ] {
+            stack.push(env(frame));
+            assert_ne!(stack.snapshot(), base, "{frame:?}");
+            stack.pop();
+        }
+        assert_eq!(stack.snapshot(), base);
+        // An inner frame that restores the value of the base.
+        stack.push(env(&[("A", "2")]));
+        stack.push(env(&[("A", "1")]));
+        assert_eq!(stack.snapshot(), base);
+    }
+
+    /// The large values are inherited from the run and from the main flow, and each call adds a small
+    /// one, and a large one that an override shadows.
+    #[test]
+    fn preflight_visits_share_inherited_env_and_skip_repeated_ones() {
+        const CALLS: usize = 200;
+        let big = "x".repeat(60_000);
+        let mut main = format!("appId: a.b\nenv:\n  HEADER: {big}\n---\n");
+        for call in 0..CALLS {
+            // Every call twice, the second time with a value that is inherited anyway.
+            main += &format!("- runFlow: {{ file: sub.yaml, env: {{ N: '{call}' }} }}\n");
+            main += &format!(
+                "- runFlow: {{ file: sub.yaml, env: {{ N: '{call}', SAME: '1', FIXED: '${{HEADER}}{call}' }} }}\n"
+            );
+        }
+        let flows = [
+            ("main.yaml", main.as_str()),
+            ("sub.yaml", "appId: a.b\n---\n- launchApp\n"),
+        ]
+        .map(|(path, text)| (path, parse_flow(text).unwrap()));
+        let base = EnvStack::with_overrides(
+            env(&[("BASE", &big), ("SAME", "1")]),
+            env(&[("FIXED", "yes")]),
+        );
+
+        let mut walk = EnvWalk::default();
+        for (path, flow) in &flows {
+            walk.flows
+                .insert((*path).to_string(), Rc::new(flow.clone()));
+        }
+        walk.flow("main.yaml", &mut base.clone());
+
+        let mut visited = HashSet::new();
+        let mut visits = 0;
+        validate_flow_tree(
+            "main.yaml",
+            &BTreeMap::from(flows),
+            "a.b",
+            &mut base.clone(),
+            &mut HashSet::new(),
+            &mut visited,
+            &mut visits,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(visits, CALLS + 1);
+
+        for visited in [&walk.visited, &visited] {
+            assert_eq!(visited.len(), CALLS + 1);
+            // Only one copy of each large value, whatever the number of visits.
+            for (name, users) in [("BASE", CALLS + 1), ("HEADER", CALLS)] {
+                let copies: Vec<*const u8> = visited
+                    .iter()
+                    .filter_map(|(_, env)| Some(env.get(name)?.as_ptr()))
+                    .collect();
+                assert_eq!(copies.len(), users, "{name}");
+                assert_eq!(copies.iter().collect::<HashSet<_>>().len(), 1, "{name}");
+            }
+            let kept: BTreeMap<*const u8, usize> = visited
+                .iter()
+                .flat_map(|(_, env)| env.kept())
+                .map(|value| (value.as_ptr(), value.len()))
+                .collect();
+            assert!(kept.values().sum::<usize>() < 3 * big.len());
+        }
+        const { assert!(CALLS < MAX_PREFLIGHT_VISITS) };
+    }
 
     #[test]
     fn parse_launch_app_distinguishes_omitted_empty_and_explicit_permissions() {

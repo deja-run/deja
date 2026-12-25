@@ -291,13 +291,21 @@ struct LiteralSearch<'a> {
 }
 
 impl LiteralSearch<'_> {
-    /// The next span in `text`: an occurrence, together with all that overlap it.
-    fn next(&mut self, text: &str) -> Option<Span> {
+    /// The next span in `text`: an occurrence, together with all that overlap it. Occurrences that end
+    /// at or before `covered` are left out.
+    fn next(&mut self, text: &str, covered: usize) -> Option<Span> {
         let Literal {
             value,
             kind,
             borders,
         } = self.literal;
+        // The first place where an occurrence can start that ends after `covered`. Only jump over text that
+        // was not read yet, so that no byte is read twice.
+        let first_start = (covered + 1).saturating_sub(value.len());
+        if first_start > self.position {
+            self.position = first_start;
+            self.matched = 0;
+        }
         let mut span: Option<Span> = None;
         loop {
             if span.is_some_and(|span| self.position - self.matched >= span.end) {
@@ -319,6 +327,9 @@ impl LiteralSearch<'_> {
             }
             if self.matched == value.len() {
                 self.matched = borders[value.len() - 1];
+                if self.position <= covered {
+                    continue;
+                }
                 let start = span.map_or(self.position - value.len(), |span| span.start);
                 span = Some(Span {
                     start,
@@ -338,11 +349,27 @@ enum SpanSource<'a> {
 }
 
 impl SpanSource<'_> {
-    fn next(&mut self, text: &str) -> Option<Span> {
+    /// The next span. `current` is the one that it would become a part of if they overlap: a literal
+    /// inside of it that would not change it is left out.
+    fn next(&mut self, text: &str, current: Option<Span>) -> Option<Span> {
         match self {
-            Self::Literal(search) => search.next(text),
+            Self::Literal(search) => {
+                let kind = search.literal.kind;
+                let covered = current
+                    .filter(|current| merged_kind(current.kind, kind) == current.kind)
+                    .map_or(0, |current| current.end);
+                search.next(text, covered)
+            }
             Self::Pattern(spans) => spans.next(),
         }
+    }
+}
+
+/// What two different spans that overlap hide together.
+fn merged_kind(one: SpanKind, other: SpanKind) -> SpanKind {
+    match (one, other) {
+        (SpanKind::Fixture, SpanKind::Fixture) => SpanKind::Fixture,
+        _ => SpanKind::Secret,
     }
 }
 
@@ -367,7 +394,7 @@ fn for_each_merged(text: &str, mut sources: Vec<SpanSource<'_>>, mut each: impl 
     let mut upcoming: BinaryHeap<Reverse<(Span, usize)>> = sources
         .iter_mut()
         .enumerate()
-        .filter_map(|(index, source)| Some(Reverse((source.next(text)?, index))))
+        .filter_map(|(index, source)| Some(Reverse((source.next(text, None)?, index))))
         .collect();
     let Some(&Reverse((mut current, _))) = upcoming.peek() else {
         return;
@@ -378,11 +405,9 @@ fn for_each_merged(text: &str, mut sources: Vec<SpanSource<'_>>, mut each: impl 
             current = span;
         } else if span != current {
             current.end = current.end.max(span.end);
-            if (current.kind, span.kind) != (SpanKind::Fixture, SpanKind::Fixture) {
-                current.kind = SpanKind::Secret;
-            }
+            current.kind = merged_kind(current.kind, span.kind);
         }
-        if let Some(next) = sources[index].next(text) {
+        if let Some(next) = sources[index].next(text, Some(current)) {
             upcoming.push(Reverse((next, index)));
         }
     }
@@ -466,8 +491,12 @@ fn replace_secrets(text: &str, fixtures: &[Literal], secrets: &[Literal]) -> Opt
     for view in iter::once(text).chain(without_one_kind.iter().map(String::as_str)) {
         sources.extend(PROVIDER_PATTERNS.map(|pattern| SpanSource::Pattern(pattern(view))));
     }
-    if let Some(ref hidden) = without_literals {
-        sources.push(SpanSource::Pattern(url_passwords(text, hidden)));
+    if let Some(ref blanked) = without_literals {
+        let masked = Masked {
+            blanked,
+            literals: [fixtures, secrets],
+        };
+        sources.push(SpanSource::Pattern(url_passwords(text, Some(masked))));
     }
     replace_spans(text, sources)
 }
@@ -573,12 +602,64 @@ fn is_ascii_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Longest scheme of a URL whose password is hidden.
+const MAX_SCHEME_LEN: usize = 32;
+
+/// Whether `run`, which has only scheme characters, is short enough and starts with a letter.
+fn is_scheme(run: &[u8]) -> bool {
+    run.len() <= MAX_SCHEME_LEN && run.first().is_some_and(u8::is_ascii_alphabetic)
+}
+
+/// A text with literals in it that will be hidden.
+#[derive(Clone, Copy)]
+struct Masked<'a> {
+    /// The text with [`BLANK`]s in place of the literals.
+    blanked: &'a str,
+    literals: [&'a [Literal]; 2],
+}
+
+impl Masked<'_> {
+    /// Whether a literal hides where the scheme in `text[start..sep]`, all scheme characters before a
+    /// `://`, starts or ends.
+    ///
+    /// A value can be glued to a valid scheme, or cover a part of it. But a value somewhere inside of
+    /// something that is no scheme, such as `test` in `1-test-42://`, does not make it one.
+    fn obscures_scheme(self, text: &str, start: usize, sep: usize) -> bool {
+        let is_blank = |index: usize| self.blanked.as_bytes()[index] == BLANK as u8;
+        let Some(last) = (start..sep).rfind(|&index| is_blank(index)) else {
+            return false;
+        };
+        if is_blank(start) || last + 1 == sep {
+            return true;
+        }
+        // The scheme can start after any literal, also when the next one covers it: `test-` and `postgres`
+        // in `1-test-postgres+ssh://`. Where the blanks go on, only the literals know where one ends.
+        let first = (start + 1).max(sep.saturating_sub(MAX_SCHEME_LEN));
+        (first..=last + 1).any(|from| {
+            is_blank(from - 1)
+                && is_scheme(&text.as_bytes()[from..sep])
+                && (!is_blank(from) || self.has_literal_before(text, from))
+        })
+    }
+
+    /// Whether a literal ends right before `end`.
+    fn has_literal_before(self, text: &str, end: usize) -> bool {
+        let before = &text.as_bytes()[..end];
+        let mut literals = self.literals.into_iter().flatten();
+        literals.any(|literal| before.ends_with(literal.value.as_bytes()))
+    }
+}
+
 /// The first URL password in `input` from `search_from` on, found in linear time. Matches:
 /// `/(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:/?#@]{0,256}:)[^\s/?#]{1,1024}(?=@)/g`
 ///
-/// `hidden` is `input` or the same text with [`BLANK`]s. The limits for a scheme do not apply to one that
-/// is partly blank there, because a value can be glued to it.
-fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Option<Span> {
+/// The limits for a scheme do not apply where `masked`, which belongs to `input`, hides its start or its
+/// end, see [`Masked::obscures_scheme`].
+fn next_url_password(
+    input: &str,
+    masked: Option<Masked<'_>>,
+    mut search_from: usize,
+) -> Option<Span> {
     let bytes = input.as_bytes();
 
     while let Some(rel_sep) = input[search_from..].find("://") {
@@ -589,11 +670,10 @@ fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Optio
         while scheme_start > 0 && is_scheme_char(bytes[scheme_start - 1]) {
             scheme_start -= 1;
         }
-        let scheme_len = sep - scheme_start;
-        let is_scheme = (1..=32).contains(&scheme_len) && bytes[scheme_start].is_ascii_alphabetic();
-        let is_hidden = input[..sep].ends_with(BLANK)
-            || hidden.as_bytes()[scheme_start..sep].contains(&(BLANK as u8));
-        if !is_scheme && !is_hidden {
+        if !is_scheme(&bytes[scheme_start..sep])
+            && !input[..sep].ends_with(BLANK)
+            && !masked.is_some_and(|masked| masked.obscures_scheme(input, scheme_start, sep))
+        {
             search_from = sep + 3;
             continue;
         }
@@ -648,7 +728,7 @@ fn next_url_password(input: &str, hidden: &str, mut search_from: usize) -> Optio
 type Pattern = fn(&str) -> Spans<'_>;
 
 const PROVIDER_PATTERNS: [Pattern; 7] = [
-    |text| url_passwords(text, text),
+    |text| url_passwords(text, None),
     |text| keys(text, sk_pk_rk_regex(), is_token_word_char, None),
     |text| keys(text, gh_token_regex(), is_token_word_char, None),
     |text| keys(text, github_pat_regex(), is_token_word_char, None),
@@ -669,10 +749,10 @@ const PROVIDER_PATTERNS: [Pattern; 7] = [
     },
 ];
 
-fn url_passwords<'a>(text: &'a str, hidden: &'a str) -> Spans<'a> {
-    let first = next_url_password(text, hidden, 0);
+fn url_passwords<'a>(text: &'a str, masked: Option<Masked<'a>>) -> Spans<'a> {
+    let first = next_url_password(text, masked, 0);
     Box::new(iter::successors(first, move |password| {
-        next_url_password(text, hidden, password.end)
+        next_url_password(text, masked, password.end)
     }))
 }
 
@@ -755,5 +835,89 @@ where
         .collect();
     ProviderKeyRedactor {
         env_values: Literal::all(env_values, SpanKind::Secret),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_search_skips_what_is_already_covered() {
+        const COUNT: usize = 1000;
+        let literals = Literal::all(vec!["aba".to_string()], SpanKind::Fixture);
+        let text = format!("{}é aba", "aba-".repeat(COUNT));
+        let last = text.len() - 3;
+        for (covered, start) in [
+            (0, 0),
+            (2, 0),
+            (3, 4),
+            (4 * COUNT - 2, 4 * COUNT - 4),
+            (4 * COUNT - 1, last),
+            // In the middle of `é`.
+            (4 * COUNT + 3, last),
+            (text.len() - 1, last),
+        ] {
+            let mut search = LiteralSearch {
+                literal: &literals[0],
+                position: 0,
+                matched: 0,
+            };
+            let span = search.next(&text, covered).unwrap();
+            assert_eq!((span.start, span.end), (start, start + 3), "{covered}");
+        }
+
+        let mut search = LiteralSearch {
+            literal: &literals[0],
+            position: 0,
+            matched: 0,
+        };
+        assert_eq!(search.next(&text, text.len()), None);
+        // A search that is already further does not go back.
+        search.position = 3;
+        search.matched = 1;
+        assert_eq!(search.next(&text, 4).map(|span| span.start), Some(4));
+    }
+
+    #[test]
+    fn only_a_hidden_boundary_obscures_a_scheme() {
+        let obscures = |values: &[&str], run: &str| {
+            let values = values.iter().map(ToString::to_string).collect();
+            let literals = Literal::all(values, SpanKind::Fixture);
+            let blanked = blank_spans(run, literal_sources(&literals));
+            let masked = Masked {
+                blanked: blanked.as_deref().unwrap_or(run),
+                literals: [&literals, &[]],
+            };
+            masked.obscures_scheme(run, 0, run.len())
+        };
+        for (values, run, obscured) in [
+            // A value before, at the start of, and at the end of a scheme, or all of it.
+            (&["blue-"][..], "blue-postgres", true),
+            (&["blue-"], "1-blue-postgres", true),
+            (&["1-h"], "1-h2", true),
+            (&["gres"], "1-postgres", true),
+            (&["postgres"], "postgres", true),
+            // The next value covers the start of the scheme, and can overlap the one before.
+            (&["test-", "postgres"], "1-test-postgres+ssh", true),
+            (&["test-p", "postgres"], "1-test-postgres+ssh", true),
+            (&["test-", "gres"], "1-test-postgres+ssh", true),
+            // Values inside of something that is no scheme.
+            (&["test"], "1-test-42", false),
+            (&["test-"], "1-test-42", false),
+            (&["test-", "4"], "1-test-42", false),
+            (&["test-postgres"], "1-test-postgres+ssh", false),
+            (&["blue", "test"], "1-blue-x-test-42", false),
+            (&["other"], "1-test-42", false),
+            (&["other"], "", false),
+        ] {
+            assert_eq!(obscures(values, run), obscured, "{values:?} {run:?}");
+        }
+        for (len, obscured) in [(MAX_SCHEME_LEN, true), (MAX_SCHEME_LEN + 1, false)] {
+            let scheme = format!("ab{}", "1".repeat(len - 2));
+            for values in [&["-"][..], &["-", "ab"]] {
+                assert_eq!(obscures(values, &format!("1-{scheme}")), obscured);
+            }
+        }
     }
 }
