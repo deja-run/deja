@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use deja_driver_android::ADB_SOCKET_FILE_PREFIX;
 use deja_flow::{
     ActOutcome, ActPayload, DeviceOrientation, DriverCapability, DriverCrashSignal, DriverError,
     GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, Selector, SwipeParams, UiHierarchy, UiNode,
@@ -119,7 +120,7 @@ pub fn absolutize_chrome_env_paths_with_cwd(env: &mut BTreeMap<String, String>, 
     absolutize_env_paths_with_cwd(env, &["DEJA_CHROME", "CHROME_PATH"], cwd);
 }
 
-/// Resolve relative Android tool and agent APK paths against the caller's `cwd`, for the same
+/// Resolve relative Android tool, agent APK and ADB socket paths against the caller's `cwd`, for the same
 /// reason as [`absolutize_chrome_env_paths_with_cwd`].
 pub fn absolutize_android_env_paths_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Path) {
     absolutize_env_paths_with_cwd(
@@ -133,6 +134,14 @@ pub fn absolutize_android_env_paths_with_cwd(env: &mut BTreeMap<String, String>,
         ],
         cwd,
     );
+    if let Some(socket) = env.get_mut("ADB_SERVER_SOCKET")
+        && let Some(path) = socket.trim().strip_prefix(ADB_SOCKET_FILE_PREFIX)
+        && !path.is_empty()
+        && !Path::new(path).is_absolute()
+    {
+        let path = join_cwd(cwd, Path::new(path));
+        *socket = format!("{ADB_SOCKET_FILE_PREFIX}{}", path.to_string_lossy());
+    }
 }
 
 /// Joins a relative path onto `cwd` and drops `.` components. Keeps `..`: after a symlink it leads
@@ -1459,6 +1468,27 @@ mod tests {
         assert_eq!(get("ANDROID_ADB_SERVER_ADDRESS"), Some("adb-host"));
         assert_eq!(get("ANDROID_ADB_SERVER_PORT"), Some("5038"));
         assert_eq!(get("OPENAI_API_KEY"), None);
+
+        // A relative socket path keeps its `..`, which may follow a symlink.
+        for (socket, expected) in [
+            (
+                "localfilesystem:./link/../adb.sock",
+                "localfilesystem:/caller/dir/link/../adb.sock",
+            ),
+            (
+                "localfilesystem:/run/adb.sock",
+                "localfilesystem:/run/adb.sock",
+            ),
+        ] {
+            ctx.env
+                .insert("ADB_SERVER_SOCKET".to_string(), socket.to_string());
+            let wire =
+                WireDriverContext::from_driver_context_with_cwd(&ctx, Path::new("/caller/dir"));
+            assert_eq!(
+                wire.env.get("ADB_SERVER_SOCKET").map(String::as_str),
+                Some(expected)
+            );
+        }
 
         ctx.platform = "ios".to_string();
         let ios = WireDriverContext::from_driver_context(&ctx);

@@ -27,7 +27,9 @@ public final class UiActions {
     private static final int SWIPE_STEPS = 12;
     private static final int MAX_KEY_COUNT = 100;
     private static final int MAX_ERASE_COUNT = 200;
-    private static final int HIDE_KEYBOARD_SETTLE_MS = 500;
+    private static final int HIDE_KEYBOARD_TIMEOUT_MS = 2_000;
+    private static final int INPUT_FOCUS_TIMEOUT_MS = 500;
+    private static final int POLL_INTERVAL_MS = 50;
 
     private final UiAutomation uiAutomation;
 
@@ -114,15 +116,13 @@ public final class UiActions {
 
         // Non-ASCII / UTF-8 fallback via AccessibilityNodeInfo.ACTION_SET_TEXT, honoring the
         // current cursor/selection range and restoring the caret right after the inserted text.
-        AccessibilityNodeInfo target = findEditableFocusTarget();
+        AccessibilityNodeInfo target = awaitFocusedEditable();
         if (target == null) {
             throw new IllegalStateException(
-                    "cannot input non-ASCII text: no focused or editable input field found"
+                    "cannot input non-ASCII text: no editable input field has input focus"
             );
         }
         try {
-            // Drop any cached text/selection left over from earlier injected key events.
-            target.refresh();
             String existing = "";
             boolean showingHint = Build.VERSION.SDK_INT >= 26 && target.isShowingHintText();
             if (!showingHint && target.getText() != null) {
@@ -244,20 +244,22 @@ public final class UiActions {
      * current screen when no keyboard is open.
      *
      * @return {@code true} if an IME window was present and dismissed, {@code false} if no IME was visible.
+     * @throws IllegalStateException if the IME window is still visible after the attempt.
      */
     public boolean hideKeyboard() {
         if (!hasVisibleInputMethodWindow()) {
             return false;
         }
-        uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
-        long deadline = SystemClock.uptimeMillis() + HIDE_KEYBOARD_SETTLE_MS;
+        back();
+        // Never press Back a second time: a keyboard that closes late would make it leave the screen.
+        long deadline = SystemClock.uptimeMillis() + HIDE_KEYBOARD_TIMEOUT_MS;
         while (SystemClock.uptimeMillis() < deadline) {
-            SystemClock.sleep(50);
+            SystemClock.sleep(POLL_INTERVAL_MS);
             if (!hasVisibleInputMethodWindow()) {
                 return true;
             }
         }
-        return true;
+        throw new IllegalStateException("pressed Back, but the Android keyboard remained visible");
     }
 
     public boolean hasVisibleInputMethodWindow() {
@@ -334,33 +336,60 @@ public final class UiActions {
         }
     }
 
-    private AccessibilityNodeInfo findEditableFocusTarget() {
+    /**
+     * The editable node that has input focus, or {@code null} if there is still none after a short
+     * wait (a tap right before this can move the focus late). Never returns an unfocused field:
+     * replacing its text would change the wrong input.
+     */
+    private AccessibilityNodeInfo awaitFocusedEditable() {
+        long deadline = SystemClock.uptimeMillis() + INPUT_FOCUS_TIMEOUT_MS;
+        while (true) {
+            AccessibilityNodeInfo target = findFocusedEditable();
+            if (target != null) {
+                // Drops cached text, selection and focus left over from earlier injected events.
+                if (target.refresh() && isFocusedEditable(target)) {
+                    return target;
+                }
+                safeRecycle(target);
+            }
+            if (SystemClock.uptimeMillis() >= deadline) {
+                return null;
+            }
+            SystemClock.sleep(POLL_INTERVAL_MS);
+        }
+    }
+
+    private static boolean isFocusedEditable(AccessibilityNodeInfo node) {
+        return node.isEditable() && node.isFocused();
+    }
+
+    private AccessibilityNodeInfo findFocusedEditable() {
         AccessibilityNodeInfo focused = uiAutomation.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         if (focused != null) {
-            if (focused.isEditable()) {
+            if (isFocusedEditable(focused)) {
                 return focused;
             }
             safeRecycle(focused);
         }
+        // The focus can be reported on a host view whose virtual child is the real input.
         AccessibilityNodeInfo root = uiAutomation.getRootInActiveWindow();
         if (root == null) {
             return null;
         }
         try {
-            return findEditableRecursive(root, 0);
+            return findFocusedEditableIn(root, 0);
         } finally {
             safeRecycle(root);
         }
     }
 
-    private AccessibilityNodeInfo findEditableRecursive(AccessibilityNodeInfo node, int depth) {
-        if (node == null || depth > 48) {
+    private AccessibilityNodeInfo findFocusedEditableIn(AccessibilityNodeInfo node, int depth) {
+        if (depth > 48) {
             return null;
         }
-        if (node.isEditable() && node.isFocused()) {
+        if (isFocusedEditable(node)) {
             return AccessibilityNodeInfo.obtain(node);
         }
-        AccessibilityNodeInfo fallback = null;
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
@@ -368,34 +397,15 @@ public final class UiActions {
                 continue;
             }
             try {
-                if (child.isEditable() && child.isFocused()) {
-                    if (fallback != null) {
-                        safeRecycle(fallback);
-                    }
-                    return AccessibilityNodeInfo.obtain(child);
-                }
-                AccessibilityNodeInfo nested = findEditableRecursive(child, depth + 1);
-                if (nested != null) {
-                    if (nested.isFocused()) {
-                        if (fallback != null) {
-                            safeRecycle(fallback);
-                        }
-                        return nested;
-                    }
-                    if (fallback == null) {
-                        fallback = nested;
-                    } else {
-                        safeRecycle(nested);
-                    }
+                AccessibilityNodeInfo found = findFocusedEditableIn(child, depth + 1);
+                if (found != null) {
+                    return found;
                 }
             } finally {
                 safeRecycle(child);
             }
         }
-        if (fallback == null && node.isEditable()) {
-            return AccessibilityNodeInfo.obtain(node);
-        }
-        return fallback;
+        return null;
     }
 
     private static boolean isPureAsciiPrintableOrBasicWhitespace(String text) {

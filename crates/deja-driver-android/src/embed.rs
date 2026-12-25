@@ -23,7 +23,7 @@ pub const PREBUILT_AGENT_APK: &[u8] =
 
 /// Pinned lowercase SHA-256 hex digest of [`PREBUILT_AGENT_APK`].
 pub const PREBUILT_AGENT_APK_SHA256: &str =
-    "28e2e79acaa3318dedf545d8bc15cad4875122e0d699c40cadc1ff541660d688";
+    "61c2dd114324bf79ccbf194668972d34bbd2cfea64122fd0add80f29a60c247b";
 
 /// All files required to compile `deja-android-agent.apk`, in deterministic lexicographical order.
 pub const EMBEDDED_FILES: &[EmbeddedFile] = &[
@@ -167,6 +167,14 @@ mod tests {
         assert!(actions_src.contains("getTextSelectionEnd"));
         assert!(actions_src.contains("ACTION_SET_SELECTION"));
         assert!(actions_src.contains("applyTextInsertion"));
+        assert!(
+            actions_src.contains("return node.isEditable() && node.isFocused();"),
+            "UiActions must only replace the text of a focused input"
+        );
+        assert!(
+            actions_src.contains("but the Android keyboard remained visible"),
+            "UiActions.hideKeyboard must fail if the keyboard stays open"
+        );
     }
 
     #[test]

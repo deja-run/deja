@@ -26,4 +26,6 @@ drivers/android/deja-android-agent/build-apk.sh \
   --out drivers/android/deja-android-agent/prebuilt/deja-android-agent.apk
 ```
 
+Then set `PREBUILT_AGENT_APK_SHA256` in `crates/deja-driver-android/src/embed.rs` to the new digest, and commit the `.idsig` file too. With the same JDK, build tools and platform (now JDK 21, build tools 36.1.0 and `android-37.0`), the manifest and `classes.dex` in the APK are the same bytes in every build. The signature is not, because each build makes a new key unless `--keystore` is given.
+
 Never commit arbitrary fixture `.apk`, `.class`, `.dex`, or `.keystore` files to this repository; only `drivers/android/deja-android-agent/prebuilt/deja-android-agent.apk` (`<= 256 KiB`) is allowlisted by `deja-repo-check`.
