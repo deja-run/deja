@@ -32,18 +32,18 @@ pub use canonical_json::{
     canonical_json, cmp_utf16, js_json_number_to_string, js_number_to_string,
 };
 pub use contracts::{
-    ArtifactKind, CONTRACT_VERSION, CacheMissReason, CacheStatus, CrashSignal, CrashSignalSource,
-    DEFAULT_FLOW_SCHEMA_VERSION, EngineOverrideVia, EngineReport, EngineSource, ExecutionResult,
-    ExplorationDetails, ExplorationResult, FailureCategory, FlowChange, GateFlakyFailure,
-    GateGoalResult, GateIdentity, GateOptions, GateOutcome, Goal, LookupHit, LookupMiss,
-    LookupResult, MAX_OBSERVED_ELEMENTS, NewBuildReplayReport, ROUTE_GRAPH_FALLBACK,
-    ROUTE_GRAPH_SCHEMA_VERSION, RepairProvenance, RepairResult, RepairStatus, RunArtifact,
-    RunAttempt, RunCommand, RunOutcome, RunResult, SCREEN_FINGERPRINT_V2,
-    SCREEN_FINGERPRINT_VERSION, SemanticLookupReason, SemanticLookupReport, SemanticLookupStatus,
-    SemanticSelectedWalk, SourceDiff, StaleBuildPolicy, StoredFlowFile, StoredValidation,
-    StoredWalk, VERIFIED_SUBFLOW_SCHEMA_VERSION, WALK_RESULT_SCHEMA_VERSION, WalkFailure,
-    WalkIdentity, WalkOrigin, WalkValidation, evaluate_gate_from_records, failure_signature,
-    gate_passed, normalize_goal, trim_es_whitespace,
+    ArtifactKind, CONTRACT_VERSION, CacheMissReason, CacheStatus, CheckpointReport,
+    CheckpointStatus, CrashSignal, CrashSignalSource, DEFAULT_FLOW_SCHEMA_VERSION,
+    EngineOverrideVia, EngineReport, EngineSource, ExecutionResult, ExplorationDetails,
+    ExplorationResult, FailureCategory, FlowChange, GateFlakyFailure, GateGoalResult, GateIdentity,
+    GateOptions, GateOutcome, Goal, LookupHit, LookupMiss, LookupResult, MAX_OBSERVED_ELEMENTS,
+    NewBuildReplayReport, ROUTE_GRAPH_FALLBACK, ROUTE_GRAPH_SCHEMA_VERSION, RepairProvenance,
+    RepairResult, RepairStatus, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult,
+    SCREEN_FINGERPRINT_V2, SCREEN_FINGERPRINT_VERSION, SemanticLookupReason, SemanticLookupReport,
+    SemanticLookupStatus, SemanticSelectedWalk, SourceDiff, StaleBuildPolicy, StoredFlowFile,
+    StoredValidation, StoredWalk, VERIFIED_SUBFLOW_SCHEMA_VERSION, WALK_RESULT_SCHEMA_VERSION,
+    WalkFailure, WalkIdentity, WalkOrigin, WalkValidation, evaluate_gate_from_records,
+    failure_signature, gate_passed, normalize_goal, trim_es_whitespace,
 };
 pub use error::CoreError;
 pub use fingerprint::{

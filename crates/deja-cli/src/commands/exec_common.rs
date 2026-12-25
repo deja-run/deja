@@ -11,10 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::SnapshotAudit;
 use deja_core::{
-    ArtifactKind, CacheMissReason, CacheStatus, DEFAULT_FLOW_SCHEMA_VERSION, ExecutionResult,
-    FailureCategory, FlowClosure, FlowReferenceKind, Goal, RunArtifact, RunCommand, RunOutcome,
-    RunResult, WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity, bytes_hold_forbidden_value,
-    holds_forbidden_value, normalize_goal, parse_walk_manifest,
+    ArtifactKind, CacheMissReason, CacheStatus, CheckpointReport, DEFAULT_FLOW_SCHEMA_VERSION,
+    ExecutionResult, FailureCategory, FlowClosure, FlowReferenceKind, Goal, RunArtifact,
+    RunCommand, RunOutcome, RunResult, WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity,
+    bytes_hold_forbidden_value, holds_forbidden_value, normalize_goal, parse_walk_manifest,
 };
 use deja_explore::{observe_run, record_run_graph};
 pub use deja_flow::validate_closure_app_id_confinement;
@@ -744,18 +744,41 @@ pub fn without_net_proxy(mut env: BTreeMap<String, String>) -> BTreeMap<String, 
 
 /// One-line human summary of how a run used checkpoints, for stderr.
 #[must_use]
-pub fn checkpoint_note(report: &deja_flow::CheckpointReport) -> String {
-    let status = match report.status {
-        deja_flow::CheckpointStatus::Hit => "restored (prefix skipped)",
-        deja_flow::CheckpointStatus::Created => "created",
-        deja_flow::CheckpointStatus::Replayed => "not used (prefix replayed)",
-        deja_flow::CheckpointStatus::Ineligible => "not applicable",
-        deja_flow::CheckpointStatus::Unsupported => "unsupported",
-    };
-    match report.reason.as_deref() {
-        Some(reason) => format!("Checkpoint {status}: {reason}"),
-        None => format!("Checkpoint {status}"),
+pub fn checkpoint_note(report: &CheckpointReport) -> String {
+    format!("Checkpoint {}", report.summary())
+}
+
+/// The first failure among `attempts` that a checkpoint may have caused.
+fn checkpoint_failure(attempts: &[ExecutedAttempt]) -> Option<&CheckpointReport> {
+    attempts
+        .iter()
+        .filter(|attempt| !attempt.passed)
+        .filter_map(|attempt| attempt.checkpoint.as_ref())
+        .find(|checkpoint| checkpoint.may_explain_failure())
+}
+
+/// The config for the next retry after the failed `attempts`. Once a checkpoint may have caused one of
+/// the failures, all later retries run without checkpoints, so that such a failure shows as a flaky run.
+#[must_use]
+pub fn retry_config<'a>(
+    config: &'a LoadedConfig,
+    attempts: &[ExecutedAttempt],
+) -> Cow<'a, LoadedConfig> {
+    if config.checkpoints.is_none() || checkpoint_failure(attempts).is_none() {
+        return Cow::Borrowed(config);
     }
+    let mut cold = config.clone();
+    cold.checkpoints = None;
+    Cow::Owned(cold)
+}
+
+/// The checkpoint use that a report of the whole run shows: that of the first failure a checkpoint may
+/// have caused, or else that of the first attempt.
+#[must_use]
+pub fn run_checkpoint(attempts: &[ExecutedAttempt]) -> Option<CheckpointReport> {
+    checkpoint_failure(attempts)
+        .or_else(|| attempts.first()?.checkpoint.as_ref())
+        .cloned()
 }
 
 /// Build a [`DriverContext`] from validated [`LoadedConfig`] and [`CliDeps`].
@@ -907,8 +930,8 @@ pub struct ExecutedAttempt {
     pub screenshots: Vec<TakenScreenshot>,
     /// Only with [`AttemptOutput::capture_final_screenshot`]. The error is redacted.
     pub final_screenshot: Option<Result<Vec<u8>, String>>,
-    /// How the attempt used app-state checkpoints (`None` when disabled).
-    pub checkpoint: Option<deja_flow::CheckpointReport>,
+    /// How the attempt used app-state checkpoints, redacted (`None` when disabled).
+    pub checkpoint: Option<CheckpointReport>,
     /// Screens and actions seen, redacted, without a build fingerprint.
     pub graph: deja_flow::GraphObservations,
     /// Redacted accessibility and layout findings. Empty without `--audit`.
@@ -1130,7 +1153,10 @@ pub async fn execute_single_attempt(
             .final_screenshot
             .take()
             .map(|taken| taken.map_err(|err| redaction.redact_str(&err))),
-        checkpoint: outcome.checkpoint.clone(),
+        checkpoint: outcome.checkpoint.take().map(|mut report| {
+            report.reason = report.reason.map(|reason| redaction.redact_str(&reason));
+            report
+        }),
         graph,
         audit,
     }
@@ -1318,6 +1344,7 @@ pub fn build_base_report(
             replayed_on_new_build: None,
             engine: Some(native_engine_report()),
             attempts: None,
+            checkpoint: None,
         },
         runtime,
         timing: None,

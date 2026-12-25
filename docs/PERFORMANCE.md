@@ -63,7 +63,7 @@ Measured on Apple Silicon (`iPhone 17`, iOS `27.2`, Xcode `27.2` `27B52`) in [SP
    - Disable animations by default on iOS/Android/Web (`window_animation_scale=0`, `prefers-reduced-motion: reduce`) with opt-out.
 3. **Skip redundant setup & unchanged work (`DEJA-79`, `DEJA-80`, `DEJA-62`, `DEJA-81`)**
    - Persistent SQLite stat cache (`build_fingerprint_cache` keyed by `(path, size, mtime_ns, ino)`) avoids re-reading unchanged app bundles (`0` bytes read on cache hit), paired with WAL mode, `prepare_cached`, and indexed O(1) lookups (`DEJA-62`).
-   - Verified app-state checkpoints (`--checkpoints`, `DEJA-79`): APFS copy-on-write (`/bin/cp -cR`) on iOS simulators and CDP `storageState` on Web keyed by `(build_fingerprint, runtime, prefix_closure_sha256, app_id)`.
+   - Verified app-state checkpoints (`--checkpoints`, `DEJA-79`): APFS copy-on-write (`/bin/cp -cR`) on iOS simulators. The key covers the engine version, platform, build fingerprint, device and runtime, app ID, prefix steps and files, environment, and display and network settings (see [App-state checkpoints](REFERENCE.md#app-state-checkpoints-ios-opt-in)). Web checkpoints (CDP `storageState`) are planned and not available yet.
    - Affected-flow closure selection (`--changed-from <git-ref>`, `DEJA-80`) and LPT (Longest-Processing-Time-first) shard scheduling (`DEJA-66`).
    - CI runner warmup caching (`deja runner warmup`, `DEJA-81`) and read-only remote validation CAS seam.
 4. **Cut LLM turns & token overhead in cold exploration (`DEJA-71`, `DEJA-72`, `DEJA-67`)**

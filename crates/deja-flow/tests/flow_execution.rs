@@ -2419,6 +2419,7 @@ fn junit_single_attempts_merged_redaction_and_errored_fallback() {
                 }),
             }),
             artifacts: Vec::new(),
+            checkpoint: None,
         },
         RunAttempt {
             attempt: 2,
@@ -2428,6 +2429,7 @@ fn junit_single_attempts_merged_redaction_and_errored_fallback() {
             duration_ms: 800,
             failure: None,
             artifacts: Vec::new(),
+            checkpoint: None,
         },
     ];
     let attempts_xml = synthesized_attempts_junit(&SynthesizedAttemptsJunitInput {
@@ -4898,6 +4900,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                         failing_step: Some("Tap Checkout".to_string()),
                         artifact_path: None,
                         crash_summary: None,
+                        checkpoint: None,
                     },
                     BatchJunitAttemptSummary {
                         attempt: 2,
@@ -4907,6 +4910,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                         failing_step: None,
                         artifact_path: None,
                         crash_summary: None,
+                        checkpoint: None,
                     },
                 ],
             },

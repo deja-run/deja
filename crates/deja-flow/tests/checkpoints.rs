@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use deja_core::FailureCategory;
 use deja_flow::{
-    CheckpointSettings, CheckpointStatus, DriverCapabilities, DriverCapability, DriverCrashSignal,
-    DriverFuture, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, KeyPress, LaunchOptions,
-    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
-    UiRect, UiSize,
+    CheckpointReport, CheckpointSettings, CheckpointStatus, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverFuture, FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor,
+    KeyPress, LaunchOptions, ObservationSource, OpenLinkOptions, PlatformDriver, StepFailureKind,
+    SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -67,6 +68,15 @@ struct Model {
     keychain_clears: usize,
     /// Delay inside `restore_app_state` (a large snapshot).
     restore_delay: Option<Duration>,
+    /// Delay inside `snapshot_app_state`.
+    snapshot_delay: Option<Duration>,
+    fail_snapshot: bool,
+    fail_restore: bool,
+    fail_keychain_clear: bool,
+    /// Runs at the start of `restore_app_state`.
+    on_restore: Option<Box<dyn Fn() + Send>>,
+    /// Every `inputText`, in order.
+    inputs: Vec<String>,
     /// `inputText: cancel` cancels this caller token.
     cancel_on_input: Option<CancellationToken>,
     /// Runs on `inputText: hook`.
@@ -127,6 +137,14 @@ fn screen_node(label: &str) -> UiNode {
     }
 }
 
+fn simulated(operation: &str) -> deja_flow::DriverError {
+    deja_flow::DriverError::Transport {
+        operation: operation.to_string(),
+        detail: "simulated outage".to_string(),
+        transient: true,
+    }
+}
+
 fn ok() -> DriverFuture<'static, ()> {
     Box::pin(async { Ok(()) })
 }
@@ -157,6 +175,17 @@ impl PlatformDriver for AppModel {
         Box::pin(async move {
             assert!(dest.is_absolute());
             assert!(!dest.exists(), "snapshot destination must not exist yet");
+            let (delay, fail) = self.with(|m| (m.snapshot_delay, m.fail_snapshot));
+            if fail {
+                self.with(|m| m.running = false);
+                return Err(simulated("snapshot"));
+            }
+            if let Some(delay) = delay {
+                tokio::select! {
+                    _ = _cancel.cancelled() => return Err(deja_flow::DriverError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
             let logged_in = self.with(|m| {
                 m.running = false;
                 m.snapshots += 1;
@@ -175,11 +204,19 @@ impl PlatformDriver for AppModel {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            self.with(|m| {
+                if let Some(hook) = &m.on_restore {
+                    hook();
+                }
+            });
             if let Some(delay) = self.with(|m| m.restore_delay) {
                 tokio::select! {
                     _ = _cancel.cancelled() => return Err(deja_flow::DriverError::Cancelled),
                     _ = tokio::time::sleep(delay) => {}
                 }
+            }
+            if self.with(|m| m.fail_restore) {
+                return Err(simulated("restore"));
             }
             let flag = fs::read_to_string(src.join("logged_in"))?;
             self.with(|m| {
@@ -260,6 +297,9 @@ impl PlatformDriver for AppModel {
     }
 
     fn clear_keychain<'a>(&'a self, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        if self.with(|m| m.fail_keychain_clear) {
+            return Box::pin(async { Err(simulated("clear_keychain")) });
+        }
         self.with(|m| {
             m.keychain_session = false;
             m.keychain_clears += 1;
@@ -294,13 +334,7 @@ impl PlatformDriver for AppModel {
     ) -> DriverFuture<'a, UiHierarchy> {
         let unreadable = self.with(|m| m.unreadable);
         if unreadable == Some(false) {
-            return Box::pin(async {
-                Err(deja_flow::DriverError::Transport {
-                    operation: "hierarchy".to_string(),
-                    detail: "simulated outage".to_string(),
-                    transient: true,
-                })
-            });
+            return Box::pin(async { Err(simulated("hierarchy")) });
         }
         let label = self.with(|m| {
             m.hierarchy_apps.push(_app_id.to_string());
@@ -368,6 +402,7 @@ impl PlatformDriver for AppModel {
         _c: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         self.with(|m| {
+            m.inputs.push(text.to_string());
             if text == "login" {
                 m.logins += 1;
                 m.logged_in = true;
@@ -457,6 +492,21 @@ impl Fixture {
         }
     }
 
+    /// The hooks of a workspace `config.yaml` with this text.
+    fn workspace_hooks(&self, config: &str) -> Arc<deja_flow::WorkspaceHooks> {
+        fs::write(self.ws.0.join("config.yaml"), config).expect("config");
+        let suite = deja_flow::Suite::plan(
+            &deja_flow::SuiteOptions {
+                workspace_root: &self.ws.0,
+                path: &self.ws.0,
+                config_file: None,
+            },
+            &deja_flow::TagFilter::default(),
+        )
+        .expect("plan");
+        Arc::new(suite.hooks.expect("hooks"))
+    }
+
     async fn run(&self, driver: &AppModel, checkpoints: bool) -> FlowExecutionOutcome {
         self.run_with(driver, checkpoints, |_| {}).await
     }
@@ -465,6 +515,17 @@ impl Fixture {
         &self,
         driver: &AppModel,
         checkpoints: bool,
+        tweak: impl FnOnce(&mut FlowExecutionConfig),
+    ) -> FlowExecutionOutcome {
+        self.run_until(driver, checkpoints, &CancellationToken::new(), tweak)
+            .await
+    }
+
+    async fn run_until(
+        &self,
+        driver: &AppModel,
+        checkpoints: bool,
+        cancel: &CancellationToken,
         tweak: impl FnOnce(&mut FlowExecutionConfig),
     ) -> FlowExecutionOutcome {
         let mut config = FlowExecutionConfig::new(self.ws.0.clone());
@@ -479,11 +540,7 @@ impl Fixture {
         }
         tweak(&mut config);
         FlowExecutor::new(config)
-            .execute_file(
-                driver,
-                &self.ws.0.join("root.yaml"),
-                &CancellationToken::new(),
-            )
+            .execute_file(driver, &self.ws.0.join("root.yaml"), cancel)
             .await
     }
 }
@@ -495,6 +552,17 @@ fn status(outcome: &FlowExecutionOutcome) -> CheckpointStatus {
         .expect("checkpoint report")
         .status
 }
+
+fn report(outcome: &FlowExecutionOutcome) -> &CheckpointReport {
+    outcome.checkpoint.as_ref().expect("checkpoint report")
+}
+
+fn reason(outcome: &FlowExecutionOutcome) -> &str {
+    report(outcome).reason.as_deref().expect("reason")
+}
+
+/// The checkpointed prefix, one later step with a screenshot, and an `onFlowComplete` hook.
+const WITH_HOOK: &str = "appId: app.test\nonFlowComplete:\n  - inputText: complete\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- takeScreenshot: later\n- inputText: later\n- assertVisible: Home\n";
 
 async fn create_then_hit(root: &str, login: &str) {
     let fx = Fixture::new(root, login);
@@ -544,86 +612,304 @@ async fn disabled_checkpoints_report_nothing_and_never_snapshot() {
     driver.with(|m| assert_eq!(m.snapshots, 0));
 }
 
+/// The prefix already ran when a checkpoint is created, so a failure there ends the run (DEJA-94).
 #[tokio::test]
-async fn relaunch_landing_elsewhere_replays_cold_and_is_remembered() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    driver.with(|m| m.forget_on_relaunch = true);
+async fn a_failed_creation_never_replays_the_prefix() {
+    type Setup = fn(&mut Model);
+    let cases: [(&str, Setup, Setup, &str, CheckpointStatus); 7] = [
+        (
+            "mismatch",
+            |m| m.forget_on_relaunch = true,
+            |_| {},
+            "lands on a different screen",
+            CheckpointStatus::Replayed,
+        ),
+        (
+            "session in the keychain",
+            |m| m.session_in_keychain = true,
+            |_| {},
+            "lands on a different screen",
+            CheckpointStatus::Replayed,
+        ),
+        (
+            "snapshot",
+            |m| m.fail_snapshot = true,
+            |m| m.fail_snapshot = false,
+            "snapshotting app state failed",
+            CheckpointStatus::Created,
+        ),
+        (
+            "keychain",
+            |m| m.fail_keychain_clear = true,
+            |m| m.fail_keychain_clear = false,
+            "clearing the keychain failed",
+            CheckpointStatus::Created,
+        ),
+        (
+            "relaunch",
+            |m| m.fail_relaunches = 1,
+            |_| {},
+            "relaunching after the snapshot failed",
+            CheckpointStatus::Created,
+        ),
+        (
+            "unreadable",
+            |m| m.unreadable_after_relaunch = Some(false),
+            |m| m.unreadable_after_relaunch = None,
+            "could not be read",
+            CheckpointStatus::Created,
+        ),
+        (
+            "truncated",
+            |m| m.unreadable_after_relaunch = Some(true),
+            |m| m.unreadable_after_relaunch = None,
+            "could not be read",
+            CheckpointStatus::Created,
+        ),
+    ];
+    for (name, break_app, repair_app, expected_reason, next_status) in cases {
+        let fx = Fixture::new(WITH_HOOK, LOGIN_PLAIN);
+        let driver = AppModel::new();
+        driver.with(break_app);
+        let outcome = fx.run(&driver, true).await;
+        assert!(!outcome.passed, "{name}");
+        assert_eq!(status(&outcome), CheckpointStatus::CreateFailed, "{name}");
+        assert!(!report(&outcome).invalidated, "{name}");
+        assert!(
+            reason(&outcome).contains(expected_reason),
+            "{name}: {}",
+            reason(&outcome)
+        );
+        let failed = outcome.failed_step.as_ref().expect("failed step");
+        assert_eq!(failed.command, "checkpoint", "{name}");
+        assert_eq!(failed.kind, StepFailureKind::Transport, "{name}");
+        assert!(
+            failed.message.contains("prefix was not replayed"),
+            "{name}: {}",
+            failed.message
+        );
+        let failure = outcome.failure.as_ref().expect("failure");
+        assert_eq!(failure.category, FailureCategory::Runner, "{name}");
+        assert!(!failure.repair_eligible, "{name}");
+        // The prefix once, no later step, and the hook that tidies up.
+        driver.with(|m| assert_eq!(m.inputs, ["login", "complete"], "{name}"));
+        assert!(!fx.ws.0.join("later.png").exists(), "{name}");
 
-    let first = fx.run(&driver, true).await;
-    assert!(
-        first.passed,
-        "cold fallback must pass: {:?}",
-        first.failed_step
-    );
-    assert_eq!(status(&first), CheckpointStatus::Replayed);
-    driver.with(|m| assert_eq!(m.logins, 2, "creation attempt plus one cold replay"));
-
-    let second = fx.run(&driver, true).await;
-    assert!(second.passed);
-    assert_eq!(status(&second), CheckpointStatus::Replayed);
-    driver.with(|m| {
-        assert_eq!(m.logins, 3, "a remembered unverifiable prefix replays once");
-        assert_eq!(m.snapshots, 1, "no second creation attempt");
-    });
+        driver.with(repair_app);
+        driver.with(|m| m.inputs.clear());
+        let next = fx.run(&driver, true).await;
+        assert!(next.passed, "{name}: {:?}", next.failed_step);
+        assert_eq!(status(&next), next_status, "{name}");
+        driver.with(|m| {
+            assert_eq!(m.inputs, ["login", "later", "complete"], "{name}");
+            assert_eq!(m.restores, 0, "{name}");
+            if next_status == CheckpointStatus::Replayed {
+                assert_eq!(m.snapshots, 1, "{name}: remembered as not checkpointable");
+            }
+        });
+    }
 }
 
 #[tokio::test]
-async fn verification_mismatch_on_restore_falls_back_and_passes() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+async fn a_timeout_or_cancel_during_creation_never_replays_the_prefix() {
+    type Setup = fn(&mut Model);
+    let setups: [Setup; 2] = [
+        |m| m.snapshot_delay = Some(Duration::from_secs(60)),
+        |m| m.loading_polls_after_relaunch = usize::MAX,
+    ];
+    for (setup, cancels) in setups.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let fx = Fixture::new(WITH_HOOK, LOGIN_PLAIN);
+        let driver = AppModel::new();
+        driver.with(setup);
+        let cancel = CancellationToken::new();
+        if cancels {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                cancel.cancel();
+            });
+        }
+        let outcome = fx
+            .run_until(&driver, true, &cancel, |cfg| {
+                cfg.flow_timeout = (!cancels).then_some(Duration::from_millis(1500));
+                // Only the timeout or the cancel can end the wait.
+                cfg.checkpoints.as_mut().expect("settings").verify_wait = Duration::from_secs(60);
+            })
+            .await;
+        assert!(!outcome.passed);
+        assert_eq!(status(&outcome), CheckpointStatus::CreateFailed);
+        let failed = outcome.failed_step.as_ref().expect("failed step");
+        assert_eq!(failed.command, "checkpoint");
+        if cancels {
+            assert_eq!(failed.kind, StepFailureKind::Cancelled);
+            assert!(reason(&outcome).contains("cancelled"));
+        } else {
+            assert_eq!(failed.kind, StepFailureKind::Timeout);
+            assert_eq!(
+                outcome.failure.as_ref().map(|failure| failure.category),
+                Some(FailureCategory::Timeout)
+            );
+            assert!(reason(&outcome).contains("flow timeout"));
+        }
+        driver.with(|m| assert_eq!(m.inputs, ["login"]));
+
+        driver.with(|m| {
+            m.snapshot_delay = None;
+            m.loading_polls_after_relaunch = 0;
+        });
+        let next = fx.run(&driver, true).await;
+        assert_eq!(status(&next), CheckpointStatus::Created, "not remembered");
+    }
+}
+
+/// Until a restore is verified, no step of the flow has run. A failure there replays cold once, without
+/// the hooks of the discarded attempt.
+#[tokio::test]
+async fn a_failed_restore_replays_cold_without_repeating_a_step() {
+    type Setup = fn(&mut Model);
+    let cases: [(&str, Setup, Setup, bool, &str); 8] = [
+        (
+            "mismatch",
+            |m| m.forget_on_relaunch = true,
+            |m| m.forget_on_relaunch = false,
+            true,
+            "did not land on the recorded screen",
+        ),
+        (
+            "restore",
+            |m| m.fail_restore = true,
+            |m| m.fail_restore = false,
+            true,
+            "restoring the checkpoint failed",
+        ),
+        (
+            "relaunch",
+            |m| m.fail_relaunches = 1,
+            |_| {},
+            true,
+            "relaunching on the restored state failed",
+        ),
+        (
+            "keychain",
+            |m| m.fail_keychain_clear = true,
+            |m| m.fail_keychain_clear = false,
+            false,
+            "clearing the keychain failed",
+        ),
+        (
+            "unreadable",
+            |m| m.unreadable_after_relaunch = Some(false),
+            |m| m.unreadable_after_relaunch = None,
+            false,
+            "could not be read",
+        ),
+        (
+            "truncated",
+            |m| m.unreadable_after_relaunch = Some(true),
+            |m| m.unreadable_after_relaunch = None,
+            false,
+            "could not be read",
+        ),
+        (
+            "restore timeout",
+            |m| m.restore_delay = Some(Duration::from_secs(60)),
+            |m| m.restore_delay = None,
+            false,
+            "flow timeout",
+        ),
+        (
+            "verify timeout",
+            |m| m.loading_polls_after_relaunch = usize::MAX,
+            |m| m.loading_polls_after_relaunch = 0,
+            false,
+            "flow timeout",
+        ),
+    ];
+    for (name, break_app, repair_app, invalidated, expected_reason) in cases {
+        let fx = Fixture::new(WITH_HOOK, LOGIN_PLAIN);
+        let hooks = fx.workspace_hooks("onFlowComplete:\n  - inputText: workspace\n");
+        let driver = AppModel::new();
+        let run = async |timeout: Option<Duration>| {
+            fx.run_with(&driver, true, |config| {
+                *config = config.clone().with_workspace_hooks(hooks.clone());
+                config.app_id_override = Some("app.test".to_string());
+                if timeout.is_some() {
+                    config.flow_timeout = timeout;
+                    config.checkpoints.as_mut().expect("settings").verify_wait =
+                        Duration::from_secs(60);
+                }
+            })
+            .await
+        };
+        assert_eq!(status(&run(None).await), CheckpointStatus::Created);
+
+        driver.with(break_app);
+        driver.with(|m| m.inputs.clear());
+        let timeout = name
+            .ends_with("timeout")
+            .then_some(Duration::from_millis(1500));
+        let outcome = run(timeout).await;
+        assert!(outcome.passed, "{name}: {:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), CheckpointStatus::Replayed, "{name}");
+        assert_eq!(report(&outcome).invalidated, invalidated, "{name}");
+        assert!(
+            reason(&outcome).contains(expected_reason),
+            "{name}: {}",
+            reason(&outcome)
+        );
+        driver.with(|m| {
+            assert_eq!(
+                m.inputs,
+                ["login", "later", "complete", "workspace"],
+                "{name}"
+            );
+            assert_eq!(m.snapshots, 1, "{name}: a fallback creates nothing");
+        });
+
+        driver.with(repair_app);
+        let expected = if invalidated {
+            CheckpointStatus::Created
+        } else {
+            CheckpointStatus::Hit
+        };
+        assert_eq!(status(&run(None).await), expected, "{name}");
+    }
+}
+
+/// A step after the prefix may have side effects, so its failure ends the run (DEJA-94).
+#[tokio::test]
+async fn a_later_failure_is_final_and_invalidates_the_checkpoint() {
+    let fx = Fixture::new(
+        &WITH_HOOK.replace("inputText: later", "inputText: break"),
+        LOGIN_PLAIN,
+    );
     let driver = AppModel::new();
     assert_eq!(
         status(&fx.run(&driver, true).await),
         CheckpointStatus::Created
     );
-
-    // The saved state no longer reproduces the screen (for example an expired session).
-    driver.with(|m| m.forget_on_relaunch = true);
-    let second = fx.run(&driver, true).await;
-    assert!(
-        second.passed,
-        "fallback must pass: {:?}",
-        second.failed_step
-    );
-    assert_eq!(status(&second), CheckpointStatus::Replayed);
-    driver.with(|m| assert_eq!(m.restores, 1));
-}
-
-#[tokio::test]
-async fn failure_after_restore_is_rerun_cold_and_invalidates() {
-    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- inputText: break\n- assertVisible: Home\n";
-    let fx = Fixture::new(root, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Created
-    );
-    assert_eq!(status(&fx.run(&driver, true).await), CheckpointStatus::Hit);
 
     // Restored state verifies (Home after relaunch) but breaks a later step.
-    driver.with(|m| m.break_restored_state = true);
+    driver.with(|m| {
+        m.break_restored_state = true;
+        m.inputs.clear();
+    });
     let outcome = fx.run(&driver, true).await;
-    assert!(
-        outcome.passed,
-        "the cold rerun must decide the outcome: {:?}",
-        outcome.failed_step
-    );
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    assert!(
-        outcome
-            .checkpoint
-            .as_ref()
-            .and_then(|c| c.reason.as_deref())
-            .is_some_and(|r| r.contains("replayed cold"))
-    );
+    assert!(!outcome.passed);
+    let failed = outcome.failed_step.as_ref().expect("failed step");
+    assert_eq!(failed.command, "assertVisible");
+    assert_eq!(status(&outcome), CheckpointStatus::Hit);
+    assert!(report(&outcome).invalidated);
+    assert!(reason(&outcome).contains("without replaying cold"));
+    driver.with(|m| {
+        assert_eq!(m.inputs, ["break", "complete"], "every step runs once");
+        assert_eq!(m.clean_launches, 1, "no cold replay");
+    });
 
-    driver.with(|m| m.break_restored_state = false);
     let next = fx.run(&driver, true).await;
-    assert_eq!(
-        status(&next),
-        CheckpointStatus::Created,
-        "the checkpoint used by the failed attempt must be invalidated"
-    );
+    assert!(next.passed, "{:?}", next.failed_step);
+    assert_eq!(status(&next), CheckpointStatus::Created);
+    assert!(!report(&next).invalidated);
 }
 
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G'];
@@ -635,46 +921,8 @@ fn root_with(steps: &str) -> String {
     )
 }
 
-/// DEJA-95: the discarded attempt used to overwrite, and the fallback then to delete, a file that the
-/// cold replay never writes.
 #[tokio::test]
-async fn a_discarded_attempt_never_touches_existing_screenshots() {
-    let root = root_with(
-        "- inputText: break\n- runFlow:\n    when:\n      visible: Broken\n    commands:\n      - takeScreenshot: shots/broken\n      - takeScreenshot: new/broken\n      - inputText: hook\n- assertVisible: Home\n",
-    );
-    let fx = Fixture::new(&root, LOGIN_PLAIN);
-    let existing = fx.ws.0.join("shots/broken.png");
-    fs::create_dir(fx.ws.0.join("shots")).expect("shots");
-    fs::write(&existing, "keep").expect("existing");
-    let driver = AppModel::new();
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Created
-    );
-
-    let hook_ran = Arc::new(AtomicBool::new(false));
-    let (hook_flag, during) = (Arc::clone(&hook_ran), existing.clone());
-    driver.with(|m| {
-        m.break_restored_state = true;
-        m.on_hook = Some(Box::new(move || {
-            assert_eq!(fs::read(&during).expect("existing"), b"keep");
-            hook_flag.store(true, Ordering::SeqCst);
-        }));
-    });
-    let outcome = fx.run(&driver, true).await;
-    assert!(outcome.passed, "{:?}", outcome.failed_step);
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    assert!(
-        hook_ran.load(Ordering::SeqCst),
-        "the attempt took the screenshots"
-    );
-    assert_eq!(fs::read(&existing).expect("existing"), b"keep");
-    assert!(!fx.ws.0.join("new").exists());
-    assert!(outcome.screenshots.is_empty());
-}
-
-#[tokio::test]
-async fn an_accepted_attempt_publishes_its_screenshots_in_order() {
+async fn screenshots_are_written_in_order() {
     let root = root_with("- takeScreenshot: shots/home\n- takeScreenshot: again\n");
     let fx = Fixture::new(&root, LOGIN_PLAIN);
     let files = [fx.ws.0.join("shots/home.png"), fx.ws.0.join("again.png")];
@@ -707,50 +955,7 @@ async fn an_accepted_attempt_publishes_its_screenshots_in_order() {
     );
 }
 
-/// The checks of a direct write run again when a staged screenshot is published.
-#[cfg(unix)]
-#[tokio::test]
-async fn publishing_refuses_paths_that_became_unsafe() {
-    let fx = Fixture::new(
-        &root_with("- takeScreenshot: shots/home\n- inputText: hook\n"),
-        LOGIN_PLAIN,
-    );
-    let outside = TempDir::new("outside");
-    let shots = fx.ws.0.join("shots");
-    let driver = AppModel::new();
-    let (link, target) = (shots.clone(), outside.0.clone());
-    driver.with(|m| {
-        m.on_hook = Some(Box::new(move || {
-            std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        }));
-    });
-    let outcome = fx.run(&driver, true).await;
-    assert!(!outcome.passed);
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    let failed = outcome.failed_step.as_ref().expect("failed step");
-    assert_eq!(failed.command, "takeScreenshot");
-    assert!(outcome.screenshots.is_empty());
-    assert_eq!(fs::read_dir(&outside.0).expect("outside").count(), 0);
-
-    // Without clobbering, a file that appears after the screenshot was taken stays as it is.
-    fs::remove_file(&shots).expect("unlink");
-    fs::create_dir(&shots).expect("shots");
-    let late = shots.join("home.png");
-    let hook_file = late.clone();
-    driver.with(|m| {
-        m.on_hook = Some(Box::new(move || {
-            fs::write(&hook_file, "keep").expect("late file");
-        }));
-    });
-    let outcome = fx
-        .run_with(&driver, true, |config| config.screenshot_no_clobber = true)
-        .await;
-    assert!(!outcome.passed);
-    assert_eq!(fs::read(&late).expect("late file"), b"keep");
-}
-
-/// A write that fails cold must fail at the same step in an attempt that only stages it, although a
-/// later step makes the path usable.
+/// A write that fails cold fails at the same step in a run that uses a checkpoint.
 #[tokio::test]
 async fn an_unusable_screenshot_path_fails_its_step_at_once() {
     for (path, blocker) in [("home", "home.png"), ("shots/home", "shots")] {
@@ -788,69 +993,36 @@ async fn an_unusable_screenshot_path_fails_its_step_at_once() {
     }
 }
 
-/// The restored app takes screenshots that a cold run does not, and they cannot be saved.
-#[tokio::test]
-async fn screenshots_that_cannot_be_published_lead_to_a_cold_replay() {
-    for (last_shots, blocks_path) in [
-        // The hook puts a directory at the path after the screenshot was taken.
-        ("      - takeScreenshot: blocked\n", true),
-        // The first file is in the way of the second, which only shows once files are written.
-        (
-            "      - takeScreenshot: blocked\n      - takeScreenshot: blocked.png/inner\n",
-            false,
-        ),
-    ] {
-        let root = root_with(&format!(
-            "- inputText: break\n- runFlow:\n    when:\n      visible: Broken\n    commands:\n      - takeScreenshot: existing\n      - takeScreenshot: new/broken\n{last_shots}      - inputText: hook\n- assertNotVisible: Nowhere\n"
-        ));
-        let fx = Fixture::new(&root, LOGIN_PLAIN);
-        let existing = fx.ws.0.join("existing.png");
-        let blocked = fx.ws.0.join("blocked.png");
-        fs::write(&existing, "keep").expect("existing");
-        let driver = AppModel::new();
-        assert_eq!(
-            status(&fx.run(&driver, true).await),
-            CheckpointStatus::Created
-        );
-
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let (flag, block) = (Arc::clone(&hook_ran), blocked.clone());
-        driver.with(|m| {
-            m.break_restored_state = true;
-            m.on_hook = Some(Box::new(move || {
-                flag.store(true, Ordering::SeqCst);
-                if blocks_path {
-                    fs::create_dir(&block).expect("directory");
-                }
-            }));
-        });
-        let outcome = fx.run(&driver, true).await;
-        assert!(outcome.passed, "{:?}", outcome.failed_step);
-        assert!(hook_ran.load(Ordering::SeqCst));
-        assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-        let reason = outcome.checkpoint.unwrap().reason.unwrap();
-        assert!(reason.contains("could not be saved"), "{reason}");
-        assert!(outcome.screenshots.is_empty());
-        assert_eq!(fs::read(&existing).expect("existing"), b"keep");
-        assert!(!fx.ws.0.join("new").exists());
-        assert_eq!(blocked.exists(), blocks_path);
-    }
-}
-
-/// An attempt refuses any symlink in the path; the cold replay allows one that stays in the workspace.
+/// Checkpoint runs write screenshots at once and through the same checks as cold runs, so a symlink that
+/// stays in the workspace works.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_symlinked_screenshot_directory_is_left_to_the_cold_replay() {
-    let fx = Fixture::new(&root_with("- takeScreenshot: shots/home\n"), LOGIN_PLAIN);
+async fn a_screenshot_is_written_by_its_own_step() {
+    let fx = Fixture::new(
+        &root_with("- takeScreenshot: shots/home\n- inputText: hook\n"),
+        LOGIN_PLAIN,
+    );
+    let file = fx.ws.0.join("real/home.png");
     fs::create_dir(fx.ws.0.join("real")).expect("directory");
     std::os::unix::fs::symlink(fx.ws.0.join("real"), fx.ws.0.join("shots")).expect("symlink");
-    let outcome = fx.run(&AppModel::new(), true).await;
-    assert!(outcome.passed, "{:?}", outcome.failed_step);
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    assert_eq!(
-        fs::read(fx.ws.0.join("real/home.png")).expect("screenshot"),
-        PNG
-    );
+    let driver = AppModel::new();
+    let seen = Arc::new(AtomicBool::new(false));
+    let (flag, written) = (Arc::clone(&seen), file.clone());
+    driver.with(|m| {
+        m.on_hook = Some(Box::new(move || {
+            flag.store(
+                fs::read(&written).is_ok_and(|png| png == PNG),
+                Ordering::SeqCst,
+            );
+        }));
+    });
+    for expected in [CheckpointStatus::Created, CheckpointStatus::Hit] {
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected);
+        assert!(seen.swap(false, Ordering::SeqCst), "written before the end");
+        fs::remove_file(&file).expect("screenshot");
+    }
 }
 
 #[tokio::test]
@@ -870,17 +1042,28 @@ async fn a_repeated_screenshot_path_fails_without_clobbering() {
 }
 
 #[tokio::test]
-async fn a_genuine_failure_still_fails_after_the_cold_rerun() {
-    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n";
-    let fx = Fixture::new(root, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    let outcome = fx.run(&driver, true).await;
-    assert!(!outcome.passed);
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    assert_eq!(
-        outcome.failed_step.as_ref().map(|f| f.command.as_str()),
-        Some("assertVisible")
+async fn a_later_failure_after_creation_is_final_and_invalidates_the_checkpoint() {
+    let fx = Fixture::new(
+        &WITH_HOOK.replace("assertVisible: Home", "assertVisible: Nowhere"),
+        LOGIN_PLAIN,
     );
+    let driver = AppModel::new();
+    for _ in 0..2 {
+        driver.with(|m| m.inputs.clear());
+        let outcome = fx.run(&driver, true).await;
+        assert!(!outcome.passed);
+        assert_eq!(
+            status(&outcome),
+            CheckpointStatus::Created,
+            "the checkpoint of the first run is gone"
+        );
+        assert!(report(&outcome).invalidated);
+        assert_eq!(
+            outcome.failed_step.as_ref().map(|f| f.command.as_str()),
+            Some("assertVisible")
+        );
+        driver.with(|m| assert_eq!(m.inputs, ["login", "later", "complete"]));
+    }
 }
 
 #[tokio::test]
@@ -907,22 +1090,7 @@ async fn changing_the_prefix_subflow_creates_a_new_checkpoint() {
 #[tokio::test]
 async fn a_workspace_on_flow_start_hook_makes_every_flow_ineligible() {
     let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    fs::write(
-        fx.ws.0.join("config.yaml"),
-        "onFlowStart:\n  - assertNotVisible: Nothing\n",
-    )
-    .expect("config");
-    let root = fs::canonicalize(&fx.ws.0).expect("root");
-    let suite = deja_flow::Suite::plan(
-        &deja_flow::SuiteOptions {
-            workspace_root: &root,
-            path: &root,
-            config_file: None,
-        },
-        &deja_flow::TagFilter::default(),
-    )
-    .expect("plan");
-    let hooks = std::sync::Arc::new(suite.hooks.expect("hooks"));
+    let hooks = fx.workspace_hooks("onFlowStart:\n  - assertNotVisible: Nothing\n");
 
     let driver = AppModel::new();
     let outcome = fx
@@ -981,82 +1149,6 @@ async fn a_splash_screen_after_relaunch_still_creates_and_hits() {
 }
 
 #[tokio::test]
-async fn a_failed_relaunch_after_restore_reruns_cold_and_passes() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Created
-    );
-    driver.with(|m| m.fail_relaunches = 1);
-    let outcome = fx.run(&driver, true).await;
-    assert!(
-        outcome.passed,
-        "the cold rerun decides: {:?}",
-        outcome.failed_step
-    );
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    driver.with(|m| assert_eq!(m.restores, 1));
-}
-
-#[tokio::test]
-async fn a_genuinely_failing_flow_keeps_the_shared_checkpoint() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Created
-    );
-
-    // A sibling flow with the same prefix fails for its own reasons, also when replayed cold.
-    fs::write(
-        fx.ws.0.join("root.yaml"),
-        "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n",
-    )
-    .expect("failing sibling");
-    let failing = fx.run(&driver, true).await;
-    assert!(!failing.passed);
-
-    fs::write(fx.ws.0.join("root.yaml"), ROOT_LAUNCH_THEN_RUN).expect("passing sibling");
-    let next = fx.run(&driver, true).await;
-    assert!(next.passed);
-    assert_eq!(
-        status(&next),
-        CheckpointStatus::Hit,
-        "a genuine failure must not delete the shared checkpoint"
-    );
-}
-
-#[tokio::test]
-async fn a_flow_timeout_during_checkpoint_work_replays_cold() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    // The relaunch never reaches the recorded screen, so creation waits until the flow
-    // timeout fires inside checkpoint work.
-    driver.with(|m| m.loading_polls_after_relaunch = usize::MAX);
-    let outcome = fx
-        .run_with(&driver, true, |cfg| {
-            cfg.flow_timeout = Some(Duration::from_millis(700));
-        })
-        .await;
-    assert!(
-        outcome.passed,
-        "the cold replay decides: {:?}",
-        outcome.failed_step
-    );
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    assert!(
-        outcome
-            .checkpoint
-            .as_ref()
-            .and_then(|c| c.reason.as_deref())
-            .is_some_and(|r| r.contains("timeout")),
-        "{:?}",
-        outcome.checkpoint
-    );
-}
-
-#[tokio::test]
 async fn a_subflow_relaunch_keeps_the_parent_app_target() {
     let root = "appId: app.root\n---\n- runFlow: login.yaml\n- assertVisible: Home\n";
     let fx = Fixture::new(root, LOGIN_WITH_LAUNCH);
@@ -1078,34 +1170,6 @@ async fn a_subflow_relaunch_keeps_the_parent_app_target() {
 }
 
 #[tokio::test]
-async fn a_flow_timeout_during_restore_replays_cold_and_keeps_the_checkpoint() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Created
-    );
-    driver.with(|m| m.restore_delay = Some(Duration::from_secs(5)));
-    let outcome = fx
-        .run_with(&driver, true, |cfg| {
-            cfg.flow_timeout = Some(Duration::from_millis(500));
-        })
-        .await;
-    assert!(
-        outcome.passed,
-        "the cold replay decides: {:?}",
-        outcome.failed_step
-    );
-    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
-    driver.with(|m| m.restore_delay = None);
-    assert_eq!(
-        status(&fx.run(&driver, true).await),
-        CheckpointStatus::Hit,
-        "running out of time must not delete a good checkpoint"
-    );
-}
-
-#[tokio::test]
 async fn a_prefix_that_launches_again_is_ineligible() {
     let login = "appId: app.test\n---\n- inputText: login\n- launchApp:\n    arguments:\n      mode: b\n- assertVisible: Home\n";
     let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, login);
@@ -1114,58 +1178,6 @@ async fn a_prefix_that_launches_again_is_ineligible() {
     assert!(outcome.passed, "{:?}", outcome.failed_step);
     assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
     driver.with(|m| assert_eq!(m.snapshots, 0));
-}
-
-#[tokio::test]
-async fn an_unreadable_or_truncated_screen_is_inconclusive_not_unverifiable() {
-    for truncated in [false, true] {
-        let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-        let driver = AppModel::new();
-        driver.with(|m| m.unreadable_after_relaunch = Some(truncated));
-        let first = fx.run(&driver, true).await;
-        assert!(first.passed, "{:?}", first.failed_step);
-        assert_eq!(
-            status(&first),
-            CheckpointStatus::Replayed,
-            "{:?}",
-            first.checkpoint
-        );
-
-        // Once the driver recovers, the prefix is still eligible (not remembered as unverifiable).
-        driver.with(|m| m.unreadable_after_relaunch = None);
-        assert_eq!(
-            status(&fx.run(&driver, true).await),
-            CheckpointStatus::Created,
-            "truncated={truncated}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn an_app_with_its_session_in_the_keychain_is_never_checkpointed() {
-    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
-    let driver = AppModel::new();
-    driver.with(|m| m.session_in_keychain = true);
-    for _ in 0..2 {
-        let outcome = fx.run(&driver, true).await;
-        assert!(outcome.passed, "{:?}", outcome.failed_step);
-        assert_eq!(
-            status(&outcome),
-            CheckpointStatus::Replayed,
-            "{:?}",
-            outcome.checkpoint
-        );
-    }
-    driver.with(|m| {
-        assert_eq!(
-            m.restores, 0,
-            "a keychain-backed session must never be restored"
-        );
-        assert_eq!(
-            m.snapshots, 1,
-            "remembered as not checkpointable after one attempt"
-        );
-    });
 }
 
 #[tokio::test]
@@ -1206,7 +1218,7 @@ async fn steps_after_a_restored_prefix_keep_their_own_source_lines() {
             CheckpointStatus::Created
         );
 
-        // A caller cancellation is the one failure after a hit that is not replayed cold.
+        // A caller cancellation says nothing about the checkpoint, so it is kept.
         let cancel = CancellationToken::new();
         driver.with(|m| m.cancel_on_input = Some(cancel.clone()));
         let mut config = FlowExecutionConfig::new(fx.ws.0.clone());
@@ -1223,5 +1235,88 @@ async fn steps_after_a_restored_prefix_keep_their_own_source_lines() {
         let source = failed.source.expect("source");
         assert_eq!(source.flow_file.as_deref(), Some("root.yaml"));
         assert_eq!(source.flow_line, Some(line));
+        assert!(!outcome.checkpoint.expect("report").invalidated);
+        driver.with(|m| m.cancel_on_input = None);
+        assert_eq!(status(&fx.run(&driver, true).await), CheckpointStatus::Hit);
+    }
+}
+
+/// Makes a directory writable again on drop, so that it can be deleted.
+#[cfg(unix)]
+struct Unlock(PathBuf);
+
+#[cfg(unix)]
+fn chmod(dir: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        chmod(&self.0, 0o700);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkpoint_that_cannot_be_removed_is_not_reported_as_invalidated() {
+    type Setup = fn(&mut Model);
+    let cases: [(&str, Setup, CheckpointStatus); 3] = [
+        (
+            "later step",
+            |m| m.break_restored_state = true,
+            CheckpointStatus::Hit,
+        ),
+        (
+            "restore",
+            |m| m.fail_restore = true,
+            CheckpointStatus::Replayed,
+        ),
+        (
+            "mismatch",
+            |m| m.forget_on_relaunch = true,
+            CheckpointStatus::Replayed,
+        ),
+    ];
+    for (name, break_app, expected) in cases {
+        let fx = Fixture::new(
+            &root_with("- inputText: break\n- assertVisible: Home\n"),
+            LOGIN_PLAIN,
+        );
+        let driver = AppModel::new();
+        assert_eq!(
+            status(&fx.run(&driver, true).await),
+            CheckpointStatus::Created
+        );
+
+        driver.with(break_app);
+        let dir = fx.store.0.join("checkpoints");
+        let unlock = Unlock(dir.clone());
+        chmod(&dir, 0o500);
+        if fs::write(dir.join("probe"), "").is_ok() {
+            return; // root ignores permissions
+        }
+        chmod(&dir, 0o700);
+        // A store that is read-only from the start is never used at all.
+        driver.with(|m| m.on_restore = Some(Box::new(move || chmod(&dir, 0o500))));
+        let outcome = fx.run(&driver, true).await;
+        drop(unlock);
+        assert_eq!(status(&outcome), expected, "{name}");
+        assert_eq!(outcome.passed, expected == CheckpointStatus::Replayed);
+        assert!(!report(&outcome).invalidated, "{name}");
+        assert!(!reason(&outcome).contains("invalidated"), "{name}");
+        if expected == CheckpointStatus::Hit {
+            assert!(reason(&outcome).contains("could not remove the checkpoint"));
+        }
+
+        driver.with(|m| {
+            m.on_restore = None;
+            m.break_restored_state = false;
+            m.fail_restore = false;
+            m.forget_on_relaunch = false;
+        });
+        let next = fx.run(&driver, true).await;
+        assert_eq!(status(&next), CheckpointStatus::Hit, "{name}: still there");
     }
 }

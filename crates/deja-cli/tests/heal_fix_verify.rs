@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 #[path = "../../deja-explore/tests/support/mod.rs"]
 mod support;
 
-use support::{APP, App};
+use support::{APP, App, SavedStates};
 
 const UDID: &str = "11111111-2222-3333-4444-555555555555";
 const FLOW: &str =
@@ -692,6 +692,240 @@ async fn verify_never_uses_checkpoints() {
         .await;
     assert_eq!(run.code, 0, "{run:?}");
     assert!(app.count("checkpoint") > 0, "{run:?}");
+}
+
+/// `flows/save.yaml` starts with a prefix that can be checkpointed, pinned and verified as "save a note".
+async fn checkpoint_ws() -> (Ws, String) {
+    let ws = Ws::new();
+    ws.write(
+        "flows/start.yaml",
+        "appId: com.example.notes\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n",
+    );
+    ws.write(
+        "flows/save.yaml",
+        &FLOW.replace("- launchApp", "- runFlow: start.yaml"),
+    );
+    ws.config(json!({"manifest": "deja.walks.json", "adapter": "ios-native"}));
+    ws.pin(&[("save a note", "flows/save.yaml")]);
+    let verified = ws
+        .deja(&working(), &["run", "save a note", "--verify"])
+        .await;
+    assert_eq!(verified.code, 0, "{verified:?}");
+    let home = ws.0.join("deja-home").to_str().unwrap().to_string();
+    (ws, home)
+}
+
+fn with_saved_states(saved_states: SavedStates) -> App {
+    let mut app = working();
+    app.saved_states = Some(saved_states);
+    app
+}
+
+fn stale() -> App {
+    with_saved_states(SavedStates {
+        are_stale: true,
+        ..SavedStates::default()
+    })
+}
+
+#[tokio::test]
+async fn reports_say_how_a_run_used_checkpoints() {
+    let (ws, home) = checkpoint_ws().await;
+    let env = [("DEJA_HOME", home.as_str())];
+    let app = with_saved_states(SavedStates::default());
+
+    let off = ws
+        .deja_with(&app, &env, &["run", "save a note", "--json"])
+        .await;
+    assert_eq!(off.code, 0, "{off:?}");
+    assert!(!off.out.contains("checkpoint"), "{off:?}");
+
+    let on = ["run", "save a note", "--checkpoints", "--json"];
+    for status in ["created", "hit"] {
+        let ran = ws.deja_with(&app, &env, &on).await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(ran.json()["checkpoint"], json!({"status": status}));
+        assert_eq!(ran.json().get("attempts"), None);
+    }
+
+    // The steps after a hit run once, and their failure ends the run.
+    let app = stale();
+    let ran = ws.deja_with(&app, &env, &on).await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert_eq!(ran.json()["checkpoint"]["status"], "hit");
+    assert_eq!(ran.json()["checkpoint"]["invalidated"], true);
+    assert_eq!((app.count("launch"), app.count("tap")), (1, 1));
+
+    // A goal whose latest run failed has to be verified again.
+    let verify = ["run", "save a note", "--verify"];
+    assert_eq!(ws.deja_with(&working(), &env, &verify).await.code, 0);
+    let ran = ws
+        .deja_with(&app, &env, &["run", "save a note", "--checkpoints"])
+        .await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(
+        ran.err
+            .contains("Checkpoint created (invalidated after failure): "),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_a_checkpoint_failure_runs_cold_and_is_flaky() {
+    let unsaved = with_saved_states(SavedStates {
+        save_error: Some("no space for shared-secret-value-123"),
+        ..SavedStates::default()
+    });
+    for (app, primed, status, invalidated) in [
+        (stale(), true, "hit", json!(true)),
+        (stale(), false, "created", json!(true)),
+        (unsaved, false, "createFailed", Value::Null),
+    ] {
+        for flag in [&["--retries", "1"][..], &["--rerun-failed"]] {
+            let (ws, home) = checkpoint_ws().await;
+            let env = [
+                ("DEJA_HOME", home.as_str()),
+                ("API_TOKEN", "shared-secret-value-123"),
+            ];
+            let run = ["run", "save a note", "--checkpoints"];
+            if primed {
+                let healthy = with_saved_states(SavedStates::default());
+                assert_eq!(ws.deja_with(&healthy, &env, &run).await.code, 0);
+            }
+            let snapshots = app.count("snapshot");
+            let args = [&run[..], flag, &["--json", "--junit", "out/run.xml"]].concat();
+            let ran = ws.deja_with(&app, &env, &args).await;
+            assert_eq!(ran.code, 7, "{status}: {ran:?}");
+            let report = ran.json();
+            assert_eq!(report["outcome"], "flaky");
+            let attempts = report["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0]["checkpoint"]["status"], status);
+            assert_eq!(attempts[0]["checkpoint"]["invalidated"], invalidated);
+            assert_eq!(report["checkpoint"], attempts[0]["checkpoint"]);
+            assert_eq!(attempts[1]["passed"], true);
+            assert_eq!(attempts[1].get("checkpoint"), None);
+            assert_eq!(
+                app.count("snapshot") - snapshots,
+                usize::from(!primed),
+                "the retry saves nothing"
+            );
+            let xml = ws.read("out/run.xml");
+            assert!(xml.contains("checkpoint: "), "{xml}");
+            assert!(!format!("{ran:?}{xml}").contains("shared-secret-value"));
+        }
+    }
+}
+
+/// Attempt 1 fails cold, attempt 2 fails the same way on a stale checkpoint.
+#[tokio::test]
+async fn a_later_attempt_that_fails_on_a_checkpoint_also_makes_the_next_one_cold() {
+    for command in [
+        &["run", "save a note", "--checkpoints"][..],
+        &["test", "flows/save.yaml", "--checkpoints"],
+    ] {
+        for json in [true, false] {
+            let (ws, home) = checkpoint_ws().await;
+            let env = [("DEJA_HOME", home.as_str())];
+            let healthy = with_saved_states(SavedStates::default());
+            assert_eq!(ws.deja_with(&healthy, &env, command).await.code, 0);
+
+            let app = stale();
+            app.hiccup.store(true, Ordering::Relaxed);
+            let mut args = [command, &["--retries", "3", "--junit", "out/run.xml"]].concat();
+            if json {
+                args.push("--json");
+            }
+            let ran = ws.deja_with(&app, &env, &args).await;
+            assert_eq!(ran.code, 7, "{ran:?}");
+            assert_eq!(app.count("snapshot"), 0, "attempt 3 must run cold");
+            let summary = "restored (prefix skipped; invalidated after failure): ";
+            let xml = ws.read("out/run.xml");
+            if command[0] == "test" {
+                let attempt = xml.split("attempt 2: failed (").nth(1).expect("attempt 2");
+                let attempt = attempt.split("attempt 3").next().unwrap();
+                assert!(attempt.contains(&format!("checkpoint: {summary}")), "{xml}");
+            }
+            assert!(xml.contains(&format!("checkpoint: {summary}")), "{xml}");
+            if !json {
+                assert!(
+                    ran.err.contains(&format!("Checkpoint {summary}")),
+                    "{ran:?}"
+                );
+                continue;
+            }
+            let mut report = ran.json();
+            if command[0] == "test" {
+                let goal = report["goals"][0].clone();
+                assert_eq!(goal["checkpoint"], goal["report"]["checkpoint"]);
+                report = goal["report"].clone();
+            }
+            let attempts = report["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 3);
+            assert_eq!(attempts[0]["checkpoint"]["status"], "replayed");
+            assert_eq!(attempts[0]["checkpoint"].get("invalidated"), None);
+            assert_eq!(attempts[1]["checkpoint"]["status"], "hit");
+            assert_eq!(attempts[1]["checkpoint"]["invalidated"], true);
+            assert_eq!(attempts[2].get("checkpoint"), None);
+            assert_eq!(attempts[2]["passed"], true);
+            assert_eq!(report["checkpoint"], attempts[1]["checkpoint"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_suite_reports_checkpoints_in_json_junit_and_text() {
+    let (ws, home) = checkpoint_ws().await;
+    let env = [
+        ("DEJA_HOME", home.as_str()),
+        ("API_TOKEN", "shared-secret-value-123"),
+    ];
+    let test = ["test", "flows/save.yaml", "--junit", "out/suite.xml"];
+    let on = [&test[..], &["--checkpoints"]].concat();
+    let app = with_saved_states(SavedStates::default());
+
+    let off = ws.deja_with(&app, &env, &test).await;
+    assert_eq!(off.code, 0, "{off:?}");
+    assert!(!off.err.contains("Checkpoint"), "{off:?}");
+    let created = ws.deja_with(&app, &env, &on).await;
+    assert_eq!(created.code, 0, "{created:?}");
+    assert!(
+        created.err.contains("    Checkpoint created\n"),
+        "{created:?}"
+    );
+    assert!(!ws.read("out/suite.xml").contains("checkpoint"));
+
+    let json = [&on[..], &["--json"]].concat();
+    let ran = ws.deja_with(&stale(), &env, &json).await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    let goal = &ran.json()["goals"][0];
+    assert_eq!(goal["checkpoint"]["status"], "hit");
+    assert_eq!(goal["checkpoint"]["invalidated"], true);
+    assert_eq!(goal["report"]["checkpoint"], goal["checkpoint"]);
+    let xml = ws.read("out/suite.xml");
+    let detail = "checkpoint: restored (prefix skipped; invalidated after failure): ";
+    assert!(xml.contains(detail), "{xml}");
+
+    let unsaved = with_saved_states(SavedStates {
+        save_error: Some("no space for shared-secret-value-123"),
+        ..SavedStates::default()
+    });
+    let ran = ws.deja_with(&unsaved, &env, &on).await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    let note = "Checkpoint creation failed (prefix not replayed): ";
+    assert!(ran.err.contains(note), "{ran:?}");
+    assert_eq!(unsaved.count("launch"), 1, "the prefix is not replayed");
+    let xml = ws.read("out/suite.xml");
+    assert!(xml.contains("checkpoint: creation failed"), "{xml}");
+    assert!(!format!("{ran:?}{xml}").contains("shared-secret-value"));
+
+    let flaky = [&json[..], &["--retries", "1"]].concat();
+    let ran = ws.deja_with(&stale(), &env, &flaky).await;
+    assert_eq!(ran.code, 7, "{ran:?}");
+    let goal = &ran.json()["goals"][0];
+    assert_eq!(goal["outcome"], "flaky");
+    assert_eq!(goal["checkpoint"]["status"], "created");
+    assert_eq!(goal["report"]["attempts"][1].get("checkpoint"), None);
 }
 
 #[tokio::test]

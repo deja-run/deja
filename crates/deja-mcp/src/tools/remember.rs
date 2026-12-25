@@ -525,6 +525,7 @@ pub(super) async fn handle_deja_remember(
                         duration_ms: a.duration_ms,
                         failure: a.failure.clone(),
                         artifacts: a.artifacts.clone(),
+                        checkpoint: None,
                     })
                     .collect(),
             )
