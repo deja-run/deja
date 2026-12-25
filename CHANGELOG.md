@@ -54,7 +54,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Receipts name a browser only on Web, and can be checked if a goal holds a secret. `deja_verify` over MCP does not delete a file that is not a receipt.
 - A cancelled run never deletes an empty directory outside the workspace, and its warnings show no local paths.
 - Crash reports with many keys that differ only in a secret are saved in linear time.
-- The daemon notices every changed build. Before, a large executable that differed only between the sampled parts looked the same.
+- The daemon recognizes a changed build by the linker's build ID and the headers, or else by the whole file. Before, a large executable that differed only between the sampled parts looked the same.
 - The daemon never deletes a file in its directory that it did not write.
 - Relative `DEJA_CHROME`, `CHROME_PATH`, `DEJA_HOME`, Android tool and `PATH` entries that go through a symlink name the same file with and without the daemon.
 - Chromium starts when the path of the daemon directory is long.

@@ -326,6 +326,69 @@ impl DeviceSlot {
     }
 }
 
+/// A reference to a slot of the pool, held by everyone who uses or waits for it. The last one to go
+/// takes an empty slot out of the pool, so that `DriverPool::slots` has only warm and used ones.
+///
+/// Drop it after the gate of the slot, and never while `DriverPool::slots` is locked.
+struct SlotHandle {
+    pool: Arc<DriverPool>,
+    /// `None` only while it is dropped.
+    slot: Option<Arc<DeviceSlot>>,
+}
+
+impl SlotHandle {
+    /// `slot` must come from `pool.slots`, which the caller still has locked. Otherwise the slot could
+    /// be removed in between, and the next lease would get another one for the same device.
+    fn new(pool: &Arc<DriverPool>, slot: &Arc<DeviceSlot>) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            slot: Some(Arc::clone(slot)),
+        }
+    }
+}
+
+impl Clone for SlotHandle {
+    /// Needs no lock: this handle already keeps the slot in the pool.
+    fn clone(&self) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            slot: self.slot.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for SlotHandle {
+    type Target = DeviceSlot;
+
+    fn deref(&self) -> &DeviceSlot {
+        self.slot.as_deref().expect("only taken on drop")
+    }
+}
+
+impl Drop for SlotHandle {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        // References are only added with the lock or by cloning a handle, so with the lock, a count of
+        // two (the map and this one) means that nobody else has the slot or can get it.
+        let mut slots = self.pool.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let unused = Arc::strong_count(&slot) == 2
+            // Whoever holds or waits for the gate has a reference to it, too.
+            && Arc::strong_count(&slot.state) == 1
+            && slot.state.try_lock().is_ok_and(|state| state.entry.is_none())
+            // Shutdown empties the map.
+            && slots
+                .get(&slot.gate_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot));
+        if unused {
+            slots.remove(&slot.gate_key);
+        }
+        // Before the lock is released, so that the next handle to go sees the right count.
+        drop(slot);
+    }
+}
+
 struct PoolLifecycle {
     shutting_down: bool,
 }
@@ -415,7 +478,7 @@ pub struct LeaseGuard {
     session_key: String,
     warm_hit: bool,
     driver: Arc<dyn PlatformDriver>,
-    slot: Arc<DeviceSlot>,
+    slot: SlotHandle,
     slot_guard: Option<OwnedMutexGuard<SlotState>>,
     _ticket: ActivityTicket,
     released_clean: bool,
@@ -478,7 +541,7 @@ impl LeaseGuard {
             && let Some(mut guard) = slot_guard
         {
             let driver = Arc::clone(&self.driver);
-            let slot = Arc::clone(&self.slot);
+            let slot = self.slot.clone();
             handle.spawn(async move {
                 let res = driver.prepare_idle_reuse(&shutdown_token).await;
                 if let Err(err) = res
@@ -496,6 +559,7 @@ impl LeaseGuard {
                     }
                 }
                 drop(guard);
+                drop(slot);
                 // Not before: a slot whose gate is taken does not count as idle.
                 pool.evict_idle_web_sessions();
             });
@@ -672,13 +736,13 @@ impl DriverPool {
     }
 
     fn get_or_create_slot(
-        &self,
+        self: &Arc<Self>,
         gate_key: GateKey,
         platform: &str,
         device: &str,
-    ) -> Arc<DeviceSlot> {
+    ) -> SlotHandle {
         let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(slots.entry(gate_key.clone()).or_insert_with(|| {
+        let slot = slots.entry(gate_key.clone()).or_insert_with(|| {
             Arc::new(DeviceSlot {
                 gate_key,
                 state: Arc::new(AsyncMutex::new(SlotState { entry: None })),
@@ -693,7 +757,14 @@ impl DriverPool {
                     last_activity: Instant::now(),
                 }),
             })
-        }))
+        });
+        SlotHandle::new(self, slot)
+    }
+
+    /// Number of slots: devices and browser settings with a warm driver, a lease, or someone waiting.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Acquire an exclusive [`LeaseGuard`] for the target device/config, reusing an existing warm
@@ -855,11 +926,11 @@ impl DriverPool {
             "ios" => device.trim().to_ascii_uppercase(),
             _ => device.trim().to_string(),
         };
-        let slots: Vec<Arc<DeviceSlot>> = {
+        let slots: Vec<SlotHandle> = {
             let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             map.iter()
                 .filter(|(k, _)| k.platform == platform && k.device == normalized)
-                .map(|(_, v)| Arc::clone(v))
+                .map(|(_, v)| SlotHandle::new(self, v))
                 .collect()
         };
         let mut guards = Vec::with_capacity(slots.len());
@@ -878,7 +949,7 @@ impl DriverPool {
             return ReleaseIdleOutcome::NotPooled;
         }
 
-        let _ = Self::spawn_teardown(drivers, guards, in_flight).await;
+        let _ = Self::spawn_teardown(drivers, guards, slots, in_flight).await;
         self.touch_activity();
         ReleaseIdleOutcome::Released
     }
@@ -891,10 +962,10 @@ impl DriverPool {
     /// in a Tokio runtime.
     pub fn evict_idle_web_sessions(self: &Arc<Self>) -> usize {
         // Locked to the end, so that another eviction does not take the gates held here for leases.
-        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         // Whoever has the gate of a slot is using it or about to. With the gate here, no lease can
         // start before the decision, and later ones wait until the old browser is down.
-        let mut idle: Vec<_> = slots
+        let mut idle: Vec<_> = map
             .values()
             .filter(|slot| slot.gate_key.platform == "web")
             .filter_map(|slot| {
@@ -921,12 +992,16 @@ impl DriverPool {
 
         let mut drivers = Vec::with_capacity(idle.len());
         let mut guards = Vec::with_capacity(idle.len());
+        let mut slots = Vec::with_capacity(idle.len());
         for (_, slot, mut guard) in idle {
             drivers.extend(slot.take_idle_driver(&mut guard));
             guards.push(guard);
+            slots.push(SlotHandle::new(self, slot));
         }
+        // Dropping a handle locks it, which a runtime that is shutting down does right in `spawn`.
+        drop(map);
         let evicted = drivers.len();
-        drop(Self::spawn_teardown(drivers, guards, in_flight));
+        drop(Self::spawn_teardown(drivers, guards, slots, in_flight));
         evicted
     }
 
@@ -945,13 +1020,15 @@ impl DriverPool {
     fn spawn_teardown(
         drivers: Vec<Arc<dyn PlatformDriver>>,
         guards: Vec<OwnedMutexGuard<SlotState>>,
+        slots: Vec<SlotHandle>,
         in_flight: InFlightRelease,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             // Hold the slot gates until each driver (and its device lock) is fully down, so no
             // lease can recreate one on this device in between.
-            let _gates = guards;
             let _in_flight = in_flight;
+            let _slots = slots;
+            let _gates = guards;
             // Concurrently, so several drivers are down within one shutdown budget, inside the
             // client deadline and daemon shutdown's wait.
             let mut set = tokio::task::JoinSet::new();
@@ -978,13 +1055,9 @@ impl DriverPool {
         metadata: &DaemonMetadata,
         idle_timeout: Duration,
     ) -> DaemonStatusReport {
-        let slots: Vec<Arc<DeviceSlot>> = {
-            let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-            map.values().cloned().collect()
-        };
-
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         let mut sessions = Vec::new();
-        for slot in slots {
+        for slot in slots.values() {
             let snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ref driver) = snap.driver {
                 sessions.push(PooledSessionStatus {
@@ -1004,6 +1077,7 @@ impl DriverPool {
                 });
             }
         }
+        drop(slots);
 
         DaemonStatusReport {
             running: true,

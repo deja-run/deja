@@ -3824,6 +3824,165 @@ async fn deja90_shutdown_waits_for_an_eviction_and_the_evicted_slot_stays_locked
     assert_eq!(limited.shut_down(), [0, 1]);
 }
 
+/// Waits for the teardown tasks, which give a slot up last.
+async fn wait_for_slot_count(pool: &DriverPool, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.slot_count() != expected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(pool.slot_count(), expected);
+}
+
+#[tokio::test]
+async fn deja90_slots_of_evicted_browsers_are_reclaimed() {
+    for idle_reuse_prep in [false, true] {
+        let limited = LimitedPool::new(WebIdleLimits::default(), idle_reuse_prep);
+        for width in 1000..1025 {
+            limited.use_once(&web_ctx(width)).await;
+        }
+        wait_for_slot_count(&limited.pool, MAX_IDLE_WEB_SESSIONS).await;
+        // Those that are left are the warm ones.
+        for width in 1025 - MAX_IDLE_WEB_SESSIONS as u32..1025 {
+            assert!(limited.lease(&web_ctx(width)).await.warm_hit(), "{width}");
+        }
+        // Those leases were dropped without a clean release, which ends their browsers.
+        wait_for_slot_count(&limited.pool, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn deja90_failed_dirty_and_cancelled_leases_leave_no_slot() {
+    let factory = DaemonMockFactory::with_validate_warm(
+        Arc::new(|_, _| DaemonMockDriver::new("web")),
+        Arc::new(|ctx| match ctx.app_id.as_str() {
+            "bad" => Err(DriverFactoryError::UnsupportedOrConfig("bad".to_string())),
+            _ => Ok(()),
+        }),
+    );
+    let pool = DriverPool::new(Arc::clone(&factory) as Arc<dyn DriverFactory>);
+    let cancel = CancellationToken::new();
+
+    let mut bad = web_ctx(1000);
+    bad.app_id = "bad".to_string();
+    assert!(pool.acquire_lease(&bad, &cancel).await.is_err());
+    assert_eq!(pool.slot_count(), 0);
+
+    let lease = pool.acquire_lease(&web_ctx(1001), &cancel).await.unwrap();
+    lease.evict_dirty().await;
+    assert_eq!(pool.slot_count(), 0);
+
+    // A waiter that gives up must not take the slot away from the lease.
+    let lease = pool.acquire_lease(&web_ctx(1002), &cancel).await.unwrap();
+    let stop = CancellationToken::new();
+    let ctx = web_ctx(1002);
+    let (waiter, ()) = tokio::join!(pool.acquire_lease(&ctx, &stop), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stop.cancel();
+    });
+    assert!(waiter.is_err());
+    assert_eq!(pool.slot_count(), 1);
+    drop(lease);
+    assert_eq!(pool.slot_count(), 0);
+
+    // Simulators too, once released.
+    let device = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let lease = pool.acquire_lease(&ctx, &cancel).await.unwrap();
+    lease.release_clean().await;
+    assert_eq!(pool.slot_count(), 1);
+    assert_eq!(
+        pool.release_idle_device("ios", device).await,
+        ReleaseIdleOutcome::Released
+    );
+    wait_for_slot_count(&pool, 0).await;
+}
+
+#[tokio::test]
+async fn deja90_a_leased_or_awaited_slot_is_never_removed() {
+    let limits = WebIdleLimits {
+        max_sessions: 0,
+        ttl: Duration::ZERO,
+    };
+    let limited = LimitedPool::new(limits, false);
+    let first = limited.lease(&web_ctx(1000)).await;
+    limited.factory.created_drivers.lock().unwrap()[0]
+        .shutdown_delay_ms
+        .store(100, Ordering::SeqCst);
+
+    // Leased.
+    for width in 1001..1005 {
+        limited.use_once(&web_ctx(width)).await;
+    }
+    assert_eq!(limited.pool.evict_idle_web_sessions(), 0);
+    wait_for_slot_count(&limited.pool, 1).await;
+
+    // Awaited, while the lease ends and while its browser is being evicted.
+    let pool = Arc::clone(&limited.pool);
+    let waiter = tokio::spawn(async move {
+        pool.acquire_lease(&web_ctx(1000), &CancellationToken::new())
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    first.release_clean().await;
+    assert_eq!(limited.pool.slot_count(), 1);
+    let second = waiter.await.unwrap();
+    assert_eq!(limited.pool.slot_count(), 1);
+
+    // Still the slot that everyone gets: another lease has to wait for it.
+    let cancel = CancellationToken::new();
+    let ctx = web_ctx(1000);
+    let third = limited.pool.acquire_lease(&ctx, &cancel);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), third)
+            .await
+            .is_err(),
+        "two leases of the same browser settings at once"
+    );
+    second.release_clean().await;
+    wait_for_slot_count(&limited.pool, 0).await;
+}
+
+/// Leases, evictions and removals of the same few slots at once never let two clients in together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deja90_removing_slots_keeps_leases_exclusive() {
+    let limits = WebIdleLimits {
+        max_sessions: 1,
+        ttl: Duration::from_secs(3600),
+    };
+    let limited = LimitedPool::new(limits, false);
+    let in_use: Arc<Vec<AtomicUsize>> = Arc::new((0..3).map(|_| AtomicUsize::new(0)).collect());
+    let mut clients = tokio::task::JoinSet::new();
+    for client in 0..8_usize {
+        let (pool, in_use) = (Arc::clone(&limited.pool), Arc::clone(&in_use));
+        clients.spawn(async move {
+            for round in 0..60 {
+                let at = (client + round) % in_use.len();
+                let lease = pool
+                    .acquire_lease(&web_ctx(1000 + at as u32), &CancellationToken::new())
+                    .await
+                    .unwrap();
+                assert_eq!(in_use[at].fetch_add(1, Ordering::SeqCst), 0);
+                tokio::task::yield_now().await;
+                in_use[at].fetch_sub(1, Ordering::SeqCst);
+                match round % 3 {
+                    0 => lease.evict_dirty().await,
+                    _ => lease.release_clean().await,
+                }
+            }
+        });
+    }
+    while let Some(done) = clients.join_next().await {
+        done.unwrap();
+    }
+    limited.pool.evict_idle_web_sessions();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while limited.pool.slot_count() > 1 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(limited.pool.slot_count() <= 1);
+}
+
 /// The daemon as a whole stays in use, so only the slot's own TTL can end the idle browser.
 #[tokio::test]
 async fn deja90_busy_daemon_evicts_browsers_past_the_idle_timeout_and_above_the_limit() {

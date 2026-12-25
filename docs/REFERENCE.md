@@ -768,9 +768,10 @@ deletes nothing. If the path of the directory is too long for Chromium's socket,
 directory in `/tmp` instead, which the daemon deletes when it stops.
 
 **Upgrading.** You rarely need to stop the warm daemon after upgrading Déjà. A client compares the
-build ID of its own executable with that of the daemon. It comes from the ID that the linker wrote
-(`LC_UUID` on macOS, `.note.gnu.build-id` on Linux), or is the SHA-256 of the whole file if there is
-none. If they differ and the daemon is idle,
+build ID of its own executable with that of the daemon. It is a digest of the ID that the linker wrote
+(`LC_UUID` on macOS, `.note.gnu.build-id` on Linux), the file size, and the headers and loader data that
+tools such as `install_name_tool`, `codesign` or `patchelf` change. Without a linker ID, it is the
+SHA-256 of the whole file. If they differ and the daemon is idle,
 the client stops it and starts its own. It leaves the daemon alone if it is still in use after
 2 seconds, if it is too old to stop safely (it does not report a build), or if it started at the same
 moment as the client's own. Then a run prints a warning and uses the device directly, and

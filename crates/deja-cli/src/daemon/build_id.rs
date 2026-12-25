@@ -54,16 +54,26 @@ pub fn build_id_for_exe(exe: &Path) -> Option<String> {
     Some(id)
 }
 
-/// SHA-256 of the build ID that the linker put into the executable, or of the whole file without one.
+/// SHA-256 of what the linker and later tools wrote about the executable, see [`linked_image`], or of
+/// the whole file if that is not enough to identify it.
 ///
 /// Every `deja` process computes this, and hashing all of an unoptimized binary takes seconds. Linkers
-/// derive their ID from everything they write, so reading it from the headers is enough.
+/// derive their build ID from everything they write. Tools that edit the result, such as
+/// `install_name_tool`, `codesign` or `patchelf`, keep that ID, but they change the length, the headers
+/// or the loader's data.
 fn identify_exe(exe: &Path) -> io::Result<String> {
-    let mut file = File::open(exe)?;
+    identify(&mut File::open(exe)?)
+}
+
+fn identify(file: &mut (impl Read + Seek)) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    if let Some(id) = linker_build_id(&mut file) {
+    if let Some(image) = linked_image(file) {
         hasher.update(LINKER_ID_DOMAIN);
-        hasher.update(&id);
+        hasher.update(file.seek(SeekFrom::End(0))?.to_le_bytes());
+        for part in [image.build_id, image.metadata] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(&part);
+        }
     } else {
         file.seek(SeekFrom::Start(0))?;
         let mut buffer = vec![0; 256 * 1024];
@@ -79,15 +89,24 @@ fn identify_exe(exe: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// The linker's build ID: `LC_UUID` in Mach-O, for a universal binary those of all its slices, or the
-/// `.note.gnu.build-id` note in ELF. `None` if there is none or the file is malformed.
-fn linker_build_id(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+/// What identifies an executable without reading its code.
+#[derive(Debug, Default, PartialEq)]
+struct LinkedImage {
+    /// `LC_UUID` in Mach-O, for a universal binary those of all its slices, or the
+    /// `.note.gnu.build-id` note in ELF.
+    build_id: Vec<u8>,
+    /// The parts that tools edit after linking: all headers, and what the loader reads through them.
+    metadata: Vec<u8>,
+}
+
+/// `None` if there is no linker's build ID or anything in the headers is unclear.
+fn linked_image(file: &mut (impl Read + Seek)) -> Option<LinkedImage> {
     let magic: [u8; 4] = read_at(file, 0, 4)?.try_into().ok()?;
     match magic {
-        [0xcf | 0xce, 0xfa, 0xed, 0xfe] => macho_uuid(file, 0),
-        [0xca, 0xfe, 0xba, 0xbe] => fat_uuids(file, false),
-        [0xca, 0xfe, 0xba, 0xbf] => fat_uuids(file, true),
-        [0x7f, b'E', b'L', b'F'] => elf_build_id(file),
+        [0xcf | 0xce, 0xfa, 0xed, 0xfe] => macho_image(file, 0),
+        [0xca, 0xfe, 0xba, 0xbe] => fat_image(file, false),
+        [0xca, 0xfe, 0xba, 0xbf] => fat_image(file, true),
+        [0x7f, b'E', b'L', b'F'] => elf_image(file),
         _ => None,
     }
 }
@@ -137,65 +156,98 @@ fn is_real_id(id: &[u8]) -> bool {
     id.iter().any(|byte| *byte != 0)
 }
 
-/// `LC_UUID` of the little-endian Mach-O file that starts at `start`.
-fn macho_uuid(file: &mut (impl Read + Seek), start: u64) -> Option<Vec<u8>> {
+/// The little-endian Mach-O file that starts at `start`: its header, all load commands, which hold the
+/// library and search paths, and the start of its code signature.
+fn macho_image(file: &mut (impl Read + Seek), start: u64) -> Option<LinkedImage> {
     const LC_UUID: u64 = 0x1b;
-    let header = read_at(file, start, 28)?;
-    let header_len = match header[..4] {
+    const LC_CODE_SIGNATURE: u64 = 0x1d;
+    /// Has the signer, flags and entitlements. The rest are digests of the code, which would take too
+    /// long to read.
+    const SIGNATURE_START_LEN: u64 = 4096;
+    let header_len = match read_at(file, start, 4)?[..] {
         [0xcf, 0xfa, 0xed, 0xfe] => 32,
         [0xce, 0xfa, 0xed, 0xfe] => 28,
         _ => return None,
     };
+    let mut metadata = read_at(file, start, header_len)?;
     let header = Fields {
-        bytes: &header,
+        bytes: &metadata,
         big_endian: false,
     };
     let (count, size) = (header.u32(16)?, header.u32(20)?);
     let commands = read_at(file, start.checked_add(header_len)?, size)?;
+    metadata.extend_from_slice(&commands);
     let fields = Fields {
         bytes: &commands,
         big_endian: false,
     };
+    let mut build_id = None;
     let mut offset = 0;
     for _ in 0..count {
         let len = usize::try_from(fields.u32(offset + 4)?).ok()?;
         if len < 8 {
             return None;
         }
-        if fields.u32(offset)? == LC_UUID {
-            let uuid = commands.get(offset + 8..offset + 24)?;
-            return (len == 24 && is_real_id(uuid)).then(|| uuid.to_vec());
+        match fields.u32(offset)? {
+            LC_UUID => {
+                let uuid = commands.get(offset + 8..offset + 24)?;
+                if len != 24 || !is_real_id(uuid) || build_id.is_some() {
+                    return None;
+                }
+                build_id = Some(uuid.to_vec());
+            }
+            LC_CODE_SIGNATURE => {
+                let at = start.checked_add(fields.u32(offset + 8)?)?;
+                let len = fields.u32(offset + 12)?.min(SIGNATURE_START_LEN);
+                metadata.extend(read_at(file, at, len)?);
+            }
+            _ => {}
         }
         offset = offset.checked_add(len)?;
     }
-    None
+    if offset != commands.len() {
+        return None;
+    }
+    Some(LinkedImage {
+        build_id: build_id?,
+        metadata,
+    })
 }
 
-/// CPU type and `LC_UUID` of every slice of a universal binary. A slice without one could change
-/// unnoticed, so then there is no ID.
-fn fat_uuids(file: &mut (impl Read + Seek), wide: bool) -> Option<Vec<u8>> {
-    let count = u32::from_be_bytes(read_at(file, 4, 4)?.try_into().ok()?);
+/// All slices of a universal binary, and its header. A slice without a build ID could change
+/// unnoticed, so then there is no image.
+fn fat_image(file: &mut (impl Read + Seek), wide: bool) -> Option<LinkedImage> {
+    let mut metadata = read_at(file, 0, 8)?;
+    let count = u32::from_be_bytes(metadata[4..].try_into().ok()?);
     if count == 0 || count > MAX_FAT_SLICES {
         return None;
     }
     let entry_len = if wide { 32 } else { 20 };
     let table = read_at(file, 8, u64::from(count) * entry_len as u64)?;
-    let mut ids = Vec::new();
+    metadata.extend_from_slice(&table);
+    let mut build_id = Vec::new();
     for entry in table.chunks_exact(entry_len) {
         let fields = Fields {
             bytes: entry,
             big_endian: true,
         };
         let start = if wide { fields.u64(8)? } else { fields.u32(8)? };
-        ids.extend_from_slice(&entry[..8]);
-        ids.extend(macho_uuid(file, start)?);
+        let slice = macho_image(file, start)?;
+        build_id.extend(slice.build_id);
+        metadata.extend(slice.metadata);
     }
-    Some(ids)
+    Some(LinkedImage { build_id, metadata })
 }
 
-/// Contents of the `NT_GNU_BUILD_ID` note of an ELF file.
-fn elf_build_id(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+/// An ELF file: its header, program and section headers, and the loader's data, which has the
+/// interpreter, library names and search paths.
+fn elf_image(file: &mut (impl Read + Seek)) -> Option<LinkedImage> {
+    const PT_DYNAMIC: u64 = 2;
+    const PT_INTERP: u64 = 3;
     const PT_NOTE: u64 = 4;
+    const MANY_PROGRAM_HEADERS: u64 = 0xffff;
+    const SHT_STRTAB: u64 = 3;
+    const SHF_ALLOC: u64 = 2;
     let ident = read_at(file, 0, 16)?;
     let wide = match ident[4] {
         1 => false,
@@ -207,41 +259,72 @@ fn elf_build_id(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
         2 => true,
         _ => return None,
     };
-    let header = read_at(file, 0, if wide { 64 } else { 52 })?;
+    let mut metadata = read_at(file, 0, if wide { 64 } else { 52 })?;
     let header = Fields {
-        bytes: &header,
+        bytes: &metadata,
         big_endian,
     };
-    let (table_at, entry_len, count) = if wide {
-        (header.u64(32)?, header.u16(54)?, header.u16(56)?)
+    let (segments_at, sections_at, sizes) = if wide {
+        (header.u64(32)?, header.u64(40)?, 54)
     } else {
-        (header.u32(28)?, header.u16(42)?, header.u16(44)?)
+        (header.u32(28)?, header.u32(32)?, 42)
     };
-    if entry_len < if wide { 56 } else { 32 } {
+    let (segment_len, segment_count) = (header.u16(sizes)?, header.u16(sizes + 2)?);
+    let (section_len, section_count) = (header.u16(sizes + 4)?, header.u16(sizes + 6)?);
+    // Without section headers, the loader's strings are hard to find. A count of zero can also mean
+    // that it is stored elsewhere.
+    if segment_len < if wide { 56 } else { 32 }
+        || segment_count == MANY_PROGRAM_HEADERS
+        || section_len < if wide { 64 } else { 40 }
+        || section_count == 0
+    {
         return None;
     }
-    let table = read_at(file, table_at, entry_len * count)?;
-    for entry in table.chunks_exact(usize::try_from(entry_len).ok()?) {
+    let segments = read_at(file, segments_at, segment_len * segment_count)?;
+    let sections = read_at(file, sections_at, section_len * section_count)?;
+    metadata.extend_from_slice(&segments);
+    metadata.extend_from_slice(&sections);
+
+    let mut build_id = None;
+    for entry in segments.chunks_exact(usize::try_from(segment_len).ok()?) {
         let entry = Fields {
             bytes: entry,
             big_endian,
         };
-        if entry.u32(0)? != PT_NOTE {
-            continue;
-        }
         let (offset, len, align) = if wide {
             (entry.u64(8)?, entry.u64(32)?, entry.u64(48)?)
         } else {
             (entry.u32(4)?, entry.u32(16)?, entry.u32(28)?)
         };
-        // Other notes, for example of a packager, may be malformed or large without harm.
-        if let Some(notes) = read_at(file, offset, len)
-            && let Some(id) = gnu_build_id_note(&notes, big_endian, align)
-        {
-            return Some(id);
+        match entry.u32(0)? {
+            PT_DYNAMIC | PT_INTERP => metadata.extend(read_at(file, offset, len)?),
+            PT_NOTE if build_id.is_none() => {
+                // Other notes, for example of a packager, may be malformed or large without harm.
+                build_id = read_at(file, offset, len)
+                    .and_then(|notes| gnu_build_id_note(&notes, big_endian, align));
+            }
+            _ => {}
         }
     }
-    None
+    for entry in sections.chunks_exact(usize::try_from(section_len).ok()?) {
+        let entry = Fields {
+            bytes: entry,
+            big_endian,
+        };
+        let (flags, offset, len) = if wide {
+            (entry.u64(8)?, entry.u64(24)?, entry.u64(32)?)
+        } else {
+            (entry.u32(8)?, entry.u32(16)?, entry.u32(20)?)
+        };
+        // `.dynstr`: unlike the names of symbols and sections, it is loaded.
+        if entry.u32(4)? == SHT_STRTAB && flags & SHF_ALLOC != 0 {
+            metadata.extend(read_at(file, offset, len)?);
+        }
+    }
+    Some(LinkedImage {
+        build_id: build_id?,
+        metadata,
+    })
 }
 
 fn gnu_build_id_note(notes: &[u8], big_endian: bool, align: u64) -> Option<Vec<u8>> {
@@ -376,25 +459,38 @@ mod tests {
     }
 
     fn linker_id(bytes: &[u8]) -> Option<Vec<u8>> {
-        linker_build_id(&mut io::Cursor::new(bytes))
+        linked_image(&mut io::Cursor::new(bytes)).map(|image| image.build_id)
+    }
+
+    fn id_of(bytes: &[u8]) -> String {
+        identify(&mut io::Cursor::new(bytes)).unwrap()
     }
 
     const UUID_A: [u8; 16] = *b"0123456789abcdef";
     const UUID_B: [u8; 16] = *b"fedcba9876543210";
 
-    /// A Mach-O file with an unrelated load command, `LC_UUID` if given, and `body`.
+    const RPATH: &[u8; 16] = b"/opt/deja/lib-a\0";
+    const SIGNATURE: &[u8] = b"signed by A";
+
+    /// A Mach-O file with `LC_RPATH`, `LC_UUID` if given, `LC_CODE_SIGNATURE`, `body` and the signature.
     fn macho(wide: bool, uuid: Option<[u8; 16]>, body: &[u8]) -> Vec<u8> {
         let mut commands = Vec::new();
-        commands.extend(0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
-        commands.extend(24_u32.to_le_bytes());
-        commands.extend([7; 16]);
+        commands.extend(0x8000_001c_u32.to_le_bytes()); // LC_RPATH
+        commands.extend(28_u32.to_le_bytes());
+        commands.extend(12_u32.to_le_bytes());
+        commands.extend(RPATH);
         if let Some(uuid) = uuid {
             commands.extend(0x1b_u32.to_le_bytes());
             commands.extend(24_u32.to_le_bytes());
             commands.extend(uuid);
         }
+        let header_len = if wide { 32 } else { 28 };
+        let signature_at = header_len + commands.len() + 16 + body.len();
+        for field in [0x1d, 16, signature_at as u32, SIGNATURE.len() as u32] {
+            commands.extend(field.to_le_bytes());
+        }
         let magic = if wide { 0xfeed_facf_u32 } else { 0xfeed_face };
-        let count = if uuid.is_some() { 2 } else { 1 };
+        let count = if uuid.is_some() { 3 } else { 2 };
         let mut file = Vec::new();
         for field in [magic, 0x0100_000c, 0, 2, count, commands.len() as u32, 0] {
             file.extend(field.to_le_bytes());
@@ -404,6 +500,7 @@ mod tests {
         }
         file.extend(commands);
         file.extend(body);
+        file.extend(SIGNATURE);
         file
     }
 
@@ -463,12 +560,35 @@ mod tests {
             note
         }
 
-        /// A file with a `PT_LOAD` and, if there are `notes`, a `PT_NOTE` segment, followed by `body`.
+        /// A file with `PT_LOAD`, `PT_INTERP`, `PT_DYNAMIC` and `PT_NOTE` segments, `body`, and the
+        /// headers of a null section, `.dynstr` and `.strtab`.
         fn file(&self, notes: &[u8], body: &[u8]) -> Vec<u8> {
             let word = if self.wide { 8 } else { 4 };
-            let (header_len, entry_len) = if self.wide { (64, 56) } else { (52, 32) };
-            let count = if notes.is_empty() { 1 } else { 2 };
-            let notes_at = header_len + entry_len * count;
+            let (header_len, segment_len, section_len) = if self.wide {
+                (64, 56, 64)
+            } else {
+                (52, 32, 40)
+            };
+            let mut contents: Vec<u8> = Vec::new();
+            let mut place = |bytes: &[u8]| {
+                let at = header_len + segment_len * 4 + contents.len() as u64;
+                contents.extend(bytes);
+                (at, bytes.len() as u64)
+            };
+            let segments = [
+                (1, (0, 0)),
+                (3, place(INTERPRETER)),
+                (2, place(DYNAMIC)),
+                (4, place(notes)),
+            ];
+            place(body);
+            let sections = [
+                (0, 0, (0, 0)),
+                (3, 2, place(DYNSTR)),
+                (3, 0, place(b"\0symbol names")),
+            ];
+            let sections_at = header_len + segment_len * 4 + contents.len() as u64;
+
             let mut out = b"\x7fELF".to_vec();
             out.push(if self.wide { 2 } else { 1 });
             out.push(if self.big_endian { 2 } else { 1 });
@@ -478,15 +598,12 @@ mod tests {
             self.put(&mut out, 1, 4);
             self.put(&mut out, 0, word); // entry
             self.put(&mut out, header_len, word);
-            self.put(&mut out, 0, word); // no section headers
+            self.put(&mut out, sections_at, word);
             self.put(&mut out, 0, 4);
-            for field in [header_len, entry_len, count, 0, 0, 0] {
+            for field in [header_len, segment_len, 4, section_len, 3, 0] {
                 self.put(&mut out, field, 2);
             }
-            for (kind, at, len) in [(1, 0, 0), (4, notes_at, notes.len() as u64)]
-                .into_iter()
-                .take(count as usize)
-            {
+            for (kind, (at, len)) in segments {
                 self.put(&mut out, kind, 4);
                 if self.wide {
                     self.put(&mut out, 4, 4); // flags
@@ -499,9 +616,134 @@ mod tests {
                 }
                 self.put(&mut out, self.align as u64, word);
             }
-            out.extend(notes);
-            out.extend(body);
+            out.extend(contents);
+            for (kind, flags, (at, len)) in sections {
+                self.put(&mut out, 0, 4); // name
+                self.put(&mut out, kind, 4);
+                for field in [flags, 0, at, len] {
+                    self.put(&mut out, field, word);
+                }
+                self.put(&mut out, 0, 4);
+                self.put(&mut out, 0, 4);
+                self.put(&mut out, 1, word);
+                self.put(&mut out, 0, word);
+            }
             out
+        }
+    }
+
+    const INTERPRETER: &[u8] = b"/lib64/ld-a.so\0";
+    const DYNAMIC: &[u8] = b"dynamic entries";
+    const DYNSTR: &[u8] = b"\0libc.so.6\0/opt/rpath-a\0";
+
+    /// `file` with the only occurrence of `from` replaced by `to`, which is as long.
+    fn edited(file: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut found = (0..file.len()).filter(|&at| file[at..].starts_with(from));
+        let at = found.next().expect("nothing to edit");
+        assert_eq!(found.next(), None);
+        let mut file = file.to_vec();
+        file[at..at + to.len()].copy_from_slice(to);
+        file
+    }
+
+    /// As `install_name_tool -rpath` or signing again with another identity does.
+    #[test]
+    fn editing_a_macho_file_after_linking_changes_its_build_id() {
+        let thin = macho(true, Some(UUID_A), b"code");
+        let other = macho(true, Some(UUID_B), b"code");
+        for file in [
+            thin.clone(),
+            macho(false, Some(UUID_A), b"code"),
+            fat(false, &[other.clone(), thin.clone()]),
+            fat(true, &[other, thin]),
+        ] {
+            let changes: [(&[u8], &[u8]); 2] =
+                [(RPATH, b"/opt/deja/lib-b\0"), (SIGNATURE, b"signed by B")];
+            for (from, to) in changes {
+                // Every slice of a universal binary has them; edit the last one.
+                let at = (0..file.len())
+                    .rfind(|&at| file[at..].starts_with(from))
+                    .unwrap();
+                let mut changed = file.clone();
+                changed[at..at + to.len()].copy_from_slice(to);
+                assert_eq!(changed.len(), file.len());
+                assert_eq!(linker_id(&changed), linker_id(&file));
+                assert!(linker_id(&file).is_some());
+                assert_ne!(id_of(&changed), id_of(&file));
+            }
+            let mut longer = file.clone();
+            longer.push(0);
+            assert_eq!(linker_id(&longer), linker_id(&file));
+            assert_ne!(id_of(&longer), id_of(&file));
+        }
+    }
+
+    /// As `patchelf` or `chrpath` does, also when the new value fits in the place of the old one.
+    #[test]
+    fn editing_an_elf_file_after_linking_changes_its_build_id() {
+        for (wide, big_endian) in [(true, false), (true, true), (false, false), (false, true)] {
+            let elf = Elf {
+                wide,
+                big_endian,
+                align: 4,
+            };
+            let file = elf.file(&elf.note(b"GNU\0", 3, &[0xab; 20]), b"code");
+            let mut changed = vec![
+                edited(&file, INTERPRETER, b"/lib64/ld-b.so\0"),
+                edited(&file, DYNAMIC, b"dynamic ENTRIES"),
+                edited(&file, b"/opt/rpath-a", b"/opt/rpath-b"),
+            ];
+            let (header_len, segment_len, flags) = if wide { (64, 56, 4) } else { (52, 32, 24) };
+            let sections_at = file.len() - 3 * if wide { 64 } else { 40 };
+            // The entry point, the flags of the first and second segment, and a section's name.
+            for at in [
+                24,
+                header_len + flags,
+                header_len + segment_len + flags,
+                sections_at,
+            ] {
+                let mut file = file.clone();
+                file[at] ^= 1;
+                changed.push(file);
+            }
+            changed.push([&file[..], &[0]].concat());
+            let mut ids = vec![id_of(&file)];
+            for changed in &changed {
+                assert_eq!(linker_id(changed).as_deref(), Some(&[0xab; 20][..]));
+                ids.push(id_of(changed));
+            }
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), changed.len() + 1, "{wide} {big_endian}");
+        }
+    }
+
+    #[test]
+    fn unclear_headers_fall_back_to_the_digest_of_the_file() {
+        let macho = macho(true, Some(UUID_A), b"code");
+        let elf = Elf {
+            wide: true,
+            big_endian: false,
+            align: 4,
+        };
+        let elf = elf.file(&elf.note(b"GNU\0", 3, &[0xab; 20]), b"code");
+        let with = |file: &[u8], at: usize, value: u8| {
+            let mut file = file.to_vec();
+            file[at] = value;
+            file
+        };
+        for (what, file) in [
+            ("fewer load commands than their size", with(&macho, 16, 2)),
+            ("more load commands than their size", with(&macho, 16, 4)),
+            ("no section headers", with(&elf, 60, 0)),
+            (
+                "interpreter outside of the file",
+                with(&elf, 64 + 56 + 8 + 5, 1),
+            ),
+        ] {
+            assert_eq!(linker_id(&file), None, "{what}");
+            assert_eq!(id_of(&file), hex::encode(Sha256::digest(&file)), "{what}");
         }
     }
 
@@ -660,7 +902,7 @@ mod tests {
     #[test]
     fn own_executable_has_a_linker_id() {
         let mut exe = File::open(std::env::current_exe().unwrap()).unwrap();
-        assert!(linker_build_id(&mut exe).is_some());
+        assert!(linked_image(&mut exe).is_some());
     }
 
     #[test]
