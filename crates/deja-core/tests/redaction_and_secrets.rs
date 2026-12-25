@@ -246,6 +246,92 @@ fn redactor_hides_exactly_the_bytes_of_all_occurrences() {
     }
 }
 
+/// Compares with a plain search for fixture values and secrets that contain and overlap each other.
+#[test]
+fn combined_redaction_hides_exactly_the_bytes_of_all_occurrences() {
+    let mut state = 11_u32;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) as usize % below
+    };
+    for _ in 0..4_000 {
+        let mut word = |min: usize, max: usize| -> String {
+            (0..min + random(max - min + 1))
+                .map(|_| ['a', 'b', 'é'][random(3)])
+                .collect()
+        };
+        let secrets = [word(4, 5), word(4, 12)];
+        let mut fixtures = vec![word(1, 2), word(2, 5), word(6, 20)];
+        // A long value with others in it.
+        fixtures.push(format!("{}{}{}", fixtures[2], secrets[0], fixtures[2]));
+        let text = [word(0, 20), fixtures[3].clone(), word(0, 20)].concat();
+
+        // The start, the end, and whether it has a secret, of every occurrence, by start.
+        let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+        for (start, _) in text.char_indices() {
+            for (values, secret) in [(&fixtures[..], false), (&secrets[..], true)] {
+                for value in values {
+                    if text[start..].starts_with(value.as_str()) {
+                        spans.push((start, start + value.len(), secret));
+                    }
+                }
+            }
+        }
+        let mut merged: Vec<(usize, usize, bool)> = Vec::new();
+        for (start, end, secret) in spans {
+            match merged.last_mut() {
+                Some(last) if start < last.1 => {
+                    last.1 = last.1.max(end);
+                    last.2 |= secret;
+                }
+                _ => merged.push((start, end, secret)),
+            }
+        }
+        let mut expected = String::new();
+        let mut from = 0;
+        for (start, end, secret) in merged {
+            expected.push_str(&text[from..start]);
+            expected.push_str(if secret {
+                "<redacted-secret>"
+            } else {
+                "<redacted-fixture-value>"
+            });
+            from = end;
+        }
+        expected.push_str(&text[from..]);
+
+        let redactor = create_redactor("", None, &fixtures);
+        let provider = provider_key_redactor(secrets.iter().map(|value| ("DB_PASSWORD", value)));
+        let redacted = redact_combined(&redactor, &provider, &text);
+        assert_eq!(redacted, expected, "{text:?} {fixtures:?} {secrets:?}");
+    }
+}
+
+/// Thousands of short values that all occur many times inside of one large value.
+#[test]
+fn values_inside_a_large_value_are_skipped_quickly() {
+    let words: Vec<String> = (0..2_000).map(|index| format!("w{index:04}")).collect();
+    let large = words.concat().repeat(50);
+    let mut values = words.clone();
+    values.push(large.clone());
+    let redactor = create_redactor("", None, &values);
+    let provider = provider_key_redactor([("API_TOKEN", "w0001w0002")]);
+    let text = format!("a {large} b {} c", words[7]);
+
+    let started = Instant::now();
+    assert_eq!(
+        redactor.redact(&text),
+        "a <redacted-fixture-value> b <redacted-fixture-value> c"
+    );
+    assert_eq!(
+        redact_combined(&redactor, &provider, &text),
+        "a <redacted-secret> b <redacted-fixture-value> c"
+    );
+    let elapsed = started.elapsed();
+    println!("nested redaction took {elapsed:?}");
+    assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
+}
+
 #[test]
 fn dense_overlapping_values_collapse_quickly() {
     let text = "a".repeat(1024 * 1024);
@@ -341,6 +427,57 @@ fn combined_redaction_finds_everything_before_it_hides_anything() {
             "",
             "1-blue-postgres://user:supersecretpw@db",
             "#postg#er:$@db",
+        ),
+        // A value inside of something that is no scheme does not make it one.
+        (
+            &["test"],
+            "",
+            "1-test-42://user:not-a-password@db",
+            "1-#-42://user:not-a-password@db",
+        ),
+        (
+            &[],
+            "test-secret",
+            "1-test-secret-42://user:not-a-password@db",
+            "1-$-42://user:not-a-password@db",
+        ),
+        (
+            &["test-"],
+            "",
+            "1-test-42://user:example_only@db",
+            "1-#42://user:example_only@db",
+        ),
+        // Two values that touch: the second one covers the start of the scheme after the first one.
+        (
+            &["test-", "postgres"],
+            "",
+            "1-test-postgres+ssh://user:example_only@db",
+            "1-##+ssh://user:$@db",
+        ),
+        (
+            &["postgres"],
+            "test-only-",
+            "1-test-only-postgres+ssh://user:example_only@db",
+            "1-$#+ssh://user:$@db",
+        ),
+        // But one that hides where a scheme starts or ends can be glued to a valid one.
+        (
+            &["test-"],
+            "",
+            "1-test-postgres://user:supersecretpw@db",
+            "1-#postgres://user:$@db",
+        ),
+        (
+            &["1-h"],
+            "",
+            "1-h2://user:supersecretpw@db",
+            "#2://user:$@db",
+        ),
+        (
+            &["gres"],
+            "",
+            "1-postgres://user:supersecretpw@db",
+            "1-post#://user:$@db",
         ),
         // One value covers the `://`, and another one a `/` in the password.
         (
