@@ -1077,8 +1077,10 @@ Checkpoints change speed, never outcomes:
   skipped requests would shift them.
 - A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
   checkpoint and replays the whole flow cold; that replay decides the result.
-- `takeScreenshot` files of a run that uses a checkpoint are written when the run ends. A discarded run
-  leaves the files at their paths as they were.
+- `takeScreenshot` files of a run that uses a checkpoint are written when the run ends. A path that
+  cannot be written fails its step at once, and if the files cannot be written at the end, the flow is
+  replayed cold. Under `--checkpoints` a path through a symlinked directory always leads to a cold
+  replay. A discarded run leaves the files at their paths as they were.
 - Snapshots never include the keychain. Every relaunch on saved state (when creating and when
   restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
   session left by another run can never stand in for the saved one. That is why the clean launch

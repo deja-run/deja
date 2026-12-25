@@ -31,7 +31,6 @@ use deja_core::FlowReferenceKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::classifier::StepSource;
 use crate::driver::{UiHierarchy, UiNode};
 use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
 use crate::staging::{StagingDir, create_private_file};
@@ -169,9 +168,6 @@ pub(crate) struct AttemptInfo {
 /// A `takeScreenshot` whose file is published only when its attempt is accepted.
 #[derive(Debug)]
 pub(crate) struct StagedScreenshot {
-    pub step_index: usize,
-    pub label: String,
-    pub source: StepSource,
     /// The path in the flow, with its extension. It is resolved and confined again on publishing.
     pub raw_path: String,
     /// The configured file, as resolved when the screenshot was taken.

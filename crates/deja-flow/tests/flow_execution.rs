@@ -5638,8 +5638,11 @@ async fn deja101_a_late_capture_without_the_target_looks_it_up_again() {
         "Loading",
         UiRect::new(0.0, 0.0, 10.0, 10.0),
     );
+    let complete = hierarchy_of(vec![spinner]);
+    let mut truncated = complete.clone();
+    truncated.truncated = true;
     // Without the target, and as failed as after the request timeout of the driver.
-    for late in [Ok(hierarchy_of(vec![spinner])), Err("request timed out")] {
+    for late in [Ok(complete), Ok(truncated), Err("request timed out")] {
         let mut driver = MockDriver::full();
         driver.can_drop_captures = false;
         driver.push_hierarchy(at(200.0));

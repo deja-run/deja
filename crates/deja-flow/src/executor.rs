@@ -985,12 +985,25 @@ impl FlowExecutor {
                 mode = next;
                 continue;
             }
-            if next_mode.is_none() {
-                self.publish_screenshots(
-                    &canonical_workspace,
-                    &info.staged_screenshots,
-                    &mut outcome,
-                );
+            if next_mode.is_none() && !info.staged_screenshots.shots.is_empty() {
+                match self.publish_screenshots(&canonical_workspace, &info.staged_screenshots) {
+                    Ok(paths) => outcome.screenshots = paths,
+                    Err(message) => {
+                        warn!(error = %self.scrub(&message), "the screenshots of a checkpoint run could not be saved");
+                        // A failed run stays failed. A passed one must not hide the missing files,
+                        // and a cold replay shows whether they are needed.
+                        if outcome.passed {
+                            suspect_key = info.key.clone();
+                            fallback_reason = Some(
+                                "the screenshots of the run that used a checkpoint could not be \
+                                 saved, so it was replayed cold"
+                                    .to_string(),
+                            );
+                            mode = AttemptMode::Off;
+                            continue;
+                        }
+                    }
+                }
             }
             let status = info.status.unwrap_or(CheckpointStatus::Replayed);
             outcome.checkpoint = Some(CheckpointReport {
@@ -5370,7 +5383,7 @@ impl FlowExecutor {
     /// A capture already in flight at the deadline gets up to `TAP_SETTLE_CAPTURE_GRACE` to finish
     /// and is then dropped, so a hung capture cannot hold the tap. A driver whose captures cannot be
     /// dropped (DEJA-101) ends the capture itself. Such a late capture still gives the target's
-    /// position; if it fails that late, the target is looked up again.
+    /// position; if it fails or is truncated without the target, the target is looked up again.
     #[allow(clippy::too_many_arguments)]
     async fn settle_tap_target<D: PlatformDriver + ?Sized>(
         &self,
@@ -5436,6 +5449,8 @@ impl FlowExecutor {
                     None => break,
                 },
             };
+            // By now the target may be anywhere, unless this capture shows it.
+            let is_stale = !can_drop_capture && Instant::now() > hard_stop;
             let h = match fetched {
                 Ok(h) => h,
                 // Cancellation, a crash or a closed session end the step as they would anywhere
@@ -5448,7 +5463,6 @@ impl FlowExecutor {
                     | DriverError::SessionClosed(_)),
                 ) => return Err(err),
                 Err(err) => {
-                    let is_stale = !can_drop_capture && Instant::now() > hard_stop;
                     debug!(
                         app_id,
                         is_stale,
@@ -5468,8 +5482,10 @@ impl FlowExecutor {
             if h.truncated {
                 settle.reset();
                 previous_point = None;
-                if let Some(node) = matched {
-                    target = node;
+                match matched {
+                    Some(node) => target = node,
+                    None if is_stale => return Ok(None),
+                    None => {}
                 }
             } else {
                 let Some(node) = matched else {
@@ -5608,7 +5624,17 @@ impl FlowExecutor {
         let label = format!("Take screenshot \"{}\"", self.scrub(&with_ext));
 
         let fail = |(kind, message): ScreenshotError| {
-            Box::new(self.screenshot_failure(step_index, label.clone(), kind, &message))
+            Box::new(FailedStepContext {
+                step_index,
+                command: "takeScreenshot".to_string(),
+                label: label.clone(),
+                kind,
+                message: self.scrub(&message),
+                failed_app_id: None,
+                visible_context: None,
+                crash_signal: None,
+                source: None,
+            })
         };
         let target = self
             .resolve_screenshot_target(&state.canonical_workspace, &with_ext)
@@ -5636,17 +5662,12 @@ impl FlowExecutor {
             })?;
 
         if state.stages_screenshots() {
-            let source = StepSource {
-                flow_file: current_flow_file(state),
-                flow_line: None,
-            };
+            self.check_screenshot_destination(&state.canonical_workspace, &target)
+                .map_err(fail)?;
             let staged = &mut state.checkpoint_info.staged_screenshots;
             return match staged.write(&png_bytes) {
                 Ok(file) => {
                     staged.shots.push(StagedScreenshot {
-                        step_index,
-                        label,
-                        source,
                         raw_path: with_ext,
                         target,
                         file,
@@ -5673,26 +5694,6 @@ impl FlowExecutor {
             .map_err(fail)?;
         state.screenshots.push(written);
         Ok(())
-    }
-
-    fn screenshot_failure(
-        &self,
-        step_index: usize,
-        label: String,
-        kind: StepFailureKind,
-        message: &str,
-    ) -> FailedStepContext {
-        FailedStepContext {
-            step_index,
-            command: "takeScreenshot".to_string(),
-            label,
-            kind,
-            message: self.scrub(message),
-            failed_app_id: None,
-            visible_context: None,
-            crash_signal: None,
-            source: None,
-        }
     }
 
     /// The confined file for the `takeScreenshot` path `raw_path`, which has its extension.
@@ -5781,7 +5782,7 @@ impl FlowExecutor {
             target
         };
 
-        if self.config.screenshot_confine_to_dir || self.config.screenshot_no_clobber {
+        if self.creates_new_screenshots() {
             create_new_screenshot(&target, png).map_err(|err| {
                 let kind = if err.kind() == std::io::ErrorKind::AlreadyExists {
                     StepFailureKind::ParseOrConfinement
@@ -5797,59 +5798,130 @@ impl FlowExecutor {
         Ok(target)
     }
 
-    /// Moves the screenshots of an accepted checkpoint attempt to their configured paths, with the
-    /// same checks as a direct write. A passed run fails if one cannot be written, as it does without
-    /// checkpoints.
+    /// Fails if a screenshot cannot be written to `target`, without changing anything on disk. A staged
+    /// screenshot thereby fails at its own step, as a direct write does.
+    fn check_screenshot_destination(
+        &self,
+        canonical_workspace: &Path,
+        target: &Path,
+    ) -> Result<(), ScreenshotError> {
+        let refuse = |kind, reason: String| {
+            let message = format!(
+                "refusing to write screenshot {}: {reason}",
+                target.display()
+            );
+            Err((kind, message))
+        };
+        let mut path = canonical_workspace.to_path_buf();
+        let relative = target.strip_prefix(canonical_workspace).unwrap_or(target);
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            path.push(component);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return refuse(StepFailureKind::Transport, err.to_string()),
+            };
+            if meta.file_type().is_symlink() {
+                return refuse(
+                    StepFailureKind::ParseOrConfinement,
+                    "its path contains a symlink".to_string(),
+                );
+            }
+            let is_parent = components.peek().is_some();
+            if is_parent && !meta.is_dir() {
+                return refuse(
+                    StepFailureKind::Transport,
+                    "a parent is not a directory".to_string(),
+                );
+            }
+            if !is_parent && !meta.is_file() {
+                return refuse(
+                    StepFailureKind::Transport,
+                    "it is not a regular file".to_string(),
+                );
+            }
+        }
+        if self.creates_new_screenshots() {
+            return refuse(
+                StepFailureKind::ParseOrConfinement,
+                "it already exists".to_string(),
+            );
+        }
+        // Opening does not change the file.
+        match fs::OpenOptions::new().write(true).open(target) {
+            Ok(_) => Ok(()),
+            Err(err) => refuse(StepFailureKind::Transport, err.to_string()),
+        }
+    }
+
+    /// Whether screenshots never replace a file.
+    fn creates_new_screenshots(&self) -> bool {
+        self.config.screenshot_confine_to_dir || self.config.screenshot_no_clobber
+    }
+
+    /// Writes the staged screenshots to their configured paths, with the same checks as a direct
+    /// write, and returns those paths. Writes either all of them or, on an error, none: the cold
+    /// replay that follows may skip these steps.
     fn publish_screenshots(
         &self,
         canonical_workspace: &Path,
         staged: &StagedScreenshots,
-        outcome: &mut FlowExecutionOutcome,
-    ) {
-        let mut created_strict_dir = false;
+    ) -> Result<Vec<PathBuf>, String> {
+        // Finds nearly every problem before anything is written.
+        let mut targets = Vec::with_capacity(staged.shots.len());
         for shot in &staged.shots {
-            let published = fs::read(&shot.file)
-                .map_err(|err| {
-                    let message = format!("cannot read the staged screenshot: {err}");
-                    (StepFailureKind::Transport, message)
+            let target = self
+                .resolve_screenshot_target(canonical_workspace, &shot.raw_path)
+                .and_then(|target| {
+                    self.check_screenshot_destination(canonical_workspace, &target)?;
+                    Ok(target)
                 })
-                .and_then(|png| {
-                    let target =
-                        self.resolve_screenshot_target(canonical_workspace, &shot.raw_path)?;
-                    self.write_screenshot(
-                        canonical_workspace,
-                        target,
-                        &png,
-                        &mut created_strict_dir,
-                    )
-                });
-            match published {
-                Ok(path) => outcome.screenshots.push(path),
-                Err((kind, message)) => {
-                    warn!(error = %self.scrub(&message), "a screenshot could not be published");
-                    if !outcome.passed {
-                        continue;
-                    }
-                    let mut failed = self.screenshot_failure(
-                        shot.step_index,
-                        shot.label.clone(),
-                        kind,
-                        &message,
-                    );
-                    failed.failed_app_id = outcome.app_id.clone();
-                    failed.source = Some(shot.source.clone());
-                    outcome.passed = false;
-                    outcome.failure = FailureClassifier::classify(&ClassificationInput {
-                        passed: false,
-                        timed_out: false,
-                        failed_step: Some(&failed),
-                        crash_signal: None,
-                        raw_artifact_path: self.config.raw_artifact_path.clone(),
-                    });
-                    outcome.failed_step = Some(failed);
-                }
-            }
+                .map_err(|(_, message)| message)?;
+            targets.push(target);
         }
+
+        let mut created_strict_dir = false;
+        let mut undo = Vec::with_capacity(targets.len());
+        let mut publish = |shot: &StagedScreenshot, target: PathBuf| -> Result<PathBuf, String> {
+            let png = fs::read(&shot.file).map_err(|err| err.to_string())?;
+            let backup = shot.file.with_extension("old");
+            let backup = match fs::copy(&target, &backup) {
+                Ok(_) => Some(backup),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.to_string()),
+            };
+            let created_dirs = target
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| !dir.exists())
+                .map(Path::to_path_buf)
+                .collect();
+            let written = self.write_screenshot(
+                canonical_workspace,
+                target.clone(),
+                &png,
+                &mut created_strict_dir,
+            );
+            undo.push(UndoScreenshot {
+                // When only new files are created, a file that got in the way is not ours.
+                written: written.is_ok() || !self.creates_new_screenshots(),
+                target,
+                backup,
+                created_dirs,
+            });
+            written.map_err(|(_, message)| message)
+        };
+        let published: Result<Vec<PathBuf>, String> = staged
+            .shots
+            .iter()
+            .zip(targets)
+            .map(|(shot, target)| publish(shot, target))
+            .collect();
+        if published.is_err() {
+            undo.iter().rev().for_each(UndoScreenshot::apply);
+        }
+        published
     }
 
     async fn exec_assert_visible<D: PlatformDriver + ?Sized>(
@@ -6982,8 +7054,39 @@ fn create_new_screenshot(target: &Path, png: &[u8]) -> std::io::Result<()> {
             "screenshot target is not a regular file",
         ));
     }
-    std::io::Write::write_all(&mut file, png)?;
-    file.sync_all()
+    let written = std::io::Write::write_all(&mut file, png).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // An incomplete file would block every later attempt.
+        let _ = fs::remove_file(target);
+    }
+    written
+}
+
+/// How to take back one published screenshot.
+struct UndoScreenshot {
+    target: PathBuf,
+    written: bool,
+    /// A copy of the file that was at `target` before.
+    backup: Option<PathBuf>,
+    /// Directories that did not exist before, innermost first.
+    created_dirs: Vec<PathBuf>,
+}
+
+impl UndoScreenshot {
+    fn apply(&self) {
+        let undone = match self.backup {
+            _ if !self.written => Ok(()),
+            Some(ref backup) => fs::copy(backup, &self.target).map(|_| ()),
+            None => fs::remove_file(&self.target),
+        };
+        if let Err(err) = undone {
+            warn!(%err, "a published screenshot could not be taken back");
+        }
+        for dir in &self.created_dirs {
+            // Fails when someone else has put a file there.
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 /// The file a `takeScreenshot` path names: `.png` is appended, as in Maestro, unless the path already
