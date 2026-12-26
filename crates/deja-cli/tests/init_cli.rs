@@ -287,6 +287,23 @@ fn app_id_variables_are_resolved_before_ranking() {
 }
 
 #[test]
+fn a_remote_site_needs_the_flag_which_the_config_then_keeps() {
+    let project = Project::new(&[(
+        ".maestro/a.yaml",
+        &flow("https://staging.example.com", "tapOn: A"),
+    )]);
+    let refused = project.init(&["--dry-run", "--platform", "web"]);
+    assert_eq!(refused["appIdSource"], "placeholder");
+    assert!(refused["notes"].to_string().contains("--allow-remote-url"));
+
+    let report = project.init(&["--allow-remote-url", "--device-profile", "pixel-8"]);
+    assert_eq!(report["appId"], "https://staging.example.com");
+    let config = project.config();
+    assert!(config.allow_remote_url);
+    assert!(config.screen_size.unwrap().to_string().contains("Pixel 8"));
+}
+
+#[test]
 fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
     let project = Project::new(&[
         (".maestro/a.yaml", &flow("com.acme.shop", "back")),
@@ -298,12 +315,12 @@ fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
             ".maestro/c.yaml",
             &flow(
                 "com.acme.shop",
-                "runFlow:\n    when:\n      platform: Android\n    commands:\n      - back",
+                "runFlow:\n    when:\n      platform: Android\n    commands:\n      - toggleAirplaneMode",
             ),
         ),
     ]);
     for (platform, ready) in [
-        ("ios", [false, false, true]),
+        ("ios", [true, false, true]),
         ("android", [true, true, true]),
     ] {
         let report = project.init(&["--dry-run", "--platform", platform]);

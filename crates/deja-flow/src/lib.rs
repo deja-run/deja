@@ -20,6 +20,7 @@ mod staging;
 mod template;
 pub mod timing;
 pub mod trace;
+mod traits;
 pub mod tree_busy;
 mod visual_diff;
 pub mod workspace_config;
@@ -59,8 +60,8 @@ pub use executor::{
     MAX_REPEAT_ITERATIONS, MAX_RETRIES, VisualMismatch,
 };
 pub use js::{
-    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptHttpClient, ScriptHttpRequest,
-    ScriptHttpResponse,
+    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptFormField, ScriptFormValue,
+    ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse,
 };
 pub use junit::{
     BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, SynthesizedAttemptsJunitInput,

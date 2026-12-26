@@ -20,6 +20,7 @@ use deja_core::screenshot_file_path;
 use crate::executor::{EnvSnapshot, EnvStack};
 use crate::selector::{PointSpec, Selector, SelectorError};
 use crate::template::strip_wrapper;
+use crate::traits::Trait;
 use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum AST nesting depth for inline control-flow blocks (`runFlow`/`repeat`/`retry`).
@@ -701,6 +702,29 @@ impl FlowStep {
             Self::Travel(s) => s.options.optional,
             Self::AirplaneMode(s) => s.options.optional,
             _ => false,
+        }
+    }
+
+    /// The selectors that the step itself looks for, without those of the steps inside it.
+    pub(crate) fn selectors(&self) -> Vec<&Selector> {
+        fn of_condition(condition: &Option<Condition>) -> Vec<&Selector> {
+            condition
+                .iter()
+                .flat_map(|condition| condition.visible.iter().chain(&condition.not_visible))
+                .collect()
+        }
+        match self {
+            Self::TapOn(s) | Self::LongPressOn(s) | Self::DoubleTapOn(s) => vec![&s.selector],
+            Self::ScrollUntilVisible(s) => vec![&s.element],
+            Self::Swipe(s) => s.from.iter().collect(),
+            Self::AssertVisible(s) => vec![&s.selector],
+            Self::AssertNotVisible(s) => vec![&s.selector],
+            Self::ExtendedWaitUntil(s) => s.visible.iter().chain(&s.not_visible).collect(),
+            Self::CopyTextFrom(s) => vec![&s.selector],
+            Self::RunFlow(s) => of_condition(&s.when),
+            Self::RunScript(s) => of_condition(&s.when),
+            Self::Repeat(s) => of_condition(&s.while_cond),
+            _ => Vec::new(),
         }
     }
 
@@ -1520,6 +1544,27 @@ fn parse_selector(
                 match k.as_str() {
                     "id" => sel.id = Some(yaml_scalar_to_string(v, command)?),
                     "text" => sel.text = Some(yaml_scalar_to_string(v, command)?),
+                    "css" => {
+                        let css = yaml_scalar_to_string(v, command)?;
+                        if css.trim().is_empty() {
+                            return Err(FlowParseError::InvalidStep {
+                                command: command.to_string(),
+                                detail: "`css` must not be empty".to_string(),
+                            });
+                        }
+                        sel.css = Some(css);
+                    }
+                    "traits" => {
+                        let traits = yaml_scalar_to_string(v, command)?;
+                        // Variables only have a value once the flow runs.
+                        if !traits.contains("${") {
+                            Trait::parse_list(&traits).map_err(SelectorError::InvalidTraits)?;
+                        }
+                        sel.traits = Some(traits);
+                    }
+                    "width" => sel.width = Some(yaml_to_u32(v, command, "width")?),
+                    "height" => sel.height = Some(yaml_to_u32(v, command, "height")?),
+                    "tolerance" => sel.tolerance = Some(yaml_to_u32(v, command, "tolerance")?),
                     "index" => sel.index = Some(yaml_to_usize(v, command, "index")?),
                     "enabled" => sel.enabled = Some(yaml_to_bool(v, command, "enabled")?),
                     "checked" => sel.checked = Some(yaml_to_bool(v, command, "checked")?),
@@ -1700,6 +1745,34 @@ fn parse_erase_text(value: &YamlValue) -> Result<EraseTextStep, FlowParseError> 
     }
 }
 
+/// Splits a chord such as `cmd+shift+z` into its modifiers and its key. Anything else is a key as it
+/// is, for example `Volume Up` or `+`.
+pub(crate) fn split_key_chord(raw: &str) -> (Vec<String>, String) {
+    const MODIFIERS: &[&str] = &[
+        "cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "shift",
+    ];
+    let whole = || (Vec::new(), raw.to_string());
+    // The key itself can be a plus, as in `cmd++`.
+    let Some(split) = raw
+        .char_indices()
+        .filter(|(at, c)| *c == '+' && !raw[at + 1..].trim().is_empty())
+        .map(|(at, _)| at)
+        .rfind(|at| !raw[..*at].trim_end().ends_with('+'))
+    else {
+        return whole();
+    };
+    let modifiers: Vec<String> = raw[..split]
+        .split('+')
+        .map(|name| name.trim().to_string())
+        .collect();
+    let known = |name: &String| MODIFIERS.contains(&name.to_ascii_lowercase().as_str());
+    if modifiers.iter().all(known) {
+        (modifiers, raw[split + 1..].trim().to_string())
+    } else {
+        whole()
+    }
+}
+
 fn parse_press_key(value: &YamlValue) -> Result<PressKeyStep, FlowParseError> {
     match value {
         YamlValue::String(key) => {
@@ -1709,9 +1782,10 @@ fn parse_press_key(value: &YamlValue) -> Result<PressKeyStep, FlowParseError> {
                     detail: "key name must not be empty".to_string(),
                 });
             }
+            let (modifiers, key) = split_key_chord(key);
             Ok(PressKeyStep {
-                key: key.clone(),
-                modifiers: Vec::new(),
+                key,
+                modifiers,
                 count: 1,
             })
         }
@@ -1739,9 +1813,11 @@ fn parse_press_key(value: &YamlValue) -> Result<PressKeyStep, FlowParseError> {
                     detail: "missing required `key` field".to_string(),
                 });
             };
+            let (mut chord, key) = split_key_chord(&key);
+            chord.append(&mut modifiers);
             Ok(PressKeyStep {
                 key,
-                modifiers,
+                modifiers: chord,
                 count,
             })
         }
@@ -3544,5 +3620,76 @@ onFlowComplete:
         assert!(
             validate_flow_app_id_confinement(&ok_web, "http://127.0.0.1:4000", &empty).is_err()
         );
+    }
+    #[test]
+    fn css_size_and_traits_are_selector_keys() {
+        use crate::selector::Selector;
+        let selector = |body: &str| {
+            let flow = parse_flow(&format!("appId: a.b\n---\n- tapOn:\n{body}"))?;
+            match &flow.steps[0] {
+                FlowStep::TapOn(step) => Ok(step.selector.clone()),
+                step => panic!("unexpected {step:?}"),
+            }
+        };
+        assert_eq!(
+            selector(
+                "    text: Save\n    css: form > .primary\n    traits: button, enabled\n    width: 100\n    height: 44\n    tolerance: 2\n    index: 1\n"
+            )
+            .unwrap(),
+            Selector {
+                text: Some("Save".to_string()),
+                css: Some("form > .primary".to_string()),
+                traits: Some("button, enabled".to_string()),
+                width: Some(100),
+                height: Some(44),
+                tolerance: Some(2),
+                index: Some(1),
+                ..Selector::default()
+            }
+        );
+        for alone in ["css: '#save'", "traits: ${KIND}", "width: 10", "height: 10"] {
+            assert!(selector(&format!("    {alone}\n")).is_ok(), "{alone}");
+        }
+        for wrong in [
+            "css: ''",
+            "css: [a]",
+            "traits: buton",
+            "traits: ','",
+            "width: wide",
+            "height: -1",
+            "tolerance: 3",
+        ] {
+            let parsed: Result<Selector, super::FlowParseError> =
+                selector(&format!("    {wrong}\n"));
+            assert!(parsed.is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_key_chord_is_split_into_modifiers_and_key() {
+        let press = |yaml: &str| {
+            let flow = parse_flow(&format!("appId: a.b\n---\n- pressKey: {yaml}\n")).unwrap();
+            match &flow.steps[0] {
+                FlowStep::PressKey(step) => (step.modifiers.join(" "), step.key.clone()),
+                step => panic!("unexpected {step:?}"),
+            }
+        };
+        for (yaml, modifiers, key) in [
+            ("cmd+a", "cmd", "a"),
+            ("Shift + Tab", "Shift", "Tab"),
+            ("ctrl+shift+z", "ctrl shift", "z"),
+            ("cmd++", "cmd", "+"),
+            ("'+'", "", "+"),
+            ("Volume Up", "", "Volume Up"),
+            ("a+b", "", "a+b"),
+            ("{key: cmd+a, modifiers: [Shift]}", "cmd Shift", "a"),
+            ("{key: a, modifiers: [Meta]}", "Meta", "a"),
+        ] {
+            assert_eq!(
+                press(yaml),
+                (modifiers.to_string(), key.to_string()),
+                "{yaml}"
+            );
+        }
     }
 }

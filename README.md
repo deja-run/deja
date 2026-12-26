@@ -244,6 +244,7 @@ Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/work
 - [Reference](docs/REFERENCE.md): configuration, commands, reports and exit codes
 - [Agent guide](docs/AGENT_GUIDE.md): how coding agents should use Déjà
 - [Architecture](docs/ARCHITECTURE.md) and [performance](docs/PERFORMANCE.md)
+- [Stability](docs/STABILITY.md): which formats and interfaces you can build on
 - [CI checks](docs/CI.md) and [releasing](docs/RELEASING.md)
 - [Changelog](CHANGELOG.md) and [security policy](SECURITY.md)
 

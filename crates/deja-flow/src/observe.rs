@@ -426,9 +426,10 @@ impl<'a> Screen<'a> {
         let in_field = subtree_node_ids(&hierarchy.nodes, |node| is_text_input(&node.element_type));
         let mut nodes = app_nodes(&hierarchy.nodes);
         nodes.retain(|node| {
-            !node
-                .parent_index
-                .is_some_and(|parent| in_field.contains(&parent))
+            !node.css_only
+                && !node
+                    .parent_index
+                    .is_some_and(|parent| in_field.contains(&parent))
         });
         let mut ids = HashMap::new();
         for node in &nodes {

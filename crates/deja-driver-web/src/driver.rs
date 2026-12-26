@@ -19,18 +19,19 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::browser::{BrowserLaunchOptions, ManagedBrowser, discover_working_chromium};
+use crate::browser::{BrowserLaunchOptions, ManagedBrowser, launch_first_working};
 use crate::cdp::{
     CdpClient, PageSessionIds, RecordedCrash, create_and_attach_page_in_context,
     create_isolated_context_and_page, now_epoch_ms,
 };
 use crate::dom::{
-    AX_DOM_SCRIPT, clipped_geometry_hash, decode_base64_png, dom_snapshot_to_hierarchy,
+    ax_dom_script, clipped_geometry_hash, decode_base64_png, dom_snapshot_to_hierarchy,
 };
+use crate::emulation::{WebEmulation, WebViewport};
 use crate::error::{Result, WebDriverError, map_web_err};
 use crate::input::{
     CdpKeySpec, MAX_KEY_REPEAT_COUNT, ResolvedKeyAction, ScreenSize, backspace_key_spec,
-    resolve_key_press, validate_loopback_http_url,
+    resolve_key_press, validate_http_url, validate_loopback_http_url,
 };
 
 pub(crate) mod storage_state;
@@ -57,6 +58,10 @@ pub struct WebDriverConfig {
     pub headless: bool,
     /// Viewport dimensions applied via `--window-size` and `Emulation.setDeviceMetricsOverride`.
     pub screen_size: ScreenSize,
+    /// The device that the browser pretends to be.
+    pub emulation: WebEmulation,
+    /// Whether flows may open sites that are not on this computer.
+    pub allow_remote_url: bool,
     /// When `true` (default), emulates `prefers-reduced-motion: reduce` and advertises
     /// [`DriverCapability::DisableAnimations`].
     pub disable_animations: bool,
@@ -68,6 +73,9 @@ pub struct WebDriverConfig {
     pub navigation_timeout: Duration,
     /// Environment map used for Chromium binary discovery (`DEJA_CHROME`, `CHROME_PATH`, `PATH`).
     pub env: BTreeMap<String, String>,
+    /// Only start a browser of this version, which the run is recorded with. See
+    /// [`crate::resolve_browser_version`].
+    pub browser_version: Option<String>,
     /// Proxy for every request of the app, also to loopback addresses. The browser's own background
     /// requests, such as update checks, then go nowhere.
     pub proxy_server: Option<String>,
@@ -100,11 +108,14 @@ impl WebDriverConfig {
         Self {
             headless: true,
             screen_size: ScreenSize::default(),
+            emulation: WebEmulation::default(),
+            allow_remote_url: false,
             disable_animations: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             env: BTreeMap::new(),
+            browser_version: None,
             proxy_server: None,
             trusted_spki: None,
             temp_dir: None,
@@ -126,6 +137,20 @@ impl WebDriverConfig {
     #[must_use]
     pub fn with_screen_size(mut self, screen_size: ScreenSize) -> Self {
         self.screen_size = screen_size;
+        self
+    }
+
+    #[must_use]
+    pub fn with_viewport(mut self, viewport: WebViewport) -> Self {
+        self.screen_size = viewport.screen_size;
+        self.emulation = viewport.emulation;
+        self.allow_remote_url = viewport.allow_remote_url;
+        self
+    }
+
+    #[must_use]
+    pub fn with_browser_version(mut self, version: Option<String>) -> Self {
+        self.browser_version = version;
         self
     }
 
@@ -391,18 +416,14 @@ impl WebDriver {
             DeviceOrientation::LandscapeRight => (long, short, "landscapeSecondary", 270),
             DeviceOrientation::UpsideDown => (short, long, "portraitSecondary", 180),
         };
+        let mut metrics = self.config.emulation.metrics(width, height);
+        metrics["screenOrientation"] = json!({ "type": kind, "angle": angle });
         handle
             .cdp
             .call_session(
                 &handle.ids.session_id,
                 "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": width,
-                    "height": height,
-                    "deviceScaleFactor": 1,
-                    "mobile": false,
-                    "screenOrientation": { "type": kind, "angle": angle },
-                }),
+                metrics,
                 self.config.request_timeout,
                 cancel,
             )
@@ -660,6 +681,7 @@ impl WebDriver {
                 &cdp,
                 self.config.proxy_server.as_deref(),
                 self.config.screen_size,
+                &self.config.emulation,
                 self.config.disable_animations,
                 self.config.request_timeout,
                 cancel,
@@ -706,9 +728,9 @@ impl WebDriver {
             return Ok((None, ws_url.clone()));
         }
 
-        let (executable, _version) = discover_working_chromium(&self.config.env, cancel).await?;
         let launch_opts = BrowserLaunchOptions {
-            executable,
+            // Replaced by each candidate.
+            executable: PathBuf::new(),
             headless: self.config.headless,
             screen_size: self.config.screen_size,
             startup_timeout: self.config.startup_timeout,
@@ -721,7 +743,9 @@ impl WebDriver {
                 .filter(|_| self.config.proxy_server.is_some()),
             temp_dir: self.config.temp_dir.clone(),
         };
-        let browser = ManagedBrowser::launch(&launch_opts, cancel).await?;
+        let version = self.config.browser_version.as_deref();
+        let (browser, _version) =
+            launch_first_working(&self.config.env, version, launch_opts, cancel).await?;
         let ws_url = browser.ws_url().to_string();
         Ok((Some(browser), ws_url))
     }
@@ -803,6 +827,7 @@ impl WebDriver {
             &handle.cdp,
             self.config.proxy_server.as_deref(),
             self.config.screen_size,
+            &self.config.emulation,
             self.config.disable_animations,
             self.config.request_timeout,
             cancel,
@@ -851,6 +876,7 @@ impl WebDriver {
             &handle.cdp,
             &handle.ids.browser_context_id,
             self.config.screen_size,
+            &self.config.emulation,
             self.config.disable_animations,
             self.config.request_timeout,
             cancel,
@@ -1298,13 +1324,14 @@ impl WebDriver {
         &self,
         handle: &ActiveHandle,
         app_id: &str,
+        css: &[String],
         known_hash: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<UiHierarchy> {
         let value = self
             .eval_by_value(
                 handle,
-                AX_DOM_SCRIPT,
+                &ax_dom_script(css),
                 false,
                 self.config.request_timeout,
                 cancel,
@@ -1626,6 +1653,7 @@ fn web_capabilities(disable_animations: bool) -> DriverCapabilities {
         DriverCapability::CompoundAct,
         DriverCapability::HierarchyHashShortCircuit,
         DriverCapability::AppCrashReports,
+        DriverCapability::CssSelectors,
     ]);
     if disable_animations {
         caps.insert(DriverCapability::DisableAnimations);
@@ -1731,8 +1759,8 @@ impl PlatformDriver for WebDriver {
             }
             // Note: `opts.env` is populated by `FlowExecutor` with flow environment variables and
             // MUST NOT be rejected.
-            let url =
-                validate_loopback_http_url(app_id).map_err(|err| map_web_err("launch_app", err))?;
+            let url = validate_http_url(app_id, self.config.allow_remote_url)
+                .map_err(|err| map_web_err("launch_app", err))?;
 
             let mut handle = self.require_active_handle(cancel).await?;
 
@@ -1826,6 +1854,7 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Option<String>> {
         Box::pin(async move {
+            self.refuse_remote_checkpoints()?;
             let handle = self.require_active_handle(cancel).await?;
             self.browser_scope(&handle, cancel)
                 .await
@@ -1841,6 +1870,7 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            self.refuse_remote_checkpoints()?;
             let url = validate_loopback_http_url(app_id)
                 .map_err(|err| map_web_err("snapshot_app_state", err))?;
             let handle = self.require_active_handle(cancel).await?;
@@ -1860,6 +1890,7 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            self.refuse_remote_checkpoints()?;
             let checked = validate_loopback_http_url(app_id)
                 .and_then(|url| Ok((url, StorageState::load(src)?)));
             let (url, state) = checked.map_err(|err| map_web_err("restore_app_state", err))?;
@@ -1887,8 +1918,8 @@ impl PlatformDriver for WebDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            let validated =
-                validate_loopback_http_url(url).map_err(|err| map_web_err("open_link", err))?;
+            let validated = validate_http_url(url, self.config.allow_remote_url)
+                .map_err(|err| map_web_err("open_link", err))?;
             let handle = self.require_active_handle(cancel).await?;
             self.navigate_and_settle(&handle, &validated, cancel)
                 .await
@@ -1966,7 +1997,21 @@ impl PlatformDriver for WebDriver {
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
             let handle = self.require_active_handle(cancel).await?;
-            self.fetch_hierarchy_with_handle(&handle, app_id, known_hash, cancel)
+            self.fetch_hierarchy_with_handle(&handle, app_id, &[], known_hash, cancel)
+                .await
+                .map_err(|err| self.map_active_err(&handle, "hierarchy", err))
+        })
+    }
+
+    fn hierarchy_with_css<'a>(
+        &'a self,
+        app_id: &'a str,
+        css: &'a [String],
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        Box::pin(async move {
+            let handle = self.require_active_handle(cancel).await?;
+            self.fetch_hierarchy_with_handle(&handle, app_id, css, None, cancel)
                 .await
                 .map_err(|err| self.map_active_err(&handle, "hierarchy", err))
         })
@@ -2201,6 +2246,7 @@ impl PlatformDriver for WebDriver {
                     .fetch_hierarchy_with_handle(
                         &handle,
                         &req.app_id,
+                        &[],
                         req.known_hash.as_deref(),
                         cancel,
                     )

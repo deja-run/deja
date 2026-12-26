@@ -13,11 +13,12 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::backoff::{PollSchedule, SettleTracker, is_volatile_system_chrome};
-use crate::capabilities::VisibleContext;
+use crate::capabilities::{DriverCapability, UnsupportedCapability, VisibleContext};
 use crate::driver::{
-    DriverError, PlatformDriver, UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorOutcome,
-    WaitSelectorRequest, is_valid_hex_hash,
+    DriverError, DriverFuture, PlatformDriver, UiHierarchy, UiNode, UiPoint, UiSize,
+    WaitSelectorOutcome, WaitSelectorRequest, is_valid_hex_hash,
 };
+use crate::traits::Trait;
 
 /// Upper bound on compiled regex program size to prevent ReDoS / memory exhaustion.
 pub const REGEX_SIZE_LIMIT: usize = 64 * 1024;
@@ -140,6 +141,14 @@ pub enum SelectorError {
 
     #[error("relational selector nesting exceeds maximum depth of {0}")]
     NestingTooDeep(usize),
+
+    #[error(
+        "`css` selectors only work on web: {0} apps have no DOM; use `id`, `text` or `traits` instead"
+    )]
+    CssUnsupported(String),
+
+    #[error("invalid `traits`: {0}")]
+    InvalidTraits(String),
 }
 
 /// Platform-neutral Maestro element selector.
@@ -150,6 +159,21 @@ pub struct Selector {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// A CSS selector, for elements of a web page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css: Option<String>,
+    /// Names of [`Trait`]s, separated by commas or spaces. The element must have all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits: Option<String>,
+    /// Size of the element, in the units of the hierarchy: points on iOS, pixels on Android, and CSS
+    /// pixels on web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// How far `width` and `height` may be off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,7 +224,13 @@ fn contains_regex_meta(s: &str) -> bool {
 impl Selector {
     /// Every text in this selector and the selectors inside it.
     pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
-        let mut texts: Vec<&mut String> = self.id.iter_mut().chain(&mut self.text).collect();
+        let mut texts: Vec<&mut String> = self
+            .id
+            .iter_mut()
+            .chain(&mut self.text)
+            .chain(&mut self.css)
+            .chain(&mut self.traits)
+            .collect();
         for nested in [
             &mut self.below,
             &mut self.above,
@@ -217,6 +247,31 @@ impl Selector {
                 .flat_map(Self::texts_mut),
         );
         texts
+    }
+
+    /// The selectors directly inside this one.
+    fn nested(&self) -> impl Iterator<Item = &Self> {
+        [
+            &self.below,
+            &self.above,
+            &self.left_of,
+            &self.right_of,
+            &self.child_of,
+            &self.contains_child,
+        ]
+        .into_iter()
+        .filter_map(|nested| nested.as_deref())
+        .chain(&self.contains_descendants)
+    }
+
+    /// Every CSS selector in this selector and the selectors inside it, without repeats.
+    #[must_use]
+    pub fn css_queries(&self) -> Vec<String> {
+        let mut found: Vec<String> = self.css.iter().cloned().collect();
+        found.extend(self.nested().flat_map(Self::css_queries));
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     pub fn by_text(text: impl Into<String>) -> Self {
@@ -244,6 +299,10 @@ impl Selector {
     pub fn has_element_criteria(&self) -> bool {
         self.id.is_some()
             || self.text.is_some()
+            || self.css.is_some()
+            || self.traits.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
             || self.enabled.is_some()
             || self.checked.is_some()
             || self.focused.is_some()
@@ -259,10 +318,10 @@ impl Selector {
 
     /// Returns `true` when this selector (or any nested relational/descendant selector)
     /// inspects attributes or nodes that a driver's hierarchy hash may leave out, so `knownHash`
-    /// caching must be bypassed: volatile system-chrome identifiers, and `checked`, which an agent
-    /// other than the bundled one may not hash.
+    /// caching must be bypassed: volatile system-chrome identifiers, `checked`, which an agent
+    /// other than the bundled one may not hash, and `css`, which can depend on anything in the page.
     pub fn uses_unhashed_fields(&self) -> bool {
-        if self.checked.is_some() {
+        if self.checked.is_some() || self.css.is_some() {
             return true;
         }
         if let Some(ref id) = self.id {
@@ -364,6 +423,10 @@ impl Selector {
             return false;
         }
         self.index.is_none()
+            && self.css.is_none()
+            && self.traits.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
             && self.enabled.is_none()
             && self.checked.is_none()
             && self.focused.is_none()
@@ -389,6 +452,9 @@ impl Selector {
         if let Some(ref id) = self.id {
             return format!("id: {id}");
         }
+        if let Some(ref css) = self.css {
+            return format!("css: {css}");
+        }
         if let Some(point) = self.point {
             let fmt_coord = |c: PointCoord| match c {
                 PointCoord::Pixels(px) => format!("{px}"),
@@ -410,6 +476,13 @@ impl Selector {
         }
         if let Some(ref child_of) = self.child_of {
             return format!("element childOf {}", child_of.describe());
+        }
+        if let Some(ref traits) = self.traits {
+            return format!("traits: {traits}");
+        }
+        if self.width.is_some() || self.height.is_some() {
+            let side = |side: Option<u32>| side.map_or("any".to_string(), |side| side.to_string());
+            return format!("size {}x{}", side(self.width), side(self.height));
         }
         "selector".to_string()
     }
@@ -495,6 +568,11 @@ impl CompiledPattern {
 #[derive(Debug, Clone)]
 pub struct CompiledSelector {
     is_android: bool,
+    css: Option<String>,
+    traits: Vec<Trait>,
+    width: Option<u32>,
+    height: Option<u32>,
+    tolerance: u32,
     id_pattern: Option<CompiledPattern>,
     text_pattern: Option<CompiledPattern>,
     index: Option<usize>,
@@ -518,8 +596,12 @@ impl CompiledSelector {
     }
 
     /// Like [`Self::compile`], with the rules of `platform`: on Android, `id` also matches a resource ID
-    /// without its package.
+    /// without its package, and native apps have no `css`.
     pub fn compile_for(selector: &Selector, platform: &str) -> Result<Self, SelectorError> {
+        if matches!(platform, "ios" | "android") && !selector.css_queries().is_empty() {
+            let name = if platform == "ios" { "iOS" } else { "Android" };
+            return Err(SelectorError::CssUnsupported(name.to_string()));
+        }
         Self::compile_depth(selector, 0, platform == "android")
     }
 
@@ -577,8 +659,18 @@ impl CompiledSelector {
             contains_descendants.push(Self::compile_depth(desc, depth + 1, is_android)?);
         }
 
+        let traits = match &selector.traits {
+            Some(names) => Trait::parse_list(names).map_err(SelectorError::InvalidTraits)?,
+            None => Vec::new(),
+        };
+
         Ok(Self {
             is_android,
+            css: selector.css.clone(),
+            traits,
+            width: selector.width,
+            height: selector.height,
+            tolerance: selector.tolerance.unwrap_or(0),
             id_pattern,
             text_pattern,
             index: selector.index,
@@ -620,6 +712,20 @@ impl CompiledSelector {
             if !matched {
                 return false;
             }
+        }
+        match &self.css {
+            Some(css) if !node.css_matches.contains(css) => return false,
+            None if node.css_only => return false,
+            _ => {}
+        }
+        // Flows give whole numbers, but bounds can lie between them.
+        let is_size = |expected: Option<u32>, actual: f64| {
+            expected.is_none_or(|expected| {
+                (actual.round() - f64::from(expected)).abs() <= f64::from(self.tolerance)
+            })
+        };
+        if !is_size(self.width, node.frame.width) || !is_size(self.height, node.frame.height) {
+            return false;
         }
         if let Some(expected) = self.enabled
             && node.enabled != expected
@@ -712,6 +818,17 @@ impl CompiledSelector {
             })
             .collect();
 
+        // The title of a bar is a heading, but native apps only say that it is a text in a bar.
+        let title_bars: HashSet<usize> = if self.traits.contains(&Trait::Header) {
+            nodes
+                .iter()
+                .filter(|node| crate::traits::is_title_bar(node))
+                .map(|node| node.index)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         let has_spatial = below_anchors.is_some()
             || above_anchors.is_some()
             || left_anchors.is_some()
@@ -724,6 +841,15 @@ impl CompiledSelector {
                 continue;
             }
             if !self.matches_local_attributes(node) {
+                continue;
+            }
+            let has_trait = |wanted: &Trait| {
+                wanted.matches(node, self.is_android)
+                    || *wanted == Trait::Header
+                        && Trait::StaticText.matches(node, self.is_android)
+                        && graph.has_ancestor_in(node.index, &title_bars)
+            };
+            if !self.traits.iter().all(has_trait) {
                 continue;
             }
 
@@ -857,6 +983,8 @@ fn min_directional_distance(
 struct TreeIndex {
     parent_by_id: HashMap<usize, Option<usize>>,
     children_by_id: HashMap<usize, Vec<usize>>,
+    /// See [`UiNode::css_only`].
+    css_only: HashSet<usize>,
 }
 
 impl TreeIndex {
@@ -872,6 +1000,11 @@ impl TreeIndex {
         Self {
             parent_by_id,
             children_by_id,
+            css_only: nodes
+                .iter()
+                .filter(|node| node.css_only)
+                .map(|node| node.index)
+                .collect(),
         }
     }
 
@@ -917,9 +1050,20 @@ impl TreeIndex {
         if targets.is_empty() {
             return false;
         }
-        self.children_by_id
-            .get(&node_id)
-            .is_some_and(|children| children.iter().any(|c| targets.contains(c)))
+        // Without the CSS query, the children of a CSS-only node would be those of its parent.
+        let mut visited = HashSet::from([node_id]);
+        let mut pending = vec![node_id];
+        while let Some(parent) = pending.pop() {
+            for child in self.children_by_id.get(&parent).into_iter().flatten() {
+                if targets.contains(child) {
+                    return true;
+                }
+                if self.css_only.contains(child) && visited.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+        false
     }
 
     fn has_descendant_in(&self, node_id: usize, targets: &HashSet<usize>) -> bool {
@@ -1302,6 +1446,22 @@ fn collect_tokens(text: &str, out: &mut HashSet<String>) {
     }
 }
 
+/// The screen, with the elements that each of the `css` selectors matches.
+pub(crate) fn observe<'a, D: PlatformDriver + ?Sized>(
+    driver: &'a D,
+    app_id: &'a str,
+    include_system_ui: bool,
+    css: &'a [String],
+    known_hash: Option<&'a str>,
+    cancel: &'a CancellationToken,
+) -> DriverFuture<'a, UiHierarchy> {
+    if css.is_empty() {
+        driver.hierarchy(app_id, include_system_ui, known_hash, cancel)
+    } else {
+        driver.hierarchy_with_css(app_id, css, cancel)
+    }
+}
+
 /// Adaptive local selector polling loop using [`PollSchedule`], [`SettleTracker`],
 /// [`CancellationToken`], and `knownHash` cached-node reuse.
 pub async fn wait_local<D: PlatformDriver + ?Sized>(
@@ -1313,8 +1473,17 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
         return Err(DriverError::Cancelled);
     }
 
-    let compiled = CompiledSelector::compile_for(&req.selector, driver.platform())
-        .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
+    let compiled = CompiledSelector::compile_for(&req.selector, driver.platform()).map_err(
+        |err| match err {
+            SelectorError::CssUnsupported(_) => DriverError::Unsupported(UnsupportedCapability {
+                platform: driver.platform().to_string(),
+                capability: DriverCapability::CssSelectors,
+                reason: err.to_string(),
+            }),
+            err => DriverError::InvalidArgument(err.to_string()),
+        },
+    )?;
+    let css = req.selector.css_queries();
 
     let start = Instant::now();
     let deadline = start + req.timeout;
@@ -1383,9 +1552,11 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
             None => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
-                res = driver.hierarchy(
+                res = observe(
+                    driver,
                     &req.app_id,
                     req.include_system_ui,
+                    &css,
                     request_known_hash,
                     cancel,
                 ) => res,
@@ -1395,9 +1566,11 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
                 _ = cancel.cancelled() => return Err(DriverError::Cancelled),
                 timed = tokio::time::timeout(
                     rem,
-                    driver.hierarchy(
+                    observe(
+                        driver,
                         &req.app_id,
                         req.include_system_ui,
+                        &css,
                         request_known_hash,
                         cancel,
                     ),
@@ -1590,8 +1763,8 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CompiledSelector, Selector, build_visible_context};
-    use crate::driver::UiNode;
+    use super::{CompiledSelector, Selector, SelectorError, build_visible_context};
+    use crate::driver::{UiNode, UiRect};
     use deja_core::ObservationSource::{Pixels, Tree};
     use deja_core::{create_redactor, provider_key_redactor};
 
@@ -1618,6 +1791,137 @@ mod tests {
         for (platform, expected) in [("android", true), ("ios", false), ("web", false)] {
             let compiled = CompiledSelector::compile_for(&selector, platform).unwrap();
             assert_eq!(compiled.match_one(&nodes).is_some(), expected, "{platform}");
+        }
+    }
+
+    #[test]
+    fn css_width_height_and_traits_narrow_each_other_down() {
+        let node =
+            |index: usize, element_type: &str, label: &str, width: f64, css: &[&str]| UiNode {
+                index,
+                element_type: element_type.to_string(),
+                label: label.to_string(),
+                css_matches: css.iter().map(ToString::to_string).collect(),
+                frame: UiRect::new(0.0, 0.0, width, 44.0),
+                ..UiNode::default()
+            };
+        let nodes = [
+            node(0, "Button", "Save", 100.4, &[".primary"]),
+            node(1, "Button", "Save", 120.0, &[".primary", "form > button"]),
+            node(2, "Link", "Save", 100.0, &[]),
+            node(3, "Image", "", 44.0, &[]),
+        ];
+        let found = |selector: &Selector| -> Vec<usize> {
+            let compiled = CompiledSelector::compile_for(selector, "web").unwrap();
+            compiled.match_all(&nodes).iter().map(|n| n.index).collect()
+        };
+        let css = |css: &str| Selector {
+            css: Some(css.to_string()),
+            ..Selector::default()
+        };
+        assert_eq!(found(&css(".primary")), [0, 1]);
+        assert_eq!(found(&css("form > button")), [1]);
+        assert!(found(&css(".other")).is_empty());
+        let second = Selector {
+            text: Some("Save".to_string()),
+            index: Some(1),
+            ..css(".primary")
+        };
+        assert_eq!(found(&second), [1]);
+
+        let sized = |width, height, tolerance| Selector {
+            width,
+            height,
+            tolerance,
+            ..Selector::default()
+        };
+        assert_eq!(found(&sized(Some(100), None, None)), [0, 2]);
+        assert_eq!(found(&sized(Some(110), Some(44), Some(10))), [0, 1, 2]);
+        assert_eq!(found(&sized(Some(44), Some(44), None)), [3]);
+        assert!(found(&sized(Some(110), None, Some(9))).is_empty());
+        assert!(found(&sized(None, Some(45), None)).is_empty());
+
+        let traits = |names: &str| Selector {
+            traits: Some(names.to_string()),
+            ..Selector::default()
+        };
+        assert_eq!(found(&traits("button")), [0, 1]);
+        assert_eq!(found(&traits("text, link")), [2]);
+        assert_eq!(found(&traits("image square")), [3]);
+        let combined = Selector {
+            width: Some(120),
+            ..traits("button")
+        };
+        assert_eq!(found(&combined), [1]);
+        assert!(matches!(
+            CompiledSelector::compile(&traits("buton")),
+            Err(SelectorError::InvalidTraits(_))
+        ));
+    }
+
+    #[test]
+    fn only_css_finds_the_nodes_that_are_there_for_css() {
+        let node = |index: usize, parent_index, identifier: &str, css: &[&str]| UiNode {
+            index,
+            parent_index,
+            identifier: identifier.to_string(),
+            css_matches: css.iter().map(ToString::to_string).collect(),
+            css_only: !css.is_empty(),
+            ..UiNode::default()
+        };
+        let nodes = [
+            node(0, None, "page", &[]),
+            node(1, Some(0), "decoration", &["#decoration"]),
+            node(2, Some(1), "save", &[]),
+        ];
+        let found = |selector: &Selector| -> Vec<usize> {
+            let compiled = CompiledSelector::compile_for(selector, "web").unwrap();
+            compiled.match_all(&nodes).iter().map(|n| n.index).collect()
+        };
+        let css = Selector {
+            css: Some("#decoration".to_string()),
+            ..Selector::default()
+        };
+        assert_eq!(found(&css), [1]);
+        assert!(found(&Selector::by_id("decoration")).is_empty());
+        let both = Selector {
+            css: css.css.clone(),
+            ..Selector::by_id("decoration")
+        };
+        assert_eq!(found(&both), [1]);
+        // It does not come between a parent and its child either.
+        let parent = Selector {
+            contains_child: Some(Box::new(Selector::by_id("save"))),
+            ..Selector::default()
+        };
+        assert_eq!(found(&parent), [0]);
+        let inside = Selector {
+            child_of: Some(Box::new(css)),
+            ..Selector::default()
+        };
+        assert_eq!(found(&inside), [2]);
+    }
+
+    #[test]
+    fn css_is_refused_on_native_platforms_also_when_nested() {
+        let css = Selector {
+            css: Some("#save".to_string()),
+            ..Selector::default()
+        };
+        let nested = Selector {
+            below: Some(Box::new(css.clone())),
+            ..Selector::by_id("row")
+        };
+        assert_eq!(nested.css_queries(), ["#save"]);
+        for selector in [&css, &nested] {
+            assert!(selector.uses_unhashed_fields());
+            assert!(!selector.is_simple_literal_for_server_wait());
+            for (platform, name) in [("ios", "iOS"), ("android", "Android")] {
+                let err = CompiledSelector::compile_for(selector, platform).unwrap_err();
+                assert!(err.to_string().contains(name), "{err}");
+                assert!(err.to_string().contains("only work on web"), "{err}");
+            }
+            assert!(CompiledSelector::compile_for(selector, "web").is_ok());
         }
     }
 
@@ -1663,6 +1967,30 @@ mod tests {
                 assert_eq!(matches(Pixels, Tree), nth < 2, "{platform} {nth}");
             }
         }
+    }
+
+    #[test]
+    fn the_title_of_a_native_bar_is_a_header() {
+        let node = |index, parent_index, element_type: &str| UiNode {
+            index,
+            parent_index,
+            element_type: element_type.to_string(),
+            label: "Settings".to_string(),
+            ..UiNode::default()
+        };
+        let nodes = [
+            node(0, None, "NavigationBar"),
+            node(1, Some(0), "StaticText"),
+            node(2, Some(0), "Button"),
+            node(3, None, "StaticText"),
+        ];
+        let header = Selector {
+            traits: Some("header".to_string()),
+            ..Selector::by_text("Settings")
+        };
+        let compiled = CompiledSelector::compile_for(&header, "ios").unwrap();
+        let found: Vec<usize> = compiled.match_all(&nodes).iter().map(|n| n.index).collect();
+        assert_eq!(found, [1]);
     }
 
     #[test]

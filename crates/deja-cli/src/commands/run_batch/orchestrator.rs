@@ -11,7 +11,7 @@ use deja_core::{
     ArtifactKind, CoreError, Goal, RunArtifact, WALK_RESULT_SCHEMA_VERSION, normalize_goal,
 };
 use deja_driver_android::validate_serial;
-use deja_driver_ios::validate_udid;
+use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_flow::{BatchJunitCase, FlowFrontmatter};
 use deja_store::{
     ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601, validate_store_id,
@@ -1408,8 +1408,9 @@ fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<Shar
     for raw in &args.devices {
         let trimmed = raw.trim();
         let canonical_device = if config.platform == "ios" {
-            validate_udid(trimmed).map_err(|err| {
-                format!("iOS `--devices` entry must be an explicit simulator UDID (got {trimmed:?}): {err}")
+            validate_udid(trimmed).map_err(|err| match err {
+                IosDriverError::PhysicalDevice(message) => message,
+                err => format!("iOS `--devices` entry must be an explicit simulator UDID (got {trimmed:?}): {err}"),
             })?
         } else if config.platform == "android" {
             validate_serial(trimmed).map_err(|err| {

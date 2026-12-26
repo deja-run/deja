@@ -5,10 +5,7 @@ use deja_driver_ios::{
     TapRequest, TextMatchMode, TypeRequest, WaitForSelectorRequest, WarmupRequest,
     compute_hierarchy_hash, find_xcodebuild_test_pids_for_udid, send_sigterm_to_pid, validate_udid,
 };
-use deja_flow::{
-    DriverCapability, DriverError, FlowExecutionConfig, FlowExecutor, PlatformDriver,
-    StepFailureKind,
-};
+use deja_flow::{DriverError, FlowExecutionConfig, FlowExecutor, PlatformDriver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -1618,27 +1615,12 @@ async fn flow_executor_drives_deja_fixture_end_to_end_and_reuses_warm_session() 
         shot_bytes.len()
     );
 
-    // 6. Fail-closed `back` -> UnsupportedCapability (both through FlowExecutor and direct driver).
-    let back_yaml = "appId: dev.deja.ios.checkout\n---\n- back\n";
+    // 6. `back` on the first screen of an app does nothing.
+    let back_yaml = "appId: dev.deja.ios.checkout\n---\n- back\n- pressKey: Back\n";
     let back_outcome = flow2_executor
         .execute_yaml(&driver, back_yaml, &cancel)
         .await;
-    assert!(!back_outcome.passed);
-    assert_eq!(
-        back_outcome.failed_step.as_ref().map(|s| s.kind),
-        Some(StepFailureKind::UnsupportedCapability)
-    );
-    assert_eq!(
-        back_outcome.failure.as_ref().map(|f| f.category),
-        Some(FailureCategory::Runner)
-    );
-    match driver.back(FIXTURE_BUNDLE_ID, &cancel).await {
-        Err(DriverError::Unsupported(u)) => {
-            assert_eq!(u.platform, "ios");
-            assert_eq!(u.capability, DriverCapability::SystemBack);
-        }
-        other => panic!("expected direct driver.back() Unsupported(SystemBack), got {other:?}"),
-    }
+    assert!(back_outcome.passed, "{:?}", back_outcome.failed_step);
 
     // 7. Missing assertion -> FailureCategory::ProductAssertion with non-empty VisibleContext.
     let mut miss_cfg = FlowExecutionConfig::new(flow2_ws.path().to_path_buf());

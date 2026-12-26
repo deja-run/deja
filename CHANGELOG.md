@@ -6,6 +6,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
+- [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
+- A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
 - `deja shots` can check for visual regressions: `--fail-on-diff` exits `1` if a screenshot differs from `--baseline` by more than `--threshold` percent of its pixels, has another size, or has no baseline. `--pixel-tolerance` sets how much a color channel may differ. The contact sheet shows pass or fail and the old screenshot, the new one and the changed pixels in red, which are also saved as PNG files in `diff/`.
 - `deja shots --themes` also works on Android (night mode) and the web (`prefers-color-scheme`), and `--status-bar-clean` on Android (demo mode). The device gets its settings back afterwards. `--clean-status-bar` is another name for that option.
 - `assertScreenshot` compares the screen with a PNG next to the flow. It takes `thresholdPercentage`, as in Maestro, or `maxDiffPercent`. A difference is a product assertion failure, which `deja heal` never repairs, and the failure evidence has the screen and the changed pixels. The baseline is part of the flow's hash. `cropOn` is not supported.
@@ -31,9 +34,23 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - MCP tools `deja_test`, `deja_shots`, `deja_stats`, `deja_gate` and `deja_net`. They follow the same rules as the others: one app, one device, redacted answers, and they can be cancelled.
 - Optional signed receipts: `deja verify keygen` creates an Ed25519 key pair, `deja verify --sign-key` (or `DEJA_VERIFY_SIGNING_KEY`) signs, and `--check` with `--verify-key` and `--require-signed` verifies. Without a key, receipts have an integrity digest only, as before. Older versions cannot check signed receipts.
 - `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
+- Selectors: `css` (Web only), `width`, `height` and `tolerance`, and `traits` such as `button`, `header`, `search-field` or `disabled`.
+- Scripts: `faker` makes test data, the same each time after `faker.seed(n)`. `multipartForm` in `http.post`, `http.put` and `http.request` uploads fields and files from the workspace.
+- Web: `--device-profile iphone-15`, `pixel-8` or `ipad` emulates a phone or tablet. In the config, `deviceProfile`, `mobile`, `deviceScaleFactor`, `hasTouch` and `userAgent` do the same.
+- Web: `--allow-remote-url` or `allowRemoteUrl: true` lets flows open sites that are not on this computer, such as a staging server. Without it, only loopback URLs work, as before. Such runs use no checkpoints, and `deja gate` only accepts them with the same setting.
+- iOS: `back` and `pressKey: Back` tap the back button or swipe from the left edge. `openLink` accepts `autoVerify: true`, confirms the system's question and waits for the app.
+- Key shortcuts can be written as `pressKey: cmd+a`. Key modifiers now work on iOS too.
+- `deja doctor` lists connected iPhones and iPads. If you target one, Déjà explains what physical devices still need, instead of calling it an invalid simulator.
+
+### Changed
+
+- CI also runs on macOS for changes to the CLI, flow, store, core, MCP and explore crates.
 
 ### Fixed
 
+- Web: if the first Chromium that Déjà finds does not start, it tries the next one, and records the version of the one that runs. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
+- A goal with a line break, U+0085 or another control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
+- The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
 - Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.
 - Android: `copyTextFrom` copies the text of an element that also has a content description or a hint. Before, it copied one of those.
 

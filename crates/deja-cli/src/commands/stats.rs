@@ -210,12 +210,18 @@ pub fn run(
             &serde_json::to_string_pretty(&redaction.redact_json(&payload)).expect("stats JSON"),
         );
     } else {
+        for goal in &mut goals {
+            goal.goal = redaction.redact_line(&goal.goal);
+        }
+        for step in &mut steps {
+            step.goal = redaction.redact_line(&step.goal);
+        }
         for line in human_lines(&goals, &steps, args.days) {
             deps.output.writeln_stdout(&redaction.redact_str(&line));
         }
         if has_budget {
             for check in &mut checks {
-                check.goal = redaction.redact_str(&check.goal);
+                check.goal = redaction.redact_line(&check.goal);
             }
             for line in budget_lines(&checks, budgets) {
                 deps.output.writeln_stdout(&line);

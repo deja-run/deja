@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use deja_flow::{ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse};
+use deja_flow::{
+    ScriptFormField, ScriptFormValue, ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse,
+};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use tokio_util::sync::CancellationToken;
@@ -45,7 +47,15 @@ impl ScriptHttpClient for ReqwestScriptHttpClient {
 
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| "the method is invalid".to_string())?;
-        let headers = header_map(&request.headers).map_err(|err| fail(&err))?;
+        let mut headers = header_map(&request.headers).map_err(|err| fail(&err))?;
+        let body = if request.form.is_empty() {
+            request.body.clone().map(String::into_bytes)
+        } else {
+            let (content_type, body) = encode_form(&request.form).map_err(|err| fail(&err))?;
+            // Only this one has the right boundary.
+            headers.insert(CONTENT_TYPE, content_type);
+            Some(body)
+        };
         let client = self.client().map_err(|err| fail(&err))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -58,7 +68,7 @@ impl ScriptHttpClient for ReqwestScriptHttpClient {
                     () = cancel.cancelled() => Err("cancelled".to_string()),
                     result = tokio::time::timeout(
                         REQUEST_TIMEOUT,
-                        send_following_redirects(client, method, url, headers, request.body.clone()),
+                        send_following_redirects(client, method, url, headers, body),
                     ) => result.unwrap_or_else(|_| {
                         Err(format!("no complete response within {} s", REQUEST_TIMEOUT.as_secs()))
                     }),
@@ -117,12 +127,112 @@ fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, String> {
     Ok(map)
 }
 
+/// The `Content-Type` and the bytes of a `multipart/form-data` body.
+fn encode_form(form: &[ScriptFormField]) -> Result<(HeaderValue, Vec<u8>), String> {
+    // The same form has to give the same body, or a replayed run does not find its recorded response. The
+    // recording hashes the body without its secrets, so the boundary must not depend on the values either.
+    // It only changes if it occurs in one of them: a file could even hold an old request.
+    let boundary = (0_u64..)
+        .map(|number| format!("deja-form-boundary-{number:016x}"))
+        .find(|boundary| {
+            !form.iter().any(|field| {
+                let bytes = match &field.value {
+                    ScriptFormValue::Text(text) => text.as_bytes(),
+                    ScriptFormValue::File { bytes, .. } => bytes,
+                };
+                bytes
+                    .windows(boundary.len())
+                    .any(|part| part == boundary.as_bytes())
+            })
+        })
+        .ok_or("the form is invalid")?;
+
+    // As browsers do it.
+    let quoted = |name: &str| {
+        name.replace('\r', "%0D")
+            .replace('\n', "%0A")
+            .replace('"', "%22")
+    };
+    let mut body = Vec::new();
+    for field in form {
+        let name = quoted(&field.name);
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes(),
+        );
+        match &field.value {
+            ScriptFormValue::Text(text) => {
+                body.extend_from_slice(b"\r\n\r\n");
+                body.extend_from_slice(text.as_bytes());
+            }
+            ScriptFormValue::File {
+                file_name,
+                media_type,
+                bytes,
+            } => {
+                let media_type = media_type
+                    .as_deref()
+                    .unwrap_or_else(|| media_type_of(file_name));
+                if !is_media_type(media_type) {
+                    return Err("a mediaType in multipartForm is invalid".to_string());
+                }
+                let file_name = quoted(file_name);
+                body.extend_from_slice(
+                    format!("; filename=\"{file_name}\"\r\nContent-Type: {media_type}\r\n\r\n")
+                        .as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+            }
+        }
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let content_type = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
+        .map_err(|_| "the form is invalid".to_string())?;
+    Ok((content_type, body))
+}
+
+/// `type/subtype`, maybe with parameters. No control characters, which could start another header.
+fn is_media_type(media_type: &str) -> bool {
+    let is_token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    media_type.bytes().all(|b| matches!(b, b' '..=b'~'))
+        && media_type
+            .split(';')
+            .next()
+            .and_then(|kind| kind.trim().split_once('/'))
+            .is_some_and(|(kind, subtype)| is_token(kind) && is_token(subtype))
+}
+
+fn media_type_of(file_name: &str) -> &'static str {
+    let extension = file_name.rsplit_once('.').map(|(_, extension)| extension);
+    match extension.unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 async fn send_following_redirects(
     client: &Client,
     mut method: Method,
     mut url: Url,
     mut headers: HeaderMap,
-    mut body: Option<String>,
+    mut body: Option<Vec<u8>>,
 ) -> Result<ScriptHttpResponse, String> {
     for _ in 0..=MAX_REDIRECTS {
         let mut request = client
@@ -284,6 +394,7 @@ mod tests {
                 ("X-Api-Key".to_string(), "header-secret".to_string()),
             ],
             body: body.map(str::to_string),
+            form: Vec::new(),
         }
     }
 
@@ -308,6 +419,90 @@ mod tests {
         assert!(sent.starts_with("PUT /a?b=c HTTP/1.1\r\n"), "{sent}");
         assert!(sent.contains("x-api-key: header-secret\r\n"), "{sent}");
         assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
+    }
+
+    #[test]
+    fn the_same_form_always_gives_the_same_body() {
+        let form = |text: &str, bytes: &[u8]| {
+            vec![
+                ScriptFormField {
+                    name: "token".to_string(),
+                    value: ScriptFormValue::Text(text.to_string()),
+                },
+                ScriptFormField {
+                    name: "file".to_string(),
+                    value: ScriptFormValue::File {
+                        file_name: "a.bin".to_string(),
+                        media_type: None,
+                        bytes: bytes.to_vec(),
+                    },
+                },
+            ]
+        };
+        let first = encode_form(&form("one", b"x")).unwrap();
+        assert_eq!(encode_form(&form("one", b"x")).unwrap(), first);
+        // Another secret, which a recording leaves out, does not change the rest.
+        let other = encode_form(&form("two", b"x")).unwrap();
+        assert_eq!(other.0, first.0);
+
+        // An old request in a file does not end the part.
+        let nested = encode_form(&form("one", &first.1)).unwrap();
+        assert_ne!(nested.0, first.0);
+        assert_eq!(encode_form(&form("one", &first.1)).unwrap(), nested);
+    }
+
+    #[test]
+    fn a_form_is_sent_as_multipart() {
+        let (origin, requests) = serve(vec![reply("200 OK", "", "")]);
+        let mut upload = request("POST", format!("{origin}/upload"), None);
+        upload
+            .headers
+            .push(("Content-Type".to_string(), "text/plain".to_string()));
+        upload.form = vec![
+            ScriptFormField {
+                name: "a\"\r\nX: 1".to_string(),
+                value: ScriptFormValue::Text("caf\u{e9}\r\n".to_string()),
+            },
+            ScriptFormField {
+                name: "file".to_string(),
+                value: ScriptFormValue::File {
+                    file_name: "notes.TXT".to_string(),
+                    media_type: None,
+                    bytes: b"hello".to_vec(),
+                },
+            },
+        ];
+        assert_eq!(send(&upload).unwrap().status, 200);
+        let sent = requests.recv().unwrap();
+        let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+        let types: Vec<&str> = head
+            .lines()
+            .filter_map(|line| line.strip_prefix("content-type: "))
+            .collect();
+        let [content_type] = types[..] else {
+            panic!("{head}");
+        };
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"a%22%0D%0AX: 1\"\r\n\r\n\
+                 caf\u{e9}\r\n\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.TXT\"\r\n\
+                 Content-Type: text/plain\r\n\r\nhello\r\n--{boundary}--\r\n"
+            )
+        );
+
+        for wrong in ["png", "image/", "image/png\r\nX: 1", "caf\u{e9}/x"] {
+            let ScriptFormValue::File { media_type, .. } = &mut upload.form[1].value else {
+                unreachable!();
+            };
+            *media_type = Some(wrong.to_string());
+            let err = send(&upload).unwrap_err();
+            assert!(err.contains("mediaType"), "{err}");
+        }
     }
 
     #[test]

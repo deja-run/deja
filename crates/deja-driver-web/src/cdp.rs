@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
 
 use crate::driver::storage_state::http_origin;
+use crate::emulation::WebEmulation;
 use crate::error::{Result, WebDriverError};
 use crate::input::ScreenSize;
 
@@ -962,6 +963,7 @@ pub(crate) async fn create_isolated_context_and_page(
     cdp: &CdpClient,
     proxy_server: Option<&str>,
     screen_size: ScreenSize,
+    emulation: &WebEmulation,
     disable_animations: bool,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -998,6 +1000,7 @@ pub(crate) async fn create_isolated_context_and_page(
         cdp,
         &browser_context_id,
         screen_size,
+        emulation,
         disable_animations,
         timeout,
         cancel,
@@ -1018,6 +1021,7 @@ pub(crate) async fn create_and_attach_page_in_context(
     cdp: &CdpClient,
     browser_context_id: &str,
     screen_size: ScreenSize,
+    emulation: &WebEmulation,
     disable_animations: bool,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -1072,6 +1076,7 @@ pub(crate) async fn create_and_attach_page_in_context(
         cdp,
         &session_id,
         screen_size,
+        emulation,
         disable_animations,
         timeout,
         cancel,
@@ -1085,6 +1090,7 @@ async fn configure_page_session(
     cdp: &CdpClient,
     session_id: &str,
     screen_size: ScreenSize,
+    emulation: &WebEmulation,
     disable_animations: bool,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -1114,16 +1120,16 @@ async fn configure_page_session(
         .call_session(
             session_id,
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": screen_size.width,
-                "height": screen_size.height,
-                "deviceScaleFactor": 1,
-                "mobile": false,
-            }),
+            emulation.metrics(screen_size.width, screen_size.height),
             timeout,
             cancel,
         )
         .await?;
+    for (method, params) in emulation.page_calls() {
+        let _ = cdp
+            .call_session(session_id, method, params, timeout, cancel)
+            .await?;
+    }
     if disable_animations {
         let _ = cdp
             .call_session(

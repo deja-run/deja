@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,10 +32,12 @@ use boa_engine::{
     Source,
 };
 use deja_core::{ProviderKeyRedactor, secret_floor};
+use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::executor::MAX_INTERPOLATED_BYTES;
+use crate::executor::{MAX_INTERPOLATED_BYTES, read_workspace_file};
+use crate::random::{CITIES, FIRST_NAMES, LAST_NAMES, Random};
 
 /// Default time one script may run. Waiting for HTTP responses does not count.
 pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,6 +46,8 @@ pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_WAIT_LIMIT: Duration = Duration::from_secs(120);
 /// Requests one script may send.
 const MAX_HTTP_REQUESTS: usize = 100;
+/// All files of one `multipartForm` together.
+const MAX_FORM_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// How long after its time limit a script that does not stop is abandoned.
 const ABANDON_GRACE: Duration = Duration::from_secs(1);
 
@@ -77,6 +81,7 @@ const OMITTED_DIAGNOSTIC: &str = "script diagnostic omitted: output was deleted,
     Proxy, a getter, or too many values, so it cannot be scanned for secrets without side effects";
 
 const PRELUDE: &str = include_str!("js_prelude.js");
+const FAKER: &str = include_str!("js_faker.js");
 
 /// Globals that a flow variable with the same name does not replace.
 const RESERVED_GLOBALS: &[&str] = &[
@@ -85,6 +90,7 @@ const RESERVED_GLOBALS: &[&str] = &[
     "http",
     "json",
     "console",
+    "faker",
     "relativePoint",
     "globalThis",
 ];
@@ -97,6 +103,26 @@ pub struct ScriptHttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// The fields of a `multipart/form-data` body. There is no `body` then.
+    pub form: Vec<ScriptFormField>,
+}
+
+/// One field of the `multipartForm` of a request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScriptFormField {
+    pub name: String,
+    pub value: ScriptFormValue,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ScriptFormValue {
+    Text(String),
+    File {
+        /// Without its folder.
+        file_name: String,
+        media_type: Option<String>,
+        bytes: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for ScriptHttpRequest {
@@ -240,6 +266,15 @@ pub(crate) struct ScriptInput<'a> {
     pub app_id: Option<&'a str>,
     /// `false` when only the effects of the script matter. The value is then empty.
     pub needs_value: bool,
+    pub files: ScriptFiles,
+}
+
+/// The files that a script may send in a form.
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptFiles {
+    pub canonical_workspace: PathBuf,
+    /// Relative paths start here.
+    pub base_dir: PathBuf,
 }
 
 /// What one evaluation produced. `logs` are not redacted yet.
@@ -254,6 +289,8 @@ pub(crate) struct ScriptRuntime {
     http: Arc<dyn ScriptHttpClient>,
     timeout: Duration,
     secrets: RuntimeSecrets,
+    /// Makes the values of `faker` the same in every run.
+    seed: Option<u64>,
     engine: EngineState,
     /// Text from `copyTextFrom` or `setClipboard`, which scripts see as `maestro.copiedText`.
     pub copied_text: Option<String>,
@@ -274,6 +311,7 @@ struct Job {
     app_id: Option<String>,
     copied_text: Option<String>,
     needs_value: bool,
+    files: ScriptFiles,
     limits: JobLimits,
     reply: oneshot::Sender<Reply>,
 }
@@ -296,11 +334,13 @@ impl ScriptRuntime {
         http: Arc<dyn ScriptHttpClient>,
         timeout: Duration,
         secrets: RuntimeSecrets,
+        seed: Option<u64>,
     ) -> Self {
         Self {
             http,
             timeout,
             secrets,
+            seed,
             engine: EngineState::NotStarted,
             copied_text: None,
         }
@@ -329,6 +369,7 @@ impl ScriptRuntime {
             app_id: input.app_id.map(str::to_string),
             copied_text: self.copied_text.clone(),
             needs_value: input.needs_value,
+            files: input.files,
             limits: limits.clone(),
             reply: reply_to,
         };
@@ -373,7 +414,7 @@ impl ScriptRuntime {
 
     fn submit(&mut self, job: Job) -> Result<(), ScriptError> {
         if matches!(self.engine, EngineState::NotStarted) {
-            self.engine = EngineState::Running(start_engine(Arc::clone(&self.http))?);
+            self.engine = EngineState::Running(start_engine(Arc::clone(&self.http), self.seed)?);
         }
         let stopped = || {
             ScriptError::Limit(
@@ -473,7 +514,10 @@ impl Drop for EngineSlot {
     }
 }
 
-fn start_engine(http: Arc<dyn ScriptHttpClient>) -> Result<mpsc::Sender<Job>, ScriptError> {
+fn start_engine(
+    http: Arc<dyn ScriptHttpClient>,
+    seed: Option<u64>,
+) -> Result<mpsc::Sender<Job>, ScriptError> {
     let slot = EngineSlot::take()
         .ok_or_else(|| ScriptError::Limit("too many scripts are still running".to_string()))?;
     let (jobs, queue) = mpsc::channel::<Job>();
@@ -482,17 +526,19 @@ fn start_engine(http: Arc<dyn ScriptHttpClient>) -> Result<mpsc::Sender<Job>, Sc
         .stack_size(STACK_BYTES)
         .spawn(move || {
             let _slot = slot;
-            run_engine(&http, &queue);
+            run_engine(&http, Random::new(seed), &queue);
         })
         .map_err(|err| ScriptError::Limit(format!("cannot start the script engine: {err}")))?;
     Ok(jobs)
 }
 
-fn run_engine(http: &Arc<dyn ScriptHttpClient>, queue: &mpsc::Receiver<Job>) {
+fn run_engine(http: &Arc<dyn ScriptHttpClient>, mut random: Random, queue: &mpsc::Receiver<Job>) {
     let mut engine = Engine::new();
     while let Ok(job) = queue.recv() {
         HOST.set(Some(Host {
             http: Arc::clone(http),
+            files: job.files.clone(),
+            random: random.clone(),
             limits: job.limits.clone(),
             requests: 0,
             logs: Vec::new(),
@@ -505,6 +551,7 @@ fn run_engine(http: &Arc<dyn ScriptHttpClient>, queue: &mpsc::Receiver<Job>) {
         };
         let host = HOST.take();
         let (mut logs, secrets, incomplete_scan) = host.map_or_else(Default::default, |host| {
+            random = host.random;
             (host.logs, host.secrets, host.incomplete_scan)
         });
         if incomplete_scan && !logs.is_empty() {
@@ -526,6 +573,9 @@ fn run_engine(http: &Arc<dyn ScriptHttpClient>, queue: &mpsc::Receiver<Job>) {
 /// What the native functions of the running script need.
 struct Host {
     http: Arc<dyn ScriptHttpClient>,
+    files: ScriptFiles,
+    /// Where `faker` gets its values from.
+    random: Random,
     limits: JobLimits,
     requests: usize,
     logs: Vec<String>,
@@ -678,6 +728,23 @@ impl Engine {
         let functions = [native(console_log, context), native(http_send, context)];
         if let Some(install) = prelude.as_object() {
             install.call(&JsValue::undefined(), &functions, context)?;
+        }
+        // Most scripts do not need it, so they do not wait for it either.
+        if job.source.contains("faker") {
+            let names =
+                serde_json::json!({"first": FIRST_NAMES, "last": LAST_NAMES, "cities": CITIES});
+            let args = [
+                native(next_random, context),
+                JsString::from(names.to_string()).into(),
+            ];
+            if let Some(create) = context.eval(Source::from_bytes(FAKER))?.as_object() {
+                let faker = create.call(&JsValue::undefined(), &args, context)?;
+                context.global_object().create_data_property(
+                    JsString::from("faker"),
+                    faker,
+                    context,
+                )?;
+            }
         }
 
         let optional = |text: &Option<String>| {
@@ -888,7 +955,72 @@ fn console_log(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRe
     Ok(JsValue::undefined())
 }
 
-/// `send(method, url, body, ...headerNamesAndValues)`
+/// The next random number between 0 and 1. With an argument, starts again from that seed instead.
+fn next_random(_this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let seed = args.first().and_then(JsValue::as_number);
+    with_host(|host| match seed {
+        Some(seed) => {
+            // The bits, so that every number is another seed. `-0` is `0`.
+            host.random = Random::new(Some((seed + 0.0).to_bits()));
+            JsValue::undefined()
+        }
+        None => host.random.fraction().into(),
+    })
+}
+
+/// A field as `js_prelude.js` passes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFormField {
+    name: String,
+    #[serde(default)]
+    text: String,
+    file_path: Option<String>,
+    media_type: Option<String>,
+}
+
+impl ScriptFiles {
+    fn read_form(&self, json: &str) -> Result<Vec<ScriptFormField>, String> {
+        let fields: Vec<RawFormField> = serde_json::from_str(json)
+            .map_err(|_| "multipartForm has a text that is not valid Unicode".to_string())?;
+        let mut left = MAX_FORM_FILE_BYTES;
+        let mut form = Vec::with_capacity(fields.len());
+        for field in fields {
+            let value = match field.file_path {
+                None => ScriptFormValue::Text(field.text),
+                Some(path) => {
+                    let bytes = read_workspace_file(
+                        &self.canonical_workspace,
+                        &self.base_dir,
+                        &path,
+                        left,
+                        "multipartForm",
+                    )
+                    .map_err(|err| match err.to_string() {
+                        message if message.contains(&path) => message,
+                        message => format!("{message} (`{path}`)"),
+                    })?;
+                    left = left.saturating_sub(bytes.len() as u64);
+                    ScriptFormValue::File {
+                        file_name: Path::new(&path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        media_type: field.media_type,
+                        bytes,
+                    }
+                }
+            };
+            form.push(ScriptFormField {
+                name: field.name,
+                value,
+            });
+        }
+        Ok(form)
+    }
+}
+
+/// `send(method, url, body, form, ...headerNamesAndValues)`
 fn http_send(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let mut texts = Vec::with_capacity(args.len());
     for arg in args {
@@ -903,6 +1035,7 @@ fn http_send(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     let method = next().unwrap_or_default().to_ascii_uppercase();
     let url = next().unwrap_or_default();
     let body = next();
+    let form = next();
     let mut headers = Vec::new();
     while let (Some(name), Some(value)) = (next(), next()) {
         headers.push((name, value));
@@ -912,11 +1045,17 @@ fn http_send(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(error("http: the method is not valid".to_string()).into());
     }
+    let form = match form {
+        Some(form) => with_host(|host| host.files.read_form(&form))?
+            .map_err(|message| error(format!("http: {message}")))?,
+        None => Vec::new(),
+    };
     let request = ScriptHttpRequest {
         method,
         url,
         headers,
         body,
+        form,
     };
     let (client, limits) = with_host(|host| {
         host.requests += 1;
@@ -929,6 +1068,7 @@ fn http_send(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             return Err("http: the script waited too long for responses".to_string());
         }
         host.find_secrets(&request.headers, request.body.as_deref());
+        host.find_form_secrets(&request.form);
         Ok((Arc::clone(&host.http), host.limits.clone()))
     })?
     .map_err(error)?;
@@ -987,6 +1127,17 @@ impl Host {
         }
         if let Some(json) = body.and_then(|body| serde_json::from_str(body).ok()) {
             scan.visit_json(&json, None);
+        }
+        self.secrets.append(&mut scan.found);
+    }
+
+    /// Remembers the texts of secret-named fields.
+    fn find_form_secrets(&mut self, form: &[ScriptFormField]) {
+        let mut scan = SecretScan::default();
+        for field in form {
+            if let ScriptFormValue::Text(text) = &field.value {
+                scan.add(text, secret_floor(&field.name));
+            }
         }
         self.secrets.append(&mut scan.found);
     }
@@ -1169,6 +1320,7 @@ mod tests {
     struct Scripts {
         runtime: ScriptRuntime,
         env: Vec<(String, String)>,
+        files: ScriptFiles,
     }
 
     impl Scripts {
@@ -1178,8 +1330,12 @@ mod tests {
 
         fn with(http: Arc<dyn ScriptHttpClient>, timeout: Duration) -> Self {
             Self {
-                runtime: ScriptRuntime::new(http, timeout, RuntimeSecrets::default()),
+                runtime: ScriptRuntime::new(http, timeout, RuntimeSecrets::default(), Some(1)),
                 env: Vec::new(),
+                files: ScriptFiles {
+                    canonical_workspace: PathBuf::from("/nowhere"),
+                    base_dir: PathBuf::from("/nowhere"),
+                },
             }
         }
 
@@ -1191,6 +1347,7 @@ mod tests {
                 platform: "ios",
                 app_id: Some("dev.deja.checkout"),
                 needs_value: true,
+                files: self.files.clone(),
             };
             self.runtime
                 .evaluate(input, &CancellationToken::new())
@@ -1379,6 +1536,7 @@ mod tests {
                 platform: "ios",
                 app_id: None,
                 needs_value: true,
+                files: js.files.clone(),
             };
             let started = Instant::now();
             let result = js.runtime.evaluate(input, &cancel).await.result;
@@ -1442,6 +1600,7 @@ mod tests {
                 url: "https://example.com/a".to_string(),
                 headers: vec![("A".to_string(), "1".to_string())],
                 body: Some("b".to_string()),
+                form: Vec::new(),
             }
         );
         assert_eq!(requests[1].method, "PATCH");
@@ -1450,13 +1609,158 @@ mod tests {
 
         js.failure("http.post('https://example.com', {body: {}})")
             .await;
-        js.failure("http.post('https://example.com', {multipartForm: {}})")
-            .await;
+        for wrong in [
+            "multipartForm: {}",
+            "multipartForm: 'a=b'",
+            "multipartForm: {a: {}}",
+            "multipartForm: {a: '1'}, body: 'b'",
+        ] {
+            let wrong = js
+                .failure(&format!("http.post('https://example.com', {{{wrong}}})"))
+                .await;
+            assert!(wrong.contains("multipartForm"), "{wrong}");
+        }
         js.failure("http.get()").await;
         js.failure("http.request('https://example.com', {method: 'A B'})")
             .await;
         let many = "for (let i = 0; i < 200; i++) http.get('https://example.com')";
         assert!(js.failure(many).await.contains("at most 100 requests"));
+    }
+
+    #[tokio::test]
+    async fn a_multipart_form_has_texts_and_files_of_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("deja-form-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ws/flows")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        std::fs::write(root.join("outside.txt"), "private").unwrap();
+        std::fs::write(root.join("ws/logo.png"), b"\x89PNG").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside.txt"), root.join("ws/link.txt")).unwrap();
+
+        let http = Arc::new(FakeHttp::default());
+        let mut js = Scripts::with(http.clone(), DEFAULT_SCRIPT_TIMEOUT);
+        js.files = ScriptFiles {
+            canonical_workspace: root.join("ws"),
+            base_dir: root.join("ws/flows"),
+        };
+        js.text(
+            "http.post('https://example.com', {multipartForm: {count: 2, password: 'hunter2-hunter2', \
+             none: null, logo: {filePath: '../logo.png', mediaType: 'image/png'}}})",
+        )
+        .await;
+        let requests = std::mem::take(&mut *http.requests.lock().unwrap());
+        let text = |name: &str, text: &str| ScriptFormField {
+            name: name.to_string(),
+            value: ScriptFormValue::Text(text.to_string()),
+        };
+        assert!(requests[0].body.is_none());
+        assert!(
+            requests[0].form
+                == [
+                    text("count", "2"),
+                    text("password", "hunter2-hunter2"),
+                    ScriptFormField {
+                        name: "logo".to_string(),
+                        value: ScriptFormValue::File {
+                            file_name: "logo.png".to_string(),
+                            media_type: Some("image/png".to_string()),
+                            bytes: b"\x89PNG".to_vec(),
+                        },
+                    },
+                ]
+        );
+        assert!(!format!("{requests:?}").contains("hunter2"));
+        assert!(js.runtime.secrets.values().contains("hunter2-hunter2"));
+
+        for path in [
+            "../../outside.txt",
+            "/etc/hosts",
+            "../link.txt",
+            "../missing.png",
+            "..",
+        ] {
+            let message = js
+                .failure(&format!(
+                    "http.post('https://example.com', {{multipartForm: {{f: {{filePath: '{path}'}}}}}})"
+                ))
+                .await;
+            assert!(message.contains(path), "{message}");
+            assert!(!message.contains(&*root.to_string_lossy()), "{message}");
+        }
+        assert!(http.requests.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn faker_makes_values_that_a_seed_repeats() {
+        let mut js = Scripts::new();
+        for (source, pattern) in [
+            (
+                "faker.internet.email()",
+                r"^[a-z]+\.[a-z]+\d+@example\.com$",
+            ),
+            (
+                "faker.internet.email('Ann', 'O\\'Neil')",
+                r"^ann\.oneil\d+@example\.com$",
+            ),
+            ("faker.internet.userName()", r"^[a-z]+\.[a-z]+\d+$"),
+            ("faker.person.firstName()", r"^[A-Z][a-z]+$"),
+            ("faker.person.lastName()", r"^[A-Z][a-z]+$"),
+            ("faker.person.fullName()", r"^[A-Z][a-z]+ [A-Z][a-z]+$"),
+            ("faker.name.findName()", r"^[A-Z][a-z]+ [A-Z][a-z]+$"),
+            (
+                "faker.name.firstName() + faker.name.lastName()",
+                r"^[A-Za-z]+$",
+            ),
+            ("faker.phone.number()", r"^\+1-\d{3}-555-01\d\d$"),
+            ("faker.phone.number('##-#')", r"^\d\d-\d$"),
+            ("faker.string.alphanumeric(12)", r"^[A-Za-z0-9]{12}$"),
+            (
+                "faker.string.alphanumeric({length: 3})",
+                r"^[A-Za-z0-9]{3}$",
+            ),
+            (
+                "faker.string.uuid()",
+                r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+            ),
+            ("faker.number.int({min: 3, max: 5})", r"^[345]$"),
+            ("faker.number.int(1)", r"^[01]$"),
+            ("faker.number.int()", r"^\d+$"),
+            ("faker.lorem.words(4)", r"^[a-z]+( [a-z]+){3}$"),
+            ("faker.lorem.sentence()", r"^[A-Z][a-z]*( [a-z]+){2,9}\.$"),
+            ("faker.address.city()", r"^[A-Z][a-z]+$"),
+            ("faker.location.city()", r"^[A-Z][a-z]+$"),
+            ("faker.address.zipCode()", r"^\d{5}$"),
+            ("faker.helpers.arrayElement(['a'])", "^a$"),
+        ] {
+            let value = js.text(source).await;
+            let pattern = regex::Regex::new(pattern).unwrap();
+            assert!(pattern.is_match(&value), "{source}: {value}");
+        }
+
+        // Every use goes on where the last one stopped, also in another script.
+        let uuid = "faker.string.uuid()";
+        let first = js.text(uuid).await;
+        assert_ne!(js.text(uuid).await, first);
+        js.text("faker.seed(42)").await;
+        let seeded = js.text(uuid).await;
+        assert_eq!(js.text(&format!("faker.seed(42); {uuid}")).await, seeded);
+        assert_ne!(js.text(&format!("faker.seed(43); {uuid}")).await, seeded);
+        // The seed of the run decides without `faker.seed`.
+        assert_eq!(
+            Scripts::new().text(uuid).await,
+            Scripts::new().text(uuid).await
+        );
+
+        for wrong in [
+            "faker.number.int({min: 2, max: 1})",
+            "faker.string.alphanumeric(-1)",
+            "faker.lorem.words(1e9)",
+            "faker.seed('x')",
+            "faker.helpers.arrayElement([])",
+        ] {
+            assert!(js.failure(wrong).await.contains("faker"), "{wrong}");
+        }
     }
 
     #[tokio::test]

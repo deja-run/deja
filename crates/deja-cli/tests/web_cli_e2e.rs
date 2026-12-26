@@ -16,7 +16,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-const SANITIZED_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(unix)]
+#[path = "support/parity.rs"]
+mod parity;
+
+#[cfg(unix)]
+use parity::clean_path;
+
+#[cfg(not(unix))]
+fn clean_path() -> &'static str {
+    ""
+}
+
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'";
 
 struct TempDirGuard {
@@ -146,7 +157,17 @@ fn handle_http_conn(mut stream: TcpStream, root: &Path, order_number: &Arc<Mutex
     let pathname = raw_target.split(['?', '#']).next().unwrap_or("/");
 
     if pathname == "/api/order" {
-        let ord = order_number.lock().unwrap().clone();
+        let ord = {
+            let mut order = order_number.lock().unwrap();
+            // `A|B` is `A` for one request, then `B`.
+            match order.split_once('|').map(|(a, b)| (a.into(), b.into())) {
+                Some((first, rest)) => {
+                    *order = rest;
+                    first
+                }
+                None => order.clone(),
+            }
+        };
         let body = format!(r#"{{"orderNumber":"{ord}"}}"#);
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -210,7 +231,7 @@ fn run_deja(ws: &Path, tmp_dir: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
     cmd.current_dir(ws)
         .args(args)
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", clean_path())
         .env("TMPDIR", tmp_dir)
         .env("DEJA_NO_DAEMON", "1")
         .env_remove("DEJA_MAESTRO")
@@ -235,7 +256,7 @@ fn run_deja_with_daemon(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
     cmd.current_dir(ws)
         .args(args)
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", clean_path())
         .env("TMPDIR", tmp_dir)
         .env("DEJA_DAEMON_DIR", daemon_dir)
         .env_remove("DEJA_NO_DAEMON")
@@ -255,10 +276,10 @@ fn run_deja_with_daemon(
 #[ignore = "requires live local Chromium / Google Chrome binary"]
 fn live_web_cli_end_to_end_lifecycle_without_maestro_node_or_playwright() {
     // Confirm Maestro, Node, and Playwright are absent on the sanitized PATH.
-    for tool in ["maestro", "node", "playwright"] {
+    for tool in ["maestro", "java", "bun", "node", "playwright"] {
         let which = Command::new("/usr/bin/which")
             .arg(tool)
-            .env("PATH", SANITIZED_SYSTEM_PATH)
+            .env("PATH", clean_path())
             .output()
             .expect("which");
         assert!(
@@ -601,7 +622,7 @@ async fn live_web_dom_ancestor_opacity_and_clipped_visible_frame_in_chromium() {
     });
 
     let mut env = BTreeMap::new();
-    env.insert("PATH".to_string(), SANITIZED_SYSTEM_PATH.to_string());
+    env.insert("PATH".to_string(), clean_path().to_string());
     if let Ok(c) = std::env::var("DEJA_CHROME") {
         env.insert("DEJA_CHROME".to_string(), c);
     }
@@ -789,7 +810,7 @@ async fn live_web_typed_text_is_only_ever_a_value() {
     let server = FixtureWebServer::start(ws.path().to_path_buf(), "WC-1001");
     let url = format!("http://127.0.0.1:{}/", server.port());
 
-    let mut env = BTreeMap::from([("PATH".to_string(), SANITIZED_SYSTEM_PATH.to_string())]);
+    let mut env = BTreeMap::from([("PATH".to_string(), clean_path().to_string())]);
     for name in ["DEJA_CHROME", "CHROME_PATH"] {
         if let Ok(path) = std::env::var(name) {
             env.insert(name.to_string(), path);
@@ -1184,6 +1205,147 @@ env:
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// Selectors, `faker` and an emulated phone against a real browser.
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_selectors_and_mobile_emulation() {
+    let ws = TempDirGuard::new("mobile-ws");
+    let isolated_tmp = TempDirGuard::new("mobile-tmp");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    let page = |head: &str| {
+        format!(
+            r#"<!doctype html><html id="doc" data-theme="dark"><meta charset="utf-8">{head}<title>Phone</title><link rel="stylesheet" href="app.css">
+<h1>Account</h1><p id="device"></p>
+<form><button type="button" class="buy">Buy</button>
+<button type="button" class="buy big">Buy</button></form>
+<div class="plain"></div>
+<i class="icon" id="decoration" aria-hidden="true"></i>
+<p id="bought">Nothing bought</p><input id="field" aria-label="Field"><script src="app.js"></script>"#
+        )
+    };
+    fs::write(
+        public.join("index.html"),
+        page(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#),
+    )
+    .unwrap();
+    fs::write(
+        public.join("app.css"),
+        ".buy { width: 120px; height: 40px } .buy.big { width: 200px; height: 60px }
+.plain { width: 20px; height: 20px } .icon { display: block; width: 24px; height: 24px }",
+    )
+    .unwrap();
+    // Phones show such a page zoomed out.
+    fs::write(public.join("wide.html"), page("")).unwrap();
+    fs::write(
+        public.join("app.js"),
+        r#"const phone = /iPhone/.test(navigator.userAgent) && navigator.platform === 'iPhone';
+document.getElementById('device').textContent =
+  `Device ${screen.width}x${screen.height} @${devicePixelRatio} touch:${navigator.maxTouchPoints > 0} phone:${phone} ${screen.orientation.type}`;
+for (const button of document.querySelectorAll('.buy')) {
+  button.addEventListener('click', () => {
+    document.getElementById('bought').textContent = `Bought ${button.className}`;
+  });
+}
+"#,
+    )
+    .unwrap();
+    let server = FixtureWebServer::start(public, "WC-1001");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    fs::write(
+        ws.path().join("deja.config.json"),
+        serde_json::json!({
+            "workspaceRoot": ".",
+            "platform": "web",
+            "appId": origin,
+            "adapter": "maestro-web/v1",
+            "device": "chromium",
+            "browser": "chromium",
+            "buildPath": "public",
+            "timeoutMs": 60_000,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let flows = ws.path().join("flows");
+    fs::create_dir_all(&flows).unwrap();
+    let steps = format!(
+        r##"url: {origin}
+---
+- launchApp
+- assertVisible: "Device 393x852 @3 touch:true phone:true portrait-primary"
+- assertVisible:
+    css: form > .buy.big
+    text: Buy
+- assertNotVisible:
+    css: .missing
+- assertVisible:
+    css: .plain
+- assertVisible:
+    css: i.icon
+    width: 24
+- assertVisible:
+    css: html[data-theme=dark]
+- assertNotVisible:
+    css: html[data-theme=light]
+- runFlow:
+    when:
+      visible:
+        css: "#decoration"
+      notVisible:
+        id: decoration
+    commands:
+      - evalScript: ${{output.decorated = 'yes'}}
+- assertTrue: ${{output.decorated === 'yes'}}
+- assertVisible:
+    text: Account
+    traits: header
+- tapOn:
+    traits: button
+    width: 200
+    height: 58
+    tolerance: 2
+- assertVisible: Bought buy big
+- tapOn:
+    css: .buy
+    index: 0
+- assertVisible: Bought buy
+- scrollUntilVisible:
+    element:
+      css: "#field"
+- openLink: {origin}/wide.html
+- tapOn:
+    css: .buy.big
+- assertVisible: Bought buy big
+- evalScript: ${{output.name = faker.person.fullName()}}
+- tapOn: Field
+- inputText: ${{output.name}}
+- assertVisible:
+    text: ${{output.name}}
+    traits: text-field
+- tapOn:
+    css: "a["
+"##
+    );
+    fs::write(flows.join("phone.yaml"), steps).unwrap();
+    let test = |args: &[&str]| -> (Option<i32>, String) {
+        let mut all = vec!["test", "flows/phone.yaml", "--json"];
+        all.extend(args);
+        let out = run_deja(ws.path(), isolated_tmp.path(), &all);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), text)
+    };
+    let (code, text) = test(&["--device-profile", "iphone-15"]);
+    // Everything up to the broken selector at the end works.
+    assert!(text.contains("`a[` is not a valid CSS selector"), "{text}");
+    assert_eq!(code, Some(1));
+
+    let (code, text) = test(&["--app-id", "https://staging.example.com"]);
+    assert!(text.contains("--allow-remote-url"), "{text}");
+    assert_eq!(code, Some(2));
+}
+
 #[test]
 #[ignore = "requires live local Chromium / Google Chrome binary"]
 fn live_web_replays_and_breaks_the_network_without_a_server() {
@@ -1239,6 +1401,63 @@ fn live_web_replays_and_breaks_the_network_without_a_server() {
         rule,
     ];
     assert!(test(&args).contains("faulted=1"));
+}
+
+/// Every command that the platforms share, and the whole CLI and MCP loop, against a real browser.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_parity_suite() {
+    let ws = TempDirGuard::new("parity-ws");
+    let isolated_tmp = TempDirGuard::new("parity-tmp");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    for file in fs::read_dir(parity::fixture_dir().join("web"))
+        .unwrap()
+        .flatten()
+    {
+        fs::copy(file.path(), public.join(file.file_name())).unwrap();
+    }
+    let server = FixtureWebServer::start(public.clone(), "WC-1001");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let mut env = vec![
+        ("PATH".to_string(), clean_path().to_string()),
+        (
+            "TMPDIR".to_string(),
+            isolated_tmp.path().to_str().unwrap().to_string(),
+        ),
+        ("DEJA_NO_DAEMON".to_string(), "1".to_string()),
+    ];
+    for name in ["DEJA_CHROME", "CHROME_PATH"] {
+        if let Ok(path) = std::env::var(name) {
+            env.push((name.to_string(), path));
+        }
+    }
+    parity::Parity {
+        ws: ws.path(),
+        env,
+        config: serde_json::json!({
+            "platform": "web",
+            "adapter": "maestro-web/v1",
+            "browser": "chromium",
+            "device": "chromium",
+            "buildPath": "public",
+            "timeoutMs": 120_000,
+        }),
+        app_id: &origin,
+        link: &format!("{origin}/?item=7"),
+        set_order: &|order| server.set_order_number(order),
+        change_build: &|| fs::write(public.join("next-build.txt"), "2").unwrap(),
+    }
+    .run_suite();
+
+    let leftovers: Vec<_> = fs::read_dir(isolated_tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("deja-web-profile-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 /// The shared sign-in steps run once. Later runs get its cookies, `localStorage`, `sessionStorage` and
@@ -1347,7 +1566,7 @@ if (location.search) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
         cmd.current_dir(ws.path())
             .args(args)
-            .env("PATH", SANITIZED_SYSTEM_PATH)
+            .env("PATH", clean_path())
             .env("TMPDIR", tmp.path())
             .env("DEJA_HOME", &home_text)
             .env("DEJA_NO_DAEMON", "1")

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, GateFlakyFailure, GateIdentity, GateOutcome, RunOutcome,
-    fingerprint_file, fingerprint_tree, parse_walk_manifest,
+    fingerprint_file, fingerprint_tree, parse_walk_manifest, single_line,
 };
-use deja_driver_web::{ScreenSize, format_web_runtime_suffix};
+use deja_driver_web::WebViewport;
 use deja_flow::FlowFrontmatter;
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, SqliteStoreOptions, SqliteWalkStore, StoreGateGoalResult,
@@ -502,15 +502,9 @@ fn evaluate(
                 };
                 let store_refs: Vec<&SqliteWalkStore> = stores.iter().collect();
                 let web_runtime_suffix = if config.platform == "web" {
-                    let screen_size = config
-                        .screen_size
-                        .as_ref()
-                        .and_then(|v| ScreenSize::parse(v).ok())
-                        .unwrap_or_default();
-                    Some(format_web_runtime_suffix(
-                        screen_size,
-                        config.headless.unwrap_or(true),
-                    ))
+                    let viewport =
+                        WebViewport::parse(config.screen_size.as_ref()).unwrap_or_default();
+                    Some(viewport.runtime_suffix(config.headless.unwrap_or(true)))
                 } else {
                     None
                 };
@@ -721,7 +715,7 @@ pub fn render_gate_table_from_json(val: &Value) -> Result<String, String> {
     {
         out.push_str("\nGOAL\tOUTCOME\tVALIDATED_AT\tSTORES\tDETAIL\n");
         for g in goals {
-            let goal = g.get("goal").and_then(Value::as_str).unwrap_or("");
+            let goal = single_line(g.get("goal").and_then(Value::as_str).unwrap_or(""));
             let outcome = g
                 .get("outcome")
                 .and_then(Value::as_str)

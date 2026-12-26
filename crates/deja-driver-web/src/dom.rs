@@ -2,6 +2,8 @@
 //! Rust `UiHierarchy` conversion with `known_hash` short-circuiting, and pure-Rust
 //! RFC 4648 base64 PNG decoding.
 
+use std::borrow::Cow;
+
 use deja_flow::{ObservationSource, UiHierarchy, UiNode, UiRect, UiSize};
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,6 +26,7 @@ pub const MAX_DOM_NODES: usize = 1000;
 /// - Avoids subtree text concatenation bloat on layout containers.
 pub const AX_DOM_SCRIPT: &str = r#"(() => {
   const MAX_NODES = 1000;
+  const CSS_QUERIES = [];
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'TITLE', 'HEAD', 'BASE', 'BR', 'WBR'
   ]);
@@ -49,6 +52,14 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
 
   // Keep their own type inside a `contenteditable` element.
   const NOT_TYPED_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'IMG']);
+
+  for (const query of CSS_QUERIES) {
+    try {
+      document.createDocumentFragment().querySelector(query);
+    } catch (_err) {
+      return { invalidCss: query };
+    }
+  }
 
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -426,20 +437,28 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     return Array.from(el.children);
   }
 
-  function walk(el, parentIdx, depth, inheritedClip, ancestorOpaque) {
+  const root = document.body || document.documentElement;
+
+  // With `cssOnly`, only what a CSS query matches is listed.
+  function walk(el, parentIdx, depth, inheritedClip, ancestorOpaque, cssOnly) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
     if (seen.has(el)) return;
     seen.add(el);
 
+    // `<html>` is only walked for CSS queries, and changes nothing about what is found inside of it.
+    const isDocument = el === document.documentElement && el !== root;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
     if (SKIP_TAGS.has(tag)) return;
 
     // Early subtree pruning for hidden / aria-hidden / inert / display:none.
-    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' || el.inert) {
-      return;
+    // CSS queries are about the page, so they still find what is only hidden from assistive technology.
+    if (!isDocument && el.hasAttribute('hidden')) return;
+    if (!isDocument && (el.getAttribute('aria-hidden') === 'true' || el.inert)) {
+      if (CSS_QUERIES.length === 0) return;
+      cssOnly = true;
     }
     const style = window.getComputedStyle(el);
-    if (style.display === 'none') {
+    if (!isDocument && style.display === 'none') {
       return;
     }
 
@@ -448,7 +467,10 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     const effectiveOpaque = ancestorOpaque && selfOpaque;
 
     const effectiveClip = style.position === 'fixed' ? vpClip : inheritedClip;
-    const rect = el.getBoundingClientRect();
+    // The document fills the window, also if its content is shorter.
+    const rect = isDocument && style.display !== 'none'
+      ? new DOMRect(0, 0, vw, vh)
+      : el.getBoundingClientRect();
     const role = (el.getAttribute('role') || '').trim().toLowerCase();
     const interactive = isInteractive(el, tag, role);
     const isSlot = tag === 'SLOT';
@@ -468,7 +490,8 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       ? visibleText
       : titleAttr;
 
-    const hasMeaning = !isSlot && (
+    const cssMatches = CSS_QUERIES.filter((query) => el.matches(query));
+    const hasMeaning = !isSlot && !cssOnly && !isDocument && (
       tag === 'BODY' ||
       interactive ||
       identifier !== '' ||
@@ -483,7 +506,7 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     let nextParent = parentIdx;
     let nextDepth = depth;
 
-    if (hasMeaning) {
+    if (hasMeaning || (!isSlot && cssMatches.length > 0)) {
       if (nodes.length >= MAX_NODES) {
         truncated = true;
         return;
@@ -553,6 +576,8 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
         hasFocus: hasFocus,
         hittable: hittable,
         isOnScreen: isOnScreen,
+        cssMatches: cssMatches,
+        cssOnly: !hasMeaning,
         frame: {
           x: Number.isFinite(rect.left) ? rect.left : 0,
           y: Number.isFinite(rect.top) ? rect.top : 0,
@@ -570,6 +595,11 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       });
       nextParent = idx;
       nextDepth = depth + 1;
+    }
+
+    if (isDocument) {
+      walk(root, nextParent, nextDepth, vpClip, true, false);
+      return;
     }
 
     const ox = style.overflowX || '';
@@ -594,13 +624,12 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     const children = childElementsOf(el);
     for (let i = 0; i < children.length; i++) {
       if (truncated) return;
-      walk(children[i], nextParent, nextDepth, childClip, effectiveOpaque);
+      walk(children[i], nextParent, nextDepth, childClip, effectiveOpaque, cssOnly);
     }
   }
 
-  const root = document.body || document.documentElement;
   if (root) {
-    walk(root, null, 0, vpClip, true);
+    walk(CSS_QUERIES.length > 0 ? document.documentElement : root, null, 0, vpClip, true, false);
   }
 
   return {
@@ -611,6 +640,16 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
   };
 })()"#;
 
+/// [`AX_DOM_SCRIPT`], which also lists every element that one of the `css` selectors matches.
+pub(crate) fn ax_dom_script(css: &[String]) -> Cow<'static, str> {
+    if css.is_empty() {
+        return Cow::Borrowed(AX_DOM_SCRIPT);
+    }
+    // JSON is valid JavaScript, also with U+2028 in a string.
+    let queries = format!("const CSS_QUERIES = {};", Value::from(css));
+    Cow::Owned(AX_DOM_SCRIPT.replacen("const CSS_QUERIES = [];", &queries, 1))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawDomSnapshot {
@@ -620,6 +659,9 @@ struct RawDomSnapshot {
     truncated: bool,
     #[serde(default)]
     nodes: Vec<RawDomNode>,
+    /// The first CSS query that is no valid selector. Nothing else is set then.
+    #[serde(default)]
+    invalid_css: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -664,6 +706,10 @@ struct RawDomNode {
     #[serde(default)]
     is_on_screen: bool,
     #[serde(default)]
+    css_matches: Vec<String>,
+    #[serde(default)]
+    css_only: bool,
+    #[serde(default)]
     frame: RawRect,
     #[serde(default)]
     visible_frame: Option<RawRect>,
@@ -700,6 +746,12 @@ pub(crate) fn dom_snapshot_to_hierarchy(
             source,
         })?;
 
+    if let Some(query) = snap.invalid_css {
+        return Err(WebDriverError::InvalidArgument(format!(
+            "`{query}` is not a valid CSS selector"
+        )));
+    }
+
     let truncated = snap.truncated || snap.nodes.len() > MAX_DOM_NODES;
     let nodes: Vec<UiNode> = snap
         .nodes
@@ -723,6 +775,8 @@ pub(crate) fn dom_snapshot_to_hierarchy(
             has_focus: n.has_focus,
             hittable: n.hittable,
             is_on_screen: n.is_on_screen,
+            css_matches: n.css_matches,
+            css_only: n.css_only,
             frame: UiRect::new(n.frame.x, n.frame.y, n.frame.width, n.frame.height),
             visible_frame: n
                 .visible_frame

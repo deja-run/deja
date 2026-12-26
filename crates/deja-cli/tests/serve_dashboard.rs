@@ -206,3 +206,42 @@ fn a_page_of_traces_is_only_loaded_once() {
     assert_eq!(urls[3..], ["/api/traces?offset=1", "/api/traces?offset=2"]);
     assert_eq!(page.text().matches("goal of b").count(), 1);
 }
+
+#[test]
+fn junit_is_shown_as_text_and_only_for_the_selected_run() {
+    let report = |id: &str| {
+        json!({"id": id, "path": format!("out/{id}.xml"), "goal": format!("goal of {id}"),
+            "outcome": "passed", "passed": true, "isCurrent": true, "modifiedUnixMs": 0})
+    };
+    let mut page = Page::open("junit");
+    page.answer(
+        0,
+        &json!({"reports": [report("run a"), report("run-b"), {
+        "id": "run-c", "path": "out/run-c.xml", "goal": null, "outcome": "unknown", "passed": null,
+        "isCurrent": false, "modifiedUnixMs": 0}]}),
+    );
+    assert!(page.text().contains("Changed since the last recorded run"));
+    assert!(!page.text().contains("Several flows"));
+    page.run("all(view()).filter((element) => element.className === 'item')[1].click(); null");
+    assert_eq!(
+        page.urls(),
+        ["/api/junit", "/api/junit/run%20a", "/api/junit/run-b"]
+    );
+    let xml = "<testsuites><script>alert(1)</script></testsuites>";
+    page.answer(
+        2,
+        &json!({"id": "run-b", "path": "out/run-b.xml", "xml": xml}),
+    );
+    page.answer(
+        1,
+        &json!({"id": "run a", "path": "out/run a.xml", "xml": "late"}),
+    );
+    let shown = page.run(
+        "all(view()).filter((element) => element.tag === 'pre').map((element) => element.children)",
+    );
+    assert_eq!(shown, json!([[xml]]));
+
+    let mut page = Page::open("junit");
+    page.answer(0, &json!({"reports": []}));
+    assert!(page.text().contains("No JUnit files yet"));
+}

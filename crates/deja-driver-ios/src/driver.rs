@@ -17,9 +17,8 @@ use deja_flow::{
     ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
     DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
     ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, TreeAccess, TreeBusyBreaker,
-    TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
-    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
-    build_visible_context_for_target, wait_local,
+    TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext,
+    WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -44,6 +43,15 @@ use crate::simctl::{
     validate_launch_inputs, validate_open_link_url,
 };
 
+/// What [`validate_key_press`] calls the key that goes back in the app.
+const BACK_KEY: &str = "back";
+/// Fast enough for the gesture that goes back from the left edge.
+const BACK_SWIPE_MS: u64 = 250;
+const LINK_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const LINK_VERIFY_POLL: Duration = Duration::from_millis(250);
+const SPRINGBOARD_BUNDLE_ID: &str = "com.apple.springboard";
+/// [`UiNode::source`] of what the system shows. The app has `app`.
+const SPRINGBOARD_SOURCE: &str = "springboard";
 const MAX_KEY_BATCH: u32 = 100;
 const MAX_SERVER_WARMUP_MS: u64 = 60_000;
 const DEFAULT_LONG_PRESS_MS: u64 = 1_000;
@@ -348,13 +356,13 @@ impl std::fmt::Debug for ClearStateTestHook {
 }
 
 /// A file in a directory of its own that only this user can open. Both are gone when this is dropped.
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     dir: PathBuf,
     path: PathBuf,
 }
 
 impl TempFileGuard {
-    fn new(prefix: &str, ext: &str) -> std::io::Result<Self> {
+    pub(crate) fn new(prefix: &str, ext: &str) -> std::io::Result<Self> {
         let nonce = SCREENSHOT_NONCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -372,7 +380,7 @@ impl TempFileGuard {
         Ok(Self { dir, path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -1270,6 +1278,7 @@ impl IosDriver {
         handle: &SessionHandle,
         app_id: &str,
         key: &str,
+        modifiers: &[String],
         total_count: u32,
         cancel: &CancellationToken,
     ) -> std::result::Result<(), DriverError> {
@@ -1279,7 +1288,7 @@ impl IosDriver {
             let req = KeyRequest {
                 app_id: app_id.to_string(),
                 key: key.to_string(),
-                modifiers: Vec::new(),
+                modifiers: modifiers.to_vec(),
                 count: Some(batch),
             };
             let resp = self
@@ -1294,6 +1303,49 @@ impl IosDriver {
             }
             remaining -= batch;
         }
+        Ok(())
+    }
+
+    /// Confirms that the app may open a link, if iOS asks, and waits until the app is in front.
+    ///
+    /// iOS decides with the associated domains of the app where a web link opens, so it can still end up
+    /// in Safari. This is no error, because the option asks for the app without promising it. The next
+    /// steps of the flow show whether the right screen opened.
+    async fn confirm_opened_link(
+        &self,
+        app_id: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), DriverError> {
+        let deadline = tokio::time::Instant::now() + LINK_VERIFY_TIMEOUT;
+        // The question can appear a moment after the app was still in front.
+        let mut in_front = 0;
+        while tokio::time::Instant::now() < deadline {
+            let screen = match self.hierarchy(app_id, true, None, cancel).await {
+                Ok(screen) => screen,
+                Err(DriverError::Cancelled) => return Err(DriverError::Cancelled),
+                Err(err) => {
+                    warn!(error = %err, "could not check whether the app opened the link");
+                    return Ok(());
+                }
+            };
+            if let Some(point) = find_open_in_app_button(&screen.nodes) {
+                self.tap_point(SPRINGBOARD_BUNDLE_ID, point, cancel).await?;
+                in_front = 0;
+            } else if screen.state == "running_foreground" {
+                in_front += 1;
+                if in_front == 2 {
+                    return Ok(());
+                }
+            } else {
+                in_front = 0;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                _ = tokio::time::sleep(LINK_VERIFY_POLL) => {}
+            }
+        }
+        warn!("the link opened in another app; check the associated domains of the app under test");
         Ok(())
     }
 
@@ -2029,7 +2081,7 @@ impl PlatformDriver for IosDriver {
 
     fn open_link<'a>(
         &'a self,
-        _app_id: Option<&'a str>,
+        app_id: Option<&'a str>,
         url: &'a str,
         opts: &'a OpenLinkOptions,
         cancel: &'a CancellationToken,
@@ -2041,11 +2093,6 @@ impl PlatformDriver for IosDriver {
             let validated_url = validate_open_link_url(url)
                 .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
 
-            if opts.auto_verify == Some(true) {
-                return Err(DriverError::InvalidArgument(
-                    "openLink `autoVerify` is Android-only and not supported on iOS".to_string(),
-                ));
-            }
             if opts.browser == Some(true) {
                 let parsed = reqwest::Url::parse(&validated_url)
                     .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
@@ -2057,7 +2104,7 @@ impl PlatformDriver for IosDriver {
                 }
             }
 
-            let _lease = self
+            let lease = self
                 .acquire_simulator_ownership("open_link", cancel)
                 .await?;
 
@@ -2075,6 +2122,14 @@ impl PlatformDriver for IosDriver {
                         },
                     })
                 }
+            }?;
+            // The runner may have to start for this, which needs the simulator.
+            drop(lease);
+            match app_id {
+                Some(app_id) if opts.auto_verify == Some(true) && opts.browser != Some(true) => {
+                    self.confirm_opened_link(app_id, cancel).await
+                }
+                _ => Ok(()),
             }
         })
     }
@@ -2388,7 +2443,7 @@ impl PlatformDriver for IosDriver {
                 return Ok(());
             }
             let handle = self.get_handle_or_start(cancel).await?;
-            self.send_key_batches(&handle, app_id, "delete", count, cancel)
+            self.send_key_batches(&handle, app_id, "delete", &[], count, cancel)
                 .await
         })
     }
@@ -2403,12 +2458,18 @@ impl PlatformDriver for IosDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            let normalized = validate_key_press(&key.key, &key.modifiers)?;
+            let (normalized, modifiers) = validate_key_press(&key.key, &key.modifiers)?;
+            if normalized == BACK_KEY {
+                for _ in 0..key.count {
+                    self.back(app_id, cancel).await?;
+                }
+                return Ok(());
+            }
             if key.count == 0 {
                 return Ok(());
             }
             let handle = self.get_handle_or_start(cancel).await?;
-            self.send_key_batches(&handle, app_id, &normalized, key.count, cancel)
+            self.send_key_batches(&handle, app_id, &normalized, &modifiers, key.count, cancel)
                 .await
         })
     }
@@ -2460,12 +2521,31 @@ impl PlatformDriver for IosDriver {
         })
     }
 
-    fn back<'a>(
-        &'a self,
-        _app_id: &'a str,
-        _cancel: &'a CancellationToken,
-    ) -> DriverFuture<'a, ()> {
-        Box::pin(async { Err(unsupported_system_back()) })
+    fn back<'a>(&'a self, app_id: &'a str, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let screen = self.hierarchy(app_id, false, None, cancel).await?;
+            if let Some(point) = find_back_button(&screen.nodes) {
+                return self.tap_point(app_id, point, cancel).await;
+            }
+            // Does nothing on the first screen of an app, like the gesture of a user.
+            let Some(viewport) = screen.viewport else {
+                return Err(DriverError::Transport {
+                    operation: "back".to_string(),
+                    detail: "the screen of the app has no size, so there is no edge to swipe from"
+                        .to_string(),
+                    transient: true,
+                });
+            };
+            let y = viewport.height / 2.0;
+            let swipe = SwipeParams {
+                app_id: app_id.to_string(),
+                start: UiPoint::new(1.0, y),
+                end: UiPoint::new(viewport.width * 0.8, y),
+                duration_ms: BACK_SWIPE_MS,
+                hold_duration_ms: None,
+            };
+            self.swipe(&swipe, cancel).await
+        })
     }
 
     fn take_screenshot<'a>(
@@ -2672,13 +2752,16 @@ impl PlatformDriver for IosDriver {
                     ActAction::HideKeyboard => {
                         self.hide_keyboard(&req.app_id, cancel).await?;
                     }
-                    ActAction::Back => return Err(unsupported_system_back()),
+                    ActAction::Back => self.back(&req.app_id, cancel).await?,
                 }
                 return self.observe_post_action(req, started, cancel).await;
             }
 
             let act_kind = match &req.action {
-                ActAction::Back => return Err(unsupported_system_back()),
+                ActAction::Back => {
+                    self.back(&req.app_id, cancel).await?;
+                    return self.observe_post_action(req, started, cancel).await;
+                }
                 ActAction::HideKeyboard => {
                     self.hide_keyboard(&req.app_id, cancel).await?;
                     return self.observe_post_action(req, started, cancel).await;
@@ -2739,8 +2822,15 @@ impl PlatformDriver for IosDriver {
                     let mut remaining = *count;
                     if remaining > MAX_KEY_BATCH {
                         let pre_count = remaining - ((remaining - 1) % MAX_KEY_BATCH + 1);
-                        self.send_key_batches(&handle, &req.app_id, "delete", pre_count, cancel)
-                            .await?;
+                        self.send_key_batches(
+                            &handle,
+                            &req.app_id,
+                            "delete",
+                            &[],
+                            pre_count,
+                            cancel,
+                        )
+                        .await?;
                         remaining -= pre_count;
                     }
                     ActKind::Key {
@@ -2754,7 +2844,13 @@ impl PlatformDriver for IosDriver {
                     modifiers,
                     count,
                 } => {
-                    let normalized = validate_key_press(key, modifiers)?;
+                    let (normalized, modifiers) = validate_key_press(key, modifiers)?;
+                    if normalized == BACK_KEY {
+                        for _ in 0..*count {
+                            self.back(&req.app_id, cancel).await?;
+                        }
+                        return self.observe_post_action(req, started, cancel).await;
+                    }
                     if *count == 0 {
                         return self.observe_post_action(req, started, cancel).await;
                     }
@@ -2762,13 +2858,20 @@ impl PlatformDriver for IosDriver {
                     let mut remaining = *count;
                     if remaining > MAX_KEY_BATCH {
                         let pre_count = remaining - ((remaining - 1) % MAX_KEY_BATCH + 1);
-                        self.send_key_batches(&handle, &req.app_id, &normalized, pre_count, cancel)
-                            .await?;
+                        self.send_key_batches(
+                            &handle,
+                            &req.app_id,
+                            &normalized,
+                            &modifiers,
+                            pre_count,
+                            cancel,
+                        )
+                        .await?;
                         remaining -= pre_count;
                     }
                     ActKind::Key {
                         key: normalized,
-                        modifiers: Vec::new(),
+                        modifiers,
                         count: Some(remaining),
                     }
                 }
@@ -2829,11 +2932,12 @@ impl PlatformDriver for IosDriver {
 
 /// Capabilities genuinely supported by [`IosDriver`].
 ///
-/// Always omits [`DriverCapability::SystemBack`]. Advertises [`DriverCapability::DisableAnimations`]
+/// iOS has no system Back button, but [`IosDriver`] goes back in the app for it. Advertises [`DriverCapability::DisableAnimations`]
 /// when `disable_animations` is enabled (the default).
 fn ios_capabilities(disable_animations: bool) -> DriverCapabilities {
     let mut caps = vec![
         DriverCapability::AccessibilityTree,
+        DriverCapability::SystemBack,
         DriverCapability::ClearState,
         DriverCapability::ClearKeychain,
         DriverCapability::CompoundAct,
@@ -2902,6 +3006,8 @@ pub fn hierarchy_node_to_ui_node(node: &HierarchyNode) -> UiNode {
             node.frame.height,
         ),
         visible_frame: None,
+        css_matches: Vec::new(),
+        css_only: false,
     }
 }
 
@@ -3070,12 +3176,65 @@ fn find_keyboard_dismiss_target(nodes: &[UiNode]) -> Option<UiPoint> {
     fallback
 }
 
-fn unsupported_system_back() -> DriverError {
-    DriverError::Unsupported(UnsupportedCapability {
-        platform: "ios".to_string(),
-        capability: DriverCapability::SystemBack,
-        reason: "iOS has no system Back button".to_string(),
+/// Whether `node` or an element around it has the type `element_type`.
+/// The node and everything around it, from the inside out.
+fn with_ancestors<'a>(nodes: &'a [UiNode], node: &'a UiNode) -> impl Iterator<Item = &'a UiNode> {
+    std::iter::successors(Some(node), |node| {
+        let parent = node.parent_index?;
+        nodes.iter().find(|other| other.index == parent)
     })
+    // A broken tree must not loop.
+    .take(nodes.len())
+}
+
+fn is_inside(nodes: &[UiNode], node: &UiNode, element_type: &str) -> bool {
+    with_ancestors(nodes, node).any(|node| node.element_type.eq_ignore_ascii_case(element_type))
+}
+
+fn alert_around<'a>(nodes: &'a [UiNode], node: &'a UiNode) -> Option<&'a UiNode> {
+    with_ancestors(nodes, node).find(|node| node.element_type.eq_ignore_ascii_case("Alert"))
+}
+
+/// Whether the alert, or a text in it, is the question `Open in "Shop"?`.
+fn asks_to_open_an_app(nodes: &[UiNode], alert: &UiNode) -> bool {
+    nodes
+        .iter()
+        .filter(|node| node.label.starts_with("Open in ") && node.label.ends_with('?'))
+        .any(|node| with_ancestors(nodes, node).any(|outer| outer.index == alert.index))
+}
+
+fn is_tappable_button(node: &UiNode) -> bool {
+    node.element_type.eq_ignore_ascii_case("Button")
+        && node.enabled
+        && node.hittable
+        && node.is_on_screen
+}
+
+/// The button of the navigation bar that goes back. UIKit gives it the identifier `BackButton`, whatever
+/// its text, which is often the title of the screen before.
+fn find_back_button(nodes: &[UiNode]) -> Option<UiPoint> {
+    nodes
+        .iter()
+        // The one that is drawn last is on top.
+        .rev()
+        .filter(|node| is_tappable_button(node) && is_inside(nodes, node, "NavigationBar"))
+        .find(|node| node.identifier == "BackButton" || node.label.eq_ignore_ascii_case("Back"))
+        .map(|node| node.frame.center())
+}
+
+/// The confirming button of the alert "Open in <App>?", which iOS shows for links with a scheme of an
+/// app. It is only known in English. An alert of the app itself, or another one of the system, can have a
+/// button "Open" too, and is left alone.
+fn find_open_in_app_button(nodes: &[UiNode]) -> Option<UiPoint> {
+    nodes
+        .iter()
+        .find(|node| {
+            is_tappable_button(node)
+                && node.label == "Open"
+                && node.source == SPRINGBOARD_SOURCE
+                && alert_around(nodes, node).is_some_and(|alert| asks_to_open_an_app(nodes, alert))
+        })
+        .map(|node| node.frame.center())
 }
 
 fn validate_point(point: UiPoint) -> std::result::Result<(), DriverError> {
@@ -3088,22 +3247,44 @@ fn validate_point(point: UiPoint) -> std::result::Result<(), DriverError> {
     Ok(())
 }
 
-fn validate_key_press(key: &str, modifiers: &[String]) -> std::result::Result<String, DriverError> {
+/// The key as the runner knows it, or [`BACK_KEY`], and the modifiers as the runner knows them.
+fn validate_key_press(
+    key: &str,
+    modifiers: &[String],
+) -> std::result::Result<(String, Vec<String>), DriverError> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return Err(DriverError::InvalidArgument(
             "press_key requires a non-empty key name".to_string(),
         ));
     }
-    if trimmed.eq_ignore_ascii_case("back") {
-        return Err(unsupported_system_back());
-    }
-    if !modifiers.is_empty() {
-        return Err(DriverError::InvalidArgument(
-            "keyboard modifiers are not supported on iOS Simulator".to_string(),
-        ));
+    let modifiers = modifiers
+        .iter()
+        .map(|name| {
+            let canonical = match name.trim().to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" | "super" => "command",
+                "ctrl" | "control" => "control",
+                "alt" | "option" => "option",
+                "shift" => "shift",
+                _ => {
+                    return Err(DriverError::InvalidArgument(format!(
+                        "unsupported key modifier `{name}` (expected Cmd, Ctrl, Alt or Shift)"
+                    )));
+                }
+            };
+            Ok(canonical.to_string())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let is_button = ["back", "home"]
+        .iter()
+        .any(|button| trimmed.eq_ignore_ascii_case(button));
+    if is_button && !modifiers.is_empty() {
+        return Err(DriverError::InvalidArgument(format!(
+            "pressKey `{trimmed}` does not accept keyboard modifiers"
+        )));
     }
     let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "back" => BACK_KEY.to_string(),
         "forward delete" => "forward_delete".to_string(),
         "page up" => "page_up".to_string(),
         "page down" => "page_down".to_string(),
@@ -3113,7 +3294,7 @@ fn validate_key_press(key: &str, modifiers: &[String]) -> std::result::Result<St
         "right arrow" => "rightarrow".to_string(),
         _ => trimmed.to_string(),
     };
-    Ok(normalized)
+    Ok((normalized, modifiers))
 }
 
 fn is_app_alive_state(state: &str) -> bool {
@@ -3472,10 +3653,10 @@ mod tests {
             DriverCapability::HoldScroll,
             DriverCapability::AppCrashReports,
             DriverCapability::DisableAnimations,
+            DriverCapability::SystemBack,
         ] {
             assert!(caps.supports(expected), "missing capability {expected}");
         }
-        assert!(!caps.supports(DriverCapability::SystemBack));
 
         let opt_out =
             IosDriver::new(IosDriverConfig::new(TEST_UDID).with_disable_animations(false))
@@ -3484,11 +3665,6 @@ mod tests {
             !opt_out
                 .capabilities()
                 .supports(DriverCapability::DisableAnimations)
-        );
-        assert!(
-            !opt_out
-                .capabilities()
-                .supports(DriverCapability::SystemBack)
         );
     }
 
@@ -3559,62 +3735,258 @@ mod tests {
         );
     }
 
+    /// Answers `/hierarchy` with `nodes`, each with its parent and frame, and everything else with `ok`.
+    fn screen_responder(state: &'static str, nodes: Vec<HierarchyNode>) -> Responder {
+        Arc::new(move |request| {
+            let body = if request.target.starts_with("/hierarchy") {
+                serde_json::json!({
+                    "appId": "dev.deja.ios.checkout", "state": state, "stateCode": 4,
+                    "truncated": false, "hierarchyHash": "0123456789abcdef", "unchanged": false,
+                    "nodeCount": nodes.len(), "nodes": nodes,
+                })
+                .to_string()
+            } else {
+                r#"{"ok":true}"#.to_string()
+            };
+            (200, body)
+        })
+    }
+
+    fn placed(mut node: HierarchyNode, parent: usize, x: f64, width: f64) -> HierarchyNode {
+        node.parent_index = Some(parent);
+        node.frame = ElementFrame {
+            x,
+            y: 60.0,
+            width,
+            height: 40.0,
+        };
+        node
+    }
+
     #[tokio::test]
-    async fn back_and_key_validation_and_open_link_options_fail_closed() {
+    async fn back_taps_the_back_button_or_swipes_from_the_edge() {
+        let cancel = CancellationToken::new();
+        let app = "dev.deja.ios.checkout";
+        let screen = |back: HierarchyNode| {
+            vec![
+                sample_hierarchy_node(0, "Application", "", "Shop"),
+                sample_hierarchy_node(1, "NavigationBar", "Order", ""),
+                placed(back, 1, 10.0, 80.0),
+                // Not in the bar, so not the button that goes back.
+                placed(
+                    sample_hierarchy_node(3, "Button", "", "Back"),
+                    0,
+                    200.0,
+                    40.0,
+                ),
+            ]
+        };
+        let titled = sample_hierarchy_node(2, "Button", "BackButton", "Orders");
+        let named = sample_hierarchy_node(2, "Button", "", "Back");
+        let cancel_button = sample_hierarchy_node(2, "Button", "", "Cancel");
+        let mut disabled = titled.clone();
+        disabled.enabled = false;
+        for (button, taps) in [
+            (titled, true),
+            (named, true),
+            (cancel_button, false),
+            (disabled, false),
+        ] {
+            let mock =
+                MockAgent::start(screen_responder("running_foreground", screen(button))).await;
+            let driver = IosDriver::with_mock_client_for_tests(
+                IosDriverConfig::new(TEST_UDID),
+                mock.client(),
+            )
+            .expect("driver");
+            let act = ActPayload {
+                app_id: app.to_string(),
+                action: ActAction::Back,
+                post_action_delay_ms: None,
+                return_hierarchy: false,
+                include_system_ui: false,
+                known_hash: None,
+            };
+            driver.back(app, &cancel).await.unwrap();
+            driver
+                .press_key(app, &KeyPress::single("Back"), &cancel)
+                .await
+                .unwrap();
+            assert!(
+                driver
+                    .act_and_observe(&act, &cancel)
+                    .await
+                    .unwrap()
+                    .action_ok
+            );
+
+            let sent: Vec<RecordedRequest> = mock.requests.lock().unwrap().clone();
+            let gestures: Vec<serde_json::Value> = sent
+                .iter()
+                .filter(|request| !request.target.starts_with("/hierarchy"))
+                .map(|request| request.body.clone().unwrap())
+                .collect();
+            assert_eq!(gestures.len(), 3, "{sent:?}");
+            for gesture in gestures {
+                if taps {
+                    assert_eq!((&gesture["x"], &gesture["y"]), (&50.0.into(), &80.0.into()));
+                } else {
+                    assert_eq!(gesture["startX"], 1.0);
+                    assert!(gesture["endX"].as_f64().unwrap() > 300.0);
+                    assert_eq!(gesture["startY"], gesture["endY"]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn key_chords_reach_the_runner_with_its_names_of_the_modifiers() {
+        let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(IosDriverConfig::new(TEST_UDID), mock.client())
+                .expect("driver");
+        let cancel = CancellationToken::new();
+        let app = "dev.deja.ios.checkout";
+        let press = KeyPress {
+            key: "Tab".to_string(),
+            modifiers: ["Cmd", "ALT", "ctrl", "shift"].map(String::from).to_vec(),
+            count: 2,
+        };
+        driver.press_key(app, &press, &cancel).await.unwrap();
+        let act = ActPayload {
+            app_id: app.to_string(),
+            action: ActAction::PressKey {
+                key: "a".to_string(),
+                modifiers: vec!["Meta".to_string()],
+                count: 1,
+            },
+            post_action_delay_ms: None,
+            return_hierarchy: false,
+            include_system_ui: false,
+            known_hash: None,
+        };
+        let _ = driver.act_and_observe(&act, &cancel).await;
+        let bodies: Vec<serde_json::Value> = mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.body.clone().unwrap())
+            .collect();
+        assert_eq!(bodies[0]["key"], "Tab");
+        assert_eq!(bodies[0]["count"], 2);
+        assert_eq!(
+            bodies[0]["modifiers"],
+            serde_json::json!(["command", "option", "control", "shift"])
+        );
+        assert!(
+            bodies[1].to_string().contains(r#""modifiers":["command"]"#),
+            "{}",
+            bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verified_link_is_confirmed_and_waited_for() {
+        let cancel = CancellationToken::new();
+        let app = "dev.deja.ios.checkout";
+        let run = async |state, nodes| {
+            let mock = MockAgent::start(screen_responder(state, nodes)).await;
+            let driver = IosDriver::with_mock_client_for_tests(
+                IosDriverConfig::new(TEST_UDID),
+                mock.client(),
+            )
+            .expect("driver");
+            // The app that never comes to the front would take the whole time limit.
+            let checked = tokio::time::timeout(
+                Duration::from_millis(700),
+                driver.confirm_opened_link(app, &cancel),
+            );
+            assert!(matches!(checked.await, Ok(Ok(())) | Err(_)));
+            mock.requests.lock().unwrap().clone()
+        };
+        let in_front = run(
+            "running_foreground",
+            vec![sample_hierarchy_node(0, "Application", "", "Shop")],
+        )
+        .await;
+        assert_eq!(in_front.len(), 2, "{in_front:?}");
+
+        let alert = |source: &str, title: &str| -> Vec<HierarchyNode> {
+            let mut nodes = vec![
+                sample_hierarchy_node(0, "Application", "", ""),
+                sample_hierarchy_node(1, "Alert", "", ""),
+                placed(
+                    sample_hierarchy_node(2, "Button", "", "Cancel"),
+                    1,
+                    0.0,
+                    100.0,
+                ),
+                placed(
+                    sample_hierarchy_node(3, "Button", "", "Open"),
+                    1,
+                    100.0,
+                    100.0,
+                ),
+                placed(
+                    sample_hierarchy_node(4, "StaticText", "", title),
+                    1,
+                    0.0,
+                    200.0,
+                ),
+            ];
+            for node in &mut nodes {
+                node.source = source.to_string();
+            }
+            nodes
+        };
+        let question = "Open in \u{201c}Shop\u{201d}?";
+        // The app itself can ask the same, and the system can ask something else.
+        for (state, source, title) in [
+            ("running_foreground", "app", question),
+            ("running_background", "app", question),
+            ("running_background", "springboard", "Open the settings?"),
+        ] {
+            let requests = run(state, alert(source, title)).await;
+            assert!(requests.len() >= 2, "{requests:?}");
+            assert!(
+                requests.iter().all(|request| request
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| body.get("x").is_none())),
+                "{requests:?}"
+            );
+        }
+
+        let asked = run("running_background", alert("springboard", question)).await;
+        let tap: serde_json::Value = asked[1].body.clone().unwrap();
+        assert_eq!(tap["appId"], super::SPRINGBOARD_BUNDLE_ID);
+        assert_eq!(tap["x"], 150.0);
+    }
+
+    #[tokio::test]
+    async fn key_validation_and_open_link_options_fail_closed() {
         let mock = MockAgent::start(Arc::new(|_| (200, r#"{"ok":true}"#.to_string()))).await;
         let driver =
             IosDriver::with_mock_client_for_tests(IosDriverConfig::new(TEST_UDID), mock.client())
                 .expect("driver");
         let cancel = CancellationToken::new();
 
-        // back() -> Unsupported(SystemBack)
-        match driver.back("dev.deja.ios.checkout", &cancel).await {
-            Err(DriverError::Unsupported(u)) => {
-                assert_eq!(u.platform, "ios");
-                assert_eq!(u.capability, DriverCapability::SystemBack);
-            }
-            other => panic!("expected Unsupported(SystemBack), got {other:?}"),
+        // Unknown modifiers, and modifiers on what is no key -> InvalidArgument
+        for (key, modifier) in [("a", "hyper"), ("Back", "cmd"), ("home", "shift")] {
+            let press = KeyPress {
+                key: key.to_string(),
+                modifiers: vec![modifier.to_string()],
+                count: 1,
+            };
+            let refused = driver
+                .press_key("dev.deja.ios.checkout", &press, &cancel)
+                .await;
+            assert!(
+                matches!(refused, Err(DriverError::InvalidArgument(_))),
+                "{modifier}+{key}: {refused:?}"
+            );
         }
-
-        // pressKey "back" -> Unsupported(SystemBack)
-        match driver
-            .press_key("dev.deja.ios.checkout", &KeyPress::single("Back"), &cancel)
-            .await
-        {
-            Err(DriverError::Unsupported(u)) => {
-                assert_eq!(u.capability, DriverCapability::SystemBack);
-            }
-            other => panic!("expected Unsupported(SystemBack), got {other:?}"),
-        }
-
-        // pressKey with modifiers -> InvalidArgument
-        let mod_key = KeyPress {
-            key: "a".to_string(),
-            modifiers: vec!["command".to_string()],
-            count: 1,
-        };
-        assert!(matches!(
-            driver
-                .press_key("dev.deja.ios.checkout", &mod_key, &cancel)
-                .await,
-            Err(DriverError::InvalidArgument(_))
-        ));
-
-        // openLink autoVerify: true -> InvalidArgument
-        assert!(matches!(
-            driver
-                .open_link(
-                    None,
-                    "https://example.com",
-                    &OpenLinkOptions {
-                        auto_verify: Some(true),
-                        browser: None,
-                    },
-                    &cancel
-                )
-                .await,
-            Err(DriverError::InvalidArgument(_))
-        ));
 
         // openLink browser: true with custom scheme -> InvalidArgument
         assert!(matches!(

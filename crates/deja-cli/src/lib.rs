@@ -126,9 +126,20 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
 
     let bypass_daemon = cli.no_daemon || crate::daemon::is_no_daemon_env(&deps.env);
     let owned_deps;
-    let effective_deps = if bypass_daemon {
+    let effective_deps = if bypass_daemon || cli.device_profile.is_some() || cli.allow_remote_url {
         let mut d = deps.clone();
-        d.driver_factory = Arc::clone(&deps.driver_factory).without_daemon();
+        if bypass_daemon {
+            d.driver_factory = Arc::clone(&deps.driver_factory).without_daemon();
+        }
+        // Every command loads the config with these variables.
+        if let Some(profile) = cli.device_profile {
+            d.env
+                .insert(config::DEVICE_PROFILE_ENV.to_string(), profile);
+        }
+        if cli.allow_remote_url {
+            d.env
+                .insert(config::ALLOW_REMOTE_URL_ENV.to_string(), "1".to_string());
+        }
         owned_deps = d;
         &owned_deps
     } else {

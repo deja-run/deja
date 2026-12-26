@@ -366,7 +366,7 @@ fn inspect_store_goal(
     } else {
         deps.output.writeln_stdout(&format!(
             "Walk: {} ({}, {})",
-            redaction.redact_str(&walk.goal),
+            redaction.redact_line(&walk.goal),
             walk.platform,
             redaction.redact_str(&walk.app_id)
         ));

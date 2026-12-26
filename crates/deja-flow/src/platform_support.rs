@@ -62,13 +62,12 @@ fn first_unsupported<'a>(
     platform: &str,
     subflows: &mut Vec<&'a str>,
 ) -> Option<&'static str> {
-    let may_run = |condition: &Option<Condition>| {
-        condition
-            .as_ref()
-            .and_then(|condition| condition.platform.as_ref())
-            .is_none_or(|only| only.contains("${") || only.eq_ignore_ascii_case(platform))
-    };
+    let may_run = |condition: &Option<Condition>| may_hold(condition.as_ref(), platform);
     steps.iter().find_map(|step| {
+        // The conditions of a step are checked first, also when nothing runs because of them.
+        if platform != "web" && uses_css(step) && !skipped_by_platform(step, platform) {
+            return Some(step.command_name());
+        }
         let target = match step {
             FlowStep::RunFlow(run) if may_run(&run.when) => &run.target,
             FlowStep::Retry(retry) => &retry.target,
@@ -88,16 +87,34 @@ fn first_unsupported<'a>(
     })
 }
 
+/// Whether a `when` or `while` leaves `platform` in.
+fn may_hold(condition: Option<&Condition>, platform: &str) -> bool {
+    condition
+        .and_then(|condition| condition.platform.as_ref())
+        .is_none_or(|only| only.contains("${") || only.eq_ignore_ascii_case(platform))
+}
+
+fn skipped_by_platform(step: &FlowStep, platform: &str) -> bool {
+    match step {
+        FlowStep::RunFlow(run) => !may_hold(run.when.as_ref(), platform),
+        FlowStep::RunScript(run) => !may_hold(run.when.as_ref(), platform),
+        FlowStep::Repeat(repeat) => {
+            repeat.times == Some(0) || !may_hold(repeat.while_cond.as_ref(), platform)
+        }
+        _ => false,
+    }
+}
+
+fn uses_css(step: &FlowStep) -> bool {
+    step.selectors()
+        .iter()
+        .any(|selector| !selector.css_queries().is_empty())
+}
+
 /// The clipboard commands work everywhere, because the flow itself remembers what it copied.
 fn is_supported(step: &FlowStep, platform: &str) -> bool {
     match step {
         FlowStep::AirplaneMode(_) => platform == "android",
-        FlowStep::Back => platform != "ios",
-        FlowStep::PressKey(step) => {
-            platform != "ios"
-                || step.modifiers.is_empty() && !step.key.trim().eq_ignore_ascii_case("back")
-        }
-        FlowStep::OpenLink(step) => platform != "ios" || step.auto_verify != Some(true),
         FlowStep::ClearKeychain => platform != "web",
         FlowStep::LaunchApp(step) => platform != "web" || !step.clear_keychain,
         FlowStep::AddMedia(_) => platform != "web",
@@ -131,25 +148,69 @@ mod tests {
 
     #[test]
     fn a_repeat_that_never_runs_does_not_count() {
-        for body in ["- back", "- runFlow: sub/b.yaml"] {
+        for body in ["- toggleAirplaneMode", "- runFlow: sub/b.yaml"] {
             let repeat =
                 |times: u32| format!("- repeat:\n    times: {times}\n    commands:\n      {body}");
             let found = |times: u32| {
                 check(
                     "ios",
-                    &[("a.yaml", &repeat(times)), ("sub/b.yaml", "- back")],
+                    &[
+                        ("a.yaml", &repeat(times)),
+                        ("sub/b.yaml", "- toggleAirplaneMode"),
+                    ],
                 )
             };
             assert_eq!(found(0), None, "{body}");
-            assert_eq!(found(1).map(|(_, command)| command), Some("back"), "{body}");
+            assert_eq!(
+                found(1).map(|(_, command)| command),
+                Some("toggleAirplaneMode"),
+                "{body}"
+            );
         }
     }
 
     #[test]
     fn commands_are_checked_for_the_platform() {
         for (steps, command, supported) in [
-            ("- back", "back", &["android", "web"][..]),
-            ("- pressKey: Back", "pressKey", &["android", "web"]),
+            ("- back", "", &["ios", "android", "web"][..]),
+            ("- pressKey: Back", "", &["ios", "android", "web"]),
+            ("- pressKey: cmd+a", "", &["ios", "android", "web"]),
+            (
+                "- openLink:\n    link: https://example.com\n    autoVerify: true",
+                "",
+                &["ios", "android", "web"],
+            ),
+            ("- tapOn:\n    css: '#save'", "tapOn", &["web"]),
+            (
+                "- assertVisible:\n    text: Save\n    below:\n      css: form",
+                "assertVisible",
+                &["web"],
+            ),
+            (
+                "- runFlow:\n    when:\n      visible:\n        css: form\n    commands:\n      - tapOn: x",
+                "runFlow",
+                &["web"],
+            ),
+            (
+                "- runFlow:\n    when:\n      platform: Web\n      visible:\n        css: form\n    commands:\n      - tapOn: x",
+                "",
+                &["ios", "android", "web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      visible:\n        css: form",
+                "runScript",
+                &["web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      notVisible:\n        css: form",
+                "runScript",
+                &["web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      platform: Web\n      visible:\n        css: form",
+                "",
+                &["ios", "android", "web"],
+            ),
             (
                 "- setOrientation: PORTRAIT",
                 "setOrientation",
@@ -192,14 +253,14 @@ mod tests {
     #[test]
     fn only_steps_that_can_run_count() {
         let guarded = "- runFlow:\n    when:\n      platform: Android\n    file: sub/b.yaml";
-        let files = [("a.yaml", guarded), ("sub/b.yaml", "- back")];
+        let files = [("a.yaml", guarded), ("sub/b.yaml", "- toggleAirplaneMode")];
         assert_eq!(check("ios", &files), None);
         let plain = [("a.yaml", "- runFlow: sub/b.yaml"), files[1]];
         assert_eq!(
             check("ios", &plain),
-            Some(("flows/sub/b.yaml".to_string(), "back"))
+            Some(("flows/sub/b.yaml".to_string(), "toggleAirplaneMode"))
         );
-        let nested = "- repeat:\n    times: 2\n    commands:\n      - runFlow:\n          when:\n            visible: X\n          commands:\n            - back";
+        let nested = "- repeat:\n    times: 2\n    commands:\n      - runFlow:\n          when:\n            visible: X\n          commands:\n            - toggleAirplaneMode";
         assert!(check("ios", &[("a.yaml", nested)]).is_some());
     }
 }
