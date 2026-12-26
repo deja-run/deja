@@ -62,11 +62,13 @@ cmd() {
       }
       case "$3" in
         add-test-provider) echo unset > "$D/provider.$4" ;;
-        remove-test-provider) rm -f "$D/provider.$4" ;;
+        remove-test-provider) [ -f "$D/no-remove.$4" ] && return 255; rm -f "$D/provider.$4" ;;
         set-test-provider-location) echo "$6" > "$D/provider.$4" ;;
       esac ;;
   esac
 }
+wm() { cat "$D/size" 2>/dev/null; }
+getprop() { cat "$D/hardware"; }
 [ -f "$D/offline" ] && exit 1
 case "$1" in
   shell) shift; eval "$*" ;;
@@ -93,10 +95,12 @@ impl Device {
         let path = dir.join("adb");
         fs::write(&path, MOCK_ADB).unwrap();
         crate::test_executable::make_executable(&path);
+        let state = DeviceState::default();
+        state.bind(EMULATOR).unwrap();
         Self {
             adb: Adb::from_path(path, BTreeMap::new()),
             dir,
-            state: DeviceState::default(),
+            state,
             cancel: CancellationToken::new(),
         }
     }
@@ -165,6 +169,38 @@ async fn orientation_is_set_and_the_original_rotation_comes_back() {
     );
     assert_eq!(device.read("system.user_rotation"), None);
     assert!(!device.state.needs_restore());
+}
+
+#[tokio::test]
+async fn a_screen_that_is_naturally_landscape_turns_from_there() {
+    let device = Device::new("natural");
+    device.write("no-rotation", "");
+    let landscape = "Physical size: 2560x1600";
+    let overridden = "Physical size: 1080x2400\nOverride size: 2400x1080";
+    for (size, values) in [
+        (landscape, ["3", "0", "1", "2"]),
+        (overridden, ["3", "0", "1", "2"]),
+        ("Physical size: 1080x2400", ["0", "1", "2", "3"]),
+        ("Error: unknown", ["0", "1", "2", "3"]),
+    ] {
+        device.write("size", size);
+        for (orientation, value) in [
+            DeviceOrientation::Portrait,
+            DeviceOrientation::LandscapeLeft,
+            DeviceOrientation::UpsideDown,
+            DeviceOrientation::LandscapeRight,
+        ]
+        .into_iter()
+        .zip(values)
+        {
+            device.turn(orientation).await.unwrap();
+            assert_eq!(
+                device.read("system.user_rotation").as_deref(),
+                Some(value),
+                "{orientation:?} with {size}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -336,6 +372,78 @@ async fn own_test_providers_that_could_not_be_removed_are_used_again() {
 }
 
 #[tokio::test]
+async fn the_permission_stays_until_both_test_providers_are_removed() {
+    for (stuck, blocking) in [
+        ("gps", false),
+        ("gps", true),
+        ("network", false),
+        ("network", true),
+    ] {
+        let device = Device::new("stuck");
+        device.write("mock-mode", "foreground");
+        device.locate(PHONE, 1.0, 2.0).await.unwrap();
+        let restore = async || {
+            if blocking {
+                device.state.restore_blocking(&device.adb, PHONE);
+            } else {
+                device.state.restore(&device.adb, PHONE).await;
+            }
+        };
+        let flag = format!("no-remove.{stuck}");
+        device.write(&flag, "");
+        restore().await;
+        assert!(device.state.needs_restore());
+        assert_eq!(device.read("mock-mode").as_deref(), Some("allow"));
+        assert!(device.read(&format!("provider.{stuck}")).is_some());
+
+        device.remove(&flag);
+        restore().await;
+        assert!(!device.state.needs_restore());
+        assert_eq!(device.read(&format!("provider.{stuck}")), None);
+        assert_eq!(device.read("mock-mode").as_deref(), Some("foreground"));
+    }
+}
+
+/// Old Android versions refuse to remove providers too. That must not keep the permission forever.
+#[tokio::test]
+async fn the_permission_goes_back_if_no_test_provider_was_added() {
+    let device = Device::new("never-added");
+    device.write("no-location", "");
+    device.locate(PHONE, 1.0, 2.0).await.unwrap_err();
+    device.remove("no-location");
+    device.write("no-remove.gps", "");
+    device.state.restore(&device.adb, PHONE).await;
+    assert!(!device.state.needs_restore());
+    assert_eq!(device.read("mock-mode").as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn settings_only_go_back_to_the_phone_they_came_from() {
+    let device = Device::new("other-phone");
+    device.state.bind("hw-A'1").unwrap();
+    device.write("hardware", "A'1");
+    device.write("system.accelerometer_rotation", "1");
+    device.write("no-rotation", "");
+    device.turn(DeviceOrientation::LandscapeLeft).await.unwrap();
+    let automatic = || device.read("system.accelerometer_rotation");
+
+    device.write("hardware", "B2");
+    assert_eq!(device.state.bind("hw-B2"), Err("hw-A'1".to_string()));
+    device.state.restore(&device.adb, PHONE).await;
+    device.state.restore_blocking(&device.adb, PHONE);
+    assert_eq!(automatic().as_deref(), Some("0"));
+    assert!(device.state.needs_restore());
+
+    device.write("hardware", "A'1");
+    device.state.restore(&device.adb, PHONE).await;
+    assert_eq!(automatic().as_deref(), Some("1"));
+    // The flow still wants its orientation, and on the same phone.
+    device.state.bind("hw-B2").unwrap_err();
+    device.state.forget_wanted();
+    device.state.bind("hw-B2").unwrap();
+}
+
+#[tokio::test]
 async fn an_emulator_without_a_console_uses_test_providers() {
     let device = Device::new("no-console");
     device.write("no-console", "");
@@ -433,6 +541,7 @@ fn parses_what_devices_print() {
     for (text, mode) in [
         ("MOCK_LOCATION: allow; rejectTime=+289ms ago", "allow"),
         ("MOCK_LOCATION: deny", "deny"),
+        ("MOCK_LOCATION: foreground; time=+1s ago", "foreground"),
         ("MOCK_LOCATION: default; time=+1s ago", "default"),
         ("No operations.\nDefault mode: deny", "default"),
     ] {

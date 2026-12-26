@@ -81,6 +81,19 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     }
 }
 
+/// A shell command that runs `command` only on the device with the [`device_lock_key`] `lock_key`, and fails on
+/// any other. A TCP address can belong to another phone by now, and only the device itself can check that
+/// without a gap. The other keys always name the same device.
+pub(crate) fn only_on_device(lock_key: &str, command: &str) -> String {
+    match lock_key.strip_prefix("hw-") {
+        Some(hardware_serial) => format!(
+            "[ \"$(getprop ro.serialno)\" = {} ] && {{ {command}; }}",
+            shell_quote(hardware_serial)
+        ),
+        None => command.to_string(),
+    }
+}
+
 /// `path` without symlinks. The socket may not exist yet, so this resolves the nearest directory that does
 /// and keeps the rest of the path. A symlink to a missing file is followed too: the path must not change
 /// once the server creates the socket.
@@ -1956,6 +1969,8 @@ pub struct AnimationScaleGuard {
     adb_path: PathBuf,
     serial: String,
     env: BTreeMap<String, String>,
+    /// See [`Self::only_on`].
+    lock_key: Option<String>,
     originals: Vec<(&'static str, Option<String>)>,
     pending: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
 }
@@ -1986,6 +2001,7 @@ impl AnimationScaleGuard {
             adb_path: adb.path().to_path_buf(),
             serial: canonical.clone(),
             env: adb.env().clone(),
+            lock_key: None,
             originals: originals.clone(),
             pending: std::sync::Mutex::new(Vec::with_capacity(originals.len())),
         };
@@ -2008,6 +2024,24 @@ impl AnimationScaleGuard {
         Ok(guard)
     }
 
+    /// Restores the values only on the device with this [`device_lock_key`].
+    pub(crate) fn only_on(mut self, lock_key: &str) -> Self {
+        self.lock_key = Some(lock_key.to_string());
+        self
+    }
+
+    fn restore_args(&self, key: &str, original: Option<&str>) -> [String; 4] {
+        let command = match original {
+            Some(value) => format!("settings put global {key} {value}"),
+            None => format!("settings delete global {key}"),
+        };
+        let command = match &self.lock_key {
+            Some(lock_key) => only_on_device(lock_key, &command),
+            None => command,
+        };
+        ["-s", &self.serial, "shell", &command].map(str::to_string)
+    }
+
     #[must_use]
     pub fn originals(&self) -> &[(&'static str, Option<String>)] {
         &self.originals
@@ -2021,31 +2055,7 @@ impl AnimationScaleGuard {
             .clone();
         for (key, orig) in snapshot {
             let mut cmd = Command::new(&self.adb_path);
-            match orig {
-                Some(ref val) => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "put",
-                        "global",
-                        key,
-                        val,
-                    ]);
-                }
-                None => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "delete",
-                        "global",
-                        key,
-                    ]);
-                }
-            }
+            cmd.args(self.restore_args(key, orig.as_deref()));
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2078,31 +2088,7 @@ impl Drop for AnimationScaleGuard {
             .clone();
         for (key, orig) in remaining {
             let mut cmd = std::process::Command::new(&self.adb_path);
-            match orig {
-                Some(ref val) => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "put",
-                        "global",
-                        key,
-                        val,
-                    ]);
-                }
-                None => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "delete",
-                        "global",
-                        key,
-                    ]);
-                }
-            }
+            cmd.args(self.restore_args(key, orig.as_deref()));
             apply_adb_env_std(&mut cmd, &self.env);
             let ok = matches!(
                 run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT),
@@ -2169,6 +2155,37 @@ mod tests {
         drop(writer);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn animation_scales_only_go_back_to_the_phone_they_came_from() {
+        let dir = temp_dir("scales");
+        let (bin, log, hardware) = (dir.join("adb"), dir.join("log"), dir.join("hardware"));
+        let script = format!(
+            "#!/bin/sh\nshift 3\ngetprop() {{ cat '{}'; }}\nsettings() {{ echo \"$*\" >> '{}'; [ \"$1\" = put ] || echo 0.5; }}\neval \"$*\"\n",
+            hardware.display(),
+            log.display()
+        );
+        write_exec(&bin, &script);
+        fs::write(&hardware, "A").unwrap();
+        let adb = Adb::from_path(bin, BTreeMap::new());
+        let cancel = CancellationToken::new();
+        let mut guard = AnimationScaleGuard::disable_animations(&adb, "10.0.0.5:5555", &cancel)
+            .await
+            .unwrap()
+            .only_on("hw-A");
+        let restored = || {
+            let log = fs::read_to_string(&log).unwrap();
+            log.matches(" 0.5").count()
+        };
+        fs::write(&hardware, "B").unwrap();
+        guard.restore().await;
+        assert_eq!(restored(), 0);
+        fs::write(&hardware, "A").unwrap();
+        drop(guard);
+        assert_eq!(restored(), 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

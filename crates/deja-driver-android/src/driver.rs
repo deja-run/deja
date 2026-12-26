@@ -28,7 +28,8 @@ use tracing::{debug, info};
 
 use crate::adb::{
     Adb, AdbForwardGuard, AnimationScaleGuard, apply_clock_offset_ms, device_lock_key,
-    ensure_forwards_are_reachable, server_scoped_serial, validate_package_id,
+    ensure_forwards_are_reachable, is_wireless_or_tcp_serial, server_scoped_serial,
+    validate_package_id,
 };
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
@@ -374,13 +375,29 @@ impl AndroidDriver {
         self.device_lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Takes the device lock, or keeps the one that an unfinished cleanup still holds.
+    /// Takes the device lock, or keeps the one that an unfinished cleanup still holds. Fails if that is for
+    /// another device, which had this address before.
     fn hold_device_lock(&self, lock_key: &str) -> Result<DeviceLockScope<'_>> {
+        self.device_state
+            .bind(lock_key)
+            .map_err(|bound| self.device_replaced(&bound, lock_key))?;
         let mut slot = self.device_lock_slot();
+        if slot.as_ref().is_some_and(|lock| lock.serial() != lock_key) {
+            *slot = None;
+        }
         if slot.is_none() {
             *slot = Some(self.acquire_device_lock_for_key(lock_key)?);
         }
         Ok(DeviceLockScope { driver: self })
+    }
+
+    fn device_replaced(&self, expected_key: &str, actual_key: &str) -> AndroidDriverError {
+        let serial_of = |key: &str| key.strip_prefix("hw-").unwrap_or(key).to_string();
+        AndroidDriverError::DeviceIdentityMismatch {
+            serial: self.serial.clone(),
+            expected_serial: serial_of(expected_key),
+            actual_serialno: serial_of(actual_key),
+        }
     }
 
     fn scoped_serial(&self) -> String {
@@ -395,7 +412,10 @@ impl AndroidDriver {
     }
 
     async fn resolve_lock_key(&self, adb: &Adb, cancel: &CancellationToken) -> Result<String> {
-        if let Some(key) = self.cached_lock_key() {
+        // Another phone can get the same address.
+        if !is_wireless_or_tcp_serial(&self.serial)
+            && let Some(key) = self.cached_lock_key()
+        {
             return Ok(key);
         }
         if self.serial.starts_with("emulator-") {
@@ -672,7 +692,8 @@ impl AndroidDriver {
             Some(
                 AnimationScaleGuard::disable_animations(&adb, &self.serial, cancel)
                     .await
-                    .map_err(|err| map_android_err("disable_animations", err))?,
+                    .map_err(|err| map_android_err("disable_animations", err))?
+                    .only_on(&lock_key),
             )
         } else {
             None
@@ -876,9 +897,14 @@ impl AndroidDriver {
         }
     }
 
-    /// Whether there are settings to put back, and the device is still ours to change.
+    /// Whether there are settings to put back, and their device is still ours to change. The commands check
+    /// themselves that they run on that device.
     fn can_restore_device_state(&self) -> bool {
-        self.device_state.needs_restore() && self.device_lock_slot().is_some()
+        self.device_state.needs_restore()
+            && self
+                .device_lock_slot()
+                .as_ref()
+                .is_some_and(|lock| self.device_state.belongs_to(lock.serial()))
     }
 
     async fn restore_device_state(&self) {
@@ -901,6 +927,23 @@ impl AndroidDriver {
             .resolve_adb()
             .map_err(|err| map_android_err(operation, err))?;
         let lease = self.acquire_device_ownership(operation, cancel).await?;
+        // The session may not have noticed yet that its phone is gone.
+        if is_wireless_or_tcp_serial(&self.serial) {
+            let key = self
+                .resolve_lock_key(&adb, cancel)
+                .await
+                .map_err(|err| map_android_err(operation, err))?;
+            let held = self
+                .device_lock_slot()
+                .as_ref()
+                .map(|lock| lock.serial().to_string());
+            if let Some(held) = held.filter(|held| *held != key) {
+                return Err(map_android_err(
+                    operation,
+                    self.device_replaced(&held, &key),
+                ));
+            }
+        }
         Ok((adb, lease))
     }
 
@@ -2806,7 +2849,9 @@ mod tests {
                 None,
             )
             .unwrap();
-            *drv.device_lock_slot() = Some(acquire_device_lock_in_dir(&dir, "device").unwrap());
+            let lock = acquire_device_lock_in_dir(&dir, "emulator-5554").unwrap();
+            *drv.device_lock_slot() = Some(lock);
+            drv.device_state.bind("emulator-5554").unwrap();
             drv.set_orientation(
                 "com.example.app",
                 DeviceOrientation::LandscapeLeft,
@@ -2839,7 +2884,8 @@ mod tests {
     }
 
     /// A driver that starts real sessions with a mock `adb` and agent. In `dir`, the file `offline` makes
-    /// `settings` fail, and `block` stops `settings put` of `user_rotation 1`.
+    /// `settings` fail, and `block` stops `settings put` of `user_rotation 1`. `hardware` has the hardware
+    /// serial of the phone that is connected. The log leaves out what is meant for another phone.
     #[cfg(unix)]
     struct SessionFixture {
         dir: std::path::PathBuf,
@@ -2850,6 +2896,10 @@ mod tests {
     #[cfg(unix)]
     impl SessionFixture {
         async fn new(tag: &str) -> Self {
+            Self::with_serial(tag, "emulator-5554").await
+        }
+
+        async fn with_serial(tag: &str, serial: &str) -> Self {
             let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let dir = std::env::temp_dir().join(format!(
                 "deja-android-{tag}-{}-{}",
@@ -2876,9 +2926,14 @@ mod tests {
             .await;
             let script = r#"#!/bin/sh
 D="$(dirname "$0")"
+case "$*" in
+  *"= '$(cat "$D/hardware" 2>/dev/null)' ] && "*) ;;
+  *'"$(getprop ro.serialno)" = '*) exit 1 ;;
+esac
 echo "$*" >> "$D/log"
 case "$*" in
-  "devices -l") printf 'List of devices attached\nemulator-5554 device product:p model:m transport_id:1\n' ;;
+  "devices -l") printf 'List of devices attached\nSERIAL device product:p model:m transport_id:1\n' ;;
+  *" shell getprop ro.serialno") cat "$D/hardware" ;;
   *" forward tcp:0 "*) echo PORT ;;
   *" install "*) echo Success ;;
   *" am instrument "*)
@@ -2886,7 +2941,7 @@ case "$*" in
     echo 'INSTRUMENTATION_STATUS: stream=DEJA_ANDROID_AGENT_READY {"port":7007,"pid":777}'
     exec sleep 60 ;;
   *" am get-current-user") echo 0 ;;
-  *" shell settings "*)
+  *" settings "*)
     [ -e "$D/offline" ] && exit 1
     case "$*" in
       *" get "*" accelerometer_rotation") echo 1 ;;
@@ -2896,10 +2951,12 @@ case "$*" in
 esac
 "#;
             let bin = dir.join("adb");
-            std::fs::write(&bin, script.replace("PORT", &port.to_string())).unwrap();
+            let script = script
+                .replace("PORT", &port.to_string())
+                .replace("SERIAL", serial);
+            std::fs::write(&bin, script).unwrap();
             crate::test_executable::make_executable(&bin);
-            let mut config =
-                AndroidDriverConfig::new("emulator-5554").with_disable_animations(false);
+            let mut config = AndroidDriverConfig::new(serial).with_disable_animations(false);
             config.deja_home = Some(dir.join("home"));
             let mut drv = AndroidDriver::new(config).unwrap();
             drv.device_locks_dir = Some(dir.join("locks"));
@@ -2933,8 +2990,20 @@ esac
         }
 
         fn is_locked(&self) -> bool {
-            let key = crate::adb::device_lock_key("emulator-5554", None);
-            acquire_device_lock_in_dir(&self.dir.join("locks"), &key).is_err()
+            self.is_key_locked("emulator-5554")
+        }
+
+        fn is_key_locked(&self, key: &str) -> bool {
+            acquire_device_lock_in_dir(&self.dir.join("locks"), key).is_err()
+        }
+
+        /// Another phone takes over the address.
+        fn connect(&self, hardware_serial: &str) {
+            std::fs::write(self.dir.join("hardware"), hardware_serial).unwrap();
+        }
+
+        fn restores(&self) -> usize {
+            self.log().matches(ROTATION_RESTORED).count()
         }
     }
 
@@ -3059,6 +3128,78 @@ esac
         fixture.drv.ensure_session(&cancel).await.unwrap();
         fixture.drv.shutdown().await.unwrap();
         assert!(!fixture.is_locked());
+    }
+
+    #[cfg(unix)]
+    const TCP_SERIAL: &str = "10.0.0.5:5555";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_phone_at_the_same_address_never_gets_the_cleanup_or_the_lock_of_the_first() {
+        let fixture = SessionFixture::with_serial("replaced", TCP_SERIAL).await;
+        let cancel = CancellationToken::new();
+        fixture.connect("PHONE-A");
+        fixture.turn_left().await;
+        assert!(fixture.is_key_locked("hw-PHONE-A"));
+
+        fixture.connect("PHONE-B");
+        fixture.drv.lock_session().handle().unwrap().mark_dirty();
+        for result in [
+            fixture.drv.ensure_session(&cancel).await,
+            fixture.drv.stop_app("com.example.app", &cancel).await,
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("reported `PHONE-B`"), "{err}");
+            assert!(err.contains("expected `PHONE-A`"), "{err}");
+        }
+        fixture.drv.shutdown().await.unwrap();
+        assert_eq!(fixture.restores(), 0, "{}", fixture.log());
+        assert!(!fixture.log().contains("force-stop com.example.app"));
+        assert!(fixture.drv.device_state.needs_restore());
+        assert!(fixture.is_key_locked("hw-PHONE-A"));
+        assert!(!fixture.is_key_locked("hw-PHONE-B"));
+
+        fixture.connect("PHONE-A");
+        fixture.drv.shutdown().await.unwrap();
+        assert_eq!(fixture.restores(), 1, "{}", fixture.log());
+        assert!(!fixture.is_key_locked("hw-PHONE-A"));
+
+        // Nothing is left of the first phone, so the driver can work with the second one.
+        fixture.connect("PHONE-B");
+        fixture.turn_left().await;
+        assert!(!fixture.is_key_locked("hw-PHONE-A"));
+        assert!(fixture.is_key_locked("hw-PHONE-B"));
+        fixture.drv.shutdown().await.unwrap();
+        assert_eq!(fixture.restores(), 2, "{}", fixture.log());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_warm_session_does_not_change_settings_of_another_phone_at_its_address() {
+        for has_changes in [false, true] {
+            let mut fixture =
+                SessionFixture::with_serial(&format!("warm-{has_changes}"), TCP_SERIAL).await;
+            let cancel = CancellationToken::new();
+            fixture.connect("PHONE-A");
+            fixture.drv.ensure_session(&cancel).await.unwrap();
+            if has_changes {
+                fixture.turn_left().await;
+            }
+            fixture.connect("PHONE-B");
+            let puts = || fixture.log().matches("settings put").count();
+            let before = puts();
+            let right = DeviceOrientation::LandscapeRight;
+            let err = fixture.drv.set_orientation("a.b", right, &cancel).await;
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("reported `PHONE-B`"), "{err}");
+            assert_eq!(puts(), before);
+
+            // Dropping the driver does not clean up the wrong phone either.
+            let other = AndroidDriver::new(AndroidDriverConfig::new("emulator-5556")).unwrap();
+            drop(std::mem::replace(&mut fixture.drv, Arc::new(other)));
+            assert_eq!(fixture.restores(), 0, "{}", fixture.log());
+            assert!(!fixture.is_key_locked("hw-PHONE-A"));
+        }
     }
 
     #[tokio::test]

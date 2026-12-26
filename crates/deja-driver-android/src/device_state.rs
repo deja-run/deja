@@ -8,7 +8,7 @@ use deja_flow::{DeviceOrientation, GeoPoint};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::adb::Adb;
+use crate::adb::{Adb, only_on_device, parse_wm_size};
 use crate::error::{AndroidDriverError, Result};
 
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -17,7 +17,10 @@ const ROTATION_WAIT: Duration = Duration::from_secs(2);
 const ROTATION_POLL: Duration = Duration::from_millis(100);
 
 const AIRPLANE_MODE: &str = "airplane_mode_on";
+const MOCK_LOCATION: &str = "mock_location";
 const TEST_PROVIDERS: [&str; 2] = ["gps", "network"];
+/// The keys to undo [`TEST_PROVIDERS`].
+const TEST_PROVIDER_KEYS: [&str; 2] = ["gps_test_provider", "network_test_provider"];
 
 /// How to put one setting back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +40,8 @@ struct Wanted {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// [`crate::device_lock_key`] of the device that all the rest is about.
+    lock_key: Option<String>,
     undo: Vec<Undo>,
     wanted: Wanted,
     has_test_providers: bool,
@@ -54,6 +59,41 @@ impl DeviceState {
 
     pub(crate) fn needs_restore(&self) -> bool {
         !self.lock().undo.is_empty()
+    }
+
+    pub(crate) fn belongs_to(&self, lock_key: &str) -> bool {
+        self.lock().lock_key.as_deref() == Some(lock_key)
+    }
+
+    /// From now on, this is about the device with `lock_key`. While something of another device is left to
+    /// restore or to set again, this changes nothing and returns the key of that device.
+    pub(crate) fn bind(&self, lock_key: &str) -> std::result::Result<(), String> {
+        let mut inner = self.lock();
+        let Wanted {
+            orientation,
+            airplane_mode,
+            test_location,
+        } = inner.wanted;
+        let is_in_use = !inner.undo.is_empty()
+            || orientation.is_some()
+            || airplane_mode.is_some()
+            || test_location.is_some();
+        match &inner.lock_key {
+            Some(bound) if bound != lock_key && is_in_use => Err(bound.clone()),
+            _ => {
+                inner.lock_key = Some(lock_key.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    /// The command that undoes `key`, for the right device only. `None` if it has to wait: without the
+    /// permission for test locations, their providers could not be removed any more.
+    fn undo_command(&self, Undo { key, command }: &Undo) -> Option<String> {
+        if key == MOCK_LOCATION && TEST_PROVIDER_KEYS.iter().any(|key| self.is_remembered(key)) {
+            return None;
+        }
+        Some(only_on_device(self.lock().lock_key.as_deref()?, command))
     }
 
     fn is_remembered(&self, key: &str) -> bool {
@@ -78,8 +118,12 @@ impl DeviceState {
         let adb = adb.clone().with_timeouts(RESTORE_TIMEOUT, RESTORE_TIMEOUT);
         let cancel = CancellationToken::new();
         let undo = self.lock().undo.clone();
-        for Undo { key, command } in undo.iter().rev() {
-            match adb.shell(serial, &[command], &cancel).await {
+        for undo in undo.iter().rev() {
+            let Some(command) = self.undo_command(undo) else {
+                continue;
+            };
+            let key = &undo.key;
+            match adb.shell(serial, &[&command], &cancel).await {
                 Ok(_) => self.forget(key),
                 Err(err) => {
                     debug!(serial, setting = key, error = %err, "could not restore a device setting");
@@ -96,9 +140,12 @@ impl DeviceState {
     /// [`Self::restore`] for `Drop`.
     pub(crate) fn restore_blocking(&self, adb: &Adb, serial: &str) {
         let undo = self.lock().undo.clone();
-        for Undo { key, command } in undo.iter().rev() {
-            match adb.shell_blocking(serial, command) {
-                Some(true) => self.forget(key),
+        for undo in undo.iter().rev() {
+            let Some(command) = self.undo_command(undo) else {
+                continue;
+            };
+            match adb.shell_blocking(serial, &command) {
+                Some(true) => self.forget(&undo.key),
                 Some(false) => {}
                 None => break,
             }
@@ -163,12 +210,10 @@ impl DeviceState {
             };
             self.remember(&undo_key, command);
         }
-        let rotation = match orientation {
-            DeviceOrientation::Portrait => "0",
-            DeviceOrientation::LandscapeLeft => "1",
-            DeviceOrientation::UpsideDown => "2",
-            DeviceOrientation::LandscapeRight => "3",
-        };
+        let rotation = user_rotation(
+            orientation,
+            is_naturally_landscape(adb, serial, cancel).await?,
+        );
         for (key, value) in [("accelerometer_rotation", "0"), ("user_rotation", rotation)] {
             adb.shell(
                 serial,
@@ -312,13 +357,10 @@ impl DeviceState {
         cancel: &CancellationToken,
     ) -> Result<()> {
         const ALLOW: &str = "appops set com.android.shell android:mock_location";
-        const PROVIDERS: [(&str, &str); 2] = [
-            (TEST_PROVIDERS[0], "gps_test_provider"),
-            (TEST_PROVIDERS[1], "network_test_provider"),
-        ];
+        let providers = || TEST_PROVIDERS.into_iter().zip(TEST_PROVIDER_KEYS);
         // Adding one replaces that of another app, and removing it later would not bring that back.
         let location = adb.shell(serial, &["dumpsys", "location"], cancel).await?;
-        for (provider, key) in PROVIDERS {
+        for (provider, key) in providers() {
             if has_test_provider(&location, provider) && !self.is_remembered(key) {
                 return Err(AndroidDriverError::Unsupported(format!(
                     "another app already sets a test location for `{provider}`. Stop it, or if an earlier run left it, remove it with `adb shell cmd location providers remove-test-provider {provider}`"
@@ -339,14 +381,17 @@ impl DeviceState {
             .await?;
         let mode = parse_mock_location_mode(&mode);
         if mode != "allow" {
-            self.remember("mock_location", format!("{ALLOW} {mode}"));
+            self.remember(MOCK_LOCATION, format!("{ALLOW} {mode}"));
             adb.shell(serial, &[&format!("{ALLOW} allow")], cancel)
                 .await?;
         }
-        for (provider, key) in PROVIDERS {
+        for (provider, key) in providers() {
+            // Before Android 12 there are no such commands, so what counts is that no provider is left.
             self.remember(
                 key,
-                format!("cmd location providers remove-test-provider {provider}"),
+                format!(
+                    "cmd location providers remove-test-provider {provider} || ! dumpsys location | grep -qF '{provider} provider [mock]'"
+                ),
             );
             let command = format!(
                 "cmd location providers add-test-provider {provider} && cmd location providers set-test-provider-enabled {provider} true"
@@ -391,6 +436,30 @@ async fn current_user(adb: &Adb, serial: &str, cancel: &CancellationToken) -> Re
     };
     let is_number = !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit());
     Ok(if is_number { user } else { "0".to_string() })
+}
+
+/// Whether the screen is wider than high in rotation 0, as on many tablets. `wm size` does not depend on the
+/// current rotation. Portrait if the device does not say.
+async fn is_naturally_landscape(
+    adb: &Adb,
+    serial: &str,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    match adb.shell(serial, &["wm", "size"], cancel).await {
+        Ok(out) => Ok(parse_wm_size(&out).is_some_and(|size| size.width > size.height)),
+        Err(AndroidDriverError::CommandFailed { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// The value of `user_rotation` for `orientation`, as Android itself assigns them (`DisplayRotation`).
+fn user_rotation(orientation: DeviceOrientation, is_naturally_landscape: bool) -> &'static str {
+    match (orientation, is_naturally_landscape) {
+        (DeviceOrientation::Portrait, false) | (DeviceOrientation::LandscapeLeft, true) => "0",
+        (DeviceOrientation::LandscapeLeft, false) | (DeviceOrientation::UpsideDown, true) => "1",
+        (DeviceOrientation::UpsideDown, false) | (DeviceOrientation::LandscapeRight, true) => "2",
+        (DeviceOrientation::LandscapeRight, false) | (DeviceOrientation::Portrait, true) => "3",
+    }
 }
 
 /// Whether `dumpsys location` lists `provider` as replaced by a test provider.
@@ -441,7 +510,7 @@ fn parse_mock_location_mode(output: &str) -> &'static str {
     let mode = output
         .split_once("MOCK_LOCATION:")
         .map_or("", |(_, rest)| rest.trim_start());
-    ["allow", "deny", "ignore"]
+    ["allow", "deny", "ignore", "foreground"]
         .into_iter()
         .find(|known| mode.starts_with(known))
         .unwrap_or("default")

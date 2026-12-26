@@ -407,7 +407,9 @@ that depends on them, and airplane mode at the start of each Android one.
 On Android, Déjà puts the rotation, airplane mode and test locations back when the session ends. With the warm daemon
 that is when the daemon drops the device or stops, not after each run. If Déjà is killed with `SIGKILL`, they stay as
 they are. Do not turn on airplane mode on a device that is connected over Wi-Fi: `adb` can lose it, and then Déjà
-cannot turn it off again.
+cannot turn it off again. If another phone gets the address of a device connected over Wi-Fi, Déjà does not change
+that phone: steps fail until the first one is back, or until you start a new run (with the daemon, after
+`deja daemon stop`).
 
 An `id` on Android matches with or without the package: `save` and `com.example:id/save` are the same element.
 
