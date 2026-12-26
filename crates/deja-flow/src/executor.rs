@@ -1,7 +1,7 @@
 //! `maestro/v1` flow execution engine ([`FlowExecutor`]), scoped [`EnvStack`] interpolation,
 //! workspace-confined subflow/media/screenshot path resolution, lifecycle hooks, and telemetry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -20,6 +20,7 @@ use deja_core::{
     create_redactor, provider_key_redactor, redact_combined,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -30,8 +31,9 @@ use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
     ActiveCheckpoint, ActivePhase, AttemptAbort, AttemptInfo, AttemptMode, CheckpointReport,
     CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, PrefixAudit,
-    STATE_DIR, ScreenMatch, checkpoint_key, match_prefix, ready_manifest, relaunch_steps,
-    screen_signature, snapshot_subflow_files,
+    STATE_DIR, ScreenMatch, checkpoint_key, clear_state_covers_credentials, collect_subflow_paths,
+    find_conditional_step, header_target, launch_subflow_path, match_prefix, ready_manifest,
+    relaunch_steps, screen_signature, snapshot_subflow_files,
 };
 use crate::classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind, StepSource,
@@ -296,6 +298,70 @@ impl EnvStack {
         }
         Ok(out)
     }
+}
+
+/// How many steps and files [`FlowExecutor::check_prefix_apps`] looks at. A file counts again for each new
+/// set of variables, and nested files can make many of these.
+const MAX_PREFIX_SCAN_STEPS: usize = 10_000;
+
+/// What [`FlowExecutor::check_prefix_apps`] remembers, so that files that run the same files do not multiply
+/// its work.
+struct PrefixScan<'a> {
+    /// The app of the checkpoint.
+    app_id: &'a str,
+    steps_left: usize,
+    /// Files by key, with the app and the digest of the variables that they started with.
+    seen: BTreeSet<(String, Option<String>, [u8; 32])>,
+    flows: BTreeMap<String, Arc<ParsedFlow>>,
+}
+
+impl<'a> PrefixScan<'a> {
+    fn new(app_id: &'a str) -> Self {
+        Self {
+            app_id,
+            steps_left: MAX_PREFIX_SCAN_STEPS,
+            seen: BTreeSet::new(),
+            flows: BTreeMap::new(),
+        }
+    }
+
+    fn count_step(&mut self) -> Result<(), String> {
+        self.steps_left = self
+            .steps_left
+            .checked_sub(1)
+            .ok_or("the prefix runs too many nested flows to check")?;
+        Ok(())
+    }
+}
+
+fn env_digest(env: &EnvStack) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for (name, value) in env.merged() {
+        for text in [name, value] {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text);
+        }
+    }
+    digest.finalize().into()
+}
+
+/// Whether a step with this condition is always skipped on `platform`.
+fn never_runs_on(platform: &str, when: Option<&Condition>) -> bool {
+    let wanted = when.and_then(|when| when.platform.as_deref());
+    wanted.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(platform))
+}
+
+/// The variables of an `env` block with the values that they get in the scope around it.
+fn interpolate_frame(
+    env: &BTreeMap<String, String>,
+    state: &RuntimeState,
+) -> Result<BTreeMap<String, String>, String> {
+    env.iter()
+        .map(|(name, value)| match state.env.interpolate(value) {
+            Ok(value) => Ok((name.clone(), value)),
+            Err(err) => Err(err.to_string()),
+        })
+        .collect()
 }
 
 /// All variables of `frames`, where later ones shadow earlier ones.
@@ -590,6 +656,10 @@ pub struct FlowExecutionOutcome {
     /// outcome; callers must redact it before saving it.
     #[serde(skip)]
     pub last_hierarchy: Option<UiHierarchy>,
+    /// Whether the failing step failed because the accessibility tree could not be read in time, as
+    /// opposed to a flow that ran out of time. See [`DriverError::is_unreadable_tree`].
+    #[serde(skip)]
+    pub tree_was_unreadable: bool,
     /// What [`FlowExecutionConfig::audit`] found. Redacted with the secrets known at that time.
     #[serde(skip)]
     pub audit: SnapshotAudit,
@@ -614,6 +684,13 @@ pub struct VisualMismatch {
 #[derive(Debug, Clone)]
 pub struct FlowExecutor {
     config: FlowExecutionConfig,
+}
+
+/// Why a checkpoint could not be created.
+enum CreateError {
+    /// The driver found out before it touched the app that its state cannot be saved.
+    Unsupported(String),
+    Failed(String),
 }
 
 struct TimeoutGuard {
@@ -691,6 +768,8 @@ struct RuntimeState {
     call_stack: Vec<PathBuf>,
     last_hierarchy: Option<UiHierarchy>,
     last_hierarchy_is_fresh: bool,
+    /// `step_counter` when the last look at the tree failed with [`DriverError::is_unreadable_tree`].
+    unreadable_tree_at: Option<usize>,
     screenshots: Vec<PathBuf>,
     created_strict_screenshot_dir: bool,
     hook_errors: Vec<String>,
@@ -721,6 +800,12 @@ impl RuntimeState {
         self.last_hierarchy
             .as_ref()
             .filter(|h| self.last_hierarchy_is_fresh && !h.truncated && !h.unchanged)
+    }
+
+    /// Remembers whether the tree could be read, for the outcome of the current step.
+    fn note_capture<T>(&mut self, captured: &Result<T, DriverError>) {
+        let is_unreadable = matches!(captured, Err(err) if err.is_unreadable_tree());
+        self.unreadable_tree_at = is_unreadable.then_some(self.step_counter);
     }
 
     fn record_action_start(&mut self) {
@@ -1033,7 +1118,9 @@ impl FlowExecutor {
                 )
                 .await;
             let cancelled = parent_cancel.is_cancelled();
-            if let Some(abort) = info.abort.take() {
+            if let Some(abort) = info.abort.take()
+                && !matches!(abort, AttemptAbort::DeviceChanged(_))
+            {
                 if !cancelled {
                     fallback_invalidated = abort.invalidates() && invalidate(info.key.as_deref());
                     fallback_reason = Some(abort.into_reason());
@@ -1117,6 +1204,7 @@ impl FlowExecutor {
             call_stack: root_file.into_iter().collect(),
             last_hierarchy: None,
             last_hierarchy_is_fresh: false,
+            unreadable_tree_at: None,
             screenshots: Vec::new(),
             created_strict_screenshot_dir: false,
             hook_errors: Vec::new(),
@@ -1162,6 +1250,17 @@ impl FlowExecutor {
             )),
         };
         *info_out = std::mem::take(&mut state.checkpoint_info);
+        if let Some(AttemptAbort::DeviceChanged(ref reason)) = info_out.abort
+            && !parent_cancel.is_cancelled()
+        {
+            return self.early_error_outcome(
+                started,
+                "checkpoint",
+                "Checkpoint restore",
+                StepFailureKind::Transport,
+                format!("{reason}; the flow did not start"),
+            );
+        }
         if info_out.abort.is_some() && !parent_cancel.is_cancelled() {
             // The caller discards this attempt and replays cold; skip crash probes and context.
             return self.early_error_outcome(
@@ -1259,6 +1358,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context,
                     last_hierarchy: None,
+                    tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
                     visual_mismatch: None,
@@ -1299,6 +1399,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
                     visual_mismatch: None,
@@ -1309,6 +1410,10 @@ impl FlowExecutor {
                     failed_step.kind = StepFailureKind::Timeout;
                     failed_step.message = "flow exceeded configured timeout".to_string();
                 }
+
+                let tree_was_unreadable = !did_time_out
+                    && !child_cancel.is_cancelled()
+                    && state.unreadable_tree_at == Some(failed_step.step_index.saturating_add(1));
 
                 // Check OS/driver crash signal for the exact app targeted by the failing step
                 // (e.g. a child subflow's `appId` or an explicit `launchApp` override) before
@@ -1409,6 +1514,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    tree_was_unreadable,
                     audit,
                     final_screenshot: state.final_screenshot,
                     visual_mismatch,
@@ -1466,6 +1572,7 @@ impl FlowExecutor {
             checkpoint: None,
             final_visible_context: None,
             last_hierarchy: None,
+            tree_was_unreadable: false,
             audit: SnapshotAudit::default(),
             final_screenshot: None,
             visual_mismatch: None,
@@ -1840,8 +1947,9 @@ impl FlowExecutor {
                 state.app_id = Some(target);
             }
 
-            // Root-only: decide checkpoint use before any step runs. On a hit this returns the
-            // relaunch steps followed by the steps after the prefix.
+            // Root-only: decide checkpoint use before any step runs. The returned steps replace both
+            // `onFlowStart` and the main steps: on a hit, they are the relaunch steps followed by the
+            // steps after the prefix.
             let checkpoint_steps = if !is_child_flow
                 && state.checkpoint_mode != AttemptMode::Off
                 && self.config.checkpoints.is_some()
@@ -1870,6 +1978,8 @@ impl FlowExecutor {
                     crash_signal: None,
                     source: None,
                 }))
+            } else if checkpoint_steps.is_some() {
+                Ok(())
             } else {
                 self.execute_steps(
                     driver,
@@ -1945,6 +2055,25 @@ impl FlowExecutor {
         })
     }
 
+    /// The workspace-relative `/` key and the lexical path of the file that a flow in `flow_dir` runs as
+    /// `raw_rel`. Reads nothing.
+    fn locate_checkpoint_subflow(
+        &self,
+        raw_rel: &str,
+        flow_dir: &Path,
+        state: &RuntimeState,
+    ) -> Result<(String, PathBuf), String> {
+        validate_relative_path_syntax(raw_rel, "subflow").map_err(|err| err.to_string())?;
+        let lexical = lexical_normalize(&flow_dir.join(raw_rel));
+        let rel = lexical
+            .strip_prefix(&state.canonical_workspace)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .ok_or("the subflow escapes the workspace")?;
+        let rel_key = rel.to_string_lossy().replace('\\', "/");
+        Ok((rel_key, lexical))
+    }
+
     /// Loads a root `runFlow` file for checkpoint planning from the closure snapshot or disk,
     /// returning the parsed flow, its workspace-relative `/` key, and its lexical path.
     fn load_checkpoint_subflow(
@@ -1953,16 +2082,7 @@ impl FlowExecutor {
         flow_dir: &Path,
         state: &RuntimeState,
     ) -> Result<(ParsedFlow, String, PathBuf), String> {
-        validate_relative_path_syntax(raw_rel, "subflow").map_err(|err| err.to_string())?;
-        let lexical = lexical_normalize(&flow_dir.join(raw_rel));
-        if lexical == state.canonical_workspace || !lexical.starts_with(&state.canonical_workspace)
-        {
-            return Err("the subflow escapes the workspace".to_string());
-        }
-        let rel_key = lexical
-            .strip_prefix(&state.canonical_workspace)
-            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-            .map_err(|_| "the subflow escapes the workspace".to_string())?;
+        let (rel_key, lexical) = self.locate_checkpoint_subflow(raw_rel, flow_dir, state)?;
         let text = if let Some(ref snapshot) = self.config.closure_snapshot {
             let bytes = snapshot
                 .get(&rel_key)
@@ -1983,9 +2103,206 @@ impl FlowExecutor {
         Ok((parsed, rel_key, lexical))
     }
 
-    /// Plans checkpoint use for the root flow. Returns replacement root steps on a restored hit;
-    /// otherwise `None`, possibly scheduling checkpoint creation after the prefix. The returned
-    /// line table is parallel to the steps; synthetic relaunch steps have no line.
+    /// Hashes every file that the steps `prefix` of the root flow run, by workspace-relative path.
+    /// `flow_dir` is the directory of the root flow.
+    fn hash_prefix_files(
+        &self,
+        prefix: &[FlowStep],
+        flow_dir: &Path,
+        state: &RuntimeState,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut paths = BTreeSet::new();
+        collect_subflow_paths(prefix, &mut paths)?;
+        let mut files = BTreeMap::new();
+        for path in paths {
+            let (_, rel_key, lexical) = self.load_checkpoint_subflow(path, flow_dir, state)?;
+            if let Some(ref snapshot) = self.config.closure_snapshot {
+                files.extend(snapshot_subflow_files(snapshot, &rel_key)?);
+            } else {
+                let closure = deja_core::collect_flow_closure(&state.canonical_workspace, &lexical)
+                    .map_err(|err| err.to_string())?;
+                files.extend(closure.files.into_iter().map(|f| (f.source, f.sha256)));
+            }
+        }
+        Ok(files)
+    }
+
+    /// The flow at `path`, a key of [`Self::hash_prefix_files`]. `None` for other files, such as media.
+    fn parse_prefix_file(&self, path: &str, state: &RuntimeState) -> Option<ParsedFlow> {
+        let bytes = match self.config.closure_snapshot {
+            Some(ref snapshot) => snapshot.get(path).cloned(),
+            None => fs::read(state.canonical_workspace.join(path)).ok(),
+        }?;
+        parse_flow(&String::from_utf8_lossy(&bytes)).ok()
+    }
+
+    /// Fails if one of the prefix steps `steps` launches, stops or clears another app than the one of
+    /// `scan`. A hit would skip that, and the checkpoint has nothing of the other app. Follows the targets
+    /// and variables like a run does, so the caller has to restore `state.app_id`.
+    fn check_prefix_apps(
+        &self,
+        steps: &[FlowStep],
+        flow_dir: &Path,
+        depth: usize,
+        scan: &mut PrefixScan<'_>,
+        state: &mut RuntimeState,
+    ) -> Result<(), String> {
+        const OTHER_APP: &str = "the prefix launches, stops or clears another app";
+        for step in steps {
+            scan.count_step()?;
+            let (body, env) = match step {
+                FlowStep::LaunchApp(LaunchAppStep { app_id, .. })
+                | FlowStep::StopApp(AppTargetStep { app_id })
+                | FlowStep::KillApp(AppTargetStep { app_id })
+                | FlowStep::ClearState(AppTargetStep { app_id }) => {
+                    let app_id = match app_id {
+                        Some(raw) => state.env.interpolate(raw).ok(),
+                        None => state.app_id.clone(),
+                    };
+                    if app_id.as_deref() != Some(scan.app_id) {
+                        return Err(OTHER_APP.to_string());
+                    }
+                    if matches!(step, FlowStep::LaunchApp(_)) {
+                        state.app_id = app_id;
+                    }
+                    continue;
+                }
+                FlowStep::Repeat(step) => {
+                    self.check_prefix_apps(&step.commands, flow_dir, depth, scan, state)?;
+                    continue;
+                }
+                FlowStep::RunFlow(step) if never_runs_on(state.platform, step.when.as_ref()) => {
+                    continue;
+                }
+                FlowStep::RunFlow(step) => (&step.target, &step.env),
+                FlowStep::Retry(step) => (&step.target, &step.env),
+                _ => continue,
+            };
+            let frame = interpolate_frame(env, state)?;
+            state.env.push(frame);
+            let result = match body {
+                RunFlowTarget::Commands(commands) => {
+                    self.check_prefix_apps(commands, flow_dir, depth, scan, state)
+                }
+                RunFlowTarget::File(path) => {
+                    self.check_prefix_file_apps(path, flow_dir, depth + 1, scan, state)
+                }
+            };
+            state.env.pop();
+            result?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_prefix_apps`] for the file at `path`, which has a scope of its own.
+    fn check_prefix_file_apps(
+        &self,
+        path: &str,
+        flow_dir: &Path,
+        depth: usize,
+        scan: &mut PrefixScan<'_>,
+        state: &mut RuntimeState,
+    ) -> Result<(), String> {
+        if depth > MAX_FLOW_DEPTH {
+            return Err("the prefix runs flows that are nested too deeply".to_string());
+        }
+        scan.count_step()?;
+        let (key, file) = self.locate_checkpoint_subflow(path, flow_dir, state)?;
+        // The same file with the same app and variables does the same again.
+        let scope = (key.clone(), state.app_id.clone(), env_digest(&state.env));
+        if !scan.seen.insert(scope) {
+            return Ok(());
+        }
+        let flow = match scan.flows.get(&key) {
+            Some(flow) => Arc::clone(flow),
+            None => {
+                let (flow, _, _) = self.load_checkpoint_subflow(path, flow_dir, state)?;
+                let flow = Arc::new(flow);
+                scan.flows.insert(key, Arc::clone(&flow));
+                flow
+            }
+        };
+        let dir = file.parent().unwrap_or(flow_dir);
+        let frame = interpolate_frame(&flow.header.env, state)?;
+        state.env.push(frame);
+        let parent_app_id = state.app_id.clone();
+        let mut result = Ok(());
+        if let Some(raw) = header_target(&flow.header) {
+            match state.env.interpolate(raw) {
+                Ok(app_id) => state.app_id = Some(app_id),
+                Err(err) => result = Err(err.to_string()),
+            }
+        }
+        let header = &flow.header;
+        for steps in [&header.on_flow_start, &flow.steps, &header.on_flow_complete] {
+            result = result.and_then(|()| self.check_prefix_apps(steps, dir, depth, scan, state));
+        }
+        state.app_id = parent_app_id;
+        state.env.pop();
+        result
+    }
+
+    /// Why `steps`, which run on the restored page of a Web app, may need the browser history of the
+    /// prefix. `None` if none of them can go back. `seen` has the files that were already looked at, and
+    /// `depth` is the number of files around `steps`.
+    fn needs_history(
+        &self,
+        steps: &[FlowStep],
+        flow_dir: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<String>,
+        state: &RuntimeState,
+    ) -> Option<&'static str> {
+        const GOES_BACK: &str = "a step after the prefix can go back in the browser history, which checkpoints do not save";
+        const UNKNOWN: &str = "a flow that runs after the prefix cannot be read, so it is not known whether it goes back in the browser history";
+        const TOO_DEEP: &str = "the flows that run after the prefix are nested too deeply to check whether they go back in the browser history";
+        steps.iter().find_map(|step| {
+            let target = match step {
+                FlowStep::Back => return Some(GOES_BACK),
+                // A variable can have any value here.
+                FlowStep::PressKey(step) => {
+                    let is_back = step.key.trim().eq_ignore_ascii_case("back");
+                    return (is_back || step.key.contains("${")).then_some(GOES_BACK);
+                }
+                FlowStep::Repeat(step) => {
+                    return self.needs_history(&step.commands, flow_dir, depth, seen, state);
+                }
+                FlowStep::RunFlow(step) if !never_runs_on("web", step.when.as_ref()) => {
+                    &step.target
+                }
+                FlowStep::Retry(step) => &step.target,
+                _ => return None,
+            };
+            let path = match target {
+                RunFlowTarget::Commands(commands) => {
+                    return self.needs_history(commands, flow_dir, depth, seen, state);
+                }
+                RunFlowTarget::File(path) => path,
+            };
+            if depth >= MAX_FLOW_DEPTH {
+                return Some(TOO_DEEP);
+            }
+            let Ok((key, _)) = self.locate_checkpoint_subflow(path, flow_dir, state) else {
+                return Some(UNKNOWN);
+            };
+            if !seen.insert(key) {
+                return None;
+            }
+            let Ok((flow, _, file)) = self.load_checkpoint_subflow(path, flow_dir, state) else {
+                return Some(UNKNOWN);
+            };
+            let dir = file.parent().unwrap_or(flow_dir);
+            let header = &flow.header;
+            [&header.on_flow_start, &flow.steps, &header.on_flow_complete]
+                .into_iter()
+                .find_map(|steps| self.needs_history(steps, dir, depth + 1, seen, state))
+        })
+    }
+
+    /// Plans checkpoint use for the root flow. Returns the steps to run instead of `onFlowStart` and the
+    /// main steps on a restored hit, or when a checkpoint has to be created after a prefix with
+    /// `onFlowStart` steps. Otherwise `None`, possibly scheduling checkpoint creation after the prefix.
+    /// The returned line table is parallel to the steps; synthetic relaunch steps have no line.
     async fn prepare_checkpoint<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
@@ -2012,16 +2329,11 @@ impl FlowExecutor {
             return None;
         }
 
-        // The prefix subflow is the first plain `runFlow` file among the first two root steps.
-        let subflow_path = flow.steps.iter().take(2).find_map(|step| match step {
-            FlowStep::RunFlow(RunFlowStep {
-                target: RunFlowTarget::File(path),
-                ..
-            }) => Some(path.as_str()),
-            _ => None,
-        });
-        let loaded = match subflow_path.map(|p| self.load_checkpoint_subflow(p, flow_dir, state)) {
-            Some(Ok(loaded)) => Some(loaded),
+        let platform = driver.platform();
+        let loaded = match launch_subflow_path(flow)
+            .map(|path| self.load_checkpoint_subflow(path, flow_dir, state))
+        {
+            Some(Ok((subflow, _, _))) => Some(subflow),
             Some(Err(reason)) => {
                 ineligible(
                     state,
@@ -2031,20 +2343,34 @@ impl FlowExecutor {
             }
             None => None,
         };
-        let shape = match match_prefix(flow, loaded.as_ref().map(|(f, _, _)| f)) {
+        let subflow = loaded.as_ref();
+        let shape = match match_prefix(flow, subflow, platform) {
             Ok(shape) => shape,
             Err(reason) => {
                 ineligible(state, reason.to_string());
                 return None;
             }
         };
-        let Some((subflow, rel_key, lexical)) = loaded.as_ref() else {
-            ineligible(state, "the prefix subflow cannot be read".to_string());
-            return None;
-        };
-        if subflow_path != Some(shape.file) {
-            ineligible(state, "the prefix subflow is ambiguous".to_string());
-            return None;
+
+        // A hit starts on the last page of the prefix, with nothing before it in the history.
+        if platform == "web" {
+            let mut seen = BTreeSet::new();
+            let rest = [
+                &flow.steps[shape.main.len()..],
+                flow.header.on_flow_complete.as_slice(),
+            ];
+            let mut reason = rest
+                .into_iter()
+                .find_map(|steps| self.needs_history(steps, flow_dir, 0, &mut seen, state));
+            if let Some(hooks) = self.config.workspace_hooks.as_deref() {
+                let dir = hooks.source.parent().unwrap_or(&hooks.source);
+                let steps = &hooks.flow.header.on_flow_complete;
+                reason = reason.or_else(|| self.needs_history(steps, dir, 0, &mut seen, state));
+            }
+            if let Some(reason) = reason {
+                ineligible(state, reason.to_string());
+                return None;
+            }
         }
 
         let scope = match driver.checkpoint_scope(cancel).await {
@@ -2052,10 +2378,7 @@ impl FlowExecutor {
             Ok(None) => {
                 state.checkpoint_info.set(
                     CheckpointStatus::Unsupported,
-                    Some(format!(
-                        "the {} driver cannot snapshot app state",
-                        driver.platform()
-                    )),
+                    Some(format!("the {platform} driver cannot snapshot app state")),
                 );
                 return None;
             }
@@ -2064,18 +2387,27 @@ impl FlowExecutor {
                 return None;
             }
             Err(err) => {
-                state.checkpoint_info.set(
-                    CheckpointStatus::Unsupported,
-                    Some(self.scrub(&format!("cannot identify the device: {err}"))),
-                );
+                let reason = match err {
+                    DriverError::Unsupported(err)
+                        if err.capability == DriverCapability::StateCheckpoints =>
+                    {
+                        err.reason
+                    }
+                    err => format!("cannot identify the device: {err}"),
+                };
+                state
+                    .checkpoint_info
+                    .set(CheckpointStatus::Unsupported, Some(self.scrub(&reason)));
                 return None;
             }
         };
         // Snapshots exclude the keychain, so every relaunch on saved state runs with a cleared
         // keychain; that needs a driver that can clear it.
-        if !driver
-            .capabilities()
-            .supports(DriverCapability::ClearKeychain)
+        let clears_keychain = !clear_state_covers_credentials(platform);
+        if clears_keychain
+            && !driver
+                .capabilities()
+                .supports(DriverCapability::ClearKeychain)
         {
             state.checkpoint_info.set(
                 CheckpointStatus::Unsupported,
@@ -2084,20 +2416,14 @@ impl FlowExecutor {
             return None;
         }
 
-        let files = if let Some(ref snapshot) = self.config.closure_snapshot {
-            snapshot_subflow_files(snapshot, rel_key)
-        } else {
-            deja_core::collect_flow_closure(&state.canonical_workspace, lexical)
-                .map(|closure| {
-                    closure
-                        .files
-                        .into_iter()
-                        .map(|file| (file.source, file.sha256))
-                        .collect()
-                })
-                .map_err(|err| err.to_string())
-        };
-        let files = match files {
+        let hashed = self
+            .hash_prefix_files(shape.hooks, flow_dir, state)
+            .and_then(|hook_files| {
+                let mut files = self.hash_prefix_files(shape.main, flow_dir, state)?;
+                files.extend(hook_files.clone());
+                Ok((hook_files, files))
+            });
+        let (hook_files, files) = match hashed {
             Ok(files) => files,
             Err(reason) => {
                 ineligible(
@@ -2111,26 +2437,32 @@ impl FlowExecutor {
         // Reject prefixes a hit cannot reproduce: keychain clearing, extra launches with other
         // options, or screenshots. Checked over the root prefix steps and every reached flow.
         let mut audit = PrefixAudit::default();
-        audit.add_steps(&flow.steps[..shape.prefix_len]);
-        audit.screenshots |= asserts_screenshot(&flow.steps[..shape.prefix_len]);
-        audit.add_expressions(&flow.steps[..shape.prefix_len].to_vec());
+        for steps in [shape.hooks, shape.main] {
+            audit.add_steps(steps);
+            audit.screenshots |= asserts_screenshot(steps);
+            audit.add_expressions(&steps);
+        }
         audit.add_expressions(&flow.header.env);
         for path in files.keys() {
-            let bytes = match self.config.closure_snapshot {
-                Some(ref snapshot) => snapshot.get(path).cloned(),
-                None => fs::read(state.canonical_workspace.join(path)).ok(),
+            let Some(parsed) = self.parse_prefix_file(path, state) else {
+                continue;
             };
-            if let Some(bytes) = bytes
-                && let Ok(parsed) = parse_flow(&String::from_utf8_lossy(&bytes))
+            audit.add_flow(&parsed);
+            let header = &parsed.header;
+            let all_steps = [
+                &parsed.steps,
+                &header.on_flow_start,
+                &header.on_flow_complete,
+            ];
+            audit.screenshots |= all_steps.iter().any(|steps| asserts_screenshot(steps));
+            if hook_files.contains_key(path)
+                && all_steps.iter().any(|steps| find_conditional_step(steps))
             {
-                audit.add_flow(&parsed);
-                audit.screenshots |= [
-                    &parsed.steps,
-                    &parsed.header.on_flow_start,
-                    &parsed.header.on_flow_complete,
-                ]
-                .into_iter()
-                .any(|steps| asserts_screenshot(steps));
+                ineligible(
+                    state,
+                    "onFlowStart runs a flow with optional or conditional steps".to_string(),
+                );
+                return None;
             }
         }
         if let Some(reason) = audit.ineligible_reason() {
@@ -2142,10 +2474,9 @@ impl FlowExecutor {
         let app_id = {
             let mut pushed = 0usize;
             let mut frames: Vec<&BTreeMap<String, String>> = Vec::new();
-            if shape.launch_in_subflow {
-                frames.push(&shape.run_flow.env);
-                frames.push(&subflow.header.env);
-            }
+            let launch_header = shape.launch_run_flow.and(subflow).map(|sub| &sub.header);
+            frames.extend(shape.launch_run_flow.map(|run_flow| &run_flow.env));
+            frames.extend(launch_header.map(|header| &header.env));
             let mut resolved: Option<String> = None;
             let mut failed = false;
             for frame in frames {
@@ -2162,14 +2493,13 @@ impl FlowExecutor {
                 pushed += 1;
             }
             if !failed {
-                let raw = shape.launch.app_id.clone().or_else(|| {
-                    shape
-                        .launch_in_subflow
-                        .then(|| subflow.header.app_id.clone())
-                        .flatten()
-                });
+                let raw = shape
+                    .launch
+                    .app_id
+                    .as_ref()
+                    .or_else(|| launch_header.and_then(header_target));
                 resolved = match raw {
-                    Some(raw) => state.env.interpolate(&raw).ok(),
+                    Some(raw) => state.env.interpolate(raw).ok(),
                     None => state.app_id.clone(),
                 };
             }
@@ -2186,6 +2516,19 @@ impl FlowExecutor {
             return None;
         };
 
+        let root_app_id = state.app_id.clone();
+        let mut scan = PrefixScan::new(&app_id);
+        let mut checked = Ok(());
+        for steps in [shape.hooks, shape.main] {
+            checked =
+                checked.and_then(|()| self.check_prefix_apps(steps, flow_dir, 0, &mut scan, state));
+        }
+        state.app_id = root_app_id;
+        if let Err(reason) = checked {
+            ineligible(state, self.scrub(&reason));
+            return None;
+        }
+
         let env = state.env.merged();
         let mut execution = settings.execution.clone();
         // Decides which elements a screen signature covers.
@@ -2197,7 +2540,8 @@ impl FlowExecutor {
             salt: &settings.salt,
             scope: &scope,
             app_id: &app_id,
-            prefix_steps: &flow.steps[..shape.prefix_len],
+            hook_steps: shape.hooks,
+            prefix_steps: shape.main,
             files: &files,
             env: &env,
             execution: &execution,
@@ -2220,7 +2564,8 @@ impl FlowExecutor {
                 return None;
             }
         };
-        let relaunch = relaunch_steps(&shape, Some(subflow));
+        let relaunch = relaunch_steps(&shape, subflow);
+        let restore_parent_app_id = shape.launch_run_flow.is_some();
         match store.lookup(&key) {
             Lookup::Unverifiable => {
                 state.checkpoint_info.set(
@@ -2236,7 +2581,7 @@ impl FlowExecutor {
                 // Clear the keychain first so a session another run left behind can never stand
                 // in for the restored one; an app whose session lives in the keychain then
                 // fails verification and replays cold.
-                if let Err(err) = driver.clear_keychain(cancel).await {
+                if clears_keychain && let Err(err) = driver.clear_keychain(cancel).await {
                     if cancel.is_cancelled() {
                         state.checkpoint_info.abort = Some(AttemptAbort::OutOfTime);
                     } else {
@@ -2256,18 +2601,17 @@ impl FlowExecutor {
                         state.checkpoint = Some(ActiveCheckpoint {
                             key,
                             app_id,
-                            restore_parent_app_id: shape.launch_in_subflow,
+                            restore_parent_app_id,
                             after_root_step: relaunch.len() - 1,
                             phase: ActivePhase::Verify {
                                 expected: screen_hash,
                             },
                         });
+                        let rest = shape.main.len();
                         let mut lines = vec![StepLines::default(); relaunch.len()];
-                        lines.extend_from_slice(
-                            flow.lines.steps.get(shape.prefix_len..).unwrap_or_default(),
-                        );
+                        lines.extend_from_slice(flow.lines.steps.get(rest..).unwrap_or_default());
                         let mut steps = relaunch;
-                        steps.extend_from_slice(&flow.steps[shape.prefix_len..]);
+                        steps.extend_from_slice(&flow.steps[rest..]);
                         Some((steps, lines))
                     }
                     Err(_) if cancel.is_cancelled() => {
@@ -2277,6 +2621,32 @@ impl FlowExecutor {
                         None
                     }
                     Err(err) => {
+                        // For example, another Android user can be active now. A cold replay would then
+                        // work with the wrong app. Nothing is wrong with the checkpoint.
+                        let changed = match driver.checkpoint_scope(cancel).await {
+                            Ok(Some(now)) if now != scope => {
+                                Some("the device changed during the restore".to_string())
+                            }
+                            Err(DriverError::Unsupported(err))
+                                if err.capability == DriverCapability::StateCheckpoints =>
+                            {
+                                Some(err.reason)
+                            }
+                            _ => None,
+                        };
+                        if cancel.is_cancelled() {
+                            state.checkpoint_info.abort = Some(AttemptAbort::OutOfTime);
+                            return None;
+                        }
+                        if let Some(reason) = changed {
+                            let reason =
+                                self.scrub(&format!("restoring the checkpoint failed: {reason}"));
+                            state
+                                .checkpoint_info
+                                .set(CheckpointStatus::Unsupported, Some(reason.clone()));
+                            state.checkpoint_info.abort = Some(AttemptAbort::DeviceChanged(reason));
+                            return None;
+                        }
                         // The cold replay starts with its own clean launch, so a partial restore
                         // cannot leak into it.
                         state.checkpoint_info.invalidated = store.invalidate(&key);
@@ -2292,13 +2662,20 @@ impl FlowExecutor {
                 state.checkpoint = Some(ActiveCheckpoint {
                     key,
                     app_id,
-                    restore_parent_app_id: shape.launch_in_subflow,
-                    after_root_step: shape.prefix_len - 1,
+                    restore_parent_app_id,
+                    after_root_step: shape.len() - 1,
                     phase: ActivePhase::Create {
                         relaunch_steps: relaunch,
                     },
                 });
-                None
+                if shape.hooks.is_empty() {
+                    return None;
+                }
+                // The checkpoint may be due right after `onFlowStart`, so both run in one sequence.
+                let mut lines = flow.lines.on_flow_start.clone();
+                lines.resize(shape.hooks.len(), StepLines::default());
+                lines.extend_from_slice(&flow.lines.steps);
+                Some(([shape.hooks, &flow.steps].concat(), lines))
             }
         }
     }
@@ -2516,12 +2893,25 @@ impl FlowExecutor {
                     Ok(ScreenMatch::Mismatch) => {
                         let reason = "relaunching with the saved state lands on a different screen";
                         if !cancel.is_cancelled() {
-                            store.mark_unverifiable(&active.key, &active.app_id, reason);
+                            store.mark_unverifiable(
+                                &active.key,
+                                driver.platform(),
+                                &active.app_id,
+                                reason,
+                            );
                         }
                         Some(reason.to_string())
                     }
+                    Err(CreateError::Unsupported(reason)) => {
+                        // Nothing was touched, so the run goes on exactly like a cold replay.
+                        CheckpointStore::discard(&staging);
+                        state
+                            .checkpoint_info
+                            .set(CheckpointStatus::Unsupported, Some(reason));
+                        return Ok(());
+                    }
                     // Not remembered: a failed copy or launch may be transient.
-                    Err(reason) => Some(reason),
+                    Err(CreateError::Failed(reason)) => Some(reason),
                 };
                 if let Some(reason) = failure {
                     CheckpointStore::discard(&staging);
@@ -2533,7 +2923,7 @@ impl FlowExecutor {
                     ));
                 }
                 state.checkpoint_info.verified = true;
-                let manifest = ready_manifest(&active.app_id, &before);
+                let manifest = ready_manifest(driver.platform(), &active.app_id, &before);
                 match store.commit(&active.key, &staging, &manifest) {
                     Ok(()) => {
                         state.checkpoint_info.set(CheckpointStatus::Created, None);
@@ -2557,7 +2947,7 @@ impl FlowExecutor {
     }
 
     /// Saves the state of the app in `staging` and relaunches on it exactly as a hit will, then waits
-    /// for the screen `before`. An error is scrubbed.
+    /// for the screen `before`. The text of an error is scrubbed.
     #[allow(clippy::too_many_arguments)]
     async fn snapshot_and_relaunch<D: PlatformDriver + ?Sized>(
         &self,
@@ -2569,17 +2959,30 @@ impl FlowExecutor {
         flow_dir: &Path,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
-    ) -> Result<ScreenMatch, String> {
-        driver
+    ) -> Result<ScreenMatch, CreateError> {
+        let failed = |what: &str, err: &dyn std::fmt::Display| {
+            CreateError::Failed(self.scrub(&format!("{what} failed: {err}")))
+        };
+        match driver
             .snapshot_app_state(&active.app_id, &staging.join(STATE_DIR), cancel)
             .await
-            .map_err(|err| self.scrub(&format!("snapshotting app state failed: {err}")))?;
+        {
+            Ok(()) => {}
+            Err(DriverError::Unsupported(err))
+                if err.capability == DriverCapability::StateCheckpoints =>
+            {
+                return Err(CreateError::Unsupported(self.scrub(&err.reason)));
+            }
+            Err(err) => return Err(failed("snapshotting app state", &err)),
+        }
         // A hit clears the keychain too, so an app that keeps its session there is never
         // checkpointed.
-        driver
-            .clear_keychain(cancel)
-            .await
-            .map_err(|err| self.scrub(&format!("clearing the keychain failed: {err}")))?;
+        if !clear_state_covers_credentials(driver.platform()) {
+            driver
+                .clear_keychain(cancel)
+                .await
+                .map_err(|err| failed("clearing the keychain", &err))?;
+        }
         state.last_hierarchy = None;
         state.last_hierarchy_is_fresh = false;
         let parent_app_id = state.app_id.clone();
@@ -2589,12 +2992,7 @@ impl FlowExecutor {
         if active.restore_parent_app_id {
             state.app_id = parent_app_id;
         }
-        relaunched.map_err(|err| {
-            self.scrub(&format!(
-                "relaunching after the snapshot failed: {}",
-                err.message
-            ))
-        })?;
+        relaunched.map_err(|err| failed("relaunching after the snapshot", &err.message))?;
         Ok(self
             .wait_for_screen_signature(driver, &active.app_id, before, cancel)
             .await)
@@ -3438,6 +3836,7 @@ impl FlowExecutor {
             DriverError::Transport { .. } | DriverError::SessionClosed(_) => {
                 (StepFailureKind::Transport, None)
             }
+            DriverError::TreeBusy { .. } => (StepFailureKind::TreeBusy, None),
             DriverError::NoKeyboardFocus { .. } => (StepFailureKind::NoKeyboardFocus, None),
             DriverError::InvalidArgument(_) => (StepFailureKind::ParseOrConfinement, None),
             DriverError::Io(_) => (StepFailureKind::Transport, None),
@@ -4572,16 +4971,18 @@ impl FlowExecutor {
 
         // Regex, relational, indexed, state-filtered, and hittable-required selectors ALWAYS
         // execute locally.
-        let outcome = if driver
+        let waited = if driver
             .capabilities()
             .supports(DriverCapability::ServerSideWait)
             && !require_hittable
             && selector.is_simple_literal_for_server_wait()
         {
-            driver.wait_for_selector(&req, cancel).await?
+            driver.wait_for_selector(&req, cancel).await
         } else {
-            selector::wait_local(driver, &req, cancel).await?
+            selector::wait_local(driver, &req, cancel).await
         };
+        state.note_capture(&waited);
+        let outcome = waited?;
 
         if let Some(ref h) = outcome.hierarchy
             && !h.unchanged
@@ -4634,14 +5035,16 @@ impl FlowExecutor {
         } else {
             None
         };
-        let resp = driver
+        let captured = driver
             .hierarchy(
                 app_id,
                 self.config.include_system_ui,
                 known_hash.as_deref(),
                 cancel,
             )
-            .await?;
+            .await;
+        state.note_capture(&captured);
+        let resp = captured?;
 
         if resp.unchanged {
             if let Some(ref cached) = state.last_hierarchy {
@@ -4651,9 +5054,11 @@ impl FlowExecutor {
                 return Ok(merged);
             }
             // No cached nodes yet; re-fetch uncached.
-            let fresh = driver
+            let captured = driver
                 .hierarchy(app_id, self.config.include_system_ui, None, cancel)
-                .await?;
+                .await;
+            state.note_capture(&captured);
+            let fresh = captured?;
             if !fresh.unchanged {
                 state.last_hierarchy_is_fresh = !fresh.truncated;
                 state.last_hierarchy = Some(fresh.clone());
@@ -6425,8 +6830,8 @@ impl FlowExecutor {
         }
 
         if let Some((ref compiled, _)) = compiled_not_vis {
-            if hierarchy.truncated {
-                // Never falsely satisfy `notVisible` on a truncated hierarchy capture.
+            if hierarchy.truncated || hierarchy.has_pixel_nodes() {
+                // Never falsely satisfy `notVisible` on a truncated hierarchy capture, or on pixels.
                 return Ok(false);
             }
             if compiled.match_one(&hierarchy.nodes).is_some() {

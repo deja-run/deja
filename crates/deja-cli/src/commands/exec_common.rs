@@ -16,7 +16,7 @@ use deja_core::{
     RunCommand, RunOutcome, RunResult, WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity,
     bytes_hold_forbidden_value, holds_forbidden_value, normalize_goal, parse_walk_manifest,
 };
-use deja_explore::{observe_run, record_run_graph};
+use deja_explore::{OcrError, OcrFallback, VisionOcr, observe_run, record_run_graph};
 pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
     ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
@@ -52,6 +52,38 @@ use crate::script_http::ReqwestScriptHttpClient;
 
 const MAX_GOALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static PREALLOC_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The OCR fallback that the flag or the config asks for, ready to use, or `None` without either.
+///
+/// Call this before the device is touched, so that a system without Vision or a missing toolchain
+/// stops the command early. `secrets` stay hidden also where OCR misreads them.
+pub(crate) async fn prepare_ocr_fallback(
+    requested: bool,
+    secrets: &[String],
+    deps: &CliDeps,
+) -> Result<Option<OcrFallback>, OcrError> {
+    if !requested {
+        return Ok(None);
+    }
+    let home_override = deps
+        .env
+        .get("DEJA_HOME")
+        .filter(|home| !home.trim().is_empty())
+        .map(Path::new);
+    let home = deja_driver_ios::cache::resolve_deja_home(home_override)
+        .map_err(|err| OcrError::Failed(err.to_string()))?;
+    let vision = VisionOcr::new(&home)?;
+    vision.prepare(&deps.cancel).await?;
+    Ok(Some(OcrFallback::new(Arc::new(vision), secrets)))
+}
+
+/// The error code of a command that cannot offer the fallback.
+pub(crate) const fn ocr_error_code(err: &OcrError) -> &'static str {
+    match err {
+        OcrError::UnsupportedPlatform(_) => "OCR_UNSUPPORTED",
+        _ => "OCR_ERROR",
+    }
+}
 
 /// Target identity filter used when selecting goals from a multi-platform `deja.walks.json`
 /// manifest (`deja run --goals <manifest>`, `deja run --all`, `deja gate --goals <manifest>`).
@@ -634,6 +666,13 @@ pub fn checkpoint_settings_for(
     {
         deps.output.writeln_stderr(
             "deja note: checkpoints are off, because skipped steps would change what this cassette records or replays",
+        );
+        return None;
+    }
+    // The app can have changed its URL without a request, so the cassette may not have that page.
+    if config.platform == "web" && config.net.as_ref().is_some_and(|net| net.is_replay) {
+        deps.output.writeln_stderr(
+            "deja note: checkpoints are off, because on Web they load the saved page by its URL, which this cassette may not have",
         );
         return None;
     }
@@ -1740,7 +1779,8 @@ mod tests {
             (NET_PROXY_URL_ENV.to_string(), "http://stale".to_string()),
             (NET_CA_SPKI_ENV.to_string(), "stale".to_string()),
         ]);
-        deps.output = crate::output::OutputSink::captured().0;
+        let (output, printed) = crate::output::OutputSink::captured();
+        deps.output = output;
         let config = load_config(&LoadConfigOptions {
             cwd: &dir,
             explicit_config: None,
@@ -1756,6 +1796,7 @@ mod tests {
                 proxy_url: format!("http://127.0.0.1:{port}"),
                 signature: signature.to_string(),
                 allows_checkpoints,
+                is_replay: signature.starts_with("replay:"),
                 ca: None,
                 failure: None,
             })));
@@ -1777,6 +1818,16 @@ mod tests {
         assert_eq!(first.execution, second.execution);
         assert_eq!(first.volatile_env["HTTP_PROXY"], "http://127.0.0.1:1");
         assert!(settings(&with_net(1, "live", false)).is_none());
+
+        // A browser would ask the cassette for the page of the checkpoint.
+        for (signature, is_on) in [("replay:aa", false), ("live", true)] {
+            let mut web = with_net(1, signature, true);
+            web.platform = "web".to_string();
+            printed.lock().unwrap().stderr.clear();
+            assert_eq!(settings(&web).is_some(), is_on);
+            let note = "checkpoints are off, because on Web";
+            assert_eq!(printed.lock().unwrap().stderr.contains(note), !is_on);
+        }
 
         let mut calm = config.clone();
         calm.disable_animations = !config.disable_animations;

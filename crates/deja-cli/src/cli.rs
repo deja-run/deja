@@ -564,8 +564,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub summary: bool,
 
-    /// Opt in to verified app-state checkpoints (iOS): restore a saved post-login state instead
-    /// of replaying a shared clean-launch `runFlow` prefix (also `DEJA_CHECKPOINTS=1`).
+    /// Opt in to verified app-state checkpoints (iOS, Android, Web): restore a saved
+    /// post-login state instead of replaying a shared clean-launch prefix (also `DEJA_CHECKPOINTS=1`).
     #[arg(long)]
     pub checkpoints: bool,
 
@@ -771,6 +771,10 @@ pub struct HealArgs {
     /// Most steps that a repair may change.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=50), default_value_t = 6)]
     pub max_changed_steps: u32,
+
+    /// Read the text of a screenshot when the accessibility tree says nothing. Only on macOS, on this Mac.
+    #[arg(long, conflicts_with = "candidate")]
+    pub ocr_fallback: bool,
 
     /// Override the target device (`--device` > `DEJA_DEVICE` > `config.device`).
     #[arg(long, value_name = "ID")]
@@ -1189,6 +1193,10 @@ pub struct ExploreArgs {
     /// Never ask a model, even if `DEJA_MODEL_BASE_URL` is set.
     #[arg(long)]
     pub deterministic: bool,
+
+    /// Read the text of a screenshot when the accessibility tree says nothing. Only on macOS, on this Mac.
+    #[arg(long)]
+    pub ocr_fallback: bool,
 
     /// Override target device / simulator UDID (`--device` > `DEJA_DEVICE` > `config.device`).
     #[arg(long, value_name = "ID")]

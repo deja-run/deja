@@ -64,6 +64,8 @@ fn replacement(id: Option<&str>, text: Option<&str>) -> ScoredCandidate {
         score: 0.9,
         unique_id: true,
         unique_text: true,
+        source: ObservationSource::Tree,
+        point: None,
         spelling_of_id: Spelling::default(),
         spelling_of_text: Spelling::default(),
     }
@@ -333,6 +335,56 @@ fn patches_steps_in_blocks_and_flow_style() {
     let patched =
         propose_deterministic_selector_patch(flow, 1, &replacement(None, Some("The end"))).unwrap();
     assert_eq!(patched, flow.replace("Finish", "The end"));
+}
+
+#[test]
+fn text_from_pixels_becomes_a_point_and_never_a_selector() {
+    let seen = ScoredCandidate {
+        source: ObservationSource::Pixels,
+        point: Some("50%,25%".to_string()),
+        ..replacement(None, Some("Save note"))
+    };
+    let patch =
+        |index, new: &ScoredCandidate| propose_deterministic_selector_patch(FLOW, index, new);
+    let patched = patch(3, &seen).unwrap();
+    assert!(
+        patched.contains("- tapOn:\n    point: \"50%,25%\"\n"),
+        "{patched}"
+    );
+    assert!(!patched.contains("Save note"), "{patched}");
+    let patched = patch(1, &seen).unwrap();
+    assert!(
+        patched.contains("- tapOn: { point: \"50%,25%\" } # opens"),
+        "{patched}"
+    );
+
+    let ambiguous = ScoredCandidate {
+        unique_text: false,
+        ..seen.clone()
+    };
+    let nowhere = ScoredCandidate {
+        point: None,
+        ..seen.clone()
+    };
+    for new in [ambiguous, nowhere] {
+        assert!(matches!(
+            patch(3, &new),
+            Err(HealGuardError::UnsupportedStep { .. })
+        ));
+    }
+    for step in [
+        "tapOn: {id: a, text: b}",
+        "tapOn: {text: b, index: 1}",
+        "copyTextFrom: b",
+        "scrollUntilVisible: {element: b}",
+    ] {
+        let flow = format!("- {step}\n- assertVisible: Done\n");
+        let result = propose_deterministic_selector_patch(&flow, 0, &seen);
+        assert!(
+            matches!(result, Err(HealGuardError::UnsupportedStep { .. })),
+            "{step}"
+        );
+    }
 }
 
 #[test]

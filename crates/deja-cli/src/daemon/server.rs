@@ -25,8 +25,8 @@ use crate::daemon::paths::{
 };
 use crate::daemon::pool::{DriverPool, LeaseGuard, WebIdleLimits};
 use crate::daemon::protocol::{
-    BoundedNdjsonReader, ClientMessage, DriverOp, PingResponse, ProtocolError, ServerMessage,
-    WireDriverError, WireDriverResult, WireDriverValue, WireWaitSelectorOutcome,
+    BoundedNdjsonReader, ClientErrorSupport, ClientMessage, DriverOp, PingResponse, ProtocolError,
+    ServerMessage, WireDriverError, WireDriverResult, WireDriverValue, WireWaitSelectorOutcome,
     write_ndjson_frame,
 };
 use crate::daemon::temp_dir::ShortTempDir;
@@ -324,9 +324,9 @@ async fn write_rpc_result(
     writer: &mut OwnedWriteHalf,
     id: u64,
     result: WireDriverResult,
-    client_supports_no_keyboard_focus: bool,
+    client: ClientErrorSupport,
 ) -> Result<(), ProtocolError> {
-    let result = result.for_client(client_supports_no_keyboard_focus);
+    let result = result.for_client(client);
     write_ndjson_frame(writer, &ServerMessage::RpcResult { id, result }).await
 }
 
@@ -356,7 +356,7 @@ async fn handle_connection(
     let mut reader = BoundedNdjsonReader::new(read_half);
     let mut lease: Option<LeaseGuard> = None;
     let mut active_rpc: Option<ActiveRpc> = None;
-    let mut client_supports_no_keyboard_focus = false;
+    let mut client_errors = ClientErrorSupport::default();
     let shutdown_token = pool.shutdown_token().clone();
 
     loop {
@@ -383,7 +383,7 @@ async fn handle_connection(
                     &mut writer,
                     rpc_id,
                     wire_res,
-                    client_supports_no_keyboard_focus,
+                    client_errors,
                 )
                 .await
                 .is_err()
@@ -472,6 +472,7 @@ async fn handle_connection(
                                 ctx,
                                 session_key: _,
                                 supports_no_keyboard_focus,
+                                supports_tree_busy,
                             } => {
                                 if lease.is_some() {
                                     let _ = write_ndjson_frame(
@@ -483,7 +484,10 @@ async fn handle_connection(
                                     .await;
                                     continue;
                                 }
-                                client_supports_no_keyboard_focus = supports_no_keyboard_focus;
+                                client_errors = ClientErrorSupport {
+                                    no_keyboard_focus: supports_no_keyboard_focus,
+                                    tree_busy: supports_tree_busy,
+                                };
                                 let mut driver_ctx = ctx.into_driver_context();
                                 if let Some(ref dir) = browser_temp_dir {
                                     driver_ctx
@@ -515,6 +519,7 @@ async fn handle_connection(
                                             warm_hit: acquired.warm_hit(),
                                             checkpoints: true,
                                             device_commands: true,
+                                            last_viewport: true,
                                             can_drop_hierarchy_capture: driver
                                                 .can_drop_hierarchy_capture(),
                                         };
@@ -568,7 +573,7 @@ async fn handle_connection(
                                                     &mut writer,
                                                     prev.id,
                                                     prev_res,
-                                                    client_supports_no_keyboard_focus,
+                                                    client_errors,
                                                 )
                                                 .await
                                                 .is_err()
@@ -644,7 +649,7 @@ async fn handle_connection(
                                                 &mut writer,
                                                 rpc.id,
                                                 res,
-                                                client_supports_no_keyboard_focus,
+                                                client_errors,
                                             )
                                             .await;
                                         }
@@ -742,6 +747,10 @@ async fn dispatch_driver_op(
             .checkpoint_scope(&cancel)
             .await
             .map(WireDriverValue::CheckpointScope),
+        DriverOp::LastViewport => driver
+            .last_viewport(&cancel)
+            .await
+            .map(WireDriverValue::Viewport),
         DriverOp::SnapshotAppState { app_id, path } => match absolute_checkpoint_path(&path) {
             Ok(dest) => driver
                 .snapshot_app_state(&app_id, &dest, &cancel)

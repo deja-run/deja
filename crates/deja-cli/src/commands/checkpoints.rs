@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_flow::{
-    CheckpointEntryStatus, CheckpointLimits, PruneScope, list_checkpoints, prune_checkpoints,
+    CheckpointEntry, CheckpointEntryStatus, CheckpointLimits, PruneScope, list_checkpoints,
+    prune_checkpoints,
 };
 use serde_json::json;
 
@@ -62,9 +63,10 @@ fn list(dir: PathBuf, json_mode: bool, deps: &CliDeps) -> Result<u8, String> {
             CheckpointEntryStatus::Corrupt => "corrupt",
         };
         deps.output.writeln_stdout(&format!(
-            "{}  {status:<12}  {:>10}  used {} h ago  {}",
+            "{}  {status:<12}  {:<7}  {:>10}  used {} h ago  {}",
             &entry.key[..12],
-            mebibytes(entry.size_bytes),
+            platform(entry),
+            size(entry.size_bytes),
             now_ms.saturating_sub(entry.last_used_at_ms) / (60 * 60 * 1000),
             entry.app_id.as_deref().unwrap_or("-").escape_debug()
         ));
@@ -72,8 +74,8 @@ fn list(dir: PathBuf, json_mode: bool, deps: &CliDeps) -> Result<u8, String> {
     deps.output.writeln_stdout(&format!(
         "{} checkpoint(s), {} of {}",
         entries.len(),
-        mebibytes(total),
-        mebibytes(limits.max_bytes)
+        size(total),
+        size(limits.max_bytes)
     ));
     Ok(EXIT_OK)
 }
@@ -98,13 +100,22 @@ fn prune(
         let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
         deps.output.writeln_stdout(&text);
     } else {
+        for entry in &report.removed_entries {
+            deps.output.writeln_stdout(&format!(
+                "removed {}  {:<7}  {:>10}  {}",
+                &entry.key[..12],
+                platform(entry),
+                size(entry.size_bytes),
+                entry.app_id.as_deref().unwrap_or("-").escape_debug()
+            ));
+        }
         deps.output.writeln_stdout(&format!(
             "Removed {} checkpoint(s) and {} leftover(s), freed {}; kept {} ({})",
             report.removed.len(),
             report.removed_leftovers,
-            mebibytes(report.freed_bytes),
+            size(report.freed_bytes),
             report.kept,
-            mebibytes(report.kept_bytes)
+            size(report.kept_bytes)
         ));
     }
     if report.failed > 0 {
@@ -117,6 +128,39 @@ fn prune(
     Ok(EXIT_OK)
 }
 
-fn mebibytes(bytes: u64) -> String {
-    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+/// `ios`, `android`, `web`, or `-` for a damaged entry. A manifest can be edited, so the text is not trusted.
+fn platform(entry: &CheckpointEntry) -> String {
+    let platform = entry.platform.as_deref().unwrap_or("-");
+    platform.escape_debug().to_string()
+}
+
+/// `bytes` in the largest unit that keeps it at 1 or more: a web checkpoint has a few KiB, one of iOS
+/// many MiB.
+fn size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    match bytes as f64 {
+        n if n < KIB => format!("{bytes} B"),
+        // Smaller than a MiB also after rounding.
+        n if n < 1023.95 * KIB => format!("{:.1} KiB", n / KIB),
+        n => format!("{:.1} MiB", n / (KIB * KIB)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size;
+
+    #[test]
+    fn sizes_use_a_unit_that_fits() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (2_600, "2.5 KiB"),
+            (1024 * 1024 - 1, "1.0 MiB"),
+            (512 * 1024 * 1024, "512.0 MiB"),
+        ] {
+            assert_eq!(size(bytes), text);
+        }
+    }
 }

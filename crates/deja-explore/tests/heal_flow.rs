@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deja_core::{
@@ -13,11 +13,11 @@ use deja_core::{
 use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, CleanState, ElementChoice, ElementChooser,
     ElementChooserFuture, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
-    HealStatus, ReceiptCheckContext, ReceiptManifest, ResolvedFlow, apply_heal,
-    check_added_forbidden_values, check_receipt, heal_flow, is_healed_closure, manifest_index,
-    manifest_sha256, resolve_flow, stored_closure,
+    HealStatus, OcrFallback, OcrFrame, OcrFuture, OcrLine, OcrProvider, ReceiptCheckContext,
+    ReceiptManifest, ResolvedFlow, apply_heal, check_added_forbidden_values, check_receipt,
+    heal_flow, is_healed_closure, manifest_index, manifest_sha256, resolve_flow, stored_closure,
 };
-use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
+use deja_flow::{CancellationToken, DriverCrashSignal, DriverError, FlowExecutionConfig, UiSize};
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, ManifestSnapshot, PersistVerifiedCandidateOptions,
     RecordValidationInput, SqliteStoreOptions, SqliteWalkStore,
@@ -79,6 +79,8 @@ struct Options<'a> {
     chooser: Option<&'a dyn ElementChooser>,
     limits: HealLimits,
     forbidden: Option<&'a str>,
+    ocr: Option<&'a OcrFallback>,
+    flow_timeout: Option<Duration>,
 }
 
 async fn heal(ws: &Workspace, app: &App, options: Options<'_>) -> HealReport {
@@ -97,6 +99,9 @@ async fn heal_closure(
         config.app_id_override = Some(APP.to_string());
         config.default_step_timeout = Duration::from_millis(60);
         config.tap_settle_timeout = Duration::ZERO;
+        if options.flow_timeout.is_some() {
+            config.flow_timeout = options.flow_timeout;
+        }
         config
     };
     let forbidden = options.forbidden.map(str::to_string);
@@ -120,6 +125,7 @@ async fn heal_closure(
             candidate_yaml: options.candidate,
             may_clear_state: !options.keep_state,
             chooser: options.chooser,
+            ocr: options.ocr,
         },
         &CancellationToken::new(),
     )
@@ -1052,10 +1058,184 @@ async fn stops_when_cancelled() {
             candidate_yaml: None,
             may_clear_state: true,
             chooser: None,
+            ocr: None,
         },
         &cancel,
     )
     .await;
     assert_eq!(report.status, HealStatus::Cancelled);
     assert!(report.patch.is_none());
+}
+
+/// Finds `Save note` where the first row of [`App`] is.
+#[derive(Debug)]
+struct FakeOcr;
+
+impl OcrProvider for FakeOcr {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    fn recognize<'a>(&'a self, _: &'a [u8], _: &'a CancellationToken) -> OcrFuture<'a> {
+        let frame = App::frame(0);
+        Box::pin(std::future::ready(Ok(OcrFrame {
+            width: 1170,
+            height: 2532,
+            lines: vec![OcrLine {
+                text: "Save note".to_string(),
+                confidence: 1.0,
+                x: frame.x / 390.0,
+                y: 1.0 - frame.bottom() / 844.0,
+                width: frame.width / 390.0,
+                height: frame.height / 844.0,
+            }],
+        })))
+    }
+}
+
+#[tokio::test]
+async fn heals_a_step_on_a_canvas_with_a_point_only_after_opting_in() {
+    let ws = Workspace::with_flow("canvas", FLOW);
+    let mut app = App::renamed();
+    app.canvas = Some((0, Vec::new()));
+
+    let report = heal(&ws, &app, Options::default()).await;
+    assert_ne!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 0);
+
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 1, "the runs only use the tree");
+    let diff = &report.diff.as_ref().unwrap().contents;
+    assert!(diff.contains("point: \"31%,14%\""), "{diff}");
+    assert!(!diff.contains("Save note"), "{diff}");
+    assert!(
+        report.notes.iter().any(|note| note.contains("pixels")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[tokio::test]
+async fn ocr_is_not_used_where_the_tree_has_names() {
+    let ws = Workspace::with_flow("canvas-unused", FLOW);
+    let app = App::renamed();
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 0);
+}
+
+fn timed_out(operation: &str) -> DriverError {
+    DriverError::Timeout {
+        operation: operation.to_string(),
+        elapsed_ms: 5,
+        detail: "no answer".to_string(),
+    }
+}
+
+/// The tree of the first screen after the launch cannot be read, so only the launch knows its size.
+#[tokio::test]
+async fn heals_the_first_step_of_an_ios_flow_on_a_screen_with_an_unreadable_tree() {
+    let ws = Workspace::with_flow("unreadable", FLOW);
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let app = |error: fn() -> DriverError| {
+        let mut app = App::renamed();
+        app.canvas = Some((0, Vec::new()));
+        app.canvas_error = Some(error);
+        app.launch_viewport = Some(UiSize::new(390.0, 844.0));
+        app
+    };
+    let with_ocr = || Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let busy: fn() -> DriverError = || DriverError::TreeBusy {
+        operation: "hierarchy".to_string(),
+        consecutive: 5,
+        retry_after_ms: 5000,
+        detail: "never idle".to_string(),
+    };
+    let overrun: fn() -> DriverError = || DriverError::Transport {
+        operation: "wait_for_selector".to_string(),
+        detail: "exceeded local deadline".to_string(),
+        transient: true,
+    };
+    for error in [busy, || timed_out("hierarchy"), overrun] {
+        let report = heal(&ws, &app(error), with_ocr()).await;
+        assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+        let diff = &report.diff.as_ref().unwrap().contents;
+        assert!(diff.contains("point: \"120,122\""), "{diff}");
+
+        // Without the opt-in, nothing changes.
+        let report = heal(&ws, &app(error), Options::default()).await;
+        assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    }
+
+    // A crashed app has no tree either.
+    for error in [busy, || timed_out("hierarchy"), overrun] {
+        let mut crashed = app(error);
+        crashed.crash = Some(DriverCrashSignal {
+            source: deja_core::CrashSignalSource::CrashReport,
+            report_file: Some("Notes.ips".to_string()),
+            process: Some("Notes".to_string()),
+            detail: None,
+        });
+        let report = heal(&ws, &crashed, with_ocr()).await;
+        assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+        assert!(report.detail.contains("crashed"), "{}", report.detail);
+        assert_eq!(crashed.count("screenshot"), 0);
+    }
+
+    let mut unknown_size = app(busy);
+    unknown_size.launch_viewport = None;
+    let report = heal(&ws, &unknown_size, with_ocr()).await;
+    assert_eq!(report.status, HealStatus::NoCandidate, "{report:?}");
+    let notes = report.notes.join("\n");
+    assert!(notes.contains("size of its screen"), "{notes}");
+
+    // Only the tree of the screen has a second source.
+    let not_the_tree = app(|| timed_out("ensure_booted"));
+    let report = heal(&ws, &not_the_tree, with_ocr()).await;
+    assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    assert_eq!(not_the_tree.count("screenshot"), 0);
+
+    // The flow ran out of time while the tree could not be read.
+    let slow = app(overrun);
+    let options = Options {
+        flow_timeout: Some(Duration::from_millis(20)),
+        ..with_ocr()
+    };
+    let report = heal(&ws, &slow, options).await;
+    assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    assert_eq!(report.category, Some(FailureCategory::Timeout));
+    assert_eq!(slow.count("screenshot"), 0);
+}
+
+#[tokio::test]
+async fn heals_a_canvas_with_an_unnamed_control() {
+    let ws = Workspace::with_flow("unnamed-control", FLOW);
+    let mut app = App::new(
+        vec![vec![("save", "Save note")], vec![("done", "Saved")]],
+        vec![(0, "Save note", 1)],
+    );
+    app.canvas = Some((0, Vec::new()));
+    app.canvas_has_unnamed_control = true;
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert!(report.diff.unwrap().contents.contains("point: "));
 }

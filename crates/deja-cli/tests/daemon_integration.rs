@@ -304,6 +304,13 @@ impl PlatformDriver for DaemonMockDriver {
         })
     }
 
+    fn last_viewport<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async move { Ok(Some(UiSize::new(390.0, 844.0))) })
+    }
+
     fn checkpoint_scope<'a>(
         &'a self,
         _cancel: &'a CancellationToken,
@@ -1952,6 +1959,10 @@ async fn dropped_hierarchy_future_sends_cancel_rpc_without_corrupting_framing_an
     driver.clear_state(&ctx.app_id, &cancel).await.unwrap();
     driver.clear_keychain(&cancel).await.unwrap();
     assert_eq!(
+        driver.last_viewport(&cancel).await.unwrap(),
+        Some(UiSize::new(390.0, 844.0))
+    );
+    assert_eq!(
         driver.checkpoint_scope(&cancel).await.unwrap().as_deref(),
         Some("mock:scope")
     );
@@ -3241,11 +3252,12 @@ async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
         known_hash: None,
     };
 
-    // An older client's exact frames: `AcquireLease` without the new field.
+    // An older client's exact frames: `AcquireLease` without the new fields.
     let mut acquire = serde_json::to_value(ClientMessage::AcquireLease {
         ctx: WireDriverContext::from_driver_context(&ctx),
         session_key: "old".to_string(),
         supports_no_keyboard_focus: true,
+        supports_tree_busy: true,
     })
     .unwrap();
     assert_eq!(
@@ -3253,6 +3265,13 @@ async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
             .as_object_mut()
             .unwrap()
             .remove("supports_no_keyboard_focus"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        acquire
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_tree_busy"),
         Some(json!(true))
     );
     let (read, mut write) = tokio::net::UnixStream::connect(&paths.socket)

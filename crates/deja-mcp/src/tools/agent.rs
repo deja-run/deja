@@ -540,6 +540,7 @@ async fn heal(
             candidate_yaml: args.candidate_yaml.as_deref(),
             may_clear_state: true,
             chooser: chooser.as_ref().map(|c| c as &dyn ElementChooser),
+            ocr: None,
         },
         cancel,
     )

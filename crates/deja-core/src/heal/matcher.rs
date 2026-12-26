@@ -106,6 +106,8 @@ pub fn rank_selector_candidates(
                 score: score as f32,
                 unique_id: id.is_some(),
                 unique_text: unique_text.is_some(),
+                source: candidate.source,
+                point: candidate.point.clone(),
                 spelling_of_id: id.unwrap_or_default(),
                 spelling_of_text: unique_text.unwrap_or_default(),
             },

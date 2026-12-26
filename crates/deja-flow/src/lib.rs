@@ -20,6 +20,7 @@ mod staging;
 mod template;
 pub mod timing;
 pub mod trace;
+pub mod tree_busy;
 mod visual_diff;
 pub mod workspace_config;
 
@@ -99,6 +100,7 @@ pub use trace::{
     CAPTURE_TIMEOUT, MAX_TRACE_NODES_PER_STEP, StepTrace, StepTraceSink, capture,
     summarize_hierarchy,
 };
+pub use tree_busy::{TreeAccess, TreeBusyBreaker, TreeBusyConfig, TreeBusyKind, TreeBusyOpen};
 pub use visual_diff::{Comparison, DEFAULT_PIXEL_TOLERANCE, PixelDiff, PixelSize, Pixels};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,

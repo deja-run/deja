@@ -1404,3 +1404,195 @@ async fn an_unusable_signing_key_stops_the_verification_before_it_starts() {
         assert!(!ran.err.contains(body), "{ran:?}");
     }
 }
+
+#[tokio::test]
+async fn nothing_reads_pixels_unless_heal_or_explore_is_told_to() {
+    let ws = Ws::new();
+    let mut app = App::renamed();
+    app.canvas = Some((0, b"not a picture".to_vec()));
+    for args in [
+        &["heal", "flows/save.yaml", "--json"][..],
+        &["explore", "Saved", "--deterministic", "--json"],
+    ] {
+        let ran = ws.deja(&app, args).await;
+        assert_ne!(ran.code, 0, "{ran:?}");
+    }
+    assert_eq!(app.count("screenshot"), 0);
+    // `deja test --heal` stays on the tree, whatever the config allows.
+    ws.config(json!({"ocrFallback": true}));
+    let ran = ws.deja(&app, &["test", "flows/save.yaml", "--heal"]).await;
+    assert_ne!(ran.code, 0, "{ran:?}");
+    let said = format!("{ran:?}");
+    assert!(!said.contains("OCR") && !said.contains("pixels"), "{said}");
+
+    ws.config(json!({"ocrFallback": "yes"}));
+    let ran = ws.deja(&app, &["heal", "flows/save.yaml"]).await;
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(
+        format!("{ran:?}").contains("`ocrFallback` must be a boolean"),
+        "{ran:?}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn the_ocr_fallback_is_refused_where_there_is_no_vision() {
+    let ws = Ws::new();
+    for config in [json!({}), json!({"ocrFallback": true})] {
+        ws.config(config.clone());
+        for args in [
+            &["heal", "flows/save.yaml", "--json"][..],
+            &["explore", "Saved", "--deterministic", "--json"],
+        ] {
+            let app = App::renamed();
+            let flag = config.as_object().unwrap().is_empty();
+            let args = [args, if flag { &["--ocr-fallback"] } else { &[] }].concat();
+            let ran = ws.deja(&app, &args).await;
+            assert_eq!(ran.code, 2, "{ran:?}");
+            let ran = format!("{ran:?}");
+            assert!(ran.contains("OCR_UNSUPPORTED"), "{ran}");
+            assert!(ran.contains("only available on macOS"), "{ran}");
+            assert_eq!(app.count("session"), 0, "refused before the device is used");
+        }
+    }
+}
+
+/// `SAVE NOTE` in the first row of [`App`], as a screenshot with three pixels per point.
+#[cfg(target_os = "macos")]
+fn picture_of_a_canvas() -> Vec<u8> {
+    const GLYPHS: [(char, [u8; 7]); 7] = [
+        (
+            'S',
+            [
+                0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+            ],
+        ),
+        (
+            'A',
+            [
+                0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+            ],
+        ),
+        (
+            'V',
+            [
+                0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+            ],
+        ),
+        (
+            'E',
+            [
+                0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+            ],
+        ),
+        (
+            'N',
+            [
+                0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+            ],
+        ),
+        (
+            'O',
+            [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+        ),
+        (
+            'T',
+            [
+                0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+            ],
+        ),
+    ];
+    const DOT: usize = 9;
+    let (width, height) = (1170, 2532);
+    let frame = App::frame(0);
+    let (left, top) = (frame.x as usize * 3, frame.y as usize * 3 + 30);
+    let mut pixels = vec![255_u8; width * height];
+    for (nth, ch) in "SAVE NOTE".chars().enumerate() {
+        let Some((_, rows)) = GLYPHS.iter().find(|(glyph, _)| *glyph == ch) else {
+            continue;
+        };
+        for (row, bits) in rows.iter().enumerate() {
+            for column in (0..5).filter(|column| bits >> (4 - column) & 1 == 1) {
+                let (x, y) = (left + (nth * 6 + column) * DOT, top + row * DOT);
+                for line in y..y + DOT {
+                    pixels[line * width + x..][..DOT].fill(0);
+                }
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+/// The whole way with the real recognizer: compile the helper, read a picture, tap what it says, and
+/// verify the flow on the tree alone.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires live macOS Vision and swiftc"]
+async fn apple_vision_reads_a_canvas() {
+    use deja_explore::{OcrProvider, VisionOcr};
+
+    let ws = Ws::new();
+    let picture = picture_of_a_canvas();
+    let deja_home = ws.0.join("deja-home");
+    let cancel = CancellationToken::new();
+    let vision = VisionOcr::new(&deja_home).unwrap();
+    let frame = vision.recognize(&picture, &cancel).await.unwrap();
+    println!("{frame:#?}");
+    assert_eq!((frame.width, frame.height), (1170, 2532));
+    let [line] = frame.lines.as_slice() else {
+        panic!("{frame:?}");
+    };
+    assert_eq!(line.text.to_uppercase(), "SAVE NOTE");
+    // Drawn from x 60 to 537 and from y 330 to 393, measured from the top.
+    for (got, drawn) in [
+        (line.x, 60.0 / 1170.0),
+        (line.x + line.width, 537.0 / 1170.0),
+        (line.y, 1.0 - 393.0 / 2532.0),
+        (line.y + line.height, 1.0 - 330.0 / 2532.0),
+    ] {
+        assert!((got - drawn).abs() < 0.02, "{got} is not {drawn}: {line:?}");
+    }
+    let bad = vision.recognize(b"not a picture", &cancel).await;
+    assert!(
+        bad.unwrap_err()
+            .to_string()
+            .contains("not a readable image")
+    );
+
+    let mut app = App::new(
+        vec![vec![("save", "Save note")], vec![("", "Saved")]],
+        vec![(0, "Save note", 1)],
+    );
+    app.canvas = Some((0, picture));
+    let env = [("DEJA_HOME", deja_home.to_str().unwrap())];
+    let args = [
+        "explore",
+        "Saved",
+        "--deterministic",
+        "--ocr-fallback",
+        "--json",
+    ];
+    let ran = ws.deja_with(&app, &env, &args).await;
+    println!("{}", ran.out);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let report = ran.json();
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["steps"][0]["source"], "pixels");
+    assert!(report["yaml"].as_str().unwrap().contains("point: "));
+
+    ws.config(json!({"ocrFallback": true}));
+    let args = ["heal", "flows/save.yaml", "--json"];
+    let ran = ws.deja_with(&app, &env, &args).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    println!("{}", ran.json()["diff"]["contents"].as_str().unwrap());
+    assert_eq!(ran.json()["status"], "healed");
+}
