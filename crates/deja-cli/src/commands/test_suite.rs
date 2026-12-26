@@ -2,23 +2,24 @@
 //! nothing remembered first. This plans the suite; the batch engine of `deja run --all` runs it.
 
 use std::borrow::Borrow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deja_core::{CoreError, FlowClosure, collect_flow_closure};
+use deja_driver_android::validate_serial;
 use deja_driver_ios::{validate_bundle_id, validate_udid};
 use deja_driver_web::validate_loopback_http_url;
 use deja_explore::ModelChooser;
 use deja_flow::{
-    EnvStack, Suite, SuiteOptions, WorkspaceConfigError, closure_env,
+    EnvStack, Suite, SuiteOptions, TagFilter, WorkspaceConfigError, closure_env,
     validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
 };
 
 use crate::CliDeps;
-use crate::cli::{AuditArgs, NetFlags, RunArgs, TestArgs};
+use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs};
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
@@ -212,16 +213,15 @@ fn usage(msg: impl Into<String>) -> Refusal {
     ("USAGE_ERROR", msg.into())
 }
 
-fn plan(
-    args: &TestArgs,
-    explicit_config: Option<&Path>,
-    suite_path: &Path,
-    config_yaml: Option<&Path>,
-    outputs: Outputs,
-    reporting: &mut ErrorReporting,
-    deps: &CliDeps,
-) -> Result<(Arc<SuiteBatch>, RunArgs), Refusal> {
-    let env_overrides = parse_env_args(&args.env).map_err(usage)?;
+/// The values of flags that need no config.
+struct ParsedFlags {
+    env: BTreeMap<String, String>,
+    tags: TagFilter,
+    shard: Option<(usize, usize)>,
+}
+
+fn parse_flags(args: &TestArgs) -> Result<ParsedFlags, Refusal> {
+    let env = parse_env_args(&args.env).map_err(usage)?;
     let tags = parse_tag_filter(&args.include_tags, &args.exclude_tags).map_err(usage)?;
     let shard = args
         .shard
@@ -239,7 +239,38 @@ fn plan(
             ));
         }
     }
+    Ok(ParsedFlags { env, tags, shard })
+}
 
+/// Refuses flags that need no config to be wrong.
+pub(crate) fn check_flags(args: &TestArgs) -> Result<(), Refusal> {
+    parse_flags(args).map(drop)
+}
+
+/// `--platform` never selects a platform. It only makes sure that the config is the right one.
+pub(crate) fn check_platform(wanted: Option<Platform>, configured: &str) -> Result<(), String> {
+    match wanted.map(Platform::as_str) {
+        Some(wanted) if wanted != configured => Err(format!(
+            "`--platform {wanted}` does not match the config, which is for {configured}; pass the {wanted} config with `--config`"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn plan(
+    args: &TestArgs,
+    explicit_config: Option<&Path>,
+    suite_path: &Path,
+    config_yaml: Option<&Path>,
+    outputs: Outputs,
+    reporting: &mut ErrorReporting,
+    deps: &CliDeps,
+) -> Result<(Arc<SuiteBatch>, RunArgs), Refusal> {
+    let ParsedFlags {
+        env: env_overrides,
+        tags,
+        shard,
+    } = parse_flags(args)?;
     let mut config = load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
@@ -271,16 +302,7 @@ fn plan(
         deps.output
             .writeln_stderr(&reporting.redaction.redact_str(warning));
     }
-    if let Some(platform) = args.platform
-        && platform.as_str() != config.platform
-    {
-        return Err(usage(format!(
-            "`--platform {}` does not match the config, which is for {}; pass the {} config with `--config`",
-            platform.as_str(),
-            config.platform,
-            platform.as_str()
-        )));
-    }
+    check_platform(args.platform, &config.platform).map_err(usage)?;
     let devices = resolve_devices(&args.devices, args.shards, &config.platform).map_err(usage)?;
     if let Some(ref app_id) = args.app_id {
         if app_id.trim().is_empty() || has_unsafe_control_or_bidi_char(app_id) {
@@ -548,18 +570,22 @@ fn parse_shard(raw: &str) -> Result<(usize, usize), String> {
     })
 }
 
-/// The distinct devices to run on. Empty means the configured one: Déjà never picks others itself.
-fn resolve_devices(
-    raw: &[String],
+/// The distinct devices to run on, by their canonical names. Empty means the configured one: Déjà never picks others itself.
+pub(crate) fn resolve_devices(
+    raw: &[impl AsRef<str>],
     shards: Option<u32>,
     platform: &str,
 ) -> Result<Vec<String>, String> {
     let mut devices: Vec<String> = Vec::new();
     for device in raw {
-        let device = device.trim();
+        let device = device.as_ref().trim();
         let device = if platform == "ios" {
             validate_udid(device).map_err(|err| {
                 format!("iOS `--device` must be a simulator UDID (got {device:?}): {err}")
+            })?
+        } else if platform == "android" {
+            validate_serial(device).map_err(|err| {
+                format!("Android `--device` must be an ADB serial (got {device:?}): {err}")
             })?
         } else {
             device.to_string()

@@ -579,6 +579,88 @@ fn unsafe_paths_and_bad_rules_are_refused_before_anything_runs() {
 }
 
 #[test]
+fn the_ca_is_managed_without_showing_its_key() {
+    const UDID: &str = "00000000-0000-0000-0000-000000000001";
+    let dir = TempDir::new("ca");
+    let text = |out: &Output| {
+        let all = [&out.stdout[..], &out.stderr].concat();
+        String::from_utf8(all).unwrap()
+    };
+    for args in [&["path"][..], &["info"], &["trust", "--ios-udid", UDID]] {
+        let out = run(&dir.0, &[&["net", "ca"], args].concat());
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(text(&out).contains("deja net ca init"), "{}", text(&out));
+    }
+
+    let init = |created: bool| {
+        let out = run(&dir.0, &["net", "ca", "init", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["created"], created);
+        value
+    };
+    let ca = init(true);
+    let cert = dir.0.join(".deja/ca/ca.pem");
+    assert_eq!(init(false)["sha256"], ca["sha256"]);
+    assert_eq!(ca["certificate"], cert.to_str().unwrap());
+    assert_eq!(ca["spkiSha256"].as_str().unwrap().len(), 44);
+    let key = fs::read_to_string(dir.0.join(".deja/ca/ca-key.pem")).unwrap();
+    let secret = key.lines().nth(1).unwrap();
+    let path = run(&dir.0, &["net", "ca", "path"]);
+    assert_eq!(text(&path).trim_end(), cert.to_str().unwrap());
+
+    // The simulator gets the certificate, and nothing else.
+    let bin = dir.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let stub = |body: &str| {
+        let xcrun = bin.join("xcrun");
+        fs::write(&xcrun, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+        deja(&dir.0)
+            .args(["net", "ca", "trust", "--ios-udid", UDID])
+            .env("PATH", &bin)
+            .output()
+            .unwrap()
+    };
+    let out = stub(&format!("echo \"$*\" > {}/log", dir.0.display()));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        fs::read_to_string(dir.0.join("log")).unwrap(),
+        format!("simctl keychain {UDID} add-root-cert {}\n", cert.display())
+    );
+    let failed = stub("echo 'Unable to lookup in current state: Shutdown' >&2; exit 149");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed).contains("booted"), "{}", text(&failed));
+    let bad = run(&dir.0, &["net", "ca", "trust", "--ios-udid", "booted"]);
+    assert_eq!(bad.status.code(), Some(2));
+
+    let info = run(&dir.0, &["net", "ca", "info"]);
+    assert!(text(&info).contains(ca["sha256"].as_str().unwrap()));
+    let args = ["net", "ca", "trust", "--android-serial", "emulator-5554"];
+    let android = run(&dir.0, &args);
+    for part in ["debug-overrides", "adb -s emulator-5554 push"] {
+        assert!(text(&android).contains(part), "{}", text(&android));
+    }
+    for out in [&path, &out, &failed, &info, &android] {
+        assert!(!text(out).contains(secret));
+    }
+
+    // The proxy uses the same CA, and says which one that is.
+    let mut child = deja(&dir.0)
+        .args(["net", "proxy", "--offline", "--https", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut line).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let started: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(started["ca"]["spkiSha256"], ca["spkiSha256"]);
+}
+
+#[test]
 fn a_network_setup_failure_replaces_a_stale_junit_file() {
     let dir = TempDir::new("junit");
     let config = r#"{"workspaceRoot":".","platform":"web","appId":"http://127.0.0.1:9","adapter":"maestro-web/v1","browser":"chromium","device":"chromium","buildPath":"app.txt","junit":"config.xml"}"#;

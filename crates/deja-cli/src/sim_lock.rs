@@ -4,15 +4,19 @@
 //! created, this module checks the lock: when an idle daemon holds it, the daemon is asked to release
 //! that device; otherwise the caller gets an error naming the holder and what to do, instead of a bare
 //! "device busy" once the run is already under way.
+//!
+//! A run that changes settings of an Android device holds the lock itself, with an [`AndroidLease`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use deja_driver_android::{
-    AndroidDriverError, acquire_device_lock_in_dir, read_device_lock_holder_in_dir,
-    resolve_device_lock_key, resolve_device_locks_dir,
+    AndroidDriverError, DeviceLockGuard, acquire_device_lock_in_dir, discover_adb,
+    read_device_lock_holder_in_dir, resolve_deja_home, resolve_device_lock_key,
+    resolve_device_locks_dir, server_scoped_serial,
 };
 use deja_driver_ios::{
     IosDriverError, acquire_simulator_lock_in_dir, read_simulator_lock_holder_in_dir,
@@ -284,25 +288,16 @@ pub async fn preflight_simulator_lock(
     .await
 }
 
-/// [`preflight_android_lock_with`] for the device `serial`, with the locks directory and `adb` that a
-/// driver with the environment `env` uses.
-pub async fn preflight_android_lock(
+/// [`preflight_android_lock_with`], releasing through the holder daemon's socket.
+async fn preflight_android_lock(
+    locks_dir: &Path,
+    lock_key: &str,
     serial: &str,
-    env: &BTreeMap<String, String>,
     cancel: &CancellationToken,
 ) -> Result<(), DriverFactoryError> {
-    let Ok(locks_dir) = resolve_device_locks_dir(env) else {
-        return Ok(());
-    };
-    let lock_key = match resolve_device_lock_key(serial, env, cancel).await {
-        Ok(key) => key,
-        Err(AndroidDriverError::Cancelled) => return Err(DriverFactoryError::Cancelled),
-        // The driver reports it.
-        Err(_) => return Ok(()),
-    };
     preflight_android_lock_with(
-        &locks_dir,
-        &lock_key,
+        locks_dir,
+        lock_key,
         serial,
         cancel,
         |daemon_dir, pid, device| async move {
@@ -310,6 +305,144 @@ pub async fn preflight_android_lock(
         },
     )
     .await
+}
+
+/// Locks directory and lock key of a device.
+type AndroidLockId = (PathBuf, String);
+
+/// The devices of all [`AndroidLease`]s in this process, with the variables that its own drivers need.
+static ANDROID_LEASES: Mutex<BTreeMap<AndroidLockId, BTreeMap<String, String>>> =
+    Mutex::new(BTreeMap::new());
+
+fn android_leases() -> MutexGuard<'static, BTreeMap<AndroidLockId, BTreeMap<String, String>>> {
+    ANDROID_LEASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps the lock of an Android device for longer than one driver has it, so that no other run gets the
+/// device before its settings are restored. Drivers of this process still work: see [`android_driver_env`].
+#[derive(Debug)]
+pub struct AndroidLease {
+    id: AndroidLockId,
+    /// Released last.
+    _lock: DeviceLockGuard,
+}
+
+impl Drop for AndroidLease {
+    fn drop(&mut self) {
+        android_leases().remove(&self.id);
+    }
+}
+
+fn android_lock_error(err: AndroidDriverError) -> DriverFactoryError {
+    match err {
+        AndroidDriverError::Cancelled => DriverFactoryError::Cancelled,
+        other => DriverFactoryError::Runtime(other.to_string()),
+    }
+}
+
+/// Takes the device `serial` for this process, also from an idle daemon. Never waits for another run.
+pub async fn lease_android_device(
+    serial: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<AndroidLease, DriverFactoryError> {
+    let locks_dir = resolve_device_locks_dir(env).map_err(android_lock_error)?;
+    let lock_key = resolve_device_lock_key(serial, env, cancel)
+        .await
+        .map_err(android_lock_error)?;
+    preflight_android_lock(&locks_dir, &lock_key, serial, cancel).await?;
+    let lock = acquire_device_lock_in_dir(&locks_dir, &lock_key).map_err(|err| match err {
+        // Another run was faster.
+        AndroidDriverError::DeviceBusy { .. } => {
+            let lock = DeviceLock::Android {
+                locks_dir: &locks_dir,
+                lock_key: &lock_key,
+                serial,
+            };
+            busy_error(&lock, lock.holder().map(|holder| holder.pid), None)
+        }
+        other => android_lock_error(other),
+    })?;
+    lock.record_holder(&server_scoped_serial(serial, env));
+    let own_env = leased_driver_env(&locks_dir, env)?;
+    let id = (locks_dir, lock_key);
+    android_leases().insert(id.clone(), own_env);
+    Ok(AndroidLease { id, _lock: lock })
+}
+
+/// A driver always locks its device itself, in `$HOME/.deja/locks/android`. With a lease it would lock out
+/// itself, so it gets a home directory of its own, and everything else it finds through `HOME` by name.
+fn leased_driver_env(
+    locks_dir: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, DriverFactoryError> {
+    let home = locks_dir.join("leased");
+    std::fs::create_dir_all(&home).map_err(|err| {
+        DriverFactoryError::Runtime(format!("cannot create {}: {err}", home.display()))
+    })?;
+    #[cfg(unix)]
+    if let Some(real_home) = env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    {
+        // The keys of `adb`, its password for the console of emulators (`setLocation`), and the usual places
+        // of the Android SDK.
+        for name in [
+            ".android",
+            ".emulator_console_auth_token",
+            "Library",
+            "Android",
+        ] {
+            if let Ok(target) = std::path::absolute(real_home.join(name))
+                && target.exists()
+            {
+                // An earlier run may have made the link.
+                let _ = std::os::unix::fs::symlink(target, home.join(name));
+            }
+        }
+    }
+    let deja_home = resolve_deja_home(None, env).map_err(android_lock_error)?;
+    let adb = discover_adb(env).map_err(android_lock_error)?;
+    [("HOME", home), ("DEJA_HOME", deja_home), ("DEJA_ADB", adb)]
+        .into_iter()
+        .map(|(name, path)| match path.to_str() {
+            Some(path) => Ok((name.to_string(), path.to_string())),
+            None => Err(DriverFactoryError::Runtime(format!(
+                "not a UTF-8 path: {}",
+                path.display()
+            ))),
+        })
+        .collect()
+}
+
+/// The environment for a driver of the device `serial`, once the device is free for it: this process has
+/// an [`AndroidLease`], or nobody holds the device, or an idle daemon gave it up.
+pub async fn android_driver_env(
+    serial: &str,
+    env: &BTreeMap<String, String>,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, String>, DriverFactoryError> {
+    let mut env = env.clone();
+    let Ok(locks_dir) = resolve_device_locks_dir(&env) else {
+        return Ok(env);
+    };
+    let lock_key = match resolve_device_lock_key(serial, &env, cancel).await {
+        Ok(key) => key,
+        Err(AndroidDriverError::Cancelled) => return Err(DriverFactoryError::Cancelled),
+        // The driver reports it.
+        Err(_) => return Ok(env),
+    };
+    let id = (locks_dir, lock_key);
+    let leased = android_leases().get(&id).cloned();
+    match leased {
+        Some(own_env) => env.extend(own_env),
+        None => preflight_android_lock(&id.0, &id.1, serial, cancel).await?,
+    }
+    Ok(env)
 }
 
 async fn wait_for_lock_free(
@@ -372,7 +505,6 @@ fn busy_error(
 mod tests {
     use super::*;
     use deja_driver_ios::SimulatorLockHolder;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";

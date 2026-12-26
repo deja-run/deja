@@ -490,6 +490,15 @@ impl Simctl {
         Ok(())
     }
 
+    /// Makes the simulator trust the CA certificate in the PEM file `cert`. It has to be booted.
+    pub async fn add_root_cert(&self, udid: &str, cert: &Path) -> Result<()> {
+        let canonical = validate_udid(udid)?;
+        let cert = cert.to_string_lossy();
+        self.run_simctl(&["keychain", &canonical, "add-root-cert", &cert])
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_permissions(
         &self,
         udid: &str,
@@ -2592,6 +2601,21 @@ esac
             developer_dir: None,
         });
         (simctl, log_file)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_root_certificate_goes_to_the_keychain_of_one_simulator() {
+        let root = unique_temp_dir("root-cert");
+        let (simctl, log_file) = simctl_with_stub(&root, "");
+        let cert = std::path::Path::new("/work/my app/ca.pem");
+        simctl.add_root_cert(TEST_UDID, cert).await.unwrap();
+        assert!(simctl.add_root_cert("booted", cert).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            format!("simctl keychain {TEST_UDID} add-root-cert /work/my app/ca.pem\n")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

@@ -26,6 +26,8 @@ pub struct ReqwestScriptHttpClient {
     client: OnceLock<Client>,
     /// Sends everything through this proxy, so that a replayed run is offline in its scripts too.
     proxy: Option<String>,
+    /// The CA of that proxy, if it reads HTTPS.
+    proxy_ca: Option<Vec<u8>>,
 }
 
 impl ScriptHttpClient for ReqwestScriptHttpClient {
@@ -68,10 +70,11 @@ impl ScriptHttpClient for ReqwestScriptHttpClient {
 
 impl ReqwestScriptHttpClient {
     #[must_use]
-    pub fn new(proxy: Option<String>) -> Self {
+    pub fn new(proxy: Option<String>, proxy_ca: Option<Vec<u8>>) -> Self {
         Self {
             client: OnceLock::new(),
             proxy,
+            proxy_ca,
         }
     }
 
@@ -84,6 +87,11 @@ impl ReqwestScriptHttpClient {
             let proxy = reqwest::Proxy::all(proxy.as_str())
                 .map_err(|_| "the proxy address is invalid".to_string())?;
             builder = builder.proxy(proxy);
+        }
+        if let Some(ca) = &self.proxy_ca {
+            let ca = reqwest::Certificate::from_der(ca)
+                .map_err(|_| "the CA of the proxy is invalid".to_string())?;
+            builder = builder.tls_certs_merge([ca]);
         }
         let client = builder
             .redirect(reqwest::redirect::Policy::none())

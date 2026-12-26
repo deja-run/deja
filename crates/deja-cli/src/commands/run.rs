@@ -43,6 +43,137 @@ use crate::output::{
 };
 use crate::trace::resolve_trace_root;
 
+/// Refuses combinations and values of flags that need no config to be wrong. An error is its code and text.
+pub(crate) fn check_flags(args: &RunArgs) -> Result<(), (&'static str, String)> {
+    let is_batch = args.goals.is_some() || args.all;
+    // Reject `--flow` on `deja run` with exit 2.
+    if args.flow.is_some() {
+        return Err((
+            "USAGE_ERROR",
+            "`--flow` is only valid with `deja remember`".to_string(),
+        ));
+    }
+
+    let mut flag_error = parse_env_args(&args.env).err();
+    if flag_error.is_none() && !(args.include_tags.is_empty() && args.exclude_tags.is_empty()) {
+        flag_error = if args.all {
+            parse_tag_filter(&args.include_tags, &args.exclude_tags).err()
+        } else {
+            Some("`--include-tags` and `--exclude-tags` are only valid with `--all`".to_string())
+        };
+    }
+    if let Some(msg) = flag_error {
+        return Err(("USAGE_ERROR", msg));
+    }
+
+    if let Some(n) = args.retries
+        && n > 10
+    {
+        return Err((
+            "USAGE_ERROR",
+            "`--retries` must be between 0 and 10".to_string(),
+        ));
+    }
+
+    // Validate batch / single-goal / `--devices` mutual exclusions cleanly (exit 2).
+    if !args.goal.is_empty() && is_batch {
+        return Err((
+            "USAGE_ERROR",
+            "cannot combine a positional `<goal>` with `--goals` or `--all`".to_string(),
+        ));
+    }
+    if args.goals.is_some() && args.all {
+        return Err((
+            "USAGE_ERROR",
+            "cannot combine `--goals` with `--all`".to_string(),
+        ));
+    }
+    if args.goal.is_empty() && !is_batch {
+        return Err((
+            "USAGE_ERROR",
+            "provide a `<goal>`, `--goals <FILE>`, or `--all`".to_string(),
+        ));
+    }
+    if !args.devices.is_empty() {
+        if !is_batch {
+            return Err((
+                "USAGE_ERROR",
+                "`--devices` is only valid with `--goals <FILE>` or `--all`".to_string(),
+            ));
+        }
+        if args.device.is_some() {
+            return Err((
+                "USAGE_ERROR",
+                "cannot combine `--devices` with `--device`".to_string(),
+            ));
+        }
+        if args.store.is_some() {
+            return Err(("USAGE_ERROR", "cannot combine `--devices` with `--store` (each device uses its own isolated store)".to_string()));
+        }
+        for raw_dev in &args.devices {
+            let trimmed = raw_dev.trim();
+            if trimmed.is_empty() {
+                return Err((
+                    "USAGE_ERROR",
+                    "`--devices` must not contain empty device identifiers".to_string(),
+                ));
+            }
+            if has_unsafe_control_or_bidi_char(trimmed) {
+                return Err(("USAGE_ERROR", "`--devices` must not contain control, line-break, bidi, or zero-width characters".to_string()));
+            }
+        }
+    }
+
+    // Early fail-closed flag hygiene for `--changed-from`, `--always-include`, and
+    // `--fallback-all-on` BEFORE `load_config` or invoking `git` (`DEJA-80`).
+    if args.changed_from.is_some() && !is_batch {
+        return Err((
+            "USAGE_ERROR",
+            "`--changed-from` is only valid with `--goals <FILE>` or `--all`".to_string(),
+        ));
+    }
+    if (!args.always_include.is_empty() || !args.fallback_all_on.is_empty())
+        && args.changed_from.is_none()
+    {
+        return Err((
+            "USAGE_ERROR",
+            "`--always-include` and `--fallback-all-on` require `--changed-from <GIT_REF>`"
+                .to_string(),
+        ));
+    }
+    if let Some(ref git_ref) = args.changed_from {
+        if let Err(msg) = validate_git_ref_syntax(git_ref) {
+            return Err(("USAGE_ERROR", msg));
+        }
+        for pattern in &args.fallback_all_on {
+            if let Err(msg) = compile_glob(pattern) {
+                return Err((
+                    "USAGE_ERROR",
+                    format!("invalid `--fallback-all-on` glob {pattern:?}: {msg}"),
+                ));
+            }
+        }
+        for pattern in &args.always_include {
+            if pattern.trim().is_empty() {
+                return Err((
+                    "USAGE_ERROR",
+                    "`--always-include` value must not be empty or whitespace".to_string(),
+                ));
+            }
+            if pattern.contains('\0') || has_unsafe_control_or_bidi_char(pattern) {
+                return Err(("USAGE_ERROR", "`--always-include` value must not contain NUL, control, line-break, bidi, or zero-width characters".to_string()));
+            }
+        }
+    }
+
+    if let Some(ref store_id) = args.store
+        && let Err(err) = validate_store_id(store_id)
+    {
+        return Err(("INVALID_STORE_ID", err.to_string()));
+    }
+    Ok(())
+}
+
 pub async fn run(
     args: &RunArgs,
     explicit_config: Option<&Path>,
@@ -161,8 +292,7 @@ pub async fn run(
         );
     }
 
-    // Reject `--flow` on `deja run` with exit 2.
-    if args.flow.is_some() {
+    if let Err((code, msg)) = check_flags(args) {
         return emit_early_exec_error(
             deps,
             "run",
@@ -171,279 +301,8 @@ pub async fn run(
             json_mode,
             args.summary,
             &early_redaction,
-            "USAGE_ERROR",
-            "`--flow` is only valid with `deja remember`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-
-    let mut flag_error = parse_env_args(&args.env).err();
-    if flag_error.is_none() && !(args.include_tags.is_empty() && args.exclude_tags.is_empty()) {
-        flag_error = if args.all {
-            parse_tag_filter(&args.include_tags, &args.exclude_tags).err()
-        } else {
-            Some("`--include-tags` and `--exclude-tags` are only valid with `--all`".to_string())
-        };
-    }
-    if let Some(msg) = flag_error {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
+            code,
             &msg,
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-
-    if let Some(n) = args.retries
-        && n > 10
-    {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "`--retries` must be between 0 and 10",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-
-    // Validate batch / single-goal / `--devices` mutual exclusions cleanly (exit 2).
-    if !args.goal.is_empty() && is_batch {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "cannot combine a positional `<goal>` with `--goals` or `--all`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-    if args.goals.is_some() && args.all {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "cannot combine `--goals` with `--all`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-    if args.goal.is_empty() && !is_batch {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "provide a `<goal>`, `--goals <FILE>`, or `--all`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-    if !args.devices.is_empty() {
-        if !is_batch {
-            return emit_early_exec_error(
-                deps,
-                "run",
-                &raw_goal_fallback,
-                cli_junit.as_deref(),
-                json_mode,
-                args.summary,
-                &early_redaction,
-                "USAGE_ERROR",
-                "`--devices` is only valid with `--goals <FILE>` or `--all`",
-                EXIT_USAGE_OR_CONFIG,
-            );
-        }
-        if args.device.is_some() {
-            return emit_early_exec_error(
-                deps,
-                "run",
-                &raw_goal_fallback,
-                cli_junit.as_deref(),
-                json_mode,
-                args.summary,
-                &early_redaction,
-                "USAGE_ERROR",
-                "cannot combine `--devices` with `--device`",
-                EXIT_USAGE_OR_CONFIG,
-            );
-        }
-        if args.store.is_some() {
-            return emit_early_exec_error(
-                deps,
-                "run",
-                &raw_goal_fallback,
-                cli_junit.as_deref(),
-                json_mode,
-                args.summary,
-                &early_redaction,
-                "USAGE_ERROR",
-                "cannot combine `--devices` with `--store` (each device uses its own isolated store)",
-                EXIT_USAGE_OR_CONFIG,
-            );
-        }
-        for raw_dev in &args.devices {
-            let trimmed = raw_dev.trim();
-            if trimmed.is_empty() {
-                return emit_early_exec_error(
-                    deps,
-                    "run",
-                    &raw_goal_fallback,
-                    cli_junit.as_deref(),
-                    json_mode,
-                    args.summary,
-                    &early_redaction,
-                    "USAGE_ERROR",
-                    "`--devices` must not contain empty device identifiers",
-                    EXIT_USAGE_OR_CONFIG,
-                );
-            }
-            if has_unsafe_control_or_bidi_char(trimmed) {
-                return emit_early_exec_error(
-                    deps,
-                    "run",
-                    &raw_goal_fallback,
-                    cli_junit.as_deref(),
-                    json_mode,
-                    args.summary,
-                    &early_redaction,
-                    "USAGE_ERROR",
-                    "`--devices` must not contain control, line-break, bidi, or zero-width characters",
-                    EXIT_USAGE_OR_CONFIG,
-                );
-            }
-        }
-    }
-
-    // Early fail-closed flag hygiene for `--changed-from`, `--always-include`, and
-    // `--fallback-all-on` BEFORE `load_config` or invoking `git` (`DEJA-80`).
-    if args.changed_from.is_some() && !is_batch {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "`--changed-from` is only valid with `--goals <FILE>` or `--all`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-    if (!args.always_include.is_empty() || !args.fallback_all_on.is_empty())
-        && args.changed_from.is_none()
-    {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "USAGE_ERROR",
-            "`--always-include` and `--fallback-all-on` require `--changed-from <GIT_REF>`",
-            EXIT_USAGE_OR_CONFIG,
-        );
-    }
-    if let Some(ref git_ref) = args.changed_from {
-        if let Err(msg) = validate_git_ref_syntax(git_ref) {
-            return emit_early_exec_error(
-                deps,
-                "run",
-                &raw_goal_fallback,
-                cli_junit.as_deref(),
-                json_mode,
-                args.summary,
-                &early_redaction,
-                "USAGE_ERROR",
-                &msg,
-                EXIT_USAGE_OR_CONFIG,
-            );
-        }
-        for pattern in &args.fallback_all_on {
-            if let Err(msg) = compile_glob(pattern) {
-                return emit_early_exec_error(
-                    deps,
-                    "run",
-                    &raw_goal_fallback,
-                    cli_junit.as_deref(),
-                    json_mode,
-                    args.summary,
-                    &early_redaction,
-                    "USAGE_ERROR",
-                    &format!("invalid `--fallback-all-on` glob {pattern:?}: {msg}"),
-                    EXIT_USAGE_OR_CONFIG,
-                );
-            }
-        }
-        for pattern in &args.always_include {
-            if pattern.trim().is_empty() {
-                return emit_early_exec_error(
-                    deps,
-                    "run",
-                    &raw_goal_fallback,
-                    cli_junit.as_deref(),
-                    json_mode,
-                    args.summary,
-                    &early_redaction,
-                    "USAGE_ERROR",
-                    "`--always-include` value must not be empty or whitespace",
-                    EXIT_USAGE_OR_CONFIG,
-                );
-            }
-            if pattern.contains('\0') || has_unsafe_control_or_bidi_char(pattern) {
-                return emit_early_exec_error(
-                    deps,
-                    "run",
-                    &raw_goal_fallback,
-                    cli_junit.as_deref(),
-                    json_mode,
-                    args.summary,
-                    &early_redaction,
-                    "USAGE_ERROR",
-                    "`--always-include` value must not contain NUL, control, line-break, bidi, or zero-width characters",
-                    EXIT_USAGE_OR_CONFIG,
-                );
-            }
-        }
-    }
-
-    if let Some(ref store_id) = args.store
-        && let Err(err) = validate_store_id(store_id)
-    {
-        return emit_early_exec_error(
-            deps,
-            "run",
-            &raw_goal_fallback,
-            cli_junit.as_deref(),
-            json_mode,
-            args.summary,
-            &early_redaction,
-            "INVALID_STORE_ID",
-            &err.to_string(),
             EXIT_USAGE_OR_CONFIG,
         );
     }
