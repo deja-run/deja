@@ -17,12 +17,14 @@ use deja_core::{
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
-    SynthesizedJunitInput, VisibleContext, prepare_junit, synthesized_attempts_junit,
-    synthesized_batch_junit, synthesized_junit, write_redacted_junit,
+    SynthesizedJunitInput, VisibleContext, atomic_write_junit, prepare_junit,
+    redact_junit_with_redactors, synthesized_attempts_junit, synthesized_batch_junit,
+    synthesized_junit,
 };
 use deja_store::validate_store_id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::commands::audit::audit_lines;
 use crate::fs_safe::{lexical_normalize, write_atomic_confined, write_atomic_nofollow_excl};
@@ -151,6 +153,9 @@ pub struct CliRunReport {
     pub core: RunResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// SHA-256 over all files of the flow that `deja run` executed, as in `deja.walks.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<RunTimingBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -653,17 +658,45 @@ pub fn write_report_junit(
         })
     };
 
-    write_redacted_junit(path, &xml, &redaction.redactor, &redaction.provider)?;
-    report.core.artifacts.push(RunArtifact {
-        kind: ArtifactKind::Junit,
-        path: workspace_relative_display(workspace_root, path),
-        sha256: None,
-        attempt: None,
-    });
+    let sha256 = write_junit(path, &xml, redaction)?;
+    let artifact = junit_artifact(workspace_root, path, sha256, redaction);
+    report.core.artifacts.push(artifact);
     Ok(())
 }
 
-/// Write a redacted merged batch JUnit XML report to `path`.
+/// Redacts and writes `xml`. Returns the SHA-256 of the file, by which a report can recognize it later.
+fn write_junit(path: &Path, xml: &str, redaction: &RedactionContext) -> io::Result<String> {
+    let xml = redact_junit_with_redactors(xml, &redaction.redactor, &redaction.provider);
+    atomic_write_junit(path, &xml)?;
+    Ok(hex::encode(Sha256::digest(xml)))
+}
+
+/// The entry of a report for the JUnit file that was just written to `path`. A report only has the path as
+/// it can be shown. If that is not exactly the path of the file, because a part of it was redacted or cannot
+/// be written as text, the entry says that the file is not available, so that nobody opens another one.
+#[must_use]
+pub fn junit_artifact(
+    workspace_root: &Path,
+    path: &Path,
+    sha256: String,
+    redaction: &RedactionContext,
+) -> RunArtifact {
+    let shown = workspace_relative_display(workspace_root, path);
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let written = real(path);
+    let is_exact = redaction.redact_str(&shown) == shown
+        && written.is_some()
+        && real(&workspace_root.join(&shown)) == written;
+    RunArtifact {
+        kind: ArtifactKind::Junit,
+        path: shown,
+        sha256: Some(sha256),
+        unavailable: !is_exact,
+        attempt: None,
+    }
+}
+
+/// Write a redacted merged batch JUnit XML report to `path`. Returns its SHA-256 for [`junit_artifact`].
 pub fn write_batch_junit(
     path: &Path,
     suite_name: &str,
@@ -671,7 +704,7 @@ pub fn write_batch_junit(
     cases: &[BatchJunitCase],
     duration_ms: u64,
     redaction: &RedactionContext,
-) -> io::Result<()> {
+) -> io::Result<String> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -684,7 +717,7 @@ pub fn write_batch_junit(
         ));
     }
     let xml = synthesized_batch_junit(suite_name, outcome, cases, duration_ms);
-    write_redacted_junit(path, &xml, &redaction.redactor, &redaction.provider)
+    write_junit(path, &xml, redaction)
 }
 
 /// Write a redacted fallback JUnit XML file on early CLI/config/store errors.
@@ -711,7 +744,7 @@ pub fn write_early_error_junit(
         reason: message,
         duration_ms: 0,
     });
-    write_redacted_junit(path, &xml, &redaction.redactor, &redaction.provider)
+    write_junit(path, &xml, redaction).map(drop)
 }
 
 /// Wire kebab-case name of a [`RunOutcome`].
@@ -1314,6 +1347,7 @@ mod tests {
         let cli_report = CliRunReport {
             core: flaky.clone(),
             runtime: None,
+            closure_sha256: None,
             timing: None,
             visible_context: None,
             selection_reason: Some(SelectionReason::ChangedClosure),
@@ -1321,6 +1355,38 @@ mod tests {
             audit: None,
         };
         assert_eq!(format_cli_summary_line(&cli_report, &redaction), flaky_line);
+    }
+
+    /// A report may only lead to a JUnit file by exactly its own path.
+    #[test]
+    fn a_junit_path_that_is_changed_for_display_is_unavailable() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let ws = std::env::temp_dir().join(format!("deja-junit-path-{}", nanos.as_nanos()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = BTreeMap::new();
+        let redaction = RedactionContext::new(&ws, None, &["hunter2".to_string()], &env);
+        let artifact = |path: &Path| {
+            let sha256 = write_batch_junit(path, "s", "passed", &[], 1, &redaction).unwrap();
+            let written = std::fs::read(path).unwrap();
+            assert_eq!(sha256, hex::encode(Sha256::digest(written)));
+            junit_artifact(&ws, path, sha256, &redaction)
+        };
+        let plain = artifact(&ws.join("out/junit.xml"));
+        assert_eq!(
+            (plain.path.as_str(), plain.unavailable),
+            ("out/junit.xml", false)
+        );
+        assert!(artifact(&ws.join("hunter2/junit.xml")).unavailable);
+        #[cfg(unix)]
+        {
+            // Shown as `out/junit.xml`, which is the file from above.
+            let other = artifact(&ws.join("out\\junit.xml"));
+            assert_eq!(
+                (other.path.as_str(), other.unavailable),
+                ("out/junit.xml", true)
+            );
+        }
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 
     fn step(file: Option<&str>, line: Option<u32>, idx: usize, command: &str) -> FailedStepReport {
@@ -1348,6 +1414,7 @@ mod tests {
         CliRunReport {
             core,
             runtime: None,
+            closure_sha256: None,
             timing: None,
             visible_context: None,
             failed_step,

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::agent::{flow_redaction, respond};
 use super::args::{optional_non_empty_string, optional_u64_in_range, parse_arguments_object};
-use super::{ToolContext, ToolDispatchResult};
+use super::{ToolContext, ToolDispatchResult, tool_response_as_is};
 use crate::fs_safe::{
     parse_safe_relative_segments, read_bytes_nofollow_bounded, verify_no_symlink_components,
     workspace_relative_display,
@@ -32,6 +32,31 @@ const MAX_VISITED: usize = 20_000;
 const MAX_DEPTH: usize = 12;
 const REDACTED: &str = "<redacted>";
 const IGNORED_DIRS: [&str; 4] = [".git", ".deja", "target", "node_modules"];
+
+/// Every key of an answer that is a word of its schema. A host name is a key too, but data, so it is redacted
+/// before it becomes one.
+const SCHEMA_KEYS: &[&str] = &[
+    "action",
+    "bytes",
+    "cassette",
+    "cassettes",
+    "durationMs",
+    "entries",
+    "host",
+    "hosts",
+    "method",
+    "orderDependent",
+    "path",
+    "queryParameters",
+    "recordedAt",
+    "requestHeaders",
+    "requests",
+    "responseBytes",
+    "responseHeaders",
+    "status",
+    "statuses",
+    "truncated",
+];
 
 type Stopped = (&'static str, String);
 
@@ -127,7 +152,13 @@ pub(super) async fn handle_net(
         result = task => result,
     };
     let result = result.unwrap_or_else(|err| Err(("INTERNAL_ERROR", err.to_string())));
-    respond(&redaction, result.map(Some))
+    match result {
+        Ok(payload) => {
+            let shown = redaction.redact_json_keeping_keys(&payload, SCHEMA_KEYS);
+            ToolDispatchResult::Response(tool_response_as_is(shown, false))
+        }
+        Err(stopped) => respond(&redaction, Err(stopped)),
+    }
 }
 
 /// How a part of a URL is encoded.
@@ -255,7 +286,9 @@ impl Reader {
         let mut hosts: BTreeMap<String, usize> = BTreeMap::new();
         let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
         for entry in &cassette.entries {
-            *hosts.entry(self.location(entry).0).or_default() += 1;
+            // Here already: a host can be equal to one of `SCHEMA_KEYS`.
+            let host = self.redaction.redact_str(&self.location(entry).0);
+            *hosts.entry(host).or_default() += 1;
             *statuses.entry(entry.status.to_string()).or_default() += 1;
         }
         json!({

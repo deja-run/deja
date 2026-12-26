@@ -481,7 +481,7 @@ fn rules_for_one_server_are_checked() {
 #[tokio::test]
 #[ignore = "needs an Android device"]
 async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
-    use deja_cli::android_proxy::{AdbDevice, AndroidProxy};
+    use deja_cli::android_proxy::{AdbDevice, AndroidProxy, AttachError};
     use deja_cli::driver_factory::{DriverContext, DriverFactory, ProxyWiring, RealDriverFactory};
     use tokio_util::sync::CancellationToken;
 
@@ -537,7 +537,7 @@ async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
     };
     let other = AndroidProxy::attach(device.clone(), proxy.port(), false).unwrap();
     let taken = AndroidProxy::attach(device, proxy.port(), true).unwrap_err();
-    assert!(taken.contains("already in use by another"), "{taken}");
+    assert!(matches!(taken, AttachError::PortInUse(_)), "{taken}");
     assert_eq!(shell(SETTING).await, before);
     let connect = format!("nc -w 2 127.0.0.1 {} </dev/null && echo open", proxy.port());
     assert_eq!(shell(&connect).await, "open");

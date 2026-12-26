@@ -479,6 +479,7 @@ pub(super) async fn execute_single_closure_attempt(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.canonical_workspace_root, shot),
             sha256: None,
+            unavailable: false,
             attempt: None,
         });
     }

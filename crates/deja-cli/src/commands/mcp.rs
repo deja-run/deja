@@ -56,11 +56,13 @@ fn map_factory_error(operation: &str, err: DriverFactoryError) -> DriverError {
     match err {
         DriverFactoryError::Cancelled => DriverError::Cancelled,
         DriverFactoryError::UnsupportedOrConfig(msg) => DriverError::InvalidArgument(msg),
-        DriverFactoryError::Runtime(msg) => DriverError::Transport {
-            operation: operation.to_string(),
-            detail: msg,
-            transient: false,
-        },
+        DriverFactoryError::ProxyPortInUse(msg) | DriverFactoryError::Runtime(msg) => {
+            DriverError::Transport {
+                operation: operation.to_string(),
+                detail: msg,
+                transient: false,
+            }
+        }
     }
 }
 

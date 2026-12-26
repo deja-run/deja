@@ -20,7 +20,9 @@ use crate::cli::BenchArgs;
 use crate::exit_codes::{
     EXIT_BUDGET_EXCEEDED, EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
 };
-use crate::fs_safe::{read_to_string_nofollow_bounded, write_atomic_nofollow_excl};
+use crate::fs_safe::{
+    create_new_nofollow, read_to_string_nofollow_bounded, temp_nonce, write_atomic_nofollow_excl,
+};
 use crate::output::RedactionContext;
 
 const BENCH_SCHEMA_VERSION: u32 = 1;
@@ -359,19 +361,55 @@ async fn bench(
     Ok(exit_code(&report))
 }
 
-/// Whether two output files are the same one, also through `..`, symbolic links, or on macOS another
-/// case. Neither file has to exist yet.
+/// Whether two output files are the same one, also through `..`, symbolic links, or another case where the
+/// directory does not tell them apart. Neither file has to exist yet.
 fn same_output(left: &Path, right: &Path) -> Result<bool, BenchError> {
     let resolve = |path: &Path| {
         resolve_output(path)
             .map_err(|err| BenchError::Usage(format!("cannot use {}: {err}", path.display())))
     };
-    let (left, right) = (resolve(left)?, resolve(right)?);
-    if cfg!(any(target_os = "macos", windows)) {
-        let fold = |path: &Path| path.to_string_lossy().to_lowercase();
-        return Ok(fold(&left) == fold(&right));
+    Ok(is_same_path(
+        &resolve(left)?,
+        &resolve(right)?,
+        &ignores_case,
+    ))
+}
+
+/// Compares two resolved paths. Every disk, and on some systems every directory, has its own rule for the
+/// case of names, so `ignores_case` is asked for each directory where only the case differs.
+fn is_same_path(left: &Path, right: &Path, ignores_case: &dyn Fn(&Path) -> bool) -> bool {
+    let (mut lefts, mut rights) = (left.components(), right.components());
+    let mut dir = PathBuf::new();
+    loop {
+        let (left, right) = match (lefts.next(), rights.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => (left.as_os_str(), right.as_os_str()),
+            _ => return false,
+        };
+        if left != right {
+            let fold = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+            if fold(left) != fold(right) || !ignores_case(&dir) {
+                return false;
+            }
+        }
+        dir.push(left);
     }
-    Ok(left == right)
+}
+
+/// Whether `a` and `A` are the same file in `dir`. A missing directory will be created with the rule of the
+/// one above it. Only a file can tell for sure, so one is created for a moment.
+fn ignores_case(dir: &Path) -> bool {
+    let probe = || {
+        let dir = dir.ancestors().find(|dir| dir.is_dir())?;
+        let name = format!(".deja-case-{}.tmp", temp_nonce());
+        let (path, other) = (dir.join(&name), dir.join(name.to_uppercase()));
+        create_new_nofollow(&path).ok()?;
+        let is_same = other.symlink_metadata().is_ok();
+        let _ = std::fs::remove_file(&path);
+        Some(is_same)
+    };
+    // Nothing can be written there, so this only decides which error is shown.
+    probe().unwrap_or(cfg!(any(target_os = "macos", windows)))
 }
 
 /// Follows an absolute path the way the operating system does: `..` after a symbolic link leaves the
@@ -725,9 +763,40 @@ mod tests {
             symlink(root.join("bench.md"), root.join("alias.json")).unwrap();
             assert!(same("alias.json", "bench.md"));
         }
-        #[cfg(target_os = "macos")]
-        assert!(same("New.json", "new.json"));
+        // What this disk really does.
+        std::fs::write(root.join("case-probe"), "").unwrap();
+        let is_insensitive = root.join("CASE-PROBE").exists();
+        assert_eq!(same("New.json", "new.json"), is_insensitive);
+        assert_eq!(same("missing/New.json", "missing/new.json"), is_insensitive);
+        assert_eq!(same("Missing/a.json", "missing/a.json"), is_insensitive);
+        let names = std::fs::read_dir(&root).unwrap().flatten();
+        assert!(
+            names
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .all(|name| !name.starts_with(".deja-case")),
+            "a file was left"
+        );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_directory_decides_about_the_case_of_its_names() {
+        // Such as a case-sensitive volume on a Mac.
+        let ignores_case = |dir: &Path| !dir.starts_with("/Volumes/Strict");
+        let same = |a: &str, b: &str| is_same_path(Path::new(a), Path::new(b), &ignores_case);
+        assert!(same("/work/Out.json", "/work/out.json"));
+        assert!(same("/Work/Out.json", "/work/out.json"));
+        assert!(!same(
+            "/Volumes/Strict/Out.json",
+            "/Volumes/Strict/out.json"
+        ));
+        assert!(!same(
+            "/Volumes/Strict/A/x.json",
+            "/Volumes/Strict/a/x.json"
+        ));
+        assert!(same("/Volumes/Strict/x.json", "/Volumes/Strict/x.json"));
+        assert!(!same("/work/a.json", "/work/b.json"));
+        assert!(!same("/work/a", "/work/a/b"));
     }
 
     #[test]

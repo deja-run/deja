@@ -1165,6 +1165,7 @@ pub async fn execute_single_attempt(
             kind: ArtifactKind::Output,
             path: workspace_relative_display(&config.workspace_root, shot),
             sha256: None,
+            unavailable: false,
             attempt: None,
         });
     }
@@ -1237,6 +1238,7 @@ pub fn save_run_trace(
                 kind: ArtifactKind::Trace,
                 path,
                 sha256: None,
+                unavailable: false,
                 attempt: None,
             });
         }
@@ -1402,6 +1404,7 @@ pub fn build_base_report(
             checkpoint: None,
         },
         runtime,
+        closure_sha256: None,
         timing: None,
         visible_context: None,
         selection_reason: None,

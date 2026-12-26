@@ -492,6 +492,7 @@ fn contracts_normalize_goal_serde_and_gate_evaluation() {
             kind: ArtifactKind::Output,
             path: ".deja/reports/out.log".into(),
             sha256: None,
+            unavailable: false,
             attempt: None,
         }],
         diffs: vec![],

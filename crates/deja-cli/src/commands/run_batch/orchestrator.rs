@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use deja_core::{
-    ArtifactKind, CoreError, Goal, RunArtifact, WALK_RESULT_SCHEMA_VERSION, normalize_goal,
-};
+use deja_core::{CoreError, Goal, RunArtifact, WALK_RESULT_SCHEMA_VERSION, normalize_goal};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_flow::{BatchJunitCase, FlowFrontmatter};
@@ -52,8 +50,8 @@ use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
     BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
     RedactionContext, SelectionReason, emit_summary, format_batch_status_summary_line,
-    format_cli_summary_line, prepare_safe_junit, print_human_batch_report,
-    workspace_relative_display, write_batch_junit,
+    format_cli_summary_line, junit_artifact, prepare_safe_junit, print_human_batch_report,
+    write_batch_junit,
 };
 use crate::trace::resolve_trace_root;
 
@@ -1217,25 +1215,28 @@ pub(super) async fn run_batch_inner(
             ));
             batch_errors.push(msg.clone());
             deps.output.writeln_stderr(&format!("deja error: {msg}"));
-        } else if let Err(err) = write_batch_junit(
-            jpath,
-            "Test Suite",
-            &batch_outcome,
-            &junit_cases,
-            total_ms,
-            &redaction,
-        ) {
-            let msg = redaction.redact_str(&format!("failed to write JUnit report: {err}"));
-            batch_errors.push(msg.clone());
-            deps.output.writeln_stderr(&format!("deja error: {msg}"));
-            explicit_artifact_failed = true;
         } else {
-            batch_artifacts.push(RunArtifact {
-                kind: ArtifactKind::Junit,
-                path: workspace_relative_display(&config.workspace_root, jpath),
-                sha256: None,
-                attempt: None,
-            });
+            match write_batch_junit(
+                jpath,
+                "Test Suite",
+                &batch_outcome,
+                &junit_cases,
+                total_ms,
+                &redaction,
+            ) {
+                Ok(sha256) => batch_artifacts.push(junit_artifact(
+                    &config.workspace_root,
+                    jpath,
+                    sha256,
+                    &redaction,
+                )),
+                Err(err) => {
+                    let msg = redaction.redact_str(&format!("failed to write JUnit report: {err}"));
+                    batch_errors.push(msg.clone());
+                    deps.output.writeln_stderr(&format!("deja error: {msg}"));
+                    explicit_artifact_failed = true;
+                }
+            }
         }
     }
 

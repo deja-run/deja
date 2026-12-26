@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use clap::Parser as _;
-use deja_core::normalize_goal;
+use deja_driver_web::WebViewport;
 use deja_store::{SqliteStoreOptions, SqliteWalkStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use crate::commands::exec_common::{GoalTargetFilter, build_consumer_flows};
 use crate::config::{
     CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, LoadedConfig, load_config,
 };
-use crate::exit_codes::EXIT_OK;
+use crate::exit_codes::{EXIT_MANIFEST_DRIFT, EXIT_OK};
 use crate::output::{OutputSink, RedactionContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +143,7 @@ pub(super) async fn run(
     let remembered = remembered_goals(&config)
         .map_err(|message| BenchError::Usage(redaction.redact_str(&message)))?;
     let goals: Vec<String> = if args.goals.is_empty() {
-        remembered.iter().map(|known| known.goal.clone()).collect()
+        remembered
     } else {
         args.goals.clone()
     };
@@ -169,14 +169,9 @@ pub(super) async fn run(
                 continue;
             }
         };
-        let key = normalize_goal(goal).ok().map(|goal| goal.key);
-        let revision = remembered
-            .iter()
-            .find(|known| normalize_goal(&known.goal).ok().map(|goal| goal.key) == key)
-            .map(|known| known.revision.as_str());
         let result = BenchResult::new(
             format!("live:{}:{shown}", config.platform),
-            live_workload(&config, revision, &run),
+            live_workload(&config, &run),
             &run.samples_ms,
         )?;
         if let Some(flow) = reference.and_then(|r| r.flows.iter().find(|f| f.name == *goal)) {
@@ -203,16 +198,9 @@ pub(super) async fn run(
     Ok((report, results))
 }
 
-/// A remembered goal of the configured app.
-struct RememberedGoal {
-    goal: String,
-    /// Changes with every file of its flow.
-    revision: String,
-}
-
 /// Goals of the manifest, or else of the default store, that belong to the configured app. A manifest
 /// that does not exist yet has none.
-fn remembered_goals(config: &LoadedConfig) -> Result<Vec<RememberedGoal>, String> {
+fn remembered_goals(config: &LoadedConfig) -> Result<Vec<String>, String> {
     let filter = GoalTargetFilter::from_config(config);
     if let Some(flows) = build_consumer_flows(config)? {
         let manifest = flows.load().map_err(|err| err.to_string())?;
@@ -220,10 +208,7 @@ fn remembered_goals(config: &LoadedConfig) -> Result<Vec<RememberedGoal>, String
             .walks
             .into_iter()
             .filter(|walk| filter.matches_manifest_walk(walk))
-            .map(|walk| RememberedGoal {
-                goal: walk.goal,
-                revision: walk.closure_sha256,
-            })
+            .map(|walk| walk.goal)
             .collect());
     }
     let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&config.workspace_root))
@@ -238,31 +223,27 @@ fn remembered_goals(config: &LoadedConfig) -> Result<Vec<RememberedGoal>, String
                 && walk.adapter.as_deref() == filter.adapter
                 && walk.browser.as_deref() == filter.browser
         })
-        .map(|walk| {
-            let subflows = walk.subflow_files.iter().flatten();
-            let hashes: Vec<&str> = std::iter::once(walk.flow_sha256.as_str())
-                .chain(subflows.map(|file| file.sha256.as_str()))
-                .collect();
-            RememberedGoal {
-                revision: hashes.join(","),
-                goal: walk.goal,
-            }
-        })
+        .map(|walk| walk.goal)
         .collect())
 }
 
 /// Names what a live benchmark ran, so that equal goal names of two projects, a changed flow, or another
 /// OS version are not compared. It is a hash, since the app and flows may be private.
-fn live_workload(config: &LoadedConfig, revision: Option<&str>, run: &TimedGoal) -> String {
+fn live_workload(config: &LoadedConfig, run: &TimedGoal) -> String {
+    // The same window can be written in several ways, and on web it has a default.
+    let viewport = (config.platform == "web")
+        .then(|| WebViewport::parse(config.screen_size.as_ref()).ok())
+        .flatten()
+        .map(|viewport| viewport.to_value());
+    let screen_size = viewport.as_ref().or(config.screen_size.as_ref());
     let parts = json!([
         config.app_id,
         config.platform,
         config.adapter,
         config.browser,
-        config.screen_size,
+        screen_size,
         run.runtime,
-        revision,
-        run.flow_sha256,
+        run.closure_sha256,
     ]);
     let digest = hex::encode(Sha256::digest(parts.to_string()));
     format!("warm `deja run`, wall clock, workload {}", &digest[..16])
@@ -273,7 +254,8 @@ struct TimedGoal {
     samples_ms: Vec<f64>,
     /// For example `ios-27.2`.
     runtime: Option<String>,
-    flow_sha256: Option<String>,
+    /// Of the flow and its subflows as they ran.
+    closure_sha256: Option<String>,
 }
 
 /// Runs `goal` once to warm up the driver, then `iterations` times with a clock. `Err` has the exit
@@ -293,7 +275,7 @@ async fn time_goal(
     let mut timed = TimedGoal {
         samples_ms: Vec::with_capacity(iterations as usize),
         runtime: None,
-        flow_sha256: None,
+        closure_sha256: None,
     };
     for i in 0..=iterations {
         if deps.cancel.is_cancelled() {
@@ -317,8 +299,13 @@ async fn time_goal(
             let outcome = field("outcome").unwrap_or_else(|| "error".to_string());
             return Ok(Err((code, outcome)));
         }
+        let closure_sha256 = field("closureSha256");
+        if i > 0 && closure_sha256 != timed.closure_sha256 {
+            // The samples would be of different flows.
+            return Ok(Err((EXIT_MANIFEST_DRIFT, "flow-changed".to_string())));
+        }
         timed.runtime = field("runtime");
-        timed.flow_sha256 = field("yamlSha256");
+        timed.closure_sha256 = closure_sha256;
         if i > 0 {
             timed.samples_ms.push(elapsed_ms);
         }
@@ -382,4 +369,74 @@ pub(super) fn markdown_lines(live: &LiveReport) -> Vec<String> {
             .to_string(),
     ]);
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_CONFIG_PATH;
+    use crate::fs_safe::temp_nonce;
+
+    fn workload(platform: &str, extra: &str, run: &TimedGoal) -> String {
+        let dir = std::env::temp_dir().join(format!("deja-bench-workload-{}", temp_nonce()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (app_id, device, rest) = match platform {
+            "web" => (
+                "http://127.0.0.1:4174",
+                "chromium",
+                r#""browser":"chromium","#,
+            ),
+            _ => (
+                "com.example.app",
+                "11111111-2222-3333-4444-555555555555",
+                "",
+            ),
+        };
+        let config = format!(
+            r#"{{"workspaceRoot":".","platform":"{platform}","appId":"{app_id}","adapter":"a/v1",{rest}"device":"{device}","buildPath":"build"{extra}}}"#
+        );
+        std::fs::write(dir.join(DEFAULT_CONFIG_PATH), config).unwrap();
+        let config = load_config(&LoadConfigOptions {
+            cwd: &dir,
+            explicit_config: None,
+            capability: CommandCapability::Static,
+            device_override: None,
+            build_override: None,
+            env: &Default::default(),
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        live_workload(&config.unwrap(), run)
+    }
+
+    fn timed(closure_sha256: &str) -> TimedGoal {
+        TimedGoal {
+            samples_ms: vec![1.0],
+            runtime: Some("chromium-140@1280x800".to_string()),
+            closure_sha256: Some(closure_sha256.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_window_has_one_fingerprint_however_it_is_written() {
+        let run = timed("a");
+        let of = |size: &str| workload("web", &format!(r#","screenSize":{size}"#), &run);
+        let text = of(r#""1280x800""#);
+        assert_eq!(text, of(r#"{"width":1280,"height":800}"#));
+        assert_eq!(text, of(r#"{"height":800,"width":1280}"#));
+        assert_eq!(
+            of(r#""1280x720""#),
+            workload("web", "", &run),
+            "the default"
+        );
+        assert_ne!(text, of(r#""1280x801""#));
+        let phone = workload("web", r#","deviceProfile":"iphone-15""#, &run);
+        assert_ne!(phone, of(r#""393x852""#));
+    }
+
+    #[test]
+    fn a_changed_closure_is_another_workload() {
+        let of = |closure| workload("ios", "", &timed(closure));
+        assert_eq!(of("a"), of("a"));
+        assert_ne!(of("a"), of("b"));
+    }
 }

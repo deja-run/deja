@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 
 use crate::fs_safe::{FileIdentity, path_inside};
 use crate::trace::html::is_png;
@@ -32,6 +33,8 @@ pub(super) enum Refusal {
 pub(super) struct Junit {
     pub(super) xml: String,
     pub(super) modified: SystemTime,
+    /// Of the whole file.
+    pub(super) sha256: String,
 }
 
 impl Junit {
@@ -225,20 +228,36 @@ impl DejaDir {
     /// The JUnit file that a run report recorded as `recorded`, a path relative to the workspace. It
     /// may be outside `.deja/`, so callers must never pass a path that a client sent.
     pub(super) fn read_junit(&self, recorded: &str) -> Result<Junit, Refusal> {
+        let (bytes, modified) = self
+            .junit_dir(recorded)?
+            .read_with_time(recorded, MAX_JUNIT_BYTES)?;
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let xml = String::from_utf8(bytes).map_err(|_| Refusal::Forbidden)?;
+        if is_junit(&xml) {
+            Ok(Junit {
+                xml,
+                modified,
+                sha256,
+            })
+        } else {
+            Err(Refusal::Forbidden)
+        }
+    }
+
+    /// When the file that [`Self::read_junit`] would read was last written.
+    pub(super) fn junit_modified(&self, recorded: &str) -> Option<SystemTime> {
+        self.junit_dir(recorded).ok()?.modified(recorded)
+    }
+
+    /// The workspace, if `recorded` can be the path of a JUnit file in it.
+    fn junit_dir(&self, recorded: &str) -> Result<Self, Refusal> {
         if !is_junit_path(recorded) {
             return Err(Refusal::Forbidden);
         }
         let workspace = self.root.parent().ok_or(Refusal::NotFound)?;
-        let workspace = Self {
+        Ok(Self {
             root: fs::canonicalize(workspace).map_err(|_| Refusal::NotFound)?,
-        };
-        let (bytes, modified) = workspace.read_with_time(recorded, MAX_JUNIT_BYTES)?;
-        let xml = String::from_utf8(bytes).map_err(|_| Refusal::Forbidden)?;
-        if is_junit(&xml) {
-            Ok(Junit { xml, modified })
-        } else {
-            Err(Refusal::Forbidden)
-        }
+        })
     }
 
     /// Names and modification times of the directories in `relative`. Empty if it cannot be read.

@@ -856,6 +856,51 @@ async fn net_hides_the_secret_variables_of_the_configuration() {
     );
 }
 
+/// A secret can be a word of the schema. The answer keeps its form, and the secret stays hidden as data.
+#[tokio::test]
+async fn net_keeps_its_own_keys_when_a_secret_has_the_same_name() {
+    let mut ws = Ws::new();
+    let words = [
+        "cassettes",
+        "entries",
+        "hosts",
+        "statuses",
+        "queryParameters",
+        "requestHeaders",
+        "responseBytes",
+        "requests",
+    ];
+    ws.config.forbidden_values = words.map(ToString::to_string).to_vec();
+    ws.write(
+        "net/a.json",
+        &cassette("https://entries/hosts/x?statuses=1&page=2"),
+    );
+
+    let (list, is_error) = ws.call("deja_net", json!({"action": "list"})).await;
+    assert!(!is_error, "{list}");
+    let summary = &list["cassettes"][0];
+    assert_eq!(summary["requests"], 1, "{list}");
+    assert_eq!(summary["statuses"], json!({"200": 1}), "{list}");
+    let hosts = summary["hosts"].as_object().unwrap();
+    assert_eq!(hosts.len(), 1, "{list}");
+    assert!(!hosts.contains_key("entries"), "{list}");
+
+    let arguments = json!({"action": "inspect", "cassette": "net/a.json"});
+    let (report, is_error) = ws.call("deja_net", arguments).await;
+    assert!(!is_error, "{report}");
+    let entry = &report["entries"][0];
+    assert_eq!(entry["requestHeaders"], json!(["x-note"]), "{report}");
+    assert_eq!(entry["responseBytes"], 9, "{report}");
+    assert_eq!(entry["queryParameters"].as_array().unwrap().len(), 2);
+    for (value, secret) in [
+        (&entry["host"], "entries"),
+        (&entry["path"], "hosts"),
+        (&entry["queryParameters"], "statuses"),
+    ] {
+        assert!(!value.to_string().contains(secret), "{report}");
+    }
+}
+
 #[tokio::test]
 async fn net_reads_a_plus_in_a_query_as_a_space_or_a_plus() {
     let mut ws = Ws::new();

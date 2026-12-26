@@ -948,6 +948,7 @@ pub async fn run(
         );
         report.core.yaml_path = Some(exec_plan.display_flow_path);
         report.core.yaml_sha256 = Some(main_sha256);
+        report.closure_sha256 = Some(expected_closure_sha256.clone());
         report.core.assertions = assertion_count;
         report.core.errors.push(redaction.redact_str(&drift_msg));
         report.core.artifacts = run_artifacts(&attempts_raw);
@@ -1200,6 +1201,7 @@ pub async fn run(
         );
         report.core.yaml_path = Some(exec_plan.display_flow_path);
         report.core.yaml_sha256 = Some(main_sha256);
+        report.closure_sha256 = Some(expected_closure_sha256.clone());
         report.core.assertions = assertion_count;
         report
             .core
@@ -1248,6 +1250,7 @@ pub async fn run(
     );
     report.core.yaml_path = Some(exec_plan.display_flow_path.clone());
     report.core.yaml_sha256 = Some(main_sha256.clone());
+    report.closure_sha256 = Some(expected_closure_sha256.clone());
     report.core.assertions = assertion_count;
     report.core.failure = if final_passed {
         None
@@ -1261,6 +1264,7 @@ pub async fn run(
         kind: ArtifactKind::Yaml,
         path: exec_plan.display_flow_path,
         sha256: Some(main_sha256),
+        unavailable: false,
         attempt: None,
     });
     if manifest_written && let Some(ref manifest_rel) = config.manifest {
@@ -1268,6 +1272,7 @@ pub async fn run(
             kind: ArtifactKind::Manifest,
             path: manifest_rel.clone(),
             sha256: None,
+            unavailable: false,
             attempt: None,
         });
     }

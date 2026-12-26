@@ -37,7 +37,7 @@ use deja_flow::{PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::android_proxy::{AdbDevice, AndroidProxy};
+use crate::android_proxy::{AdbDevice, AndroidProxy, AttachError};
 use crate::android_screen::AndroidScreen;
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
@@ -59,6 +59,9 @@ pub enum DriverFactoryError {
     /// Cancelled before driver startup completed -> CLI exit `1`.
     #[error("operation cancelled")]
     Cancelled,
+    /// The device already maps the port of the network proxy to something else. Another port can work.
+    #[error("{0}")]
+    ProxyPortInUse(String),
     /// Live driver/toolchain failure -> CLI exit `1`.
     #[error("{0}")]
     Runtime(String),
@@ -69,7 +72,9 @@ impl DriverFactoryError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::UnsupportedOrConfig(_) => crate::exit_codes::EXIT_USAGE_OR_CONFIG,
-            Self::Cancelled | Self::Runtime(_) => crate::exit_codes::EXIT_FAILURE,
+            Self::Cancelled | Self::ProxyPortInUse(_) | Self::Runtime(_) => {
+                crate::exit_codes::EXIT_FAILURE
+            }
         }
     }
 }
@@ -592,7 +597,10 @@ impl DriverFactory for RealDriverFactory {
                     let proxy = attached
                         .await
                         .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?
-                        .map_err(DriverFactoryError::Runtime)?;
+                        .map_err(|err| match err {
+                            AttachError::PortInUse(why) => DriverFactoryError::ProxyPortInUse(why),
+                            AttachError::Failed(why) => DriverFactoryError::Runtime(why),
+                        })?;
                     Ok(Some(Box::new(proxy) as Box<dyn ProxyGuard>))
                 }
                 _ => Ok(None),

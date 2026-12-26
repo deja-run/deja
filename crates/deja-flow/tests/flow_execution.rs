@@ -4524,6 +4524,38 @@ async fn round3_es_whitespace_trimmed_for_add_media_and_subflows() {
     assert_eq!(typed, vec!["trimmed-ok", "trimmed-ok"]);
 }
 
+/// Counts, times and statuses are left alone, but only if they are what they claim to be.
+#[test]
+fn junit_attributes_with_unexpected_values_are_redacted_like_any_other() {
+    let secrets = ["hunter2", "4111111111111111"].map(ToString::to_string);
+    let redactor = create_redactor("/tmp/ws", None, &secrets);
+    let provider = provider_key_redactor(std::iter::empty::<(&str, &str)>());
+    let clean = |xml: &str| redact_junit_with_redactors(xml, &redactor, &provider);
+    for name in ["status", "failures", "errors", "tests", "skipped", "time"] {
+        for value in [
+            "hunter2",
+            "&#104;unter2",
+            "hunte&#x72;2",
+            "4111111111111111",
+            "1.4111111111111111",
+        ] {
+            for quote in ['"', '\''] {
+                let shown = clean(&format!(
+                    "<testcase {name}={quote}{value}{quote} id=\"a\"/>"
+                ));
+                assert!(shown.contains("&lt;redacted"), "{name} {value}: {shown}");
+                assert!(!shown.contains("&#"), "{name} {value}: {shown}");
+                assert!(shown.ends_with(" id=\"a\"/>"), "{shown}");
+                let cut = clean(&format!("<testcase {name}={quote}{value}"));
+                assert!(cut.contains("&lt;redacted"), "{name} {value}: {cut}");
+            }
+        }
+    }
+    // Other programs use other words. They stay if they hold no secret.
+    let other = "<testcase status=\"run\" time=\"3\" tests=\"12\"/>";
+    assert_eq!(clean(other), other);
+}
+
 #[test]
 fn round3_junit_redacts_unterminated_attribute() {
     let redactor = create_redactor("/tmp/ws-trunc", None, &["secret_token_123".to_string()]);

@@ -470,7 +470,8 @@ impl From<WireWaitSelectorOutcome> for WaitSelectorOutcome {
     }
 }
 
-/// Lossless wire representation of all [`DriverFactoryError`] variants.
+/// Lossless wire representation of the [`DriverFactoryError`] variants that a daemon can meet. It attaches no
+/// proxies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WireFactoryError {
@@ -486,7 +487,9 @@ impl From<DriverFactoryError> for WireFactoryError {
                 Self::UnsupportedOrConfig { message }
             }
             DriverFactoryError::Cancelled => Self::Cancelled,
-            DriverFactoryError::Runtime(message) => Self::Runtime { message },
+            DriverFactoryError::ProxyPortInUse(message) | DriverFactoryError::Runtime(message) => {
+                Self::Runtime { message }
+            }
         }
     }
 }

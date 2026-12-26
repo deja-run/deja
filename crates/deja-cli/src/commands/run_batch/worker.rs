@@ -1208,6 +1208,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             kind: ArtifactKind::Yaml,
             path: exec_plan.display_flow_path,
             sha256: Some(main_sha256),
+            unavailable: false,
             attempt: None,
         });
         if manifest_written && let Some(ref manifest_rel) = ctx.config.manifest {
@@ -1215,6 +1216,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
                 kind: ArtifactKind::Manifest,
                 path: manifest_rel.clone(),
                 sha256: None,
+                unavailable: false,
                 attempt: None,
             });
         }

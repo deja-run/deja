@@ -21,7 +21,7 @@ use crate::commands::exec_common::{
 use crate::commands::manifest::posix_single_quote;
 use crate::commands::test_suite::{check_platform, resolve_devices};
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
-use crate::driver_factory::{ProxyGuard, ProxyWiring, simctl_env_from_map};
+use crate::driver_factory::{DriverFactoryError, ProxyGuard, ProxyWiring, simctl_env_from_map};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
 use crate::net_ca::{CA_CERT_FILE, CA_KEY_FILE, CertAuthority, DEFAULT_CA_DIR};
@@ -30,6 +30,9 @@ use crate::net_proxy::{
     save_cassette,
 };
 use crate::output::RedactionContext;
+
+/// How many ports are tried when a device already uses the port of the proxy for something else.
+const MAX_PROXY_PORTS: usize = 5;
 
 /// The network of one `deja run` or `deja test`, as the rest of the run sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,42 +296,45 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         )
     };
     // A command prepares its own outputs, which would delete a cassette or CA with the same path.
-    let refuse_shared_path = |junit: Option<&Path>, root: &Path, redaction: &RedactionContext| {
-        let resolve = |path: &Path| {
-            let path = lexical_normalize(&deps.cwd.join(path));
-            resolve_with_nearest_ancestor(&path).unwrap_or(path)
-        };
-        let written = || outputs.iter().copied().chain([junit]).flatten();
-        let cassettes = [
-            ("--record-net", &flags.record_net),
-            ("--replay-net", &flags.replay_net),
-        ];
-        for (flag, cassette) in cassettes {
-            let Some(cassette) = cassette.as_deref().map(resolve) else {
-                continue;
+    // `root` is where the default directory of the CA is. Without it, only `--ca-dir` is checked.
+    let refuse_shared_path =
+        |junit: Option<&Path>, root: Option<&Path>, redaction: &RedactionContext| {
+            let resolve = |path: &Path| {
+                let path = lexical_normalize(&deps.cwd.join(path));
+                resolve_with_nearest_ancestor(&path).unwrap_or(path)
             };
-            if written().any(|output| resolve(output) == cassette) {
-                let message = format!("`{flag}` and another output have the same path");
-                return Err(refuse(redaction, "NET_ERROR", &message));
-            }
-        }
-        if flags.https {
-            let dir = ca_dir_or_default(flags.ca_dir.as_deref(), root, deps);
-            // Most disks of a Mac do not tell `CA.PEM` from `ca.pem`, and the file may not exist yet.
-            let folded = |path: &Path| resolve(path).to_string_lossy().to_lowercase();
-            for name in [CA_CERT_FILE, CA_KEY_FILE] {
-                let file = folded(&dir.join(name));
-                let mut written =
-                    written().chain(cassettes.iter().filter_map(|(_, path)| path.as_deref()));
-                if written.any(|output| folded(output) == file) {
-                    let message = format!("an output has the path of the CA's `{name}`");
+            let written = || outputs.iter().copied().chain([junit]).flatten();
+            let cassettes = [
+                ("--record-net", &flags.record_net),
+                ("--replay-net", &flags.replay_net),
+            ];
+            for (flag, cassette) in cassettes {
+                let Some(cassette) = cassette.as_deref().map(resolve) else {
+                    continue;
+                };
+                if written().any(|output| resolve(output) == cassette) {
+                    let message = format!("`{flag}` and another output have the same path");
                     return Err(refuse(redaction, "NET_ERROR", &message));
                 }
             }
-        }
-        Ok(())
-    };
-    refuse_shared_path(junit, &deps.cwd, &early_redaction)?;
+            let ca_dir = flags.ca_dir.as_deref();
+            if flags.https && (ca_dir.is_some() || root.is_some()) {
+                let dir = ca_dir_or_default(ca_dir, root.unwrap_or(&deps.cwd), deps);
+                // Most disks of a Mac do not tell `CA.PEM` from `ca.pem`, and the file may not exist yet.
+                let folded = |path: &Path| resolve(path).to_string_lossy().to_lowercase();
+                for name in [CA_CERT_FILE, CA_KEY_FILE] {
+                    let file = folded(&dir.join(name));
+                    let mut written =
+                        written().chain(cassettes.iter().filter_map(|(_, path)| path.as_deref()));
+                    if written.any(|output| folded(output) == file) {
+                        let message = format!("an output has the path of the CA's `{name}`");
+                        return Err(refuse(redaction, "NET_ERROR", &message));
+                    }
+                }
+            }
+            Ok(())
+        };
+    refuse_shared_path(junit, None, &early_redaction)?;
     let failed = |redaction: RedactionContext, message: &str| {
         let mut run_deps = deps.clone();
         run_deps.net = Some(Arc::new(NetSession {
@@ -356,11 +362,20 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         env: &deps.env,
     }) {
         Ok(config) => config,
-        Err(err) => return failed(early_redaction, &err.to_string()),
+        Err(err) => {
+            // The command still writes its error report. Nobody knows `workspaceRoot`, but it mostly is
+            // this directory.
+            refuse_shared_path(junit, Some(&deps.cwd), &early_redaction)?;
+            return failed(early_redaction, &err.to_string());
+        }
     };
     let root = config.workspace_root.clone();
     // From here on, the command may write its error report to these paths.
-    refuse_shared_path(junit.or(config.junit.as_deref()), &root, &early_redaction)?;
+    refuse_shared_path(
+        junit.or(config.junit.as_deref()),
+        Some(&root),
+        &early_redaction,
+    )?;
     let env_overrides = match parse_env_args(env) {
         Ok(env) => env,
         Err(err) => return failed(early_redaction, &err),
@@ -403,55 +418,86 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         Err(err) => return failed(redaction, &err),
     };
 
-    let started = NetProxy::start(NetProxyOptions {
-        mode: plan.mode,
-        faults: plan.faults,
-        port: 0,
-        redaction: redaction.clone(),
-        ca: ca.clone(),
-        server_roots: Vec::new(),
-    })
-    .await;
-    let proxy = match started {
+    let start = async || {
+        NetProxy::start(NetProxyOptions {
+            mode: plan.mode.clone(),
+            faults: plan.faults.clone(),
+            port: 0,
+            redaction: redaction.clone(),
+            ca: ca.clone(),
+            server_roots: Vec::new(),
+        })
+        .await
+        .map_err(|err| format!("cannot start the network proxy: {err}"))
+    };
+    let mut proxy = match start().await {
         Ok(proxy) => proxy,
-        Err(err) => {
-            return failed(redaction, &format!("cannot start the network proxy: {err}"));
-        }
+        Err(err) => return failed(redaction, &err),
     };
 
     note_app_traffic(&config.platform, flags, deps);
-    let mut guards = Vec::new();
-    for device in targets {
-        let wiring = ProxyWiring {
-            platform: config.platform.clone(),
-            device: device.clone(),
-            env: deps.env.clone(),
-            port: proxy.port(),
-            system_proxy: flags.auto_proxy,
-            trusted_ca: ca
-                .as_ref()
-                .filter(|_| flags.trust_ca)
-                .map(|ca| ca.cert_path().to_path_buf()),
-        };
-        match deps
-            .driver_factory
-            .attach_proxy(&wiring, &deps.cancel)
-            .await
-        {
-            Ok(guard) => guards.extend(guard),
-            Err(err) => {
-                let err = format!("cannot set up the network proxy for {device}: {err}");
-                if flags.auto_proxy || flags.trust_ca {
-                    detach(guards, &redaction, deps).await;
-                    proxy.stop().await;
-                    return failed(redaction, &err);
+    // Proxies whose port a device uses for something else. They keep their ports until another one is
+    // found, so that none is tried twice.
+    let mut rejected: Vec<NetProxy> = Vec::new();
+    let wired = 'ports: loop {
+        let mut guards = Vec::new();
+        for device in &targets {
+            let wiring = ProxyWiring {
+                platform: config.platform.clone(),
+                device: device.clone(),
+                env: deps.env.clone(),
+                port: proxy.port(),
+                system_proxy: flags.auto_proxy,
+                trusted_ca: ca
+                    .as_ref()
+                    .filter(|_| flags.trust_ca)
+                    .map(|ca| ca.cert_path().to_path_buf()),
+            };
+            let err = match deps
+                .driver_factory
+                .attach_proxy(&wiring, &deps.cancel)
+                .await
+            {
+                Ok(guard) => {
+                    guards.extend(guard);
+                    continue;
                 }
-                // The app may reach the proxy in another way, and a missing device fails the run anyway.
-                deps.output
-                    .writeln_stderr(&redaction.redact_str(&format!("deja warning: {err}")));
+                Err(err) => err,
+            };
+            let port_in_use = matches!(err, DriverFactoryError::ProxyPortInUse(_));
+            let err = format!("cannot set up the network proxy for {device}: {err}");
+            if port_in_use {
+                // All devices get the same address, so the others have to change as well.
+                detach(guards, &redaction, deps).await;
+                if rejected.len() + 1 == MAX_PROXY_PORTS {
+                    break 'ports Err(err);
+                }
+                match start().await {
+                    Ok(next) => rejected.push(std::mem::replace(&mut proxy, next)),
+                    Err(err) => break 'ports Err(err),
+                }
+                continue 'ports;
             }
+            if flags.auto_proxy || flags.trust_ca {
+                detach(guards, &redaction, deps).await;
+                break 'ports Err(err);
+            }
+            // The app may reach the proxy in another way, and a missing device fails the run anyway.
+            deps.output
+                .writeln_stderr(&redaction.redact_str(&format!("deja warning: {err}")));
         }
+        break Ok(guards);
+    };
+    for proxy in rejected {
+        proxy.stop().await;
     }
+    let guards = match wired {
+        Ok(guards) => guards,
+        Err(err) => {
+            proxy.stop().await;
+            return failed(redaction, &err);
+        }
+    };
     let mut signature = plan.signature;
     if let Some(ca) = &ca {
         // Rules and cassettes then also apply to HTTPS, but only for an app that trusts this CA.

@@ -5056,6 +5056,8 @@ struct BatchMockFactory {
     /// The ports of the proxies in `wired`.
     wired_ports: Arc<Mutex<Vec<u16>>>,
     fail_wiring_devices: BTreeMap<String, String>,
+    /// How many ports each device already uses for something else.
+    taken_ports: Mutex<BTreeMap<String, usize>>,
 }
 
 struct MockProxyGuard {
@@ -5094,6 +5096,7 @@ impl BatchMockFactory {
             wired: Arc::new(Mutex::new(Vec::new())),
             wired_ports: Arc::new(Mutex::new(Vec::new())),
             fail_wiring_devices: BTreeMap::new(),
+            taken_ports: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -5139,6 +5142,13 @@ impl DriverFactory for BatchMockFactory {
                 wiring.system_proxy,
                 wiring.trusted_ca.as_ref().is_some_and(|ca| ca.is_file())
             ));
+            if let Some(left) = self.taken_ports.lock().unwrap().get_mut(&wiring.device)
+                && *left > 0
+            {
+                *left -= 1;
+                let err = format!("port {} is taken", wiring.port);
+                return Err(DriverFactoryError::ProxyPortInUse(err));
+            }
             if let Some(err) = self.fail_wiring_devices.get(&wiring.device) {
                 return Err(DriverFactoryError::Runtime(err.clone()));
             }
@@ -9727,6 +9737,12 @@ async fn bench_live_compares_a_goal_only_with_the_same_workload() {
     let (code, out) = run_deja(&ws, &factory, &live).await;
     assert_eq!(code, 0, "{out:?}");
     let first: Value = serde_json::from_str(&out.stdout).unwrap();
+    let (_, run) = run_deja(&ws, &factory, &["deja", "run", "goal a", "--json"]).await;
+    let run: Value = serde_json::from_str(&run.stdout).unwrap();
+    let manifest = fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert!(run["closureSha256"].is_string(), "{run}");
+    assert_eq!(run["closureSha256"], manifest["walks"][0]["closureSha256"]);
     let workload = first["benchmarks"][5]["workload"].as_str().unwrap();
     assert!(!workload.contains(TEST_APP_ID), "{workload}");
     assert!(!workload.contains("flows/a.yaml"), "{workload}");
@@ -15098,6 +15114,68 @@ async fn a_failed_setup_undoes_other_devices_and_closes_the_proxy() {
     assert!(connected.is_err(), "the proxy still listens on {port}");
 }
 
+/// The app only gets a port that every device sends to the proxy, also without `--auto-proxy`.
+#[tokio::test]
+async fn a_port_that_a_device_uses_for_something_else_is_never_given_to_the_app() {
+    let ws = TempWs::new("net-port-taken");
+    write_suite_config(
+        &ws,
+        json!({
+            "platform": "android",
+            "adapter": "maestro-android/v1",
+            "device": "emulator-5554",
+        }),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let argv = [
+        "deja",
+        "test",
+        "flows",
+        "--offline",
+        "--devices",
+        "emulator-1,emulator-2",
+    ];
+    let run = async |taken: usize| {
+        let factory = Arc::new(BatchMockFactory::new(Some("android-36")));
+        let taken_ports = BTreeMap::from([("emulator-2".to_string(), taken)]);
+        *factory.taken_ports.lock().unwrap() = taken_ports;
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        (factory, code, out)
+    };
+
+    let (factory, code, out) = run(2).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let ports = factory.wired_ports.lock().unwrap().clone();
+    // Both devices for each port, since they share one address.
+    let [a, _, b, _, c, d] = ports[..] else {
+        panic!("{ports:?}");
+    };
+    assert!(a != b && b != c && a != c && c == d, "{ports:?}");
+    let created = std::mem::take(&mut *factory.created_with.lock().unwrap());
+    assert!(!created.is_empty());
+    for ctx in created {
+        let expected = format!("http://127.0.0.1:{c}");
+        assert_eq!(ctx.env.get("DEJA_NET_PROXY"), Some(&expected));
+    }
+    let detached = |factory: &BatchMockFactory| {
+        let wired = factory.wired.lock().unwrap();
+        let ends = wired.iter().filter(|line| *line == "detach emulator-1");
+        ends.count()
+    };
+    assert_eq!(detached(&factory), 3);
+    for port in [a, b, c] {
+        let connected = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(connected.is_err(), "a proxy still listens on {port}");
+    }
+
+    let (factory, code, out) = run(usize::MAX).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("is taken"), "{}", out.stderr);
+    assert_eq!(factory.total_create_calls(), 0, "no app may start");
+    assert_eq!(factory.wired_ports.lock().unwrap().len(), 10);
+    assert_eq!(detached(&factory), 5);
+}
+
 #[tokio::test]
 async fn only_devices_of_an_accepted_command_are_wired() {
     const UPPER: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
@@ -15205,6 +15283,49 @@ async fn outputs_cannot_replace_the_ca() {
         configure(json!({}));
     }
     assert!(read() == before, "a CA file was changed");
+}
+
+/// The default CA is in `workspaceRoot`, which can be another directory than the current one.
+#[tokio::test]
+async fn the_default_ca_is_looked_for_in_the_workspace_root() {
+    let ws = TempWs::new("net-ca-root");
+    write_suite_config(&ws, json!({ "workspaceRoot": "app" }));
+    write_suite_flow(&ws, "app/flows/a.yaml", "", "a");
+    fs::write(ws.path.join("app/app.bin"), "build").unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let run = async |argv: &[&str]| {
+        let argv = [&["deja", "test", "app/flows", "--https", "--offline"], argv].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        (code, out.stdout + &out.stderr)
+    };
+    let refusal = "an output has the path of the CA";
+    // Nothing is special about this directory.
+    let (_, shown) = run(&["--junit", ".deja/ca/ca.pem"]).await;
+    assert!(!shown.contains(refusal), "{shown}");
+
+    let ca = ws.path.join("app/.deja/ca/ca.pem");
+    let before = fs::read(&ca).unwrap();
+    for argv in [
+        &["--report", "app/.deja/ca/ca.pem"][..],
+        &["--junit", "app/.deja/ca/ca.pem"],
+        &["--junit", "own/ca.pem", "--ca-dir", "own"],
+    ] {
+        let (code, shown) = run(argv).await;
+        assert_eq!(code, 2, "{argv:?}: {shown}");
+        assert!(shown.contains(refusal), "{argv:?}: {shown}");
+    }
+    assert!(fs::read(&ca).unwrap() == before);
+
+    // With a config that cannot be read, the error report still replaces no CA.
+    ws.write("deja.config.json", "{");
+    for argv in [
+        &["--junit", ".deja/ca/ca-key.pem"][..],
+        &["--junit", "own/ca-key.pem", "--ca-dir", "own"],
+    ] {
+        let (code, shown) = run(argv).await;
+        assert_eq!(code, 2, "{argv:?}: {shown}");
+        assert!(shown.contains(refusal), "{argv:?}: {shown}");
+    }
 }
 
 #[tokio::test]

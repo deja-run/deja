@@ -132,6 +132,22 @@ impl AdbDevice {
     }
 }
 
+/// Why [`AndroidProxy::attach`] changed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum AttachError {
+    /// The device already sends this port somewhere else. Another port can work.
+    #[error("{0}")]
+    PortInUse(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for AttachError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
 /// What was changed on a device. Dropping it undoes the changes that are left.
 #[derive(Debug)]
 pub struct AndroidProxy {
@@ -146,7 +162,7 @@ pub struct AndroidProxy {
 impl AndroidProxy {
     /// Makes the proxy on `port` reachable, and with `system_proxy` also the default for all apps. An
     /// error leaves the device as it was.
-    pub fn attach(device: AdbDevice, port: u16, system_proxy: bool) -> Result<Self, String> {
+    pub fn attach(device: AdbDevice, port: u16, system_proxy: bool) -> Result<Self, AttachError> {
         let address = format!("tcp:{port}");
         // A mapping that is already there belongs to another program, and must also not be removed.
         device
@@ -154,9 +170,11 @@ impl AndroidProxy {
             .map_err(|err| {
                 if err.contains("cannot rebind") {
                     let serial = &device.serial;
-                    format!("port {port} on {serial} is already in use by another `adb reverse`; run the command again to get another port ({err})")
+                    AttachError::PortInUse(format!(
+                        "port {port} on {serial} is already in use by another `adb reverse` ({err})"
+                    ))
                 } else {
-                    err
+                    AttachError::Failed(err)
                 }
             })?;
         // From here on, an error undoes what was done.
@@ -190,7 +208,8 @@ impl AndroidProxy {
                     "{} did not start to use the HTTP proxy setting within {} s",
                     attached.device.serial,
                     APPLY_TIMEOUT.as_secs()
-                ));
+                )
+                .into());
             }
         }
         Ok(attached)
@@ -349,7 +368,7 @@ esac
                 fs::write(root.0.join(PROXY_SETTING), previous).unwrap();
             }
             let err = AndroidProxy::attach(device, 4567, true).unwrap_err();
-            assert!(err.contains("did not start to use"), "{err}");
+            assert!(err.to_string().contains("did not start to use"), "{err}");
             let now = read(&root.0, PROXY_SETTING).unwrap();
             assert_eq!(now, previous.unwrap_or(CLEARED_PROXY));
             assert_eq!(read(&root.0, BACKUP_SETTING), None);
@@ -364,7 +383,11 @@ esac
         let device = fake_device(&root.0);
         fs::write(root.0.join("tcp:4567"), "").unwrap();
         let err = AndroidProxy::attach(device, 4567, true).unwrap_err();
-        assert!(err.contains("already in use by another"), "{err}");
+        assert!(matches!(err, AttachError::PortInUse(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("already in use by another"),
+            "{err}"
+        );
         // Neither the mapping nor a setting was touched.
         assert_eq!(read(&root.0, "log"), None);
     }
@@ -391,7 +414,10 @@ esac
         let fail = root.0.join("http_proxy.fail");
         fs::write(&fail, "").unwrap();
         let err = AndroidProxy::attach(device.clone(), 4567, true).unwrap_err();
-        assert!(err.contains("no permission"), "{err}");
+        assert!(
+            matches!(&err, AttachError::Failed(why) if why.contains("no permission")),
+            "{err}"
+        );
         let log = read(&root.0, "log").unwrap();
         assert!(log.ends_with("reverse --remove tcp:4567\n"), "{log}");
 

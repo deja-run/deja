@@ -11,10 +11,22 @@ use deja_core::{
     RunAttempt, redact_combined,
 };
 
-/// Attributes whose numeric/status values must never be altered by redaction so CI parsers
-/// always read intact test counts and statuses.
-const STRUCTURAL_ATTRIBUTES: &[&str] =
-    &["status", "failures", "errors", "tests", "skipped", "time"];
+/// Whether `raw`, the value of the attribute `name` as it is in the file, is a count, time or status that
+/// redaction must never alter, so that CI parsers always read them intact. Anything else under one of these
+/// names, such as text, a very long number or an escaped character, is redacted like any other attribute.
+fn is_structural_value(name: &str, raw: &str) -> bool {
+    let is_number = |text: &str| {
+        (1..=9).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    match name {
+        "status" => matches!(raw, "SUCCESS" | "ERROR" | "SKIPPED"),
+        "failures" | "errors" | "tests" | "skipped" => is_number(raw),
+        "time" => raw
+            .split_once('.')
+            .is_some_and(|(seconds, fraction)| is_number(seconds) && is_number(fraction)),
+        _ => false,
+    }
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -654,23 +666,19 @@ fn redact_tag_attributes<F: Fn(&str) -> String>(tag: &str, redact: &F) -> String
             val_end += 1;
         }
         if val_end >= bytes.len() {
-            // Unterminated attribute (e.g. truncated XML): redact non-structural remainder
-            // rather than leaking raw bytes verbatim.
-            if STRUCTURAL_ATTRIBUTES.contains(&name) {
-                out.push_str(&tag[name_start..]);
-            } else {
-                out.push_str(&tag[name_start..cursor]);
-                out.push(quote as char);
-                let decoded = decode_xml(&tag[val_start..]);
-                let redacted = redact(&decoded);
-                out.push_str(&escape_xml(&redacted));
-            }
+            // Unterminated attribute (e.g. truncated XML): redact the remainder rather than
+            // leaking raw bytes verbatim.
+            out.push_str(&tag[name_start..cursor]);
+            out.push(quote as char);
+            let decoded = decode_xml(&tag[val_start..]);
+            let redacted = redact(&decoded);
+            out.push_str(&escape_xml(&redacted));
             break;
         }
         let raw_val = &tag[val_start..val_end];
         let attr_end = val_end + 1;
 
-        if STRUCTURAL_ATTRIBUTES.contains(&name) {
+        if is_structural_value(name, raw_val) {
             out.push_str(&tag[name_start..attr_end]);
         } else {
             out.push_str(&tag[name_start..cursor]);

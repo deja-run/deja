@@ -417,7 +417,7 @@ http.post('https://api.example.com/avatar', {
 - A field is a text, a number or a boolean, or a file with `filePath`. Without `mediaType`, Déjà takes it from the
   extension. The request cannot have a `body` too, and Déjà sets its `Content-Type`.
 - `filePath` is relative to the script file, or to the flow for JavaScript in the flow itself. The file must be
-  inside `workspaceRoot`, also after symlinks. All files of a request together may have 50 MiB.
+  inside `workspaceRoot`, also after symlinks. All files of a request together may have 32 MiB.
 - These files are not part of `closureSha256`, so changing one does not make a remembered walk stale.
 
 #### Script commands
@@ -1290,8 +1290,8 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 | `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
 | `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
 | `/api/shots` | Screenshot sets |
-| `/api/junit` | The newest JUnit files that can be shown, each with the last run report that recorded it. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if the file was changed after that report or does not match its result. |
-| `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, xml }` |
+| `/api/junit` | The JUnit files of the configured app and platform that can be shown, last written first, each with the run report that has its digest. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if no report does, because the file was changed later. Reports of older versions have no digest; there the time and the result have to fit. |
+| `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, isCurrent, xml }` |
 | `/api/artifacts/<path>` | A PNG file; the path is relative to `.deja/` |
 
 - **Text is redacted** with the current config before it is sent. **Screenshots are not.** Runs whose directory name
@@ -1574,6 +1574,7 @@ The last four need one of the others.
   the same on the device, `http://127.0.0.1:<port>`, and closes it at the end. The app can use it directly: pass
   `${DEJA_NET_PROXY}` as a launch argument. Or add `--auto-proxy`, see [below](#android-proxy-setting). The
   device belongs to this run until all of that is undone, so other runs on it are refused, and the daemon is not used.
+  If a device already maps the port to something else, Déjà takes another one. After five it gives up and starts no app.
 - **Scripts:** `http.*` calls in flows. Flows have the address as `${DEJA_NET_PROXY}`.
 
 At the end, stderr shows how many requests were recorded, replayed, faulted and missed, and warns when no
@@ -1679,8 +1680,8 @@ Both are opt-in. Without them, nothing changes. Exit codes are unchanged.
 
 **`--junit <file>`** (or config `junit`) writes a JUnit XML report. Déjà makes it from its own result, after
 the run. A run of one goal has one `<testcase>`, and a suite or a run of several goals has one for each. The path
-is added to the `artifacts` of the JSON report as `{ "kind": "junit" }`, relative to the workspace when it is
-inside. [`deja serve`](#dashboard-deja-serve) shows such files.
+is added to the `artifacts` of the JSON report as `{ "kind": "junit", "sha256": ... }`, relative to the workspace when it is
+inside. If a part of the path had to be redacted, the entry has `"unavailable": true`, and `deja serve` does not show the file. [`deja serve`](#dashboard-deja-serve) shows such files.
 
 A host must never read a missing or old file as a pass. **Hosts must treat a missing file as a
 failure.** Déjà keeps that rule easy:
@@ -1972,6 +1973,8 @@ way they trust.
 - A signed receipt has one more field, `signature`: `algorithm` (`ed25519`), `publicKeyFingerprint` (the SHA-256 of the public key) and the
   signature of `receiptSha256`, and so of all other fields. Without a key, a receipt has the same fields as before.
 - Déjà refuses a private key that your group or others can access (use `0600`) before any goal runs, and never prints the key.
+- It also refuses a private key `<name>.pem` that does not match a `<name>.pub.pem` next to it. That can happen when `keygen --force` is killed
+  between the two files; run it again.
 - The Markdown says `Signed: yes (ed25519, key <fingerprint>)` or `Signed: no (integrity digest only)`.
 - `--check` without `--verify-key` says that a signature is there but was not verified. Anyone can sign with a key of their own.
 - A signature proves that somebody with the private key signed this receipt. It does not prove that the machine that ran the goals was
