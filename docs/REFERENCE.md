@@ -6,8 +6,8 @@ Long reference material moved from the README.
 
 | Platform | Status | Limits |
 | --- | --- | --- |
-| iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
-| Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
+| iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No [physical devices](#physical-ios-devices) |
+| Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs unless you [allow others](#web-emulated-devices-and-remote-sites). No Firefox or Safari |
 | Android | Preview. Runs over `adb` with an embedded UiAutomator agent. [`scripts/verify-android-live.sh`](../scripts/verify-android-live.sh) checks it on a live emulator; CI only uses a simulated `adb` | Airplane mode needs Android 11 or later. `setLocation` and `travel` need an emulator, or Android 12 or later |
 
 `deja explore` and [`deja heal`](#repair-a-flow-deja-heal) work on the platforms that have a driver. A flow that works on
@@ -282,6 +282,41 @@ onFlowStart:
 - The suite, its config and its flows must be inside `workspaceRoot`. `..` patterns are refused, and symlinks that
   lead out of the suite are skipped.
 
+### Selectors
+
+Besides `text`, `id`, `index`, the states (`enabled`, `checked`, `focused`, `selected`) and the relations (`below`,
+`childOf`, `containsChild` and so on), these keys find elements. An element must match every key of a selector.
+
+```yaml
+- tapOn:
+    css: form > button.primary          # web only
+- tapOn:
+    text: Save
+    traits: button, enabled
+- assertVisible:
+    id: avatar
+    width: 48
+    height: 48
+    tolerance: 2
+```
+
+| Key | Meaning |
+| --- | --- |
+| `css` | A CSS selector for elements of the page. Inside a shadow root it only sees that root, so it cannot reach across its border. It also finds elements without a text or a role, and those with `aria-hidden`. iOS and Android apps have no DOM: the step fails there with `unsupported_capability`. |
+| `width`, `height` | The size of the element as a whole number: points on iOS, pixels on Android, CSS pixels on Web. `tolerance` is how far it may be off (default `0`, after rounding). |
+| `traits` | Names separated by commas or spaces. The element must have all of them. An unknown name is an error. |
+
+| Traits | Elements |
+| --- | --- |
+| `button`, `link`, `image`, `switch`, `checkbox`, `radio-button`, `slider`, `tab`, `cell` | Elements of that kind |
+| `header` | Headings, and the title of a navigation bar or toolbar |
+| `static-text`, `text-field`, `secure-text-field`, `search-field` | Text that cannot be edited, and fields. `text-field` includes password and search fields. |
+| `selected`, `checked`, `focused`, `enabled`, `disabled` | Elements in that state |
+| `text`, `long-text`, `square` | As in Maestro: has a text, has a text of more than 200 characters, has sides that differ by less than 3% |
+
+Kinds come from what the app tells the accessibility system. Android has none for links, headings outside a toolbar,
+tabs or password fields, and custom controls can lack one.
+
 ### Scripts, expressions and device commands
 
 Déjà runs the JavaScript in Maestro flows itself, in a sandbox without file or process access. Everything
@@ -311,9 +346,50 @@ values, `takeScreenshot` paths and so on.
 | `maestro.platform`, `maestro.appId`, `maestro.copiedText` | The platform (`ios`, `android`, `web`), the app under test, and the text copied last. |
 | `json(text)` | Parses JSON. |
 | `console.log(...)` | Writes to Déjà's log. See it with `DEJA_LOG=info`. |
-| `http.get`, `http.post`, `http.put`, `http.delete`, `http.request` | `http.post(url, { headers, body })`. `body` is a string. The result has `ok`, `status`, `body` and `headers`. `http.request` also takes `method`. |
+| `faker` | [Test data](#test-data-faker), such as `faker.internet.email()`. |
+| `http.get`, `http.post`, `http.put`, `http.delete`, `http.request` | `http.post(url, { headers, body })`. `body` is a string. For files, use [`multipartForm`](#upload-files-multipartform) instead. The result has `ok`, `status`, `body` and `headers`. `http.request` also takes `method`. |
 
-Other variables do not last from one script to the next. Maestro's `faker` and `multipartForm` are not supported.
+Other variables do not last from one script to the next.
+
+#### Test data: `faker`
+
+```yaml
+- evalScript: ${output.user = { name: faker.person.fullName(), email: faker.internet.email() }}
+- inputText: ${output.user.email}
+```
+
+| Object | Functions |
+| --- | --- |
+| `faker.person`, `faker.name` | `firstName()`, `lastName()`, `fullName()`; `faker.name` also has `findName()` |
+| `faker.internet` | `email()`, `userName()`, `username()`, `password(length)`, `url()`, `domainName()` |
+| `faker.phone` | `number()`, `number('##-####')`, `phoneNumber()` |
+| `faker.string` | `alphanumeric(n)`, `alpha(n)`, `numeric(n)`, `uuid()` |
+| `faker.number`, `faker.datatype` | `faker.number.int({ min, max })`, `faker.number.float({ min, max, fractionDigits })`, `faker.datatype.number()`, `boolean()`, `uuid()` |
+| `faker.lorem` | `word()`, `words(n)`, `sentence()`, `paragraph()` |
+| `faker.address`, `faker.location` | `city()`, `zipCode()`, `streetAddress()`, `country()` |
+| `faker.company`, `faker.helpers` | `faker.company.name()`, `faker.helpers.arrayElement(list)` |
+
+Values are different in every run. After `faker.seed(42)`, the flow gets the same values each time. The names and
+words are Déjà's own short lists in English, so a seed gives other values than faker.js does. Emails end in
+`example.com`, and the default phone numbers are reserved for fiction. Do not use these values as real passwords.
+
+#### Upload files: `multipartForm`
+
+```js
+http.post('https://api.example.com/avatar', {
+  headers: { Authorization: `Bearer ${TOKEN}` },
+  multipartForm: {
+    userId: '42',
+    avatar: { filePath: 'images/avatar.png', mediaType: 'image/png' },
+  },
+})
+```
+
+- A field is a text, a number or a boolean, or a file with `filePath`. Without `mediaType`, Déjà takes it from the
+  extension. The request cannot have a `body` too, and Déjà sets its `Content-Type`.
+- `filePath` is relative to the script file, or to the flow for JavaScript in the flow itself. The file must be
+  inside `workspaceRoot`, also after symlinks. All files of a request together may have 50 MiB.
+- These files are not part of `closureSha256`, so changing one does not make a remembered walk stale.
 
 #### Script commands
 
@@ -397,8 +473,10 @@ the device does not let the agent read it, `pasteText` still types what the flow
 | --- | --- | --- | --- |
 | `setLocation`, `travel` | The simulator keeps the last location after the run. | An emulator keeps the last location after the run. Other devices need Android 12 or later, and get test locations until the session ends. The step fails if another app already sets one. | For this flow only. Pages may read the location without asking. |
 | `setOrientation` | The simulator stays turned after the run. The app must support the orientation. | Turns automatic rotation off until the session ends. An app that does not support the orientation stays as it is, and the step still passes. | Swaps the width and height of the page, for this flow only. |
-| `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`. |
+| `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`, unless you [allow others](#web-emulated-devices-and-remote-sites). |
 | `setAirplaneMode`, `toggleAirplaneMode` | Not supported: the step fails. | Until the session ends. Needs Android 11 or later, or root access. | Not supported: the step fails. |
+| `back`, `pressKey: Back` | Taps the back button of the navigation bar, or else swipes from the left edge. Does nothing on the first screen. | Presses Back. | Goes back in the history of the page. |
+| `openLink` with `autoVerify: true` | Confirms the question "Open in App?" (in English) and waits up to 5 seconds until the app is in front. If another app opens the link, Déjà only prints a warning. | Accepted without effect: links open in the app under test anyway. | Accepted without effect. |
 | `clearKeychain` | Clears the keychain of the simulator. | Does nothing, as in Maestro: an app's credentials are part of its data, which `clearState` deletes. | Not supported: the step fails. |
 
 A `travel` step may take at most one hour. Set the location and orientation at the start of each iOS or Android flow
@@ -411,6 +489,10 @@ cannot turn it off again. If another phone gets the address of a device connecte
 that phone: steps fail until the first one is back, or until you start a new run (with the daemon, after
 `deja daemon stop`).
 
+`pressKey` takes modifiers as `cmd+shift+z` or as a list: `{key: z, modifiers: [cmd, shift]}`. They are `cmd`, `ctrl`,
+`alt` and `shift`, also written `command`, `meta`, `control` and `option`. On iOS the shortcut comes from a hardware
+keyboard. What it does is up to the app.
+
 An `id` on Android matches with or without the package: `save` and `com.example:id/save` are the same element.
 
 `launchApp` accepts the `notifications` permission on iOS, but `simctl` has no way to set it. Déjà prints a warning,
@@ -420,6 +502,60 @@ and the app still shows the system prompt, so tap it in the flow.
 supported. A flow that uses them is refused before it runs.
 
 All commands in this section except the unsupported ones take `label` and `optional: true`.
+
+### Physical iOS devices
+
+Déjà drives iOS Simulators only. `deja doctor` lists the iPhones and iPads that this Mac can reach, using
+`xcrun devicectl` (Xcode 15 or later). If you pass the UDID of one as `device`, `deja test`, `run` and `remember` stop
+with exit code 2 and say what a physical device would need:
+
+- a `DejaXCTestRunner` that is signed with your Apple development team;
+- a device that is paired with the Mac, trusts it, and has Developer Mode turned on;
+- a CoreDevice tunnel between the Mac and the runner.
+
+Déjà does not set these up yet.
+
+### Web: emulated devices and remote sites
+
+By default, Web flows run in a desktop browser window. To test the mobile version of a site, choose a device:
+
+```bash
+deja test flows --device-profile iphone-15
+```
+
+| `deviceProfile` | Page | Device pixels per CSS pixel |
+| --- | --- | --- |
+| `iphone-15` | 393x852 | 3 |
+| `pixel-8` | 412x915 | 2.625 |
+| `ipad` | 820x1180 | 2 |
+
+Each one also sets a mobile layout, a touch screen and the user agent of the device. These fields of
+`deja.config.json` change single settings, with or without a profile:
+
+| Field | Meaning |
+| --- | --- |
+| `deviceProfile` | One of the devices above. `--device-profile` wins over it. |
+| `screenSize` | The size of the page, such as `"390x844"`. |
+| `mobile` | `true` lays the page out as a phone does. Then `hasTouch` is `true` too, unless you set it. |
+| `deviceScaleFactor` | Device pixels per CSS pixel, up to `10`. |
+| `hasTouch` | Whether the page finds a touch screen. Taps still arrive as mouse clicks. |
+| `userAgent` | What the browser calls itself. |
+| `allowRemoteUrl` | `true` lets flows open sites that are not on this computer. |
+
+The browser is still Chromium, so this does not find bugs that only Safari has. A remembered walk is only valid for
+the device it ran on: the device is part of its runtime, for example `chromium-<version>@393x852-mobile-3x-touch-ua<hash>`.
+
+**Remote sites.** Flows may only open `127.0.0.1`, `localhost` and `[::1]`, so that a test does not change real data by
+accident. To test a staging server, set `allowRemoteUrl: true` or pass `--allow-remote-url`. Then `appId`, `openLink`
+and `openBrowser` take every `http` and `https` URL without a user name or password in it. The limit is only for URLs
+that a flow opens. It does not stop a page from loading or linking to other servers.
+
+`--device-profile` and `--allow-remote-url` work with every command that runs flows, and with `deja init`. In CI you can
+also set `DEJA_DEVICE_PROFILE` and `DEJA_ALLOW_REMOTE_URL=1`.
+
+**Browser.** Déjà uses the first Chromium or Chrome that it finds on `PATH` or in the usual places. If that one does
+not start, it tries the next one and prints a warning. The runtime in the report then still has the version of the
+first one. Set `DEJA_CHROME` to choose a browser; Déjà then uses no other.
 
 ### Build the iOS runner ahead of time
 
@@ -446,7 +582,8 @@ with [`scripts/install.sh`](../scripts/install.sh), or pin its checksum with
 [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
 
 - `deja doctor [--json]` reports the native engine, Xcode and the iOS Simulator runtimes, the cached
-  `DejaXCTestRunner` build, and (on Web) Chromium. It is read-only and boots nothing.
+  `DejaXCTestRunner` build, iPhones and iPads (which Déjà cannot drive yet), and (on Web) Chromium. It is read-only
+  and boots nothing.
 - Reports carry `engine` with the native engine version; the summary line carries
   `engine=<x.y.z|unknown>`.
 - `maestro.executable` and `DEJA_MAESTRO` are rejected with a clear error. `maestro.timeoutMs` and
@@ -473,7 +610,8 @@ workspaces.
 | Optional `crashReportGraceMs` | iOS and Android. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
 | Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | Checked, but not used by any command yet. See [Semantic lookup](#semantic-lookup-not-used-yet). |
-| Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only loopback `appId` URLs and `browser: chromium` are accepted. |
+| Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only `browser: chromium` is accepted, and only loopback `appId` URLs unless `allowRemoteUrl` is `true`. |
+| Web-only `deviceProfile`, `mobile`, `deviceScaleFactor`, `hasTouch`, `userAgent`, `allowRemoteUrl` | See [Web: emulated devices and remote sites](#web-emulated-devices-and-remote-sites). |
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |

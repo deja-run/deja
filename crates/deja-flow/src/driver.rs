@@ -177,6 +177,10 @@ pub struct UiNode {
     /// fraction checks (such as `scrollUntilVisible`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_frame: Option<UiRect>,
+    /// The CSS selectors that match this node, of those that
+    /// [`PlatformDriver::hierarchy_with_css`] was asked about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub css_matches: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +222,8 @@ struct UiNodeWire {
     frame: UiRect,
     #[serde(default)]
     visible_frame: Option<UiRect>,
+    #[serde(default)]
+    css_matches: Vec<String>,
 }
 
 impl From<UiNodeWire> for UiNode {
@@ -245,6 +251,7 @@ impl From<UiNodeWire> for UiNode {
             is_on_screen: wire.is_on_screen.unwrap_or(wire.hittable),
             frame: wire.frame,
             visible_frame: wire.visible_frame,
+            css_matches: wire.css_matches,
         }
     }
 }
@@ -271,6 +278,7 @@ impl Default for UiNode {
             is_on_screen: true,
             frame: UiRect::default(),
             visible_frame: None,
+            css_matches: Vec::new(),
         }
     }
 }
@@ -996,6 +1004,17 @@ pub trait PlatformDriver: Send + Sync {
         known_hash: Option<&'a str>,
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy>;
+
+    /// Like [`Self::hierarchy`], with every element that one of the `css` selectors matches, also those
+    /// that it leaves out. [`UiNode::css_matches`] says which ones do.
+    fn hierarchy_with_css<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _css: &'a [String],
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::CssSelectors)) })
+    }
 
     fn tap_point<'a>(
         &'a self,

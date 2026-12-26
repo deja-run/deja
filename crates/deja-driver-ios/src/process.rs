@@ -1,3 +1,4 @@
+use crate::devicectl::{is_physical_udid, physical_device_message};
 use crate::error::{IosDriverError, Result};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -20,8 +21,14 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
 const SWEEP_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 const DROP_SIMCTL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Strictly validates a simulator UDID (RFC 4122 UUID `8-4-4-4-12` hex) and returns uppercase.
+/// Strictly validates a simulator UDID (RFC 4122 UUID `8-4-4-4-12` hex) and returns uppercase. The UDID
+/// of a physical device has an error of its own.
 pub fn validate_udid(udid: &str) -> Result<String> {
+    if is_physical_udid(udid) {
+        return Err(IosDriverError::PhysicalDevice(physical_device_message(
+            udid,
+        )));
+    }
     let bytes = udid.as_bytes();
     if bytes.len() != 36 {
         return Err(IosDriverError::InvalidUdid(udid.to_string()));

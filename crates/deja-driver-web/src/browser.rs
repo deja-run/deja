@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{Result, WebDriverError};
 use crate::input::{ScreenSize, validate_loopback_ws_url};
@@ -134,6 +134,61 @@ pub(crate) async fn discover_working_chromium_with_cwd_and_fallbacks(
     }
     Err(WebDriverError::ChromiumNotFound(format!(
         "no working Chromium executable found ({})",
+        failures.join("; ")
+    )))
+}
+
+/// Starts the first installed browser that runs, in the order of [`discover_working_chromium`]. One can
+/// have a version and still not start, for example where the system denies it its sandbox.
+///
+/// An explicit `DEJA_CHROME` or `CHROME_PATH` is the only candidate.
+pub(crate) async fn launch_first_working(
+    env: &BTreeMap<String, String>,
+    options: BrowserLaunchOptions,
+    cancel: &CancellationToken,
+) -> Result<ManagedBrowser> {
+    launch_first_working_with_fallbacks(env, OS_CHROMIUM_FALLBACKS, options, cancel).await
+}
+
+pub(crate) async fn launch_first_working_with_fallbacks(
+    env: &BTreeMap<String, String>,
+    os_fallbacks: &[&str],
+    mut options: BrowserLaunchOptions,
+    cancel: &CancellationToken,
+) -> Result<ManagedBrowser> {
+    let (candidates, _) =
+        discover_chromium_candidates_with_cwd_and_fallbacks(env, None, os_fallbacks)?;
+    let mut failures = Vec::new();
+    for candidate in candidates {
+        options.executable.clone_from(&candidate);
+        let launched = async {
+            probe_chromium_version(&candidate, cancel).await?;
+            ManagedBrowser::launch(&options, cancel).await
+        }
+        .await;
+        match launched {
+            Ok(browser) => {
+                if !failures.is_empty() {
+                    warn!(path = %candidate.display(), "using this browser, because the first one did not start");
+                }
+                return Ok(browser);
+            }
+            Err(WebDriverError::Cancelled) => return Err(WebDriverError::Cancelled),
+            Err(err) => {
+                warn!(path = %candidate.display(), error = %err, "this browser does not start");
+                failures.push((candidate, err));
+            }
+        }
+    }
+    if failures.len() == 1 {
+        return Err(failures.remove(0).1);
+    }
+    let failures: Vec<String> = failures
+        .iter()
+        .map(|(candidate, err)| format!("{}: {err}", candidate.display()))
+        .collect();
+    Err(WebDriverError::ChromiumNotFound(format!(
+        "none of the installed browsers starts ({})",
         failures.join("; ")
     )))
 }

@@ -134,6 +134,7 @@ fn screen_node(label: &str) -> UiNode {
         is_on_screen: true,
         frame: UiRect::new(10.0, 10.0, 200.0, 40.0),
         visible_frame: None,
+        css_matches: Vec::new(),
     }
 }
 

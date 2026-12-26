@@ -23,13 +23,13 @@ use deja_driver_android::{
 };
 use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
 use deja_driver_ios::{
-    Appearance, IosDriver, IosDriverConfig, IosDriverError, IosRunnerCacheKey, ScreenSetup, Simctl,
-    SimctlEnv, default_crash_report_dir, find_device_runtime_version, ios_runner_cache_dir,
+    Appearance, Devicectl, IosDriver, IosDriverConfig, IosDriverError, IosRunnerCacheKey,
+    PhysicalDevice, ScreenSetup, Simctl, SimctlEnv, default_crash_report_dir,
+    find_device_runtime_version, ios_runner_cache_dir, is_physical_udid, physical_device_message,
     validate_bundle_id,
 };
 use deja_driver_web::{
-    ScreenSize, WebDriver, WebDriverConfig, WebDriverError, discover_working_chromium,
-    format_web_runtime_suffix,
+    WebDriver, WebDriverConfig, WebDriverError, WebViewport, discover_working_chromium,
 };
 use deja_flow::{PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
@@ -400,11 +400,7 @@ pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFac
                     ctx.device
                 )));
             }
-            if let Some(val) = ctx.screen_size.as_ref() {
-                ScreenSize::parse(val)
-                    .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
-            }
-            Ok(())
+            web_viewport(ctx).map(|_| ())
         }
         other => Err(DriverFactoryError::UnsupportedOrConfig(format!(
             "unsupported platform {other:?}"
@@ -481,12 +477,17 @@ pub(crate) fn simctl_env_from_map(env: &BTreeMap<String, String>) -> SimctlEnv {
     }
 }
 
+fn web_viewport(ctx: &DriverContext) -> Result<WebViewport, DriverFactoryError> {
+    WebViewport::parse(ctx.screen_size.as_ref())
+        .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))
+}
+
 /// The browser of a run. With a network flag, it sends everything to the proxy of the run, and with
 /// `--https` it also trusts the CA of that proxy, but no other unknown one.
-fn web_driver_config(ctx: &DriverContext, screen_size: ScreenSize) -> WebDriverConfig {
+fn web_driver_config(ctx: &DriverContext, viewport: WebViewport) -> WebDriverConfig {
     WebDriverConfig::new()
         .with_headless(ctx.headless.unwrap_or(true))
-        .with_screen_size(screen_size)
+        .with_viewport(viewport)
         .with_disable_animations(ctx.disable_animations)
         .with_proxy_server(ctx.env.get(NET_PROXY_ENV).cloned())
         .with_trusted_spki(ctx.env.get(NET_CA_SPKI_ENV).cloned())
@@ -575,14 +576,31 @@ impl DriverFactory for RealDriverFactory {
                     let rt = tokio::select! {
                         _ = cancel.cancelled() => return Err(DriverFactoryError::Cancelled),
                         res = simctl.device_runtime_version(&ctx.device) => res,
+                    };
+                    match rt {
+                        Ok(rt) => Ok(Some(rt)),
+                        Err(IosDriverError::PhysicalDevice(message)) => {
+                            Err(DriverFactoryError::UnsupportedOrConfig(message))
+                        }
+                        Err(err) => {
+                            // The CoreDevice identifier of a phone looks like a simulator UDID.
+                            let devicectl = Devicectl::with_env(simctl_env_from_map(&ctx.env));
+                            let phone = tokio::select! {
+                                _ = cancel.cancelled() => return Err(DriverFactoryError::Cancelled),
+                                res = devicectl.find_device(&ctx.device) => res,
+                            };
+                            Err(if matches!(phone, Ok(Some(_))) {
+                                DriverFactoryError::UnsupportedOrConfig(physical_device_message(
+                                    &ctx.device,
+                                ))
+                            } else {
+                                DriverFactoryError::Runtime(format!(
+                                    "failed to resolve iOS simulator runtime for {}: {err}",
+                                    ctx.device
+                                ))
+                            })
+                        }
                     }
-                    .map_err(|err| {
-                        DriverFactoryError::Runtime(format!(
-                            "failed to resolve iOS simulator runtime for {}: {err}",
-                            ctx.device
-                        ))
-                    })?;
-                    Ok(Some(rt))
                 }
                 "android" => {
                     let adb = Adb::discover(ctx.env.clone()).map_err(map_android_factory_err)?;
@@ -602,14 +620,7 @@ impl DriverFactory for RealDriverFactory {
                             ctx.device
                         )));
                     }
-                    let screen_size = match ctx.screen_size.as_ref() {
-                        Some(val) => ScreenSize::parse(val).map_err(|err| {
-                            DriverFactoryError::UnsupportedOrConfig(err.to_string())
-                        })?,
-                        None => ScreenSize::default(),
-                    };
-                    let suffix =
-                        format_web_runtime_suffix(screen_size, ctx.headless.unwrap_or(true));
+                    let suffix = web_viewport(ctx)?.runtime_suffix(ctx.headless.unwrap_or(true));
                     let (_binary, version) = discover_working_chromium(&ctx.env, cancel)
                         .await
                         .map_err(|err| match err {
@@ -759,13 +770,7 @@ impl DriverFactory for RealDriverFactory {
                             ctx.device
                         )));
                     }
-                    let screen_size = match ctx.screen_size.as_ref() {
-                        Some(val) => ScreenSize::parse(val).map_err(|err| {
-                            DriverFactoryError::UnsupportedOrConfig(err.to_string())
-                        })?,
-                        None => ScreenSize::default(),
-                    };
-                    let mut cfg = web_driver_config(ctx, screen_size);
+                    let mut cfg = web_driver_config(ctx, web_viewport(ctx)?);
                     let timeout_cap = Duration::from_millis(ctx.timeout_ms.max(1_000));
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);
                     cfg.request_timeout = cfg.request_timeout.min(timeout_cap);
@@ -1791,6 +1796,50 @@ impl DoctorProbes for RealDoctorProbes {
                     }
                 }
 
+                // Read-only as well. Before Xcode 15 there was no `devicectl`, which is fine.
+                let phones = Devicectl::with_env(sim_env.clone())
+                    .list_devices()
+                    .await
+                    .unwrap_or_default();
+                let target_phone = req
+                    .device
+                    .as_deref()
+                    .filter(|id| is_physical_udid(id) || phones.iter().any(|phone| phone.is(id)));
+                let connected: Vec<String> = phones
+                    .iter()
+                    .filter(|phone| phone.connected)
+                    .map(PhysicalDevice::describe)
+                    .collect();
+                if let Some(id) = target_phone {
+                    let state = phones.iter().find(|phone| phone.is(id)).map_or(
+                        "not known to this Mac".to_string(),
+                        PhysicalDevice::describe,
+                    );
+                    checks.push(DoctorCheck {
+                        name: "ios-physical-devices".to_string(),
+                        status: DoctorCheckStatus::NotReady,
+                        required: true,
+                        detail: format!("{} ({state})", physical_device_message(id)),
+                        remediation: Some(
+                            "Pass `--device <UDID>` with a simulator from `xcrun simctl list devices available`"
+                                .to_string(),
+                        ),
+                    });
+                } else if !connected.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "ios-physical-devices".to_string(),
+                        status: DoctorCheckStatus::Ready,
+                        required: false,
+                        detail: format!(
+                            "{} connected ({}); Déjà only drives iOS Simulators so far",
+                            connected.len(),
+                            connected.join("; ")
+                        ),
+                        remediation: None,
+                    });
+                }
+                let simulator = req.device.as_ref().filter(|_| target_phone.is_none());
+
                 // Read-only `xcrun simctl list` (never boots any simulator).
                 let simctl = Simctl::with_env(sim_env.clone());
                 match (simctl.list_runtimes().await, simctl.list_devices().await) {
@@ -1815,7 +1864,7 @@ impl DoctorProbes for RealDoctorProbes {
                                         .to_string(),
                                 ),
                             });
-                        } else if let Some(ref udid) = req.device {
+                        } else if let Some(udid) = simulator {
                             match find_device_runtime_version(&devices, udid) {
                                 Ok(rt) => {
                                     let state = devices
@@ -3007,7 +3056,7 @@ mod tests {
                 env: pairs.collect(),
                 resolved_runtime: None,
             };
-            let config = web_driver_config(&ctx, ScreenSize::default());
+            let config = web_driver_config(&ctx, WebViewport::default());
             (config.proxy_server, config.trusted_spki)
         };
         assert_eq!(env(&[("HTTPS_PROXY", "http://x")]), (None, None));

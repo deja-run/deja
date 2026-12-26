@@ -1184,6 +1184,134 @@ env:
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// Selectors, `faker` and an emulated phone against a real browser.
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_selectors_and_mobile_emulation() {
+    let ws = TempDirGuard::new("mobile-ws");
+    let isolated_tmp = TempDirGuard::new("mobile-tmp");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    let page = |head: &str| {
+        format!(
+            r#"<!doctype html><meta charset="utf-8">{head}<title>Phone</title><link rel="stylesheet" href="app.css">
+<h1>Account</h1><p id="device"></p>
+<form><button type="button" class="buy">Buy</button>
+<button type="button" class="buy big">Buy</button></form>
+<div class="plain"></div>
+<i class="icon" aria-hidden="true"></i>
+<p id="bought">Nothing bought</p><input id="field" aria-label="Field"><script src="app.js"></script>"#
+        )
+    };
+    fs::write(
+        public.join("index.html"),
+        page(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#),
+    )
+    .unwrap();
+    fs::write(
+        public.join("app.css"),
+        ".buy { width: 120px; height: 40px } .buy.big { width: 200px; height: 60px }
+.plain { width: 20px; height: 20px } .icon { display: block; width: 24px; height: 24px }",
+    )
+    .unwrap();
+    // Phones show such a page zoomed out.
+    fs::write(public.join("wide.html"), page("")).unwrap();
+    fs::write(
+        public.join("app.js"),
+        r#"const phone = /iPhone/.test(navigator.userAgent) && navigator.platform === 'iPhone';
+document.getElementById('device').textContent =
+  `Device ${screen.width}x${screen.height} @${devicePixelRatio} touch:${navigator.maxTouchPoints > 0} phone:${phone} ${screen.orientation.type}`;
+for (const button of document.querySelectorAll('.buy')) {
+  button.addEventListener('click', () => {
+    document.getElementById('bought').textContent = `Bought ${button.className}`;
+  });
+}
+"#,
+    )
+    .unwrap();
+    let server = FixtureWebServer::start(public, "WC-1001");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    fs::write(
+        ws.path().join("deja.config.json"),
+        serde_json::json!({
+            "workspaceRoot": ".",
+            "platform": "web",
+            "appId": origin,
+            "adapter": "maestro-web/v1",
+            "device": "chromium",
+            "browser": "chromium",
+            "buildPath": "public",
+            "timeoutMs": 60_000,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let flows = ws.path().join("flows");
+    fs::create_dir_all(&flows).unwrap();
+    let steps = format!(
+        r##"url: {origin}
+---
+- launchApp
+- assertVisible: "Device 393x852 @3 touch:true phone:true portrait-primary"
+- assertVisible:
+    css: form > .buy.big
+    text: Buy
+- assertNotVisible:
+    css: .missing
+- assertVisible:
+    css: .plain
+- assertVisible:
+    css: i.icon
+    width: 24
+- assertVisible:
+    text: Account
+    traits: header
+- tapOn:
+    traits: button
+    width: 200
+    height: 58
+    tolerance: 2
+- assertVisible: Bought buy big
+- tapOn:
+    css: .buy
+    index: 0
+- assertVisible: Bought buy
+- scrollUntilVisible:
+    element:
+      css: "#field"
+- openLink: {origin}/wide.html
+- tapOn:
+    css: .buy.big
+- assertVisible: Bought buy big
+- evalScript: ${{output.name = faker.person.fullName()}}
+- tapOn: Field
+- inputText: ${{output.name}}
+- assertVisible:
+    text: ${{output.name}}
+    traits: text-field
+- tapOn:
+    css: "a["
+"##
+    );
+    fs::write(flows.join("phone.yaml"), steps).unwrap();
+    let test = |args: &[&str]| -> (Option<i32>, String) {
+        let mut all = vec!["test", "flows/phone.yaml", "--json"];
+        all.extend(args);
+        let out = run_deja(ws.path(), isolated_tmp.path(), &all);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), text)
+    };
+    let (code, text) = test(&["--device-profile", "iphone-15"]);
+    // Everything up to the broken selector at the end works.
+    assert!(text.contains("`a[` is not a valid CSS selector"), "{text}");
+    assert_eq!(code, Some(1));
+
+    let (code, text) = test(&["--app-id", "https://staging.example.com"]);
+    assert!(text.contains("--allow-remote-url"), "{text}");
+    assert_eq!(code, Some(2));
+}
+
 #[test]
 #[ignore = "requires live local Chromium / Google Chrome binary"]
 fn live_web_replays_and_breaks_the_network_without_a_server() {

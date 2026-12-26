@@ -10,6 +10,10 @@ pub enum IosDriverError {
     #[error("invalid simulator UDID `{0}` (expected RFC 4122 UUID)")]
     InvalidUdid(String),
 
+    /// Holds the whole explanation, see [`crate::physical_device_message`].
+    #[error("{0}")]
+    PhysicalDevice(String),
+
     #[error("invalid bundle identifier `{0}`")]
     InvalidBundleId(String),
 

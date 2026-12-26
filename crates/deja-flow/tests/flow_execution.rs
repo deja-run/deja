@@ -75,6 +75,7 @@ fn node(index: usize, parent: Option<usize>, id: &str, label: &str, frame: UiRec
         is_on_screen: true,
         frame,
         visible_frame: None,
+        css_matches: Vec::new(),
     }
 }
 

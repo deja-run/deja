@@ -1,6 +1,8 @@
 //! Strict loopback URL validation, viewport `ScreenSize` parsing, and keyboard/modifier mapping
 //! for Chromium CDP (`Input.dispatchKeyEvent`).
 
+use std::net::Ipv6Addr;
+
 use deja_flow::KeyPress;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,17 +113,6 @@ impl ScreenSize {
     }
 }
 
-/// Formats the normalized Web viewport/mode suffix appended to Web runtime identifiers
-/// (for example `"@1280x800"` for headless mode, or `"@1280x800-headed"` when `headless == false`).
-#[must_use]
-pub fn format_web_runtime_suffix(screen_size: ScreenSize, headless: bool) -> String {
-    if headless {
-        format!("@{}x{}", screen_size.width, screen_size.height)
-    } else {
-        format!("@{}x{}-headed", screen_size.width, screen_size.height)
-    }
-}
-
 fn parse_exact_u32(value: Option<&Value>, field: &str) -> Result<u32> {
     let Some(val) = value else {
         return Err(WebDriverError::InvalidScreenSize(format!(
@@ -153,6 +144,11 @@ fn parse_exact_u32(value: Option<&Value>, field: &str) -> Result<u32> {
 /// ASCII control or whitespace characters, `@` userinfo confusion, backslash authority smuggling,
 /// invalid ports (`0` or `> 65535`), and non-loopback hosts.
 pub fn validate_loopback_http_url(raw: &str) -> Result<String> {
+    validate_http_url(raw, false)
+}
+
+/// Like [`validate_loopback_http_url`], but `allow_remote` accepts every host.
+pub fn validate_http_url(raw: &str, allow_remote: bool) -> Result<String> {
     if raw.is_empty() {
         return Err(WebDriverError::InvalidUrl("URL must not be empty".into()));
     }
@@ -165,15 +161,46 @@ pub fn validate_loopback_http_url(raw: &str) -> Result<String> {
     let rest = strip_ascii_prefix(raw, "http://")
         .or_else(|| strip_ascii_prefix(raw, "https://"))
         .ok_or_else(|| {
+            let kind = if allow_remote { "" } else { "loopback " };
             WebDriverError::InvalidUrl(format!(
-                "only loopback http:// or https:// URLs are permitted (got {raw:?})"
+                "only {kind}http:// or https:// URLs are permitted (got {raw:?})"
             ))
         })?;
 
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    validate_loopback_authority(authority, false, raw)?;
+    let hosts = if allow_remote {
+        Hosts::Any
+    } else {
+        Hosts::LoopbackUnlessOptedIn
+    };
+    validate_authority(authority, false, hosts, raw)?;
     Ok(raw.to_string())
+}
+
+/// The hosts that a URL may name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hosts {
+    Loopback,
+    /// The error then says how to opt in to other hosts.
+    LoopbackUnlessOptedIn,
+    Any,
+}
+
+impl Hosts {
+    fn check(self, host: &str, is_loopback: bool, is_valid: bool, kind: &str) -> Result<()> {
+        if is_loopback || self == Self::Any && is_valid {
+            return Ok(());
+        }
+        Err(WebDriverError::InvalidUrl(match self {
+            Self::Any => format!("host {host:?} is not valid"),
+            Self::Loopback => format!("{kind}; got {host:?}"),
+            Self::LoopbackUnlessOptedIn => format!(
+                "{kind}; got {host:?}. To test a site that is not on this computer, pass \
+                 --allow-remote-url or set `allowRemoteUrl: true` in deja.config.json"
+            ),
+        }))
+    }
 }
 
 /// Strictly validates a Chromium DevTools browser WebSocket URL emitted on Chromium stderr:
@@ -207,7 +234,7 @@ pub(crate) fn validate_loopback_ws_url(raw: &str) -> Result<String> {
             "DevTools URL has malformed authority (got {raw:?})"
         )));
     }
-    validate_loopback_authority(authority, true, raw)
+    validate_authority(authority, true, Hosts::Loopback, raw)
         .map_err(|err| WebDriverError::DevToolsUrlInvalid(err.to_string()))?;
 
     let path = &rest[path_start..];
@@ -238,7 +265,7 @@ fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn validate_loopback_authority(authority: &str, require_port: bool, raw: &str) -> Result<()> {
+fn validate_authority(authority: &str, require_port: bool, hosts: Hosts, raw: &str) -> Result<()> {
     if authority.is_empty() {
         return Err(WebDriverError::InvalidUrl(format!(
             "URL is missing host authority (got {raw:?})"
@@ -272,11 +299,12 @@ fn validate_loopback_authority(authority: &str, require_port: bool, raw: &str) -
                 "unexpected characters after IPv6 host in URL (got {raw:?})"
             )));
         };
-        if !host.eq_ignore_ascii_case("::1") {
-            return Err(WebDriverError::InvalidUrl(format!(
-                "IPv6 host must be loopback [::1] (got [{host}])"
-            )));
-        }
+        hosts.check(
+            host,
+            host == "::1",
+            host.parse::<Ipv6Addr>().is_ok(),
+            "IPv6 host must be loopback [::1]",
+        )?;
         (host, port_opt)
     } else {
         let mut parts = authority.split(':');
@@ -287,11 +315,15 @@ fn validate_loopback_authority(authority: &str, require_port: bool, raw: &str) -
                 "malformed host:port authority in URL (got {raw:?})"
             )));
         }
-        if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
-            return Err(WebDriverError::InvalidUrl(format!(
-                "host must be loopback (127.0.0.1, localhost, or [::1]); got {host:?}"
-            )));
-        }
+        hosts.check(
+            host,
+            host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"),
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+            "host must be loopback (127.0.0.1, localhost, or [::1])",
+        )?;
         (host, port_opt)
     };
 

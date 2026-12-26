@@ -15,18 +15,41 @@
   };
   const print = (...values) => log(values.map(show).join(' '));
 
+  // The fields as JSON: `{name, text}`, or `{name, filePath, mediaType}` for a file.
+  const formOf = (form) => {
+    if (form == null) return undefined;
+    if (typeof form !== 'object') throw new TypeError('http: multipartForm must be an object');
+    const fields = [];
+    for (const name of keys(form)) {
+      const value = form[name];
+      if (value == null) continue;
+      if (typeof value !== 'object') {
+        fields.push({ name, text: text(value) });
+      } else if (typeof value.filePath === 'string') {
+        const { filePath, mediaType } = value;
+        fields.push({ name, filePath, mediaType: mediaType == null ? undefined : text(mediaType) });
+      } else {
+        throw new TypeError(`http: the multipartForm field ${name} must be a text or {filePath, mediaType}`);
+      }
+    }
+    if (fields.length === 0) throw new TypeError('http: multipartForm has no fields');
+    return stringify(fields);
+  };
+
   const requestWith = (fixedMethod) => (url, options) => {
     const { method, headers, body, multipartForm } = options ?? {};
     if (typeof url !== 'string') throw new TypeError('http: the URL must be a string');
-    if (multipartForm !== undefined) throw new Error('http: multipartForm is not supported');
     if (body != null && typeof body !== 'string') {
       throw new TypeError('http: the body must be a string; use JSON.stringify for objects');
+    }
+    if (multipartForm != null && body != null) {
+      throw new TypeError('http: use either body or multipartForm, not both');
     }
     const pairs = [];
     for (const name of keys(headers ?? {})) {
       if (headers[name] != null) pairs.push(name, text(headers[name]));
     }
-    return send(fixedMethod ?? text(method ?? 'GET'), url, body ?? undefined, ...pairs);
+    return send(fixedMethod ?? text(method ?? 'GET'), url, body ?? undefined, formOf(multipartForm), ...pairs);
   };
 
   const globals = {

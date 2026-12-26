@@ -42,8 +42,8 @@ use crate::driver::{
     WaitSelectorRequest, is_valid_hex_hash,
 };
 use crate::js::{
-    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptError, ScriptHttpClient,
-    ScriptInput, ScriptRuntime, ScriptValue,
+    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptError, ScriptFiles,
+    ScriptHttpClient, ScriptInput, ScriptRuntime, ScriptValue,
 };
 use crate::observe::{StepObservationLog, StepRecorder};
 use crate::parser::{
@@ -57,7 +57,8 @@ use crate::parser::{
 };
 use crate::random::Random;
 use crate::selector::{
-    self, CompiledSelector, Selector, build_visible_context, build_visible_context_for_target,
+    self, CompiledSelector, Selector, SelectorError, build_visible_context,
+    build_visible_context_for_target,
 };
 use crate::staging::{StagingDir, create_private_file};
 use crate::template::{Segment, has_expression, segments};
@@ -669,6 +670,8 @@ fn attach_source(failed: &mut FailedStepContext, state: &RuntimeState, line: Opt
 
 struct RuntimeState {
     canonical_workspace: PathBuf,
+    /// The folder of the flow file that holds the running step.
+    flow_dir: PathBuf,
     platform: &'static str,
     env: EnvStack,
     app_id: Option<String>,
@@ -1090,6 +1093,7 @@ impl FlowExecutor {
 
         let mut state = RuntimeState {
             canonical_workspace,
+            flow_dir: flow_dir.clone(),
             platform: driver.platform(),
             env: EnvStack::with_overrides(
                 self.config.env.clone(),
@@ -1114,6 +1118,7 @@ impl FlowExecutor {
                 Arc::clone(&self.config.script_http),
                 self.config.script_timeout,
                 self.config.runtime_secrets.clone(),
+                self.config.random_seed,
             ),
             script_logs: Vec::new(),
             random: Random::new(self.config.random_seed),
@@ -1190,6 +1195,7 @@ impl FlowExecutor {
                                         self.fetch_fresh_hierarchy_with_cache(
                                             driver,
                                             &app_id,
+                                            &[],
                                             false,
                                             &mut state,
                                             &child_cancel,
@@ -1202,6 +1208,7 @@ impl FlowExecutor {
                                     res = self.fetch_fresh_hierarchy_with_cache(
                                         driver,
                                         &app_id,
+                                        &[],
                                         false,
                                         &mut state,
                                         &child_cancel,
@@ -1595,6 +1602,16 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<ScriptValue, FlowExecutionError> {
+        // Paths in a script file start at that file, and all others at the flow.
+        let base_dir = file
+            .and_then(|file| {
+                state
+                    .canonical_workspace
+                    .join(file)
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| state.flow_dir.clone());
         let input = ScriptInput {
             source,
             file,
@@ -1602,6 +1619,10 @@ impl FlowExecutor {
             platform: state.platform,
             app_id: state.app_id.as_deref(),
             needs_value,
+            files: ScriptFiles {
+                canonical_workspace: state.canonical_workspace.clone(),
+                base_dir,
+            },
         };
         let evaluation = state.scripts.evaluate(input, cancel).await;
         for line in evaluation.logs {
@@ -2700,8 +2721,12 @@ impl FlowExecutor {
                 trace.line = lines.and_then(|l| l.line);
             }
             let child_lines = lines.map_or(&[][..], |l| l.children.as_slice());
-            self.execute_step(driver, step, child_lines, flow_dir, state, cancel)
-                .await
+            let outer = std::mem::replace(&mut state.flow_dir, flow_dir.to_path_buf());
+            let result = self
+                .execute_step(driver, step, child_lines, flow_dir, state, cancel)
+                .await;
+            state.flow_dir = outer;
+            result
         };
         result.map_err(|mut failed| {
             attach_source(&mut failed, state, lines);
@@ -3130,6 +3155,7 @@ impl FlowExecutor {
         let Ok(compiled) = CompiledSelector::compile_for(selector, driver.platform()) else {
             return Ok(Some(target));
         };
+        let css = selector.css_queries();
         for _ in 0..MAX_GESTURE_CAPTURES {
             if !self.may_take_trace_screenshot(state) {
                 break;
@@ -3137,7 +3163,7 @@ impl FlowExecutor {
             let screenshot = self.trace_screenshot(driver, app_id, state, cancel).await;
             let fetched = tokio::time::timeout(
                 CAPTURE_TIMEOUT,
-                self.fetch_fresh_hierarchy_with_cache(driver, app_id, false, state, cancel),
+                self.fetch_fresh_hierarchy_with_cache(driver, app_id, &css, false, state, cancel),
             );
             let tree = match fetched.await {
                 Ok(Ok(tree)) => tree,
@@ -4444,6 +4470,7 @@ impl FlowExecutor {
         self.fetch_fresh_hierarchy_with_cache(
             driver,
             app_id,
+            &[],
             !self.config.include_system_ui,
             state,
             cancel,
@@ -4451,10 +4478,12 @@ impl FlowExecutor {
         .await
     }
 
+    /// `css` are the CSS selectors that the caller looks for in the result.
     async fn fetch_fresh_hierarchy_with_cache<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
         app_id: &str,
+        css: &[String],
         allow_known_hash: bool,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
@@ -4474,14 +4503,15 @@ impl FlowExecutor {
         } else {
             None
         };
-        let resp = driver
-            .hierarchy(
-                app_id,
-                self.config.include_system_ui,
-                known_hash.as_deref(),
-                cancel,
-            )
-            .await?;
+        let resp = selector::observe(
+            driver,
+            app_id,
+            self.config.include_system_ui,
+            css,
+            known_hash.as_deref(),
+            cancel,
+        )
+        .await?;
 
         if resp.unchanged {
             if let Some(ref cached) = state.last_hierarchy {
@@ -5212,7 +5242,7 @@ impl FlowExecutor {
                     step_index,
                     command: "scrollUntilVisible".to_string(),
                     label: label.clone(),
-                    kind: StepFailureKind::ParseOrConfinement,
+                    kind: selector_failure_kind(&err),
                     message: self.scrub(&err.to_string()),
                     failed_app_id: None,
                     visible_context: None,
@@ -5236,6 +5266,7 @@ impl FlowExecutor {
             && !selector.uses_unhashed_fields()
             && selector.requires_enabled_everywhere();
 
+        let css = selector.css_queries();
         let mut end_of_scroll = false;
         let mut timed_out = false;
 
@@ -5265,6 +5296,7 @@ impl FlowExecutor {
                     self.fetch_fresh_hierarchy_with_cache(
                         driver,
                         &app_id,
+                        &css,
                         allow_known_hash,
                         state,
                         cancel,
@@ -5276,6 +5308,7 @@ impl FlowExecutor {
                     self.fetch_fresh_hierarchy_with_cache(
                         driver,
                         &app_id,
+                        &css,
                         allow_known_hash,
                         state,
                         cancel,
@@ -5523,6 +5556,7 @@ impl FlowExecutor {
         let allow_known_hash = !self.config.include_system_ui
             && !selector.uses_unhashed_fields()
             && selector.requires_enabled_everywhere();
+        let css = selector.css_queries();
         let mut schedule = PollSchedule::default();
         let mut settle = SettleTracker::new(2);
         let mut previous_point = None;
@@ -5540,6 +5574,7 @@ impl FlowExecutor {
             let capture = self.fetch_fresh_hierarchy_with_cache(
                 driver,
                 app_id,
+                &css,
                 allow_known_hash,
                 state,
                 cancel,
@@ -6182,6 +6217,7 @@ impl FlowExecutor {
             format!("{command} condition"),
         )?;
 
+        let mut css = Vec::new();
         let compiled_vis = if let Some(ref vis_sel) = cond.visible {
             let interpolated = self
                 .expand_selector(
@@ -6193,6 +6229,7 @@ impl FlowExecutor {
                     cancel,
                 )
                 .await?;
+            css.extend(interpolated.css_queries());
             let allows_known_hash =
                 !interpolated.uses_unhashed_fields() && interpolated.requires_enabled_everywhere();
             let compiled = CompiledSelector::compile_for(&interpolated, driver.platform())
@@ -6200,7 +6237,7 @@ impl FlowExecutor {
                     step_index,
                     command: command.to_string(),
                     label: format!("{command} condition"),
-                    kind: StepFailureKind::ParseOrConfinement,
+                    kind: selector_failure_kind(&err),
                     message: self.scrub(&err.to_string()),
                     failed_app_id: None,
                     visible_context: None,
@@ -6223,6 +6260,7 @@ impl FlowExecutor {
                     cancel,
                 )
                 .await?;
+            css.extend(interpolated.css_queries());
             let allows_known_hash =
                 !interpolated.uses_unhashed_fields() && interpolated.requires_enabled_everywhere();
             let compiled = CompiledSelector::compile_for(&interpolated, driver.platform())
@@ -6230,7 +6268,7 @@ impl FlowExecutor {
                     step_index,
                     command: command.to_string(),
                     label: format!("{command} condition"),
-                    kind: StepFailureKind::ParseOrConfinement,
+                    kind: selector_failure_kind(&err),
                     message: self.scrub(&err.to_string()),
                     failed_app_id: None,
                     visible_context: None,
@@ -6247,7 +6285,14 @@ impl FlowExecutor {
             && compiled_not_vis.as_ref().is_none_or(|(_, ok)| *ok);
 
         let hierarchy = self
-            .fetch_fresh_hierarchy_with_cache(driver, &app_id, allow_known_hash, state, cancel)
+            .fetch_fresh_hierarchy_with_cache(
+                driver,
+                &app_id,
+                &css,
+                allow_known_hash,
+                state,
+                cancel,
+            )
             .await
             .map_err(|err| {
                 self.driver_err_to_failed_step(
@@ -6784,6 +6829,13 @@ impl TapKind {
             Self::LongPress => "Long press on",
             Self::DoubleTap => "Double tap on",
         }
+    }
+}
+
+fn selector_failure_kind(err: &SelectorError) -> StepFailureKind {
+    match err {
+        SelectorError::CssUnsupported(_) => StepFailureKind::UnsupportedCapability,
+        _ => StepFailureKind::ParseOrConfinement,
     }
 }
 
@@ -7384,6 +7436,18 @@ fn stage_snapshot_media_file(
         FlowExecutionError::PathConfinement(format!("failed to write staged media file: {err}"))
     })?;
     Ok(dest)
+}
+
+/// Reads a file that a script names, which must be inside the workspace, also after symlinks.
+pub(crate) fn read_workspace_file(
+    canonical_workspace: &Path,
+    base_dir: &Path,
+    raw_rel: &str,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Vec<u8>, FlowExecutionError> {
+    let path = confine_relative_read_path(canonical_workspace, base_dir, raw_rel, max_bytes, kind)?;
+    read_bounded_file(&path.canonical, max_bytes)
 }
 
 pub(crate) fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, FlowExecutionError> {

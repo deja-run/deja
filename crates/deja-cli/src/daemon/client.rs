@@ -986,6 +986,28 @@ impl PlatformDriver for DaemonDriver {
         })
     }
 
+    fn hierarchy_with_css<'a>(
+        &'a self,
+        app_id: &'a str,
+        css: &'a [String],
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        let op = DriverOp::HierarchyWithCss {
+            app_id: app_id.to_string(),
+            css: css.to_vec(),
+        };
+        Box::pin(async move {
+            match self.client.call_rpc(op, cancel).await? {
+                WireDriverValue::Hierarchy(h) => Ok(h),
+                other => Err(DriverError::Transport {
+                    operation: "hierarchy".to_string(),
+                    detail: format!("unexpected daemon RPC payload for hierarchy: {other:?}"),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
     fn tap_point<'a>(
         &'a self,
         app_id: &'a str,

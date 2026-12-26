@@ -29,18 +29,19 @@ use tokio_util::sync::CancellationToken;
 use crate::browser::{
     BrowserLaunchOptions, ManagedBrowser, TempProfileDir, discover_chromium_with_cwd_and_fallbacks,
     discover_chromium_with_fallbacks, discover_working_chromium_with_cwd_and_fallbacks,
-    extract_devtools_ws_url_from_line, kill_group_args, parse_chromium_version_output,
-    probe_chromium_version, safe_pgid,
+    extract_devtools_ws_url_from_line, kill_group_args, launch_first_working_with_fallbacks,
+    parse_chromium_version_output, probe_chromium_version, safe_pgid,
 };
 use crate::cdp::{CdpClient, RecordedCrash, now_epoch_ms};
 use crate::dom::{
     clipped_geometry_hash, decode_base64, decode_base64_png, dom_snapshot_to_hierarchy,
 };
 use crate::driver::{WebDriver, WebDriverConfig};
+use crate::emulation::WebViewport;
 use crate::error::WebDriverError;
 use crate::input::{
     MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT, ResolvedKeyAction, ScreenSize,
-    resolve_key_press, validate_loopback_http_url, validate_loopback_ws_url,
+    resolve_key_press, validate_http_url, validate_loopback_http_url, validate_loopback_ws_url,
 };
 use crate::{CRATE_NAME, UPSTREAM_CRATES};
 
@@ -503,6 +504,8 @@ fn standard_mock_handler(
                 | "Network.enable"
                 | "Emulation.setDeviceMetricsOverride"
                 | "Emulation.setEmulatedMedia"
+                | "Emulation.setTouchEmulationEnabled"
+                | "Emulation.setUserAgentOverride"
                 | "Emulation.setGeolocationOverride"
                 | "Browser.setPermission"
                 | "Input.dispatchMouseEvent"
@@ -2688,6 +2691,144 @@ async fn codex_r3_f3_discover_working_chromium_skips_broken_path_candidate_and_f
         ),
         "expected BrowserExitedEarly on broken explicit override, got {err:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_browser_that_does_not_start_is_skipped_unless_it_was_chosen() {
+    let dir = TempDir::new("launch-fallback");
+    let bin = dir.path().join("bin");
+    // Has a version, but does not start, like Chromium without a sandbox.
+    write_executable(
+        &bin.join("chromium"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Chromium 120.0.0.1' && exit 0\necho 'No usable sandbox!' >&2\nexit 1\n",
+    );
+    write_executable(
+        &bin.join("google-chrome"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Google Chrome 121.0.0.1' && exit 0\necho \"DevTools listening on ws://127.0.0.1:45555/devtools/browser/x\" >&2\nexec /bin/sleep 60\n",
+    );
+    let options = || BrowserLaunchOptions {
+        executable: PathBuf::new(),
+        headless: true,
+        screen_size: ScreenSize::default(),
+        startup_timeout: Duration::from_secs(5),
+        env: BTreeMap::new(),
+        isolate_network: false,
+        trusted_spki: None,
+        temp_dir: None,
+    };
+    let cancel = CancellationToken::new();
+    let mut env = BTreeMap::from([("PATH".to_string(), bin.to_string_lossy().into_owned())]);
+    let mut browser = launch_first_working_with_fallbacks(&env, &[], options(), &cancel)
+        .await
+        .expect("the second browser starts");
+    assert_eq!(browser.ws_url(), "ws://127.0.0.1:45555/devtools/browser/x");
+    browser.terminate_now().await;
+
+    let chosen = bin.join("chromium").to_string_lossy().into_owned();
+    env.insert("DEJA_CHROME".to_string(), chosen);
+    let err = launch_first_working_with_fallbacks(&env, &[], options(), &cancel)
+        .await
+        .expect_err("a chosen browser is never replaced");
+    assert!(err.to_string().contains("No usable sandbox"), "{err}");
+}
+
+#[tokio::test]
+async fn an_emulated_device_and_css_queries_reach_the_page() {
+    let mut snapshot = sample_dom_snapshot(false);
+    snapshot["nodes"][0]["cssMatches"] = json!(["#login"]);
+    let snapshot = Arc::new(StdMutex::new(snapshot));
+    let server = MockCdpServer::start(standard_mock_handler(
+        Arc::clone(&snapshot),
+        Arc::new(StdMutex::new(None)),
+    ))
+    .await;
+    let mut viewport = WebViewport::profile("pixel-8").unwrap();
+    let app = "https://staging.example.com/login";
+    let config = |viewport: &WebViewport| WebDriverConfig::new().with_viewport(viewport.clone());
+    let cancel = CancellationToken::new();
+
+    let strict = WebDriver::with_cdp_url_for_tests(config(&viewport), server.ws_url.clone());
+    let err = strict
+        .launch_app(app, &LaunchOptions::default(), &cancel)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--allow-remote-url"), "{err}");
+    assert!(err.contains("allowRemoteUrl"), "{err}");
+
+    viewport.allow_remote_url = true;
+    let driver = WebDriver::with_cdp_url_for_tests(config(&viewport), server.ws_url.clone());
+    driver
+        .launch_app(app, &LaunchOptions::default(), &cancel)
+        .await
+        .unwrap();
+    let last = |method: &str| {
+        let calls = server.calls();
+        let call = calls.iter().rev().find(|c| c.method == method);
+        call.unwrap_or_else(|| panic!("no {method}")).params.clone()
+    };
+    assert_eq!(last("Page.navigate")["url"], app);
+    let metrics = last("Emulation.setDeviceMetricsOverride");
+    assert_eq!(metrics["mobile"], true);
+    assert_eq!(metrics["deviceScaleFactor"], 2.625);
+    assert_eq!(last("Emulation.setTouchEmulationEnabled")["enabled"], true);
+    let agent = last("Emulation.setUserAgentOverride");
+    assert!(agent["userAgent"].as_str().unwrap().contains("Pixel 8"));
+
+    // Turning the phone keeps the rest of the device.
+    driver
+        .set_orientation(app, DeviceOrientation::LandscapeLeft, &cancel)
+        .await
+        .unwrap();
+    let metrics = last("Emulation.setDeviceMetricsOverride");
+    assert_eq!(metrics["width"], 915);
+    assert_eq!(metrics["mobile"], true);
+    assert_eq!(metrics["deviceScaleFactor"], 2.625);
+
+    let css = ["#login".to_string(), "a[href=\"x\"]".to_string()];
+    let found = driver.hierarchy_with_css(app, &css, &cancel).await.unwrap();
+    assert_eq!(found.nodes[0].css_matches, ["#login"]);
+    let evaluated = last("Runtime.evaluate");
+    let script = evaluated["expression"].as_str().unwrap();
+    assert!(script.contains(r##"CSS_QUERIES = ["#login","a[href=\"x\"]"];"##));
+
+    *snapshot.lock().unwrap() = json!({ "invalidCss": "a[" });
+    let err = driver
+        .hierarchy_with_css(app, &["a[".to_string()], &cancel)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("`a[` is not a valid CSS selector"));
+    driver.shutdown().await.unwrap();
+}
+
+#[test]
+fn remote_urls_are_checked_too() {
+    for url in [
+        "https://staging.example.com/a?b=c",
+        "http://10.0.0.5:8080",
+        "https://[2001:db8::1]:8443/",
+        "http://localhost:3000",
+    ] {
+        assert_eq!(validate_http_url(url, true).unwrap(), url);
+    }
+    for url in [
+        "https://user:pw@example.com",
+        "https://example.com\\@evil.example",
+        "https://exa mple.com",
+        "https://example.com:0",
+        "https://example.com:x",
+        "https://exam%70le.com",
+        "https://[::zz]/",
+        "https:///a",
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "",
+    ] {
+        assert!(validate_http_url(url, true).is_err(), "{url}");
+    }
+    let err = validate_http_url("https://example.com", false).unwrap_err();
+    assert!(err.to_string().contains("--allow-remote-url"), "{err}");
 }
 
 #[test]

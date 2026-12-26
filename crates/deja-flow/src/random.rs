@@ -5,19 +5,19 @@ use std::hash::{BuildHasher, Hasher};
 
 use crate::parser::RandomInput;
 
-const FIRST_NAMES: &[&str] = &[
+pub(crate) const FIRST_NAMES: &[&str] = &[
     "Alex", "Amara", "Ben", "Chloe", "Daniel", "Elena", "Felix", "Grace", "Hana", "Ivan", "Jonas",
     "Kira", "Leo", "Maya", "Nora", "Omar", "Priya", "Quinn", "Rosa", "Sam", "Tara", "Victor",
     "Wendy", "Yusuf", "Zoe",
 ];
 
-const LAST_NAMES: &[&str] = &[
+pub(crate) const LAST_NAMES: &[&str] = &[
     "Adams", "Baker", "Carter", "Diaz", "Evans", "Fischer", "Garcia", "Hughes", "Ito", "Jensen",
     "Khan", "Lopez", "Meyer", "Nguyen", "Olsen", "Patel", "Reed", "Silva", "Turner", "Usman",
     "Vargas", "Walker", "Young", "Zimmer",
 ];
 
-const CITIES: &[&str] = &[
+pub(crate) const CITIES: &[&str] = &[
     "Accra",
     "Amsterdam",
     "Auckland",
@@ -69,6 +69,12 @@ impl Random {
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
+    }
+
+    /// At least 0 and less than 1.
+    pub fn fraction(&mut self) -> f64 {
+        const STEPS: u64 = 1 << f64::MANTISSA_DIGITS;
+        (self.next() % STEPS) as f64 / STEPS as f64
     }
 
     fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {

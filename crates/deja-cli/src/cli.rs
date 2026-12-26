@@ -73,6 +73,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_daemon: bool,
 
+    /// Web: emulate a device (`iphone-15`, `pixel-8` or `ipad`) instead of the config's `deviceProfile`.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub device_profile: Option<String>,
+
+    /// Web: let flows open sites that are not on this computer, such as a staging server.
+    #[arg(long, global = true)]
+    pub allow_remote_url: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }

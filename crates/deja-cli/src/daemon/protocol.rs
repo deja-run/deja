@@ -731,6 +731,10 @@ pub enum DriverOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known_hash: Option<String>,
     },
+    HierarchyWithCss {
+        app_id: String,
+        css: Vec<String>,
+    },
     TapPoint {
         app_id: String,
         point: UiPoint,

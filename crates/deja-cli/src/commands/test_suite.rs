@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deja_core::{CoreError, FlowClosure, collect_flow_closure};
 use deja_driver_android::validate_serial;
-use deja_driver_ios::{validate_bundle_id, validate_udid};
-use deja_driver_web::validate_loopback_http_url;
+use deja_driver_ios::{IosDriverError, validate_bundle_id, validate_udid};
+use deja_driver_web::validate_http_url;
 use deja_explore::ModelChooser;
 use deja_flow::{
     EnvStack, Suite, SuiteOptions, TagFilter, WorkspaceConfigError, closure_env,
@@ -309,8 +309,8 @@ fn plan(
             return Err(usage("`--app-id` is not a valid app id"));
         }
         if config.platform == "web" {
-            validate_loopback_http_url(app_id)
-                .map_err(|err| usage(format!("web `--app-id` must be a loopback URL: {err}")))?;
+            validate_http_url(app_id, config.allow_remote_url)
+                .map_err(|err| usage(format!("web `--app-id` is not allowed: {err}")))?;
         }
         config.app_id.clone_from(app_id);
     }
@@ -580,8 +580,9 @@ pub(crate) fn resolve_devices(
     for device in raw {
         let device = device.as_ref().trim();
         let device = if platform == "ios" {
-            validate_udid(device).map_err(|err| {
-                format!("iOS `--device` must be a simulator UDID (got {device:?}): {err}")
+            validate_udid(device).map_err(|err| match err {
+                IosDriverError::PhysicalDevice(message) => message,
+                err => format!("iOS `--device` must be a simulator UDID (got {device:?}): {err}"),
             })?
         } else if platform == "android" {
             validate_serial(device).map_err(|err| {

@@ -2454,6 +2454,7 @@ pub fn hierarchy_node_to_ui_node(node: &HierarchyNode) -> UiNode {
         visible_frame: node
             .visible_frame
             .map(|vf| UiRect::new(vf.x, vf.y, vf.width, vf.height)),
+        css_matches: Vec::new(),
     }
 }
 
