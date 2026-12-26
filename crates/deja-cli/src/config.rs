@@ -22,7 +22,9 @@ use crate::glob::compile_glob;
 use crate::net_proxy::{NET_PROXY_ENV, NET_PROXY_URL_ENV};
 
 /// Maximum `deja.config.json` file size (1 MiB).
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Set by `deja mcp` for the commands it runs: keeps flows away from the clipboard of the device.
+pub(crate) const NO_DEVICE_CLIPBOARD_ENV: &str = "DEJA_NO_DEVICE_CLIPBOARD";
 
 /// Default command timeout in milliseconds (3 minutes).
 pub const DEFAULT_TIMEOUT_MS: u64 = 180_000;
@@ -150,6 +152,8 @@ pub struct LoadedConfig {
     pub warnings: Vec<String>,
     /// `true` when `DEJA_CHECKPOINTS` opts in to verified app-state checkpoints.
     pub checkpoints_requested: bool,
+    /// Whether flows may copy to the clipboard of the device. Not when an agent runs them.
+    pub device_clipboard: bool,
     /// Resolved checkpoint settings, set by `deja run` once the build fingerprint is known.
     pub checkpoints: Option<deja_flow::CheckpointSettings>,
     /// Command-line `-e KEY=VAL` values, which win over `env` and every flow's own `env`.
@@ -862,6 +866,7 @@ pub fn parse_config(
         affected_sources,
         warnings,
         checkpoints_requested: is_truthy_env(opts.env, "DEJA_CHECKPOINTS"),
+        device_clipboard: !is_truthy_env(opts.env, NO_DEVICE_CLIPBOARD_ENV),
         checkpoints: None,
         env_overrides: BTreeMap::new(),
         step_timeout_ms: None,

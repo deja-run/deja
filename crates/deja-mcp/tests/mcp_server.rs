@@ -516,6 +516,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         headless: None,
         screen_size: None,
         script_http: Arc::new(deja_flow::NoScriptHttp),
+        commands: Arc::new(deja_mcp::NoCommandRunner),
     }
 }
 
@@ -795,7 +796,12 @@ async fn group2_handshake_tools_list_and_explore_gating() {
             "deja_graph",
             "deja_heal",
             "deja_fix",
-            "deja_verify"
+            "deja_verify",
+            "deja_test",
+            "deja_shots",
+            "deja_stats",
+            "deja_gate",
+            "deja_net"
         ]
     );
 

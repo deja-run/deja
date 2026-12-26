@@ -121,6 +121,7 @@ impl Ws {
             headless: None,
             screen_size: None,
             script_http: Arc::new(deja_flow::NoScriptHttp),
+            commands: Arc::new(deja_mcp::NoCommandRunner),
         }
     }
 

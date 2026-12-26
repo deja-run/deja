@@ -179,7 +179,8 @@ saved in `.deja/patches/`, and files that changed in the meantime are not replac
 
 **Receipts.** `deja verify` runs the required goals and writes which goals passed on which build, with the hashes of
 their flows and assertions, under one digest. `deja verify --check` compares a receipt with the workspace, without a
-device. The digest finds careless changes. It is not a signature.
+device. The digest finds careless changes. It is not a signature. With `--sign-key`, an Ed25519 key also signs the digest
+([`receipt_signing.rs`](../crates/deja-cli/src/receipt_signing.rs)).
 
 **Models.** A model is optional. The explorer can ask one for the next action, and self-heal can ask one to pick an
 element when the matcher is not sure. Both use the same client for OpenAI-compatible endpoints
@@ -211,6 +212,8 @@ change them. The modules in [`deja-mcp/src/tools/`](../crates/deja-mcp/src/tools
 | `batch` | `deja_exec_batch`, also called `deja_run_steps` |
 | `graph_explore` | `deja_graph`, and `deja_explore` if the config allows it |
 | `agent` | `deja_heal`, `deja_fix`, `deja_verify` |
+| `commands` | `deja_test`, `deja_shots`, `deja_stats`, `deja_gate`. `deja-cli` runs the commands, through a trait |
+| `net` | `deja_net` |
 
 `policy` checks every flow before it runs: it must stay in the configured app and workspace, and cannot hold configured
 secrets. `session` keeps one driver warm and runs one call at a time on it. Tools that only read do not wait for it.

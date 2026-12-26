@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use deja_core::StaleBuildPolicy;
+use deja_core::audit::AuditCategories;
 use deja_flow::{DriverError, PlatformDriver, ScriptHttpClient};
 use serde_json::Value;
 use thiserror::Error;
@@ -73,6 +74,105 @@ pub trait McpDriverFactory: Send + Sync {
     ) -> McpBoxFuture<'a, Result<Box<dyn PlatformDriver>, DriverError>>;
 }
 
+/// A Déjà command that the composition root runs for a tool. The tool has checked every argument, and
+/// all paths are relative to the workspace. The runner adds what the server was started with, such as
+/// its device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpCommand {
+    Test(McpTestCommand),
+    Shots(McpShotsCommand),
+    Stats(McpStatsCommand),
+    Gate(McpGateCommand),
+}
+
+/// `deja test`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpTestCommand {
+    /// A flow file or a suite directory.
+    pub path: String,
+    pub tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub rerun_failed: bool,
+    pub audit: Option<AuditCategories>,
+    pub trace: bool,
+}
+
+/// `deja shots`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpShotsCommand {
+    /// Flow files and suite directories.
+    pub flows: Vec<String>,
+    /// `light` and `dark`.
+    pub themes: Vec<String>,
+    pub baseline: Option<String>,
+}
+
+/// `deja stats`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpStatsCommand {
+    pub goal: Option<String>,
+    pub days: Option<u32>,
+    pub limit: Option<u32>,
+    pub budget_ms: Option<u64>,
+    pub budget_regression_pct: Option<f64>,
+}
+
+/// `deja gate`, but without evidence files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpGateCommand {
+    /// `None` for the goals of the manifest.
+    pub goals: Option<Vec<String>>,
+    /// Only manifest goals whose flow has one of these tags.
+    pub required_tags: Vec<String>,
+    /// Store ids. Empty for the store of the server.
+    pub stores: Vec<String>,
+    pub runtime: Option<String>,
+}
+
+/// What a command printed with `--json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpCommandReport {
+    pub exit_code: u8,
+    pub report: Value,
+}
+
+/// A command that stopped before it had a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCommandError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Runs [`McpCommand`]s. Injected like [`McpDriverFactory`].
+pub trait McpCommandRunner: std::fmt::Debug + Send + Sync {
+    /// After `cancel`, a command that uses the device returns only once it has let go of it.
+    fn run<'a>(
+        &'a self,
+        command: McpCommand,
+        cancel: &'a CancellationToken,
+    ) -> McpBoxFuture<'a, Result<McpCommandReport, McpCommandError>>;
+}
+
+/// The runner of a server that has none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoCommandRunner;
+
+impl McpCommandRunner for NoCommandRunner {
+    fn run<'a>(
+        &'a self,
+        _command: McpCommand,
+        _cancel: &'a CancellationToken,
+    ) -> McpBoxFuture<'a, Result<McpCommandReport, McpCommandError>> {
+        Box::pin(async {
+            Err(McpCommandError {
+                code: "COMMAND_UNAVAILABLE".to_string(),
+                message: "this server cannot run Déjà commands".to_string(),
+            })
+        })
+    }
+}
+
 /// Immutable server-launch confinement snapshot captured once at `deja mcp` startup.
 ///
 /// No MCP tool call may override `workspace_root`, `store_id`, `platform`, `app_id`,
@@ -118,6 +218,8 @@ pub struct McpServerConfig {
     /// HTTP access for scripts of workspace flows. Steps that a client sends to `deja_exec_batch`
     /// never get it.
     pub script_http: Arc<dyn ScriptHttpClient>,
+    /// Runs the commands behind `deja_test`, `deja_shots`, `deja_stats` and `deja_gate`.
+    pub commands: Arc<dyn McpCommandRunner>,
 }
 
 impl McpServerConfig {
@@ -162,6 +264,29 @@ impl McpServerConfig {
         timeout_ms: u64,
         expected_build_fingerprint: Option<String>,
     ) -> Result<McpDriverContext, (&'static str, String)> {
+        let build_path = self.require_build()?;
+        let device = self.require_device()?;
+        Ok(self.make_driver_context(
+            device,
+            build_path.to_path_buf(),
+            timeout_ms,
+            expected_build_fingerprint,
+        ))
+    }
+
+    /// Build a [`McpDriverContext`] for `deja_exec_batch` / `deja_run_steps`, requiring both
+    /// an existing `build_path` and a configured `device` up front (consistent with `deja_run`
+    /// and `deja_remember`).
+    pub fn driver_context_for_batch(
+        &self,
+        timeout_ms: u64,
+        expected_build_fingerprint: Option<String>,
+    ) -> Result<McpDriverContext, (&'static str, String)> {
+        self.driver_context_requiring_build(timeout_ms, expected_build_fingerprint)
+    }
+
+    /// The build under test, which must exist.
+    pub(crate) fn require_build(&self) -> Result<&Path, (&'static str, String)> {
         let Some(ref build_path) = self.build_path else {
             return Err((
                 "BUILD_PATH_REQUIRED",
@@ -178,24 +303,7 @@ impl McpServerConfig {
                 ),
             ));
         }
-        let device = self.require_device()?;
-        Ok(self.make_driver_context(
-            device,
-            build_path.clone(),
-            timeout_ms,
-            expected_build_fingerprint,
-        ))
-    }
-
-    /// Build a [`McpDriverContext`] for `deja_exec_batch` / `deja_run_steps`, requiring both
-    /// an existing `build_path` and a configured `device` up front (consistent with `deja_run`
-    /// and `deja_remember`).
-    pub fn driver_context_for_batch(
-        &self,
-        timeout_ms: u64,
-        expected_build_fingerprint: Option<String>,
-    ) -> Result<McpDriverContext, (&'static str, String)> {
-        self.driver_context_requiring_build(timeout_ms, expected_build_fingerprint)
+        Ok(build_path)
     }
 
     fn require_device(&self) -> Result<String, (&'static str, String)> {

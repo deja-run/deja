@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, GateFlakyFailure, GateIdentity, GateOutcome, RunOutcome,
-    fingerprint_file, fingerprint_tree,
+    fingerprint_file, fingerprint_tree, parse_walk_manifest,
 };
 use deja_driver_web::{ScreenSize, format_web_runtime_suffix};
+use deja_flow::FlowFrontmatter;
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, SqliteStoreOptions, SqliteWalkStore, StoreGateGoalResult,
     StoreGateOptions, evaluate_gate, now_iso8601, store_gate_passed, validate_store_id,
@@ -21,7 +22,9 @@ use crate::CliDeps;
 use crate::cli::GateArgs;
 use crate::commands::exec_common::{GoalTargetFilter, parse_goals_file_for_target};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
-use crate::config::{CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, load_config};
+use crate::config::{
+    CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, LoadedConfig, load_config,
+};
 use crate::exit_codes::{EXIT_GATE_CLOSED, EXIT_GATE_ERROR, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
     GateEvidenceError, lexical_normalize, precheck_gate_evidence_paths,
@@ -31,6 +34,7 @@ use crate::fs_safe::{
 use crate::output::{CliRunReport, RedactionContext, workspace_relative_display};
 
 const MAX_REPORT_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GATE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,7 +238,144 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
             }
         };
 
+    let request = GateRequest {
+        goals: &goals,
+        store_ids: &store_ids,
+        label: args.label.as_deref(),
+        runtime: args.runtime.as_deref(),
+    };
+    let (doc, exit_code) = evaluate(&config, &request, &redaction);
+    finalize_and_write_evidence(
+        deps,
+        json_mode,
+        &redaction,
+        &precheck.json_path,
+        &precheck.txt_path,
+        doc,
+        exit_code,
+    )
+}
+
+/// What a gate has to answer.
+struct GateRequest<'a> {
+    goals: &'a [String],
+    /// Empty for the default store.
+    store_ids: &'a [String],
+    label: Option<&'a str>,
+    runtime: Option<&'a str>,
+}
+
+/// The goals that `deja_gate` asks for.
+pub(crate) enum GateGoals {
+    Named(Vec<String>),
+    /// Of the configured manifest: all, or those whose flow has one of these tags.
+    Manifest {
+        tags: Vec<String>,
+    },
+}
+
+/// The answer of `deja gate` as JSON, not redacted yet, with its exit code. Neither writes nor deletes
+/// an evidence file.
+pub(crate) fn evaluate_without_evidence(
+    goals: GateGoals,
+    store_ids: &[String],
+    runtime: Option<&str>,
+    explicit_config: Option<&Path>,
+    deps: &CliDeps,
+) -> Result<(Value, u8), (&'static str, String)> {
+    let config = load_config(&LoadConfigOptions {
+        cwd: &deps.cwd,
+        explicit_config,
+        capability: CommandCapability::Gate,
+        device_override: None,
+        build_override: None,
+        env: &deps.env,
+    })
+    .map_err(|err| ("CONFIG_ERROR", err.to_string()))?;
+    let redaction = RedactionContext::new(
+        &config.workspace_root,
+        deps.home_dir.as_deref(),
+        &config.forbidden_values,
+        &deps.env,
+    );
+    let goals = match goals {
+        GateGoals::Named(goals) => goals,
+        GateGoals::Manifest { tags } => manifest_goals(&config, &tags)?,
+    };
+    let request = GateRequest {
+        goals: &goals,
+        store_ids,
+        label: None,
+        runtime,
+    };
+    let (document, exit_code) = evaluate(&config, &request, &redaction);
+    let value = serde_json::to_value(document).expect("gate evidence serializes");
+    Ok((value, exit_code))
+}
+
+/// The goals of the configured manifest for this app. Every tag has to select at least one, so that a
+/// mistyped tag does not open the gate.
+fn manifest_goals(
+    config: &LoadedConfig,
+    tags: &[String],
+) -> Result<Vec<String>, (&'static str, String)> {
+    let Some(manifest) = &config.manifest else {
+        return Err((
+            "MANIFEST_REQUIRED",
+            "deja.config.json names no `manifest`, so `goals` is required".to_string(),
+        ));
+    };
+    let path = config.workspace_root.join(manifest);
+    let target = GoalTargetFilter::from_config(config);
+    if tags.is_empty() {
+        return parse_goals_file_for_target(&path, Some(target))
+            .map_err(|message| ("INVALID_GOALS", message));
+    }
+    let invalid = |message: String| ("INVALID_GOALS", message);
+    let text = read_to_string_nofollow_bounded(&path, MAX_GATE_MANIFEST_BYTES)
+        .map_err(|err| invalid(format!("cannot read manifest: {err}")))?;
+    let manifest = parse_walk_manifest(&text).map_err(|err| invalid(err.to_string()))?;
+    let mut goals = Vec::new();
+    let mut unused: BTreeSet<&str> = tags.iter().map(String::as_str).collect();
+    for walk in manifest.walks {
+        if !target.matches_manifest_walk(&walk) {
+            continue;
+        }
+        let flow = config.workspace_root.join(&walk.flow);
+        let header = FlowFrontmatter::read(&config.workspace_root, &flow).map_err(|err| {
+            (
+                "INVALID_FLOW",
+                format!("cannot read the tags of a goal's flow: {err}"),
+            )
+        })?;
+        if header.tags.iter().any(|tag| tags.contains(tag)) {
+            unused.retain(|tag| !header.tags.iter().any(|known| known == tag));
+            goals.push(walk.goal);
+        }
+    }
+    if !unused.is_empty() {
+        let unused: Vec<_> = unused.into_iter().collect();
+        return Err((
+            "NO_MATCHING_GOALS",
+            format!("no goal's flow has the tag {}", unused.join(", ")),
+        ));
+    }
+    Ok(goals)
+}
+
+/// Reads the stores, the build and the reports, and decides. Read-only.
+fn evaluate(
+    config: &LoadedConfig,
+    request: &GateRequest<'_>,
+    redaction: &RedactionContext,
+) -> (GateEvidenceDocument, u8) {
     let evaluated_at = now_iso8601();
+    let &GateRequest {
+        goals,
+        store_ids,
+        label,
+        runtime,
+    } = request;
     let build_path = config
         .build_path
         .as_ref()
@@ -249,7 +390,7 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
             Err(err) => open_error = Some(err.to_string()),
         }
     } else {
-        for id in &store_ids {
+        for id in store_ids {
             match SqliteWalkStore::open_readonly(
                 SqliteStoreOptions::new(&config.workspace_root).with_store_id(id.clone()),
             ) {
@@ -265,9 +406,36 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
     let store_labels: Vec<String> = if !stores.is_empty() {
         stores.iter().map(SqliteWalkStore::store_label).collect()
     } else if !store_ids.is_empty() {
-        store_ids.clone()
+        store_ids.to_vec()
     } else {
         vec![deja_store::SQLITE_MEMORY_PATH.to_string()]
+    };
+
+    let document = |verdict: &str,
+                    build_fingerprint: Option<String>,
+                    goals: Vec<GateEvidenceGoal>,
+                    error: Option<String>,
+                    exit_code: u8| {
+        let document = GateEvidenceDocument {
+            schema_version: 1,
+            kind: "deja-gate-evidence".to_string(),
+            verdict: verdict.to_string(),
+            evaluated_at: evaluated_at.clone(),
+            label: label.map(str::to_string),
+            runtime: runtime.map(str::to_string),
+            stores: store_labels.clone(),
+            identity: GateEvidenceIdentity {
+                app_id: config.app_id.clone(),
+                platform: config.platform.clone(),
+                flow_schema_version: DEFAULT_FLOW_SCHEMA_VERSION.to_string(),
+                build_fingerprint,
+                adapter: config.adapter.clone(),
+                browser: config.browser.clone(),
+            },
+            goals,
+            error,
+        };
+        (document, exit_code)
     };
 
     // Fingerprint the build (read-only).
@@ -311,32 +479,11 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
                         match ConsumerFlows::new(opts) {
                             Ok(c) => Some(c),
                             Err(err) => {
-                                return finalize_and_write_evidence(
-                                    deps,
-                                    json_mode,
-                                    &redaction,
-                                    &precheck.json_path,
-                                    &precheck.txt_path,
-                                    GateEvidenceDocument {
-                                        schema_version: 1,
-                                        kind: "deja-gate-evidence".to_string(),
-                                        verdict: "error".to_string(),
-                                        evaluated_at,
-                                        label: args.label.clone(),
-                                        runtime: args.runtime.clone(),
-                                        stores: store_labels,
-                                        identity: GateEvidenceIdentity {
-                                            app_id: config.app_id.clone(),
-                                            platform: config.platform.clone(),
-                                            flow_schema_version: DEFAULT_FLOW_SCHEMA_VERSION
-                                                .to_string(),
-                                            build_fingerprint: Some(fp),
-                                            adapter: config.adapter.clone(),
-                                            browser: config.browser.clone(),
-                                        },
-                                        goals: Vec::new(),
-                                        error: Some(err.to_string()),
-                                    },
+                                return document(
+                                    "error",
+                                    Some(fp),
+                                    Vec::new(),
+                                    Some(err.to_string()),
                                     EXIT_GATE_ERROR,
                                 );
                             }
@@ -368,13 +515,13 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
                     None
                 };
                 let gate_opts = StoreGateOptions {
-                    runtime: args.runtime.as_deref(),
+                    runtime,
                     runtime_suffix: web_runtime_suffix.as_deref(),
                     flaky_failures: &scanned.flaky_failures,
                     consumer: consumer.as_ref(),
                 };
 
-                match evaluate_gate(&store_refs, &goals, &gate_identity, &gate_opts) {
+                match evaluate_gate(&store_refs, goals, &gate_identity, &gate_opts) {
                     Ok(results) => {
                         let has_invalid = results.iter().any(|r| r.outcome == GateOutcome::Invalid);
                         let passed = store_gate_passed(&results);
@@ -387,7 +534,7 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
                         };
                         let entries = results
                             .into_iter()
-                            .map(|r| to_evidence_goal(r, &fp, &scanned.report_paths, &redaction))
+                            .map(|r| to_evidence_goal(r, &fp, &scanned.report_paths, redaction))
                             .collect();
                         (verdict, code, Some(fp), entries, None)
                     }
@@ -402,33 +549,11 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
             }
         };
 
-    let doc = GateEvidenceDocument {
-        schema_version: 1,
-        kind: "deja-gate-evidence".to_string(),
-        verdict,
-        evaluated_at,
-        label: args.label.clone(),
-        runtime: args.runtime.clone(),
-        stores: store_labels,
-        identity: GateEvidenceIdentity {
-            app_id: config.app_id.clone(),
-            platform: config.platform.clone(),
-            flow_schema_version: DEFAULT_FLOW_SCHEMA_VERSION.to_string(),
-            build_fingerprint,
-            adapter: config.adapter.clone(),
-            browser: config.browser.clone(),
-        },
-        goals: goal_entries,
-        error: top_error,
-    };
-
-    finalize_and_write_evidence(
-        deps,
-        json_mode,
-        &redaction,
-        &precheck.json_path,
-        &precheck.txt_path,
-        doc,
+    document(
+        &verdict,
+        build_fingerprint,
+        goal_entries,
+        top_error,
         exit_code,
     )
 }

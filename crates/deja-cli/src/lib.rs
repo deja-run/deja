@@ -15,6 +15,7 @@ pub mod net_ca;
 pub mod net_proxy;
 pub mod output;
 pub mod private_files;
+pub mod receipt_signing;
 pub mod repo_check;
 pub mod script_http;
 pub mod sim_lock;
@@ -175,40 +176,19 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 Err(code) => code,
             }
         }
+        Some(Commands::Test(ref args)) if args.watch.watch => {
+            commands::watch::run(args, explicit_config, cli.json, effective_deps).await
+        }
         Some(Commands::Test(ref args)) => {
-            let net = NetRequest {
-                command: "test",
-                flags: &args.net,
+            let selection = commands::test_suite::Selection::default();
+            commands::test_suite::run_once(
+                args,
                 explicit_config,
-                capability: CommandCapability::Test {
-                    installed_app: args.installed_app,
-                },
-                usage: commands::test_suite::check_flags(args),
-                platform: args.platform,
-                devices: args.devices.iter().map(String::as_str).collect(),
-                shards: args.shards,
-                env: &args.env,
-                junit: args.junit.as_deref(),
-                outputs: vec![
-                    args.report.as_deref(),
-                    args.markdown_summary.as_deref(),
-                    trace_dir(&args.trace),
-                ],
-                json_mode: cli.json,
-                summary: false,
-            };
-            match commands::net::begin(net, effective_deps).await {
-                Ok(None) => {
-                    commands::test_suite::run(args, explicit_config, cli.json, effective_deps).await
-                }
-                Ok(Some(net)) => {
-                    let code =
-                        commands::test_suite::run(args, explicit_config, cli.json, net.deps())
-                            .await;
-                    net.finish(code).await
-                }
-                Err(code) => code,
-            }
+                cli.json,
+                effective_deps,
+                &selection,
+            )
+            .await
         }
         Some(Commands::Heal(ref args)) => {
             commands::heal::run(args, explicit_config, cli.json, effective_deps).await

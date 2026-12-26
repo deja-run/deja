@@ -17,6 +17,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
 - `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
 - Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
+- `deja test --watch` runs the suite, waits for changes, and runs the affected flows again: one flow for its own files, all of them for a shared subflow, the config or a `--watch-path`. `--watch-debounce-ms` (default 300) groups saves. Ctrl-C ends it with the status of the last run.
+- MCP tools `deja_test`, `deja_shots`, `deja_stats`, `deja_gate` and `deja_net`. They follow the same rules as the others: one app, one device, redacted answers, and they can be cancelled.
+- Optional signed receipts: `deja verify keygen` creates an Ed25519 key pair, `deja verify --sign-key` (or `DEJA_VERIFY_SIGNING_KEY`) signs, and `--check` with `--verify-key` and `--require-signed` verifies. Without a key, receipts have an integrity digest only, as before. Older versions cannot check signed receipts.
 - `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
 
 ### Fixed

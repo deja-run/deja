@@ -1206,3 +1206,201 @@ async fn test_heal_reports_repairs_and_writes_only_with_apply_heal() {
     );
     assert_eq!(ws.deja(&App::renamed(), &["test", "flows"]).await.code, 0);
 }
+
+const RECEIPT: &str = ".deja/receipts/latest.json";
+
+/// The contents between the lines of a PEM file.
+fn pem_body(pem: &str) -> &str {
+    pem.lines().nth(1).unwrap()
+}
+
+#[tokio::test]
+async fn signed_receipts_need_the_right_key_and_unchanged_contents() {
+    let ws = Ws::with_manifest();
+    let app = working();
+    let keygen = ["verify", "keygen", "--out", "keys/ci", "--json"];
+    let made = ws.deja(&app, &keygen).await;
+    assert_eq!(made.code, 0, "{made:?}");
+    let fingerprint = made.json()["publicKeyFingerprint"].clone();
+    let fingerprint = fingerprint.as_str().unwrap();
+    assert_eq!(made.json()["privateKey"], "keys/ci.pem");
+    let private = ws.read("keys/ci.pem");
+    assert!(!made.out.contains(pem_body(&private)), "{made:?}");
+    let again = ws.deja(&app, &keygen).await;
+    assert_eq!(again.code, 2, "{again:?}");
+    assert_eq!(ws.read("keys/ci.pem"), private);
+    let other = ["verify", "keygen", "--out", "keys/other"];
+    assert_eq!(ws.deja(&app, &other).await.code, 0);
+
+    let sign = [
+        "verify",
+        "--sign-key",
+        "keys/ci.pem",
+        "--markdown",
+        "receipt.md",
+        "--json",
+    ];
+    let ran = ws.deja(&app, &sign).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let text = ws.read(RECEIPT);
+    assert_eq!(ran.out, text);
+    let receipt = ran.json();
+    assert_eq!(receipt["signature"]["algorithm"], "ed25519");
+    assert_eq!(receipt["signature"]["publicKeyFingerprint"], fingerprint);
+    let markdown = ws.read("receipt.md");
+    let line = format!("Signed: yes (ed25519, key {fingerprint})");
+    assert!(markdown.contains(&line), "{markdown}");
+    for shown in [&text, &markdown, &ran.err] {
+        assert!(!shown.contains(pem_body(&private)), "{shown}");
+        assert!(!shown.contains("keys/ci"), "{shown}");
+    }
+
+    let check = |file: &str, extra: &[&str]| {
+        let args = [&["verify", "--check", file, "--json"][..], extra].concat();
+        args.into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    let key = ["--verify-key", "keys/ci.pub.pem"];
+    let run = async |file: &str, extra: &[&str]| {
+        let args = check(file, extra);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ws.deja(&app, &args).await
+    };
+    let ok = run(RECEIPT, &key).await;
+    assert_eq!(ok.code, 0, "{ok:?}");
+    assert_eq!(ok.json()["signature"]["verified"], true);
+    assert_eq!(ok.json()["signature"]["publicKeyFingerprint"], fingerprint);
+
+    // Without the key, the check says that it did not look, and `--require-signed` does not accept that.
+    let unchecked = run(RECEIPT, &[]).await;
+    assert_eq!(unchecked.code, 0, "{unchecked:?}");
+    assert_eq!(unchecked.json()["signature"]["verified"], false);
+    let text_check = ws.deja(&app, &["verify", "--check", RECEIPT]).await;
+    assert!(text_check.out.contains("NOT verified"), "{text_check:?}");
+    let required = run(RECEIPT, &["--require-signed"]).await;
+    assert_eq!(required.code, 10, "{required:?}");
+    assert!(required.out.contains("--verify-key"), "{required:?}");
+
+    let wrong = run(RECEIPT, &["--verify-key", "keys/other.pub.pem"]).await;
+    assert_eq!(wrong.code, 10, "{wrong:?}");
+    assert!(wrong.out.contains("another key"), "{wrong:?}");
+
+    // Whoever changes the receipt can compute a new digest, but no new signature.
+    let mut tampered = receipt.clone();
+    tampered["goals"][0]["attempts"] = json!(2);
+    ws.write("forged.json", &tampered.to_string());
+    let forged = run("forged.json", &key).await;
+    assert_eq!(forged.code, 10, "{forged:?}");
+    let signature = tampered["signature"].take();
+    tampered.as_object_mut().unwrap().remove("signature");
+    let mut resealed: VerificationReceipt = serde_json::from_value(tampered).unwrap();
+    resealed.receipt_sha256 = deja_core::compute_receipt_sha256(&resealed).unwrap();
+    let mut resealed = serde_json::to_value(&resealed).unwrap();
+    ws.write("unsigned.json", &resealed.to_string());
+    resealed["signature"] = signature;
+    ws.write("forged.json", &resealed.to_string());
+    assert_eq!(run("forged.json", &[]).await.code, 0);
+    let forged = run("forged.json", &key).await;
+    assert_eq!(forged.code, 10, "{forged:?}");
+    assert!(forged.out.contains("does not belong"), "{forged:?}");
+
+    for extra in [&key[..], &["--require-signed"]] {
+        let unsigned = run("unsigned.json", extra).await;
+        assert_eq!(unsigned.code, 10, "{unsigned:?}");
+        assert!(unsigned.out.contains("not signed"), "{unsigned:?}");
+        assert_eq!(unsigned.json()["signature"]["signed"], false);
+    }
+}
+
+#[tokio::test]
+async fn unsigned_receipts_stay_as_they_were() {
+    let ws = Ws::with_manifest();
+    let app = working();
+    let ran = ws.deja(&app, &["verify", "--markdown", "receipt.md"]).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    // The strict parser of versions without signatures.
+    let text = ws.read(RECEIPT);
+    VerificationReceipt::parse(&text).unwrap();
+    assert!(!text.contains("signature"), "{text}");
+    let line = "Signed: no (integrity digest only)";
+    assert!(ws.read("receipt.md").contains(line));
+    let checked = ws
+        .deja(&app, &["verify", "--check", RECEIPT, "--json"])
+        .await;
+    assert_eq!(checked.code, 0, "{checked:?}");
+    assert!(checked.json().get("signature").is_none(), "{checked:?}");
+}
+
+#[tokio::test]
+async fn an_unusable_signing_key_stops_the_verification_before_it_starts() {
+    let ws = Ws::with_manifest();
+    let app = working();
+    assert_eq!(ws.deja(&app, &["verify"]).await.code, 0);
+    let before = ws.read(RECEIPT);
+    let keygen = ["verify", "keygen", "--out", "keys/ci"];
+    assert_eq!(ws.deja(&app, &keygen).await.code, 0);
+    let private = ws.read("keys/ci.pem");
+
+    let from_env = [("DEJA_VERIFY_SIGNING_KEY", "keys/ci.pem")];
+    let ran = ws.deja_with(&app, &from_env, &["verify", "--json"]).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(ran.json()["signature"].is_object(), "{ran:?}");
+    // It says how to sign, so it does not matter for a check.
+    let args = [
+        "verify",
+        "--check",
+        RECEIPT,
+        "--verify-key",
+        "keys/ci.pub.pem",
+    ];
+    let checked = ws.deja_with(&app, &from_env, &args).await;
+    assert_eq!(checked.code, 0, "{checked:?}");
+    let empty = [("DEJA_VERIFY_SIGNING_KEY", "")];
+    let unsigned = ws.deja_with(&app, &empty, &["verify", "--json"]).await;
+    assert!(unsigned.json().get("signature").is_none(), "{unsigned:?}");
+
+    ws.write(RECEIPT, &before);
+    // Someone put the key itself into the variable.
+    let body = pem_body(&private);
+    let leaked = ws
+        .deja_with(&app, &[("DEJA_VERIFY_SIGNING_KEY", body)], &["verify"])
+        .await;
+    assert_eq!(leaked.code, 2, "{leaked:?}");
+    assert!(!leaked.err.contains(body), "{leaked:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = ws.0.join("keys/ci.pem");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let open = ws
+            .deja(&app, &["verify", "--sign-key", "keys/ci.pem"])
+            .await;
+        assert_eq!(open.code, 2, "{open:?}");
+        assert!(open.err.contains("other users"), "{open:?}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(ws.read(RECEIPT), before, "the old receipt is still there");
+
+    // An output never replaces the key.
+    let args = [
+        "verify",
+        "--sign-key",
+        "keys/ci.pem",
+        "--markdown",
+        "keys/ci.pem",
+    ];
+    let refused = ws.deja(&app, &args).await;
+    assert_eq!(refused.code, 2, "{refused:?}");
+    assert_eq!(ws.read("keys/ci.pem"), private);
+
+    for args in [
+        &["verify", "--verify-key", "keys/ci.pub.pem"][..],
+        &["verify", "--require-signed"],
+        &["verify", "--check", RECEIPT, "--sign-key", "keys/ci.pem"],
+        &["verify", "--check", RECEIPT, "keygen", "--out", "x"],
+        &["verify", "--check", RECEIPT, "--verify-key", "keys/ci.pem"],
+    ] {
+        let ran = ws.deja(&app, args).await;
+        assert_eq!(ran.code, 2, "{args:?}: {ran:?}");
+        assert!(!ran.err.contains(body), "{ran:?}");
+    }
+}

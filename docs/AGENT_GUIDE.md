@@ -40,6 +40,7 @@ deja test .maestro                               # a suite directory or one flow
 deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
+deja test .maestro --watch                       # run affected flows again after each edit, until Ctrl-C
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 deja test .maestro --audit all                   # also check accessibility, layout and slow steps
 
@@ -67,6 +68,7 @@ deja heal <flow.yaml|goal> --apply               # also write it
 deja test .maestro --heal                        # repaired flows pass as `repaired`; files stay as they are
 deja verify                                      # run every goal in the manifest, write a receipt
 deja verify --check .deja/receipts/latest.json   # is this receipt intact and still true? (no device)
+deja verify --check <file> --verify-key <pub.pem> # was it also signed with this key? (sign: --sign-key)
 
 # Learn the app and write new flows
 deja graph show                                  # known screens and the actions between them (no device)
@@ -105,7 +107,7 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 ## When a Run Fails
 
 1. Run `deja fix` (or call `deja_fix`). It names the category, the failing step and the next command.
-2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. MCP runs save only the hierarchy and the step trace. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
+2. If you need more, open the evidence in `.deja/reports/failures/<report name>/`: screenshot, UI hierarchy, step trace and any `.ips` crash report. `deja_run`, `deja_remember` and `deja_verify` save only the hierarchy and the step trace. To see the steps before the failure too, run it again with `--trace` and read `deja trace inspect <trace-dir> --json`. The path is in the output.
 3. `product-assertion` and `app-crash`: fix the app. `deja heal` refuses these. Search the code for the hints that `deja fix` gives.
 4. `selector-drift` or `navigation-regression`: check that the change in the app is intended. Then run `deja heal <flow-or-goal>`, review the diff, and run it again with `--apply`. You can write the repair yourself and pass it with `--candidate <file.yaml>`; it has to follow the same rules.
 5. If the assertions themselves changed, stop. A person reviews that and runs `deja remember <goal> --flow <file> --accept-assertion-change`.
@@ -126,9 +128,14 @@ On Web, all traffic of the browser goes through the network proxy, so `--offline
 
 ## MCP Tools
 
-`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_graph`, `deja_heal`, `deja_fix` and `deja_verify`, and `deja_explore` when the config sets `"mcp": { "explore": true }`. The app, device and store come from the config and flags; no tool can change them.
+`deja mcp` serves `deja_list`, `deja_run`, `deja_inspect`, `deja_remember`, `deja_exec_batch`, `deja_graph`, `deja_heal`, `deja_fix`, `deja_verify`, `deja_test`, `deja_shots`, `deja_stats`, `deja_gate` and `deja_net`, and `deja_explore` when the config sets `"mcp": { "explore": true }`. The app, device and store come from the config and flags; no tool can change them.
 
 - **Call `deja_graph` before you look around the app.** Its default `summary` costs about 400 tokens. `action: "path"` with `to` gives the taps to a screen, and `action: "frontier"` lists elements no run has used yet. It fills up on its own with every run.
+- `deja_test` runs a flow or a suite (`path`, with `tags`, `excludeTags` and `env`) and remembers nothing. Read `counts` first, then `failureClass` and `failedStep` of the flows that failed. Set `trace: true` if you need the steps before a failure.
+- `deja_shots` takes screenshots of `flows` and compares them with a `baseline` directory. Look at the `shots` with the status `changed`. Screenshots are not redacted.
+- `deja_stats` shows which goals are slow or flaky, and `deja_gate` which required goals are missing or failing on this build (`missingGoals`, `failingGoals`). Neither needs a device. Only `deja gate` on the command line writes evidence for a release.
+- `deja_net` with `action: "list"` finds recorded cassettes, and `action: "inspect"` shows their requests without bodies or header values. To record or replay, use `deja test --record-net` or `--replay-net`.
+- If a tool answers `CONFIG_CHANGED`, ask for a restart of the MCP server: it keeps the `deja.config.json` it started with.
 - `deja_explore` returns a verified flow as `yaml` and saves nothing. Read it, write it to a file in the workspace, then call `deja_remember`.
 
 To run several servers in parallel, give each one its own device **and** its own store. `--store` alone does not change the device:

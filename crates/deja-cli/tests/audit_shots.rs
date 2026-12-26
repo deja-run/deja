@@ -382,9 +382,8 @@ impl DriverFactory for Factory {
     }
 }
 
-async fn deja(ws: &Workspace, device: &Device, args: &[&str]) -> (u8, CapturedOutput) {
-    let (output, captured) = OutputSink::captured();
-    let deps = CliDeps {
+fn deps(ws: &Workspace, device: &Device, output: OutputSink) -> CliDeps {
+    CliDeps {
         cwd: ws.0.clone(),
         env: BTreeMap::from([(
             "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
@@ -397,7 +396,12 @@ async fn deja(ws: &Workspace, device: &Device, args: &[&str]) -> (u8, CapturedOu
         cancel: device.cancel_on_launch.clone().unwrap_or_default(),
         cancel_signal: Arc::new(AtomicU8::new(0)),
         net: None,
-    };
+    }
+}
+
+async fn deja(ws: &Workspace, device: &Device, args: &[&str]) -> (u8, CapturedOutput) {
+    let (output, captured) = OutputSink::captured();
+    let deps = deps(ws, device, output);
     let args: Vec<String> = std::iter::once("deja")
         .chain(args.iter().copied())
         .map(str::to_string)
@@ -755,6 +759,66 @@ async fn shots_compares_with_a_baseline() {
     let (code, _) = shots(&[&args[..], &["--contact-sheet=false"]].concat()).await;
     assert_eq!(code, 0);
     assert!(!ws.0.join("new/contact-sheet.html").exists());
+}
+
+/// Calls `deja_shots` on a new `deja mcp`: its `structuredContent`.
+async fn mcp_shots(ws: &Workspace, device: &Device, arguments: Value) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut to_server, input) = tokio::io::duplex(1024 * 1024);
+    let (output, mut from_server) = tokio::io::duplex(1024 * 1024);
+    let deps = deps(ws, device, OutputSink::captured().0);
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "deja_shots", "arguments": arguments},
+    });
+    let args = deja_cli::cli::McpArgs {
+        store: None,
+        device: None,
+    };
+    let client = async {
+        let mut answer = vec![0; 1024 * 1024];
+        to_server
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut length = 0;
+        while !answer[..length].ends_with(b"\n") {
+            length += from_server.read(&mut answer[length..]).await.unwrap();
+        }
+        drop(to_server);
+        serde_json::from_slice::<Value>(&answer[..length]).unwrap()
+    };
+    let server = deja_cli::commands::mcp::run_on(&args, None, false, &deps, (input, output));
+    let (answer, code) = tokio::join!(client, server);
+    assert_eq!(code, 0);
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn mcp_shots_compare_with_a_baseline() {
+    let ws = Workspace::new("mcp-shots");
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+    let device = Device::new();
+    let first = mcp_shots(&ws, &device, json!({"flows": ["flows"]})).await;
+    assert_eq!(first["passed"], true, "{first}");
+    assert_eq!(first["counts"], json!({"captured": 1}));
+    assert_eq!(first["contactSheet"], ".deja/shots/contact-sheet.html");
+    assert!(ws.0.join(".deja/shots/contact-sheet.html").is_file());
+
+    let args = ["shots", "flows/login.yaml", "--out", "old"];
+    assert_eq!(deja_json(&ws, &device, &args).await.0, 0);
+    *device.screen.appearance.lock().unwrap() = Appearance::Light;
+    let mut arguments = json!({"flows": ["flows/login.yaml"], "baseline": "old"});
+    let changed = mcp_shots(&ws, &device, arguments.clone()).await;
+    assert_eq!(changed["passed"], false, "{changed}");
+    assert_eq!(changed["shots"][0]["status"], "changed");
+    assert_eq!(changed["shots"][0]["diffPct"], 90.0);
+    arguments["threshold"] = json!(90);
+    let accepted = mcp_shots(&ws, &device, arguments).await;
+    assert_eq!(accepted["passed"], true, "{accepted}");
+    assert_eq!(accepted["shots"][0]["status"], "matched");
 }
 
 #[tokio::test]

@@ -991,6 +991,7 @@ pub fn flow_execution_config(
     if let Some(ms) = config.action_fail_fast_min_wait_ms {
         exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
     }
+    exec_cfg.allow_system_clipboard = config.device_clipboard;
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.checkpoints = config.checkpoints.clone();

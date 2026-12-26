@@ -15245,3 +15245,528 @@ async fn a_checkpoint_belongs_to_the_ca_it_was_made_with() {
         .fingerprint();
     assert_eq!(first, format!("{plain}\nhttps:{fingerprint}"));
 }
+
+// ===========================================================================
+// `deja test --watch`
+// ===========================================================================
+
+/// A `deja test --watch` that is running in the background of a test.
+struct Watching {
+    captured: Arc<Mutex<deja_cli::output::CapturedOutput>>,
+    cancel: CancellationToken,
+    signal: Arc<AtomicU8>,
+    task: tokio::task::JoinHandle<u8>,
+}
+
+impl Watching {
+    fn start(ws: &TempWs, factory: &Arc<BatchMockFactory>, argv: &[&str]) -> Self {
+        let cancel = CancellationToken::new();
+        let (deps, captured) = make_deps(
+            &ws.path,
+            Arc::clone(factory) as Arc<dyn DriverFactory>,
+            default_probes(),
+            cancel.clone(),
+        );
+        let signal = Arc::clone(&deps.cancel_signal);
+        let argv: Vec<String> = ["deja", "test", "--watch", "--watch-debounce-ms", "50"]
+            .iter()
+            .chain(argv)
+            .map(ToString::to_string)
+            .collect();
+        let task = tokio::spawn(async move { run_cli_from_args(argv, &deps).await });
+        Self {
+            captured,
+            cancel,
+            signal,
+            task,
+        }
+    }
+
+    /// Waits until `text` was printed `times` times.
+    async fn until(&self, text: &str, times: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let out = self.captured.lock().unwrap().clone();
+            if out.stderr.matches(text).count() >= times {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {text:?}: {}{}",
+                out.stdout,
+                out.stderr
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn idle_after_run(&self, run: usize) {
+        self.until("Press Ctrl-C to stop", run).await;
+    }
+
+    fn interrupt(&self, signal: u8) {
+        self.signal.store(signal, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+
+    async fn end(self) -> (u8, deja_cli::output::CapturedOutput) {
+        let code = tokio::time::timeout(Duration::from_secs(20), self.task)
+            .await
+            .expect("the watch ends")
+            .unwrap();
+        let out = self.captured.lock().unwrap().clone();
+        (code, out)
+    }
+}
+
+/// `one` and `two` share a subflow, and only `three` uses `only.yaml`.
+fn write_watched_suite(ws: &TempWs) {
+    write_suite_config(ws, json!({}));
+    for (flow, step) in [("one", "shared"), ("two", "shared"), ("three", "only")] {
+        ws.write(
+            &format!("suite/{flow}.yaml"),
+            &format!(
+                "appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: {flow}\n- runFlow: steps/{step}.yaml\n"
+            ),
+        );
+        write_watched_step(ws, step, "Done");
+    }
+    ws.write("suite/config.yaml", "flows: ['*']\n");
+}
+
+fn write_watched_step(ws: &TempWs, step: &str, text: &str) {
+    ws.write(
+        &format!("suite/steps/{step}.yaml"),
+        &format!("appId: {TEST_APP_ID}\n---\n- assertVisible: {text}\n"),
+    );
+}
+
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn watch_runs_what_a_change_affects() {
+    let ws = TempWs::new("watch-affected");
+    write_watched_suite(&ws);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let watch = Watching::start(&ws, &factory, &["suite", "--watch-max-runs", "6"]);
+    watch.idle_after_run(1).await;
+    assert_eq!(sorted(typed(&factory)), ["one", "three", "two"]);
+
+    // A flow, with an edit that makes it longer.
+    ws.write(
+        "suite/one.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- launchApp\n- inputText: one again\n- runFlow: steps/shared.yaml\n"),
+    );
+    watch.idle_after_run(2).await;
+    assert_eq!(typed(&factory), ["one again"]);
+
+    // A subflow with one user, which the next edit breaks.
+    write_watched_step(&ws, "only", "Missing\n- back");
+    watch.idle_after_run(3).await;
+    assert_eq!(typed(&factory), ["three"]);
+
+    // A subflow that two flows share, and the suite's config.
+    write_watched_step(&ws, "shared", "Done\n- hideKeyboard");
+    watch.idle_after_run(4).await;
+    assert_eq!(sorted(typed(&factory)), ["one again", "three", "two"]);
+    ws.write("suite/config.yaml", "flows: ['*']\nexcludeTags: [wip]\n");
+    watch.idle_after_run(5).await;
+    assert_eq!(sorted(typed(&factory)), ["one again", "three", "two"]);
+
+    // A file that no flow uses runs nothing. A new flow runs by itself.
+    ws.write("suite/steps/unused.yaml", "appId: x\n---\n- back\n");
+    watch.until("No selected flow uses what changed", 1).await;
+    write_suite_flow(&ws, "suite/new.yaml", "", "new");
+    let (code, out) = watch.end().await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["new"]);
+
+    let stderr = &out.stderr;
+    for line in [
+        "── deja test --watch · run 2 · 1 of 3 flows ──\n  changed: suite/one.yaml\n",
+        "── deja test --watch · run 4 · all 3 flows ──\n  changed: suite/steps/shared.yaml\n",
+        "── deja test --watch · run 6 · 1 of 4 flows ──\n  changed: suite/new.yaml\n",
+        "uses what changed: suite/steps/unused.yaml",
+    ] {
+        assert!(stderr.contains(line), "no {line:?} in {stderr}");
+    }
+    assert!(!stderr.contains('\x1b'), "{stderr:?}");
+    assert!(!stderr.contains(ws.path.to_str().unwrap()), "{stderr}");
+}
+
+#[tokio::test]
+async fn watch_reports_a_suite_that_breaks_and_recovers() {
+    let ws = TempWs::new("watch-broken");
+    write_watched_suite(&ws);
+    ws.write("src/app.txt", "v1");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let args = [
+        "suite",
+        "--json",
+        "--watch-path",
+        "src",
+        "--watch-max-runs",
+        "4",
+        "--junit",
+        "src/junit.xml",
+    ];
+    let watch = Watching::start(&ws, &factory, &args);
+    watch.idle_after_run(1).await;
+    typed(&factory);
+
+    ws.write("suite/config.yaml", "flows: [\n");
+    watch.idle_after_run(2).await;
+    assert_eq!(typed(&factory), [""; 0]);
+    ws.write("suite/config.yaml", "flows: ['*']\n");
+    watch.idle_after_run(3).await;
+    assert_eq!(sorted(typed(&factory)), ["one", "three", "two"]);
+
+    // The JUnit report in the watched directory started no run, but the source file does.
+    ws.write("src/app.txt", "version 2");
+    let (code, out) = watch.end().await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(sorted(typed(&factory)), ["one", "three", "two"]);
+    assert!(out.stderr.contains("  changed: src/app.txt\n"));
+
+    // Each run printed one JSON document.
+    let reports: Vec<Value> = serde_json::Deserializer::from_str(&out.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(reports.len(), 4, "{}", out.stdout);
+    assert_eq!(reports[1]["error"]["code"], "INVALID_SUITE");
+    assert_eq!(reports[3]["counts"]["passed"], 3);
+}
+
+#[tokio::test]
+async fn watch_ends_with_the_status_of_the_last_finished_run() {
+    let ws = TempWs::new("watch-interrupt");
+    write_watched_suite(&ws);
+    for (missing, code) in [("Done", 0), ("Missing", 1)] {
+        write_watched_step(&ws, "only", missing);
+        let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+        let args = ["suite/three.yaml", "--step-timeout", "1"];
+        let watch = Watching::start(&ws, &factory, &args);
+        watch.idle_after_run(1).await;
+        let signal = Arc::clone(&watch.signal);
+        watch.interrupt(2);
+        let (ended, out) = watch.end().await;
+        assert_eq!(ended, code, "{}{}", out.stdout, out.stderr);
+        // So `main` keeps the 0.
+        assert_eq!(signal.load(Ordering::SeqCst), 0);
+        let created = factory.total_create_calls();
+        assert_eq!(factory.shutdown_count.load(Ordering::SeqCst), created);
+    }
+
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let watch = Watching::start(&ws, &factory, &["suite/one.yaml"]);
+    watch.idle_after_run(1).await;
+    watch.interrupt(15);
+    assert_eq!(watch.end().await.0, 143);
+
+    // During the first run there is no status yet.
+    let hook: AsyncGoalHook =
+        Arc::new(|_, _, cancel| Box::pin(async move { cancel.cancelled().await }));
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")).with_on_goal(hook));
+    let watch = Watching::start(&ws, &factory, &["suite/one.yaml"]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while factory.executed_log.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    watch.interrupt(2);
+    assert_eq!(watch.end().await.0, 130);
+    assert!(!lock_exists(&ws));
+}
+
+fn lock_exists(ws: &TempWs) -> bool {
+    let lock = format!(".deja/memory/stores/{TEST_UDID}/walks.sqlite.lock");
+    ws.path.join(lock).exists()
+}
+
+#[tokio::test]
+async fn watch_refuses_flags_that_do_not_fit() {
+    let ws = TempWs::new("watch-flags");
+    write_watched_suite(&ws);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let two_devices = format!("{TEST_UDID},{TEST_UDID_2}");
+    for (args, reason) in [
+        (&["--watch", "--shard", "1/2"][..], "--shard"),
+        (&["--watch", "--shards", "2"], "--shards"),
+        (&["--watch", "--device", &two_devices], "one --device"),
+        (&["--watch", "--record-net", "net.json"], "--record-net"),
+        (&["--watch", "--watch-path", "nope"], "--watch-path nope"),
+        (&["--watch", "--watch-path", ".deja/memory"], ".deja"),
+    ] {
+        let argv = [&["deja", "test", "suite", "--json"], args].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        let error: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "USAGE_ERROR");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{args:?}: {message}");
+    }
+    // The other watch flags do nothing without `--watch`, so they are refused.
+    let argv = ["deja", "test", "suite", "--watch-debounce-ms", "10"];
+    assert_eq!(run_deja(&ws, &factory, &argv).await.0, 2);
+    assert_eq!(factory.total_create_calls(), 0);
+}
+
+// ===========================================================================
+// The tools of `deja mcp` that run commands
+// ===========================================================================
+
+/// Calls tools one after the other on one `deja mcp`: `structuredContent` and `isError` of each.
+/// `before` runs before the call with that index.
+async fn call_mcp_tools(
+    ws: &TempWs,
+    factory: &Arc<BatchMockFactory>,
+    calls: &[(&str, Value)],
+    before: impl Fn(usize),
+) -> Vec<(Value, bool)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (mut to_server, input) = tokio::io::duplex(1024 * 1024);
+    let (output, from_server) = tokio::io::duplex(4 * 1024 * 1024);
+    let (deps, captured) = make_deps(
+        &ws.path,
+        Arc::clone(factory) as Arc<dyn DriverFactory>,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let server = tokio::spawn(async move {
+        let args = deja_cli::cli::McpArgs {
+            store: None,
+            device: None,
+        };
+        deja_cli::commands::mcp::run_on(&args, None, false, &deps, (input, output)).await
+    });
+    let mut from_server = BufReader::new(from_server);
+    let mut answers = Vec::new();
+    for (id, (tool, arguments)) in calls.iter().enumerate() {
+        before(id);
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        to_server
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(60), from_server.read_line(&mut line))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(!line.contains(ws.path.to_str().unwrap()), "{line}");
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let result = &answer["result"];
+        answers.push((
+            result["structuredContent"].clone(),
+            result["isError"].as_bool().unwrap(),
+        ));
+    }
+    drop(to_server);
+    assert_eq!(server.await.unwrap(), 0);
+    // Only the protocol may write to stdout.
+    assert_eq!(captured.lock().unwrap().stdout, "");
+    answers
+}
+
+#[tokio::test]
+async fn mcp_tools_run_the_commands_of_the_cli() {
+    let ws = TempWs::new("mcp-commands");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "suite/login.yaml", "tags: [core]\n", "in ${WHO}");
+    write_suite_flow(&ws, "suite/pay.yaml", "tags: [money]\n", "pay");
+    write_suite_flow(&ws, "suite/skip.yaml", "tags: [wip]\n", "skip");
+    seed_manifest_walk(
+        &ws,
+        &[
+            (
+                "log in",
+                TEST_APP_ID,
+                "ios",
+                "maestro-ios/v1",
+                "suite/login.yaml",
+            ),
+            (
+                "pay",
+                TEST_APP_ID,
+                "ios",
+                "maestro-ios/v1",
+                "suite/pay.yaml",
+            ),
+        ],
+    );
+    ws.write(
+        "paste.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- launchApp\n- pasteText\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("pay");
+    let remember = [
+        "deja",
+        "remember",
+        "log",
+        "in",
+        "--flow",
+        "suite/login.yaml",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &remember).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    typed(&factory);
+    let evidence = ws.write(".deja/gate/evidence.json", "mine");
+
+    let calls = [
+        (
+            "deja_test",
+            json!({
+                "path": "suite", "excludeTags": ["wip"], "env": {"WHO": "agent"}, "trace": true,
+            }),
+        ),
+        ("deja_stats", json!({"budgetMs": 0, "limit": 1})),
+        ("deja_gate", json!({})),
+        ("deja_gate", json!({"requiredTags": ["core"]})),
+        ("deja_gate", json!({"requiredTags": ["core", "typo"]})),
+        (
+            "deja_gate",
+            json!({"goals": ["log in"], "runtime": "ios-1.0"}),
+        ),
+        (
+            "deja_shots",
+            json!({"flows": ["suite"], "themes": ["dark"]}),
+        ),
+        ("deja_test", json!({"path": "paste.yaml"})),
+        // The configuration changes before this one.
+        ("deja_stats", json!({})),
+    ];
+    let last = calls.len() - 1;
+    let config = ws.path.join("deja.config.json");
+    let answers = call_mcp_tools(&ws, &factory, &calls, |call| {
+        if call == last {
+            let text = fs::read_to_string(&config).unwrap();
+            fs::write(&config, text.replace(TEST_APP_ID, "com.example.other")).unwrap();
+        }
+    })
+    .await;
+    let typed = typed(&factory);
+
+    let (test, is_error) = &answers[0];
+    assert!(!is_error, "{test}");
+    assert_eq!(typed[..2], ["in agent", "pay"], "{test}");
+    assert_eq!(test["passed"], false);
+    assert_eq!(test["exitCode"], 1);
+    assert_eq!(test["path"], "suite");
+    assert_eq!(test["counts"]["passed"], 1);
+    assert_eq!(test["counts"]["failed"], 1);
+    let flows = test["flows"].as_array().unwrap();
+    assert_eq!(flows.len(), 2);
+    assert_eq!(flows[0]["flow"], "suite/login.yaml");
+    assert_eq!(flows[1]["outcome"], "product-regression", "{test}");
+    assert_eq!(flows[1]["failureClass"], "product_assertion", "{test}");
+    assert!(flows[1]["failedStep"].is_object(), "{test}");
+    for flow in flows {
+        for path in ["reportPath", "tracePath"] {
+            let path = flow[path]
+                .as_str()
+                .unwrap_or_else(|| panic!("{path}: {flow}"));
+            assert!(ws.path.join(path).is_file(), "{path}");
+        }
+    }
+
+    let (stats, is_error) = &answers[1];
+    assert!(!is_error, "{stats}");
+    assert!(stats["budget"]["exceeded"].is_boolean(), "{stats}");
+    assert_eq!(stats["topFailingSteps"].as_array().unwrap().len(), 1);
+    assert!(stats["goals"][0]["p95DurationMs"].is_u64(), "{stats}");
+
+    let (gate, is_error) = &answers[2];
+    assert!(!is_error, "{gate}");
+    assert_eq!(gate["verdict"], "closed", "{gate}");
+    assert_eq!(gate["missingGoals"], json!(["pay"]), "{gate}");
+    let (gate, _) = &answers[3];
+    assert_eq!(gate["passed"], true, "{gate}");
+    assert_eq!(gate["counts"]["total"], 1);
+    let (gate, is_error) = &answers[4];
+    assert!(is_error);
+    assert_eq!(gate["code"], "NO_MATCHING_GOALS");
+    assert!(gate["message"].as_str().unwrap().contains("typo"));
+    assert_eq!(answers[5].0["passed"], false, "{}", answers[5].0);
+    assert_eq!(fs::read_to_string(evidence).unwrap(), "mine");
+
+    // This device has no theme to change; `audit_shots.rs` takes screenshots.
+    let (shots, is_error) = &answers[6];
+    assert!(is_error);
+    assert_eq!(shots["code"], "USAGE_ERROR", "{shots}");
+    let (paste, _) = &answers[7];
+    let error = paste["flows"][0]["errors"][0].as_str().unwrap();
+    assert!(
+        error.contains("may not read the device clipboard"),
+        "{error}"
+    );
+    let (changed, is_error) = &answers[last];
+    assert!(is_error);
+    assert_eq!(changed["code"], "CONFIG_CHANGED", "{changed}");
+}
+
+#[tokio::test]
+async fn cancelling_an_mcp_test_frees_the_device() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let ws = TempWs::new("mcp-cancel");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/login.yaml", "", "login");
+    let hook: AsyncGoalHook =
+        Arc::new(|_, _, cancel| Box::pin(async move { cancel.cancelled().await }));
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")).with_on_goal(hook));
+    let (mut to_server, input) = tokio::io::duplex(1024 * 1024);
+    let (output, from_server) = tokio::io::duplex(1024 * 1024);
+    let (deps, _) = make_deps(
+        &ws.path,
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        default_probes(),
+        CancellationToken::new(),
+    );
+    let server = tokio::spawn(async move {
+        let args = deja_cli::cli::McpArgs {
+            store: None,
+            device: None,
+        };
+        deja_cli::commands::mcp::run_on(&args, None, false, &deps, (input, output)).await
+    });
+    let call = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "deja_test", "arguments": {"path": "suite"}},
+    });
+    to_server
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while factory.executed_log.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cancel = json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 7}});
+    to_server
+        .write_all(format!("{cancel}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    let mut from_server = BufReader::new(from_server);
+    tokio::time::timeout(Duration::from_secs(20), from_server.read_line(&mut line))
+        .await
+        .expect("an answer")
+        .unwrap();
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(answer["error"]["code"], -32800, "{answer}");
+    assert_eq!(factory.total_create_calls(), 1);
+    assert_eq!(factory.shutdown_count.load(Ordering::SeqCst), 1);
+    assert!(!lock_exists(&ws));
+    drop(to_server);
+    assert_eq!(server.await.unwrap(), 0);
+}
