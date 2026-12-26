@@ -20,11 +20,10 @@ use deja_store::{
     GATE_INVALID_EXIT_CODE, LEGACY_JSON_MEMORY_PATH, LockHolder, PersistVerifiedCandidateOptions,
     PostRunValidationOptions, RecordValidationInput, RunEvent, RunEventFilter, RunEventStatus,
     SQLITE_SCHEMA_VERSION, SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore,
-    StoreError, StoreGateOptions, UpsertWalkInput, ValidationRunIntegrityFields,
-    WalkIntegrityFields, WriterLock, compute_validation_run_integrity, compute_walk_integrity,
-    current_hostname, evaluate_gate, import_legacy_walks_json, inspect_lock_holder, machine_id,
-    now_iso8601, parse_proc_start_ticks, parse_rfc3339_utc, process_start, store_gate_passed,
-    store_metadata_path, validate_store_id,
+    StoreError, StoreGateOptions, UpsertWalkInput, ValidationRunIntegrityFields, WriterLock,
+    compute_validation_run_integrity, current_hostname, evaluate_gate, import_legacy_walks_json,
+    inspect_lock_holder, machine_id, now_iso8601, parse_proc_start_ticks, parse_rfc3339_utc,
+    process_start, store_gate_passed, store_metadata_path, validate_store_id,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -4312,76 +4311,4 @@ fn append_repair_history_keeps_earlier_repairs() {
         ..repair(3)
     };
     assert!(store.append_repair_history(&id, &outside).is_err());
-}
-
-/// Up to 0.5.0, U+0085 stayed in goal keys. One such row must not make the whole store corrupt.
-#[test]
-fn a_goal_key_of_an_earlier_release_with_u0085_is_old_but_not_corrupt() {
-    let ws = TempWorkspace::new("nel-goal-key");
-    let (flow_path, flow_sha) = write_classic_flow(
-        &ws,
-        ".deja/flows/nel/ios.yaml",
-        "appId: com.demo.app\n---\n- launchApp\n",
-    );
-    let at = "2026-12-01T00:00:00.000Z";
-    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
-    let identity = ios_identity("Log\u{85}in", "b1");
-    let input = UpsertWalkInput {
-        identity: identity.clone(),
-        flow_path: flow_path.clone(),
-        flow_sha256: flow_sha.clone(),
-        closure_sha256: None,
-        subflow_files: None,
-        legacy_closure: false,
-        validation: RecordValidationInput::new(true, at),
-        exploration: None,
-        repair_history: None,
-    };
-    store.upsert_walk(&input).unwrap();
-    assert_eq!(store.list_walks().unwrap()[0].goal_key, "log in");
-    let db_path = store.memory_path().to_path_buf();
-    store.close();
-
-    let store_key = |key: &str| {
-        let conn = Connection::open(&db_path).unwrap();
-        let (origin, has_files): (Option<String>, bool) = conn
-            .query_row("SELECT origin, has_files FROM walks", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        let integrity = compute_walk_integrity(&WalkIntegrityFields {
-            goal: &identity.goal,
-            goal_key: key,
-            app_id: &identity.app_id,
-            platform: &identity.platform,
-            flow_schema_version: &identity.flow_schema_version,
-            build_fingerprint: &identity.build_fingerprint,
-            adapter: identity.adapter.as_deref(),
-            browser: identity.browser.as_deref(),
-            flow_path: &flow_path,
-            flow_sha256: &flow_sha,
-            last_passed: true,
-            last_at: at,
-            origin: origin.as_deref(),
-            exploration_json: None,
-            has_files,
-            legacy_closure: false,
-            closure_sha256: None,
-        });
-        conn.execute(
-            "UPDATE walks SET goal_key = ?1, integrity_sha256 = ?2",
-            rusqlite::params![key, integrity],
-        )
-        .unwrap();
-        drop(conn);
-        SqliteWalkStore::open_readonly(SqliteStoreOptions::new(ws.path()))
-            .unwrap()
-            .list_walks()
-    };
-    assert_eq!(store_key("log\u{85}in").unwrap()[0].goal_key, "log\u{85}in");
-    // Any other key is still refused, even with a valid checksum.
-    assert!(matches!(
-        store_key("login"),
-        Err(StoreError::InvalidWalkMemory(_))
-    ));
 }

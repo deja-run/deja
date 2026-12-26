@@ -6,13 +6,26 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const FORBIDDEN_TOOLS: &[&str] = &["maestro", "java", "bun", "node", "npx", "playwright"];
+/// The same as in `scripts/clean-path.sh`.
+const FORBIDDEN_TOOLS: &[&str] = &[
+    "maestro",
+    "java",
+    "bun",
+    "bunx",
+    "node",
+    "nodejs",
+    "npx",
+    "npm",
+    "playwright",
+];
+const SYSTEM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 const APP_ID: &str = "dev.deja.parity";
 const LINK: &str = "dejaparity://item/7";
 
@@ -27,12 +40,36 @@ pub fn fixture_dir() -> PathBuf {
         .expect("parity fixture")
 }
 
-/// Fills `dir` with links to every system tool except the forbidden ones, for use as the only `PATH`.
-/// `/usr/bin` itself does not work: macOS always has a `java` there, and so do many Linux images.
-#[cfg(unix)]
-pub fn clean_path(dir: &Path) -> String {
-    for system in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        for entry in fs::read_dir(system).unwrap().flatten() {
+/// The only `PATH` that the live tests give to `deja` and to the tools they start: the inherited one if
+/// it is clean, as in `scripts/verify-*-live.sh`, or else links to the tools of the system. The system
+/// directories themselves do not work: macOS always has a `java` there, and Linux images can have a
+/// `java` or `node`.
+pub fn clean_path() -> &'static str {
+    static CLEAN: OnceLock<String> = OnceLock::new();
+    CLEAN.get_or_init(|| {
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        if is_clean(&inherited) {
+            return inherited;
+        }
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clean-path");
+        link_clean_tools(&SYSTEM_DIRS.map(Path::new), &dir);
+        let path = dir.to_str().unwrap().to_string();
+        assert!(is_clean(&path), "{path} is not clean");
+        path
+    })
+}
+
+/// Whether `path` has a shell, and none of the forbidden tools.
+fn is_clean(path: &str) -> bool {
+    let has = |tool: &str| std::env::split_paths(path).any(|dir| dir.join(tool).exists());
+    has("sh") && !FORBIDDEN_TOOLS.iter().any(|tool| has(tool))
+}
+
+/// Fills `dir` with links to every tool in `from` except the forbidden ones.
+fn link_clean_tools(from: &[&Path], dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for entry in from.iter().filter_map(|dir| fs::read_dir(dir).ok()) {
+        for entry in entry.flatten() {
             let name = entry.file_name();
             if !FORBIDDEN_TOOLS.iter().any(|tool| name == *tool) {
                 // The first directory wins, as in a `PATH`.
@@ -40,11 +77,31 @@ pub fn clean_path(dir: &Path) -> String {
             }
         }
     }
-    for tool in FORBIDDEN_TOOLS {
-        assert!(!dir.join(tool).exists(), "{tool} is on the clean PATH");
+}
+
+#[test]
+fn a_clean_path_has_no_forbidden_tool_of_the_system_directories() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("clean-path-test-{}", std::process::id()));
+    let (system, links) = (root.join("usr-bin"), root.join("links"));
+    fs::create_dir_all(&system).unwrap();
+    for tool in FORBIDDEN_TOOLS.iter().chain(&["sh", "google-chrome"]) {
+        fs::write(system.join(tool), "").unwrap();
     }
-    assert!(dir.join("sh").exists());
-    dir.to_str().unwrap().to_string()
+    assert!(!is_clean(system.to_str().unwrap()));
+    link_clean_tools(&[&system, &root.join("missing")], &links);
+    let mut names: Vec<_> = fs::read_dir(&links)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    let is_links_clean = is_clean(links.to_str().unwrap());
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(names, ["google-chrome", "sh"]);
+    assert!(is_links_clean);
+
+    // What the live tests really use, on this computer.
+    assert!(is_clean(clean_path()));
 }
 
 pub struct Parity<'a> {

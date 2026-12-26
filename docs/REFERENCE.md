@@ -1010,7 +1010,7 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 | `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
 | `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
 | `/api/shots` | Screenshot sets |
-| `/api/junit` | The newest JUnit files, each with the last run report that recorded it |
+| `/api/junit` | The newest JUnit files that can be shown, each with the last run report that recorded it. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if the file was changed after that report or does not match its result. |
 | `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, xml }` |
 | `/api/artifacts/<path>` | A PNG file; the path is relative to `.deja/` |
 
@@ -1019,7 +1019,7 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 - Files are only read below `.deja/`, never through a symbolic link, and only PNG files are sent as they are. There
   are two exceptions. One is the flow that failed, which `deja fix` quotes. The other is a JUnit file: a request names a
   run report, never a path, and only the exact path in that report is read. It has to be an `.xml` file inside the workspace of at most 8 MiB,
-  not behind a symbolic link, with a JUnit root element. If a later run replaced the file, its new contents are shown.
+  not behind a symbolic link, with a JUnit root element. If the file was replaced later, its new contents are shown.
 - Without a token, requests must name a loopback host, so a website cannot reach the server through its own domain.
   Every other user of the computer still can; set a token if that matters.
 - HTTP is not encrypted. For access from other computers, put a TLS proxy in front.
@@ -1325,8 +1325,8 @@ goal        = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )
 `goal` is always last. It is the redacted, normalized goal as UTF-8, with every byte outside
 `[A-Za-z0-9._~-]` percent-encoded. A goal therefore cannot contain a space, `=`, a quote, a newline,
 U+0085, U+2028 or any other control or separator character, and cannot add or change a field or a
-line. U+0085 counts as whitespace when a goal is normalized, like `\r` and `\n`, and text output shows a goal on
-one line. All other fields have the fixed charsets above. Parse the whole line with the grammar; the
+line. U+0085 is not whitespace when a goal is normalized, so it appears as `%C2%85`, not as `%20`. Text output for
+people shows such a goal on one line, with a space instead. All other fields have the fixed charsets above. Parse the whole line with the grammar; the
 text after `goal=` is the goal. Example:
 
 ```python

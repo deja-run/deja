@@ -707,7 +707,7 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     }, detail);
     const rows = reports.map((report) => {
       const row = button("", () => open(report), "item");
-      row.append(badge(report.outcome), ` ${report.goal ?? "Several flows"}`, make("small", "", `${time(report.modifiedUnixMs)} · ${report.path}`));
+      row.append(badge(report.outcome), ` ${report.isCurrent ? report.goal ?? "Several flows" : "Changed since the last recorded run"}`, make("small", "", `${time(report.modifiedUnixMs)} · ${report.path}`));
       return row;
     });
     open(reports[0]);

@@ -211,10 +211,17 @@ fn a_page_of_traces_is_only_loaded_once() {
 fn junit_is_shown_as_text_and_only_for_the_selected_run() {
     let report = |id: &str| {
         json!({"id": id, "path": format!("out/{id}.xml"), "goal": format!("goal of {id}"),
-            "outcome": "passed", "passed": true, "modifiedUnixMs": 0})
+            "outcome": "passed", "passed": true, "isCurrent": true, "modifiedUnixMs": 0})
     };
     let mut page = Page::open("junit");
-    page.answer(0, &json!({"reports": [report("run a"), report("run-b")]}));
+    page.answer(
+        0,
+        &json!({"reports": [report("run a"), report("run-b"), {
+        "id": "run-c", "path": "out/run-c.xml", "goal": null, "outcome": "unknown", "passed": null,
+        "isCurrent": false, "modifiedUnixMs": 0}]}),
+    );
+    assert!(page.text().contains("Changed since the last recorded run"));
+    assert!(!page.text().contains("Several flows"));
     page.run("all(view()).filter((element) => element.className === 'item')[1].click(); null");
     assert_eq!(
         page.urls(),

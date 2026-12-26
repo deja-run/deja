@@ -19,7 +19,7 @@ clean_path() {
     dir="$(command -v "$tool" || true)"
     if [[ -n "$dir" ]]; then ln -sf "$dir" "$bin/$tool"; fi
   done
-  for tool in maestro java bun node npx playwright; do
+  for tool in maestro java bun bunx node nodejs npx npm playwright; do
     if PATH="$bin" command -v "$tool" >/dev/null 2>&1; then
       echo "clean-path: $tool is still on the PATH" >&2
       return 1

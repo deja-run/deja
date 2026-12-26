@@ -20,7 +20,14 @@ use serde_json::Value;
 #[path = "support/parity.rs"]
 mod parity;
 
-const SANITIZED_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(unix)]
+use parity::clean_path;
+
+#[cfg(not(unix))]
+fn clean_path() -> &'static str {
+    ""
+}
+
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'";
 
 struct TempDirGuard {
@@ -224,7 +231,7 @@ fn run_deja(ws: &Path, tmp_dir: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
     cmd.current_dir(ws)
         .args(args)
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", clean_path())
         .env("TMPDIR", tmp_dir)
         .env("DEJA_NO_DAEMON", "1")
         .env_remove("DEJA_MAESTRO")
@@ -249,7 +256,7 @@ fn run_deja_with_daemon(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
     cmd.current_dir(ws)
         .args(args)
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", clean_path())
         .env("TMPDIR", tmp_dir)
         .env("DEJA_DAEMON_DIR", daemon_dir)
         .env_remove("DEJA_NO_DAEMON")
@@ -269,10 +276,10 @@ fn run_deja_with_daemon(
 #[ignore = "requires live local Chromium / Google Chrome binary"]
 fn live_web_cli_end_to_end_lifecycle_without_maestro_node_or_playwright() {
     // Confirm Maestro, Node, and Playwright are absent on the sanitized PATH.
-    for tool in ["maestro", "node", "playwright"] {
+    for tool in ["maestro", "java", "bun", "node", "playwright"] {
         let which = Command::new("/usr/bin/which")
             .arg(tool)
-            .env("PATH", SANITIZED_SYSTEM_PATH)
+            .env("PATH", clean_path())
             .output()
             .expect("which");
         assert!(
@@ -615,7 +622,7 @@ async fn live_web_dom_ancestor_opacity_and_clipped_visible_frame_in_chromium() {
     });
 
     let mut env = BTreeMap::new();
-    env.insert("PATH".to_string(), SANITIZED_SYSTEM_PATH.to_string());
+    env.insert("PATH".to_string(), clean_path().to_string());
     if let Ok(c) = std::env::var("DEJA_CHROME") {
         env.insert("DEJA_CHROME".to_string(), c);
     }
@@ -803,7 +810,7 @@ async fn live_web_typed_text_is_only_ever_a_value() {
     let server = FixtureWebServer::start(ws.path().to_path_buf(), "WC-1001");
     let url = format!("http://127.0.0.1:{}/", server.port());
 
-    let mut env = BTreeMap::from([("PATH".to_string(), SANITIZED_SYSTEM_PATH.to_string())]);
+    let mut env = BTreeMap::from([("PATH".to_string(), clean_path().to_string())]);
     for name in ["DEJA_CHROME", "CHROME_PATH"] {
         if let Ok(path) = std::env::var(name) {
             env.insert(name.to_string(), path);
@@ -1262,7 +1269,6 @@ fn live_web_replays_and_breaks_the_network_without_a_server() {
 fn live_web_parity_suite() {
     let ws = TempDirGuard::new("parity-ws");
     let isolated_tmp = TempDirGuard::new("parity-tmp");
-    let bin = TempDirGuard::new("parity-bin");
     let public = ws.path().join("public");
     fs::create_dir_all(&public).unwrap();
     for file in fs::read_dir(parity::fixture_dir().join("web"))
@@ -1274,7 +1280,7 @@ fn live_web_parity_suite() {
     let server = FixtureWebServer::start(public.clone(), "WC-1001");
     let origin = format!("http://127.0.0.1:{}", server.port());
     let mut env = vec![
-        ("PATH".to_string(), parity::clean_path(bin.path())),
+        ("PATH".to_string(), clean_path().to_string()),
         (
             "TMPDIR".to_string(),
             isolated_tmp.path().to_str().unwrap().to_string(),

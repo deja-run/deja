@@ -1,5 +1,5 @@
 //! Live iOS Simulator E2E test exercising the real `deja` CLI binary end-to-end with
-//! minimal `PATH=/usr/bin:/bin:/usr/sbin:/sbin` (zero Maestro, Bun, or Java).
+//! clean `PATH` of system tools (zero Maestro, Bun, Node or Java).
 //!
 //! Run explicitly with a dedicated temporary simulator UDID:
 //! `DEJA_IOS_TEST_UDID=<UDID> cargo test --locked --offline -p deja-cli --test ios_cli_e2e -- --ignored --nocapture`
@@ -16,8 +16,6 @@ use serde_json::{Value, json};
 
 #[path = "support/parity.rs"]
 mod parity;
-
-const SANITIZED_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 struct TempDirGuard {
     path: PathBuf,
@@ -93,7 +91,7 @@ fn build_fixture_app(derived_data: &Path) -> PathBuf {
         ])
         .arg(derived_data)
         .args(["CODE_SIGNING_ALLOWED=NO", "build"])
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", parity::clean_path())
         .stdin(Stdio::null());
     let output = cmd.output().expect("spawn xcodebuild for DejaFixture");
     assert!(
@@ -114,7 +112,7 @@ fn run_deja(ws: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
     cmd.current_dir(ws)
         .args(args)
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", parity::clean_path())
         .env_remove("DEJA_MAESTRO")
         .env_remove("DEJA_DEVICE");
     cmd.output().expect("spawn deja binary")
@@ -125,16 +123,18 @@ fn run_deja(ws: &Path, args: &[&str]) -> std::process::Output {
 fn live_ios_cli_end_to_end_lifecycle_without_maestro_or_java() {
     let udid = require_test_udid();
 
-    // Confirm `maestro` is not on the minimal PATH used for every CLI invocation.
-    let which = Command::new("/usr/bin/which")
-        .arg("maestro")
-        .env("PATH", SANITIZED_SYSTEM_PATH)
-        .output()
-        .expect("which maestro");
-    assert!(
-        !which.status.success(),
-        "maestro must not exist on sanitized PATH"
-    );
+    // Confirm that Maestro and Java are not on the clean PATH used for every CLI invocation.
+    for tool in ["maestro", "java", "bun", "node"] {
+        let which = Command::new("/usr/bin/which")
+            .arg(tool)
+            .env("PATH", parity::clean_path())
+            .output()
+            .expect("which");
+        assert!(
+            !which.status.success(),
+            "{tool} must not exist on the clean PATH"
+        );
+    }
 
     let derived = TempDirGuard::new("derived");
     let app_path = build_fixture_app(derived.path());
@@ -339,7 +339,7 @@ fn build_parity_app(app: &Path) {
         .args(["-target", &format!("{arch}-apple-ios17.0-simulator"), "-o"])
         .arg(app.join("Parity"))
         .arg(source.join("ParityApp.swift"))
-        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .env("PATH", parity::clean_path())
         .output()
         .expect("spawn swiftc");
     assert!(
@@ -367,7 +367,6 @@ fn live_ios_parity_suite() {
 
     let udid = require_test_udid();
     let ws = TempDirGuard::new("parity-ws");
-    let bin = TempDirGuard::new("parity-bin");
     // Short, because the path of a socket may only have 104 bytes.
     let daemon = DaemonGuard(PathBuf::from(format!("/tmp/dj-ip-{}", std::process::id())));
     let app = ws.path().join("build/Parity.app");
@@ -405,7 +404,7 @@ fn live_ios_parity_suite() {
     parity::Parity {
         ws: ws.path(),
         env: vec![
-            ("PATH".to_string(), parity::clean_path(bin.path())),
+            ("PATH".to_string(), parity::clean_path().to_string()),
             (
                 "DEJA_DAEMON_DIR".to_string(),
                 daemon.0.to_str().unwrap().to_string(),

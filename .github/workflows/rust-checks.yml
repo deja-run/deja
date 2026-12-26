@@ -89,8 +89,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Fetch locked dependencies for all targets
         run: cargo fetch --locked
-      # Google Chrome is part of the runner image. Maestro, Java, Node and Bun are kept off the PATH.
+      # The runner image has Google Chrome, and also a bare Chromium build that Déjà would find first. Ubuntu
+      # only lets the installed Google Chrome use its sandbox; the other one exits with "No usable sandbox!".
+      # Maestro, Java, Node and Bun are kept off the PATH.
       - name: Run live E2E and parity tests in headless Chrome
+        env:
+          DEJA_CHROME: /usr/bin/google-chrome
         run: scripts/verify-web-live.sh
 
   macos:

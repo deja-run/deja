@@ -27,6 +27,23 @@ pub(super) enum Refusal {
     NotFound,
 }
 
+/// A JUnit file as it is now, which may not be as the run that recorded it left it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Junit {
+    pub(super) xml: String,
+    pub(super) modified: SystemTime,
+}
+
+impl Junit {
+    /// Whether no test case failed, had an error or was skipped. `<` is always escaped in text and
+    /// attributes, so these can only be elements.
+    pub(super) fn passed(&self) -> bool {
+        !["<failure", "<error", "<skipped"]
+            .iter()
+            .any(|element| self.xml.contains(element))
+    }
+}
+
 /// The `.deja` directory of a workspace. It may not exist yet.
 pub(super) struct DejaDir {
     root: PathBuf,
@@ -127,10 +144,20 @@ impl DejaDir {
 
     /// The contents of a file. Larger ones than `max_bytes` are refused.
     fn read(&self, relative: &str, max_bytes: u64) -> Result<Vec<u8>, Refusal> {
+        Ok(self.read_with_time(relative, max_bytes)?.0)
+    }
+
+    /// Like [`Self::read`], with the time when that same file was last written.
+    fn read_with_time(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, SystemTime), Refusal> {
         let path = self.resolve(relative)?;
         let file = self.open_resolved(relative, &path)?;
-        let len = file.metadata().map_err(|_| Refusal::Forbidden)?.len();
-        read_bounded(file, len, max_bytes)
+        let meta = file.metadata().map_err(|_| Refusal::Forbidden)?;
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        Ok((read_bounded(file, meta.len(), max_bytes)?, modified))
     }
 
     /// The contents of a JSON file.
@@ -197,7 +224,7 @@ impl DejaDir {
 
     /// The JUnit file that a run report recorded as `recorded`, a path relative to the workspace. It
     /// may be outside `.deja/`, so callers must never pass a path that a client sent.
-    pub(super) fn read_junit(&self, recorded: &str) -> Result<String, Refusal> {
+    pub(super) fn read_junit(&self, recorded: &str) -> Result<Junit, Refusal> {
         if !is_junit_path(recorded) {
             return Err(Refusal::Forbidden);
         }
@@ -205,10 +232,10 @@ impl DejaDir {
         let workspace = Self {
             root: fs::canonicalize(workspace).map_err(|_| Refusal::NotFound)?,
         };
-        let xml = String::from_utf8(workspace.read(recorded, MAX_JUNIT_BYTES)?)
-            .map_err(|_| Refusal::Forbidden)?;
+        let (bytes, modified) = workspace.read_with_time(recorded, MAX_JUNIT_BYTES)?;
+        let xml = String::from_utf8(bytes).map_err(|_| Refusal::Forbidden)?;
         if is_junit(&xml) {
-            Ok(xml)
+            Ok(Junit { xml, modified })
         } else {
             Err(Refusal::Forbidden)
         }
@@ -406,7 +433,7 @@ mod tests {
         huge.set_len(MAX_JUNIT_BYTES + 1).unwrap();
 
         let files = DejaDir::new(&ws.0.join("ws"));
-        assert_eq!(files.read_junit("out/junit.xml").unwrap(), XML);
+        assert_eq!(files.read_junit("out/junit.xml").unwrap().xml, XML);
         assert!(files.read_junit("junit.XML").is_ok());
         let absolute = ws.0.join("ws/out/junit.xml");
         for path in [

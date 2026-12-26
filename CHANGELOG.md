@@ -13,11 +13,10 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 ### Changed
 
 - CI also runs on macOS for changes to the CLI, flow, store, core, MCP and explore crates.
-- U+0085 (NEXT LINE) counts as whitespace in goals, like `\r` and `\n`. A goal that was remembered with this character has to be remembered again; the rest of its store stays valid.
 
 ### Fixed
 
-- A goal with a line break or control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
+- A goal with a line break, U+0085 or another control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
 - The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
 
 ## [0.5.0] - 2026-12-26

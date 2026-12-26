@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, ExplorationDetails, RepairProvenance, StoredFlowFile, WalkOrigin,
-    check_manifest_flow_path, cmp_utf16, is_stored_goal_key, read_stored_flow_files,
+    check_manifest_flow_path, cmp_utf16, normalize_goal, read_stored_flow_files,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -876,7 +876,10 @@ fn upgrade_legacy_sqlite_to_v5(conn: &mut Connection, old_version: u32) -> Resul
                 closure_sha256,
             ) = item?;
 
-            if !is_stored_goal_key(&goal, &goal_key)
+            let norm = normalize_goal(&goal).map_err(|_| {
+                StoreError::InvalidWalkMemory("legacy walk has empty goal".to_string())
+            })?;
+            if norm.key != goal_key
                 || !is_non_empty(&app_id)
                 || !is_non_empty(&platform)
                 || flow_schema_version != DEFAULT_FLOW_SCHEMA_VERSION

@@ -14,6 +14,7 @@ pull requests, and manual dispatch with read-only repository permissions:
 - **Live Web E2E always runs**, in a job of its own on `ubuntu-latest`. It runs
   [`scripts/verify-web-live.sh`](../scripts/verify-web-live.sh): the ignored tests of `web_cli_e2e`, in the headless
   Google Chrome of the runner image, with no Maestro, Java, Node or Bun on the `PATH`.
+  `DEJA_CHROME` names that browser, because the bare Chromium build in the image cannot use the sandbox of Ubuntu.
 
 The Ubuntu job checks out the exact commit, installs the stable Rust toolchain (`rustfmt`, `clippy`),
 and runs the commands below. The macOS job leaves out `cargo fmt` and `deja-repo-check`, whose results do not

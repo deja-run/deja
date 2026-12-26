@@ -422,8 +422,9 @@ impl Api {
         Some((head, path))
     }
 
-    /// The newest JUnit files. Runs overwrite them, so each file is listed once, with the last run that
-    /// wrote it.
+    /// The newest JUnit files that can be shown. Runs overwrite them, so each file is listed once, with
+    /// the last run that recorded it. A command that fails early replaces the file without a run report.
+    /// Then nobody knows which run the file is from, and it gets no goal and the outcome `unknown`.
     fn junit_reports(&self) -> Value {
         let mut reports: Vec<(SystemTime, String)> = self
             .files
@@ -442,19 +443,25 @@ impl Api {
         let listed: Vec<Value> = reports
             .iter()
             .take(MAX_SEARCHED_REPORTS)
-            .filter_map(|(modified, id)| {
+            .filter_map(|(reported, id)| {
                 let (head, path) = self.junit_report(id)?;
-                let modified = modified.duration_since(UNIX_EPOCH);
-                seen.insert(path.clone()).then(|| {
-                    json!({
-                        "id": id,
-                        "path": path,
-                        "goal": head.identity.map(|identity| identity.goal),
-                        "outcome": head.outcome,
-                        "passed": head.passed,
-                        "modifiedUnixMs": modified.map_or(0, |time| time.as_millis() as u64),
-                    })
-                })
+                if !seen.insert(path.clone()) {
+                    return None;
+                }
+                let junit = self.files.read_junit(&path).ok()?;
+                // A run writes its report after the JUnit file.
+                let is_current = junit.modified <= *reported && junit.passed() == head.passed;
+                let head = is_current.then_some(head);
+                let modified = junit.modified.duration_since(UNIX_EPOCH);
+                Some(json!({
+                    "id": id,
+                    "path": path,
+                    "isCurrent": is_current,
+                    "outcome": head.as_ref().map_or("unknown", |head| head.outcome.as_str()),
+                    "passed": head.as_ref().map(|head| head.passed),
+                    "goal": head.and_then(|head| head.identity).map(|identity| identity.goal),
+                    "modifiedUnixMs": modified.map_or(0, |time| time.as_millis() as u64),
+                }))
             })
             .take(MAX_JUNIT_REPORTS)
             .collect();
@@ -468,7 +475,7 @@ impl Api {
             return Err(Refusal::Invalid.into());
         }
         let (_, path) = self.junit_report(id).ok_or(Refusal::NotFound)?;
-        let xml = self.files.read_junit(&path)?;
+        let xml = self.files.read_junit(&path)?.xml;
         // With the current config, and also for text that is escaped as XML.
         let redaction = &self.redaction;
         let xml = redact_junit_with_redactors(&xml, &redaction.redactor, &redaction.provider);

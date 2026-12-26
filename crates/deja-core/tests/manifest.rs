@@ -11,8 +11,8 @@ use deja_core::{
     RunCommand, RunOutcome, RunResult, StoredValidation, StoredWalk, WALK_MANIFEST_VERSION,
     WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity, WalkManifest, WalkOrigin,
     WalkValidation, check_manifest_flow_path, empty_walk_manifest, evaluate_gate_from_records,
-    gate_passed, is_stored_goal_key, manifest_walk_key, normalize_goal, parse_walk_manifest,
-    serialize_walk_manifest, single_line,
+    gate_passed, manifest_walk_key, normalize_goal, parse_walk_manifest, serialize_walk_manifest,
+    single_line,
 };
 use serde_json::{Number, json};
 
@@ -225,6 +225,24 @@ fn refuses_unsafe_flow_paths() {
     }
 }
 
+/// Manifests of v1 can have both goals, so they must not become duplicates of each other.
+#[test]
+fn goals_that_differ_only_in_u0085_are_two_entries_of_a_v1_manifest() {
+    let walk = |goal: &str| ManifestWalk {
+        goal: goal.into(),
+        ..sample_walk()
+    };
+    let walks = [walk("a b"), walk("a\u{0085}b")]; // Sorted, as when serialized.
+    assert_ne!(
+        manifest_walk_key(&walks[0]).unwrap(),
+        manifest_walk_key(&walks[1]).unwrap()
+    );
+    let parsed = parse_walk_manifest(&manifest_json(json!(walks))).unwrap();
+    assert_eq!(parsed.walks.len(), 2);
+    let text = serialize_walk_manifest(&parsed).unwrap();
+    assert_eq!(parse_walk_manifest(&text).unwrap(), parsed);
+}
+
 #[test]
 fn refuses_machine_data_control_chars_bad_hashes_duplicates_and_deja38_n4_collisions() {
     let base = serde_json::to_value(sample_walk()).unwrap();
@@ -420,22 +438,11 @@ fn contracts_normalize_goal_serde_and_gate_evaluation() {
         Err(CoreError::EmptyGoal)
     ));
 
-    // U+0085 NEXT LINE is whitespace as well, although ECMAScript does not count it.
-    let nel = normalize_goal("\u{0085}a\u{0085}\r\n\u{0085}b\u{0085}").expect("nel goal");
-    assert_eq!(nel.text, "a\u{0085}\r\n\u{0085}b");
-    assert_eq!(nel.key, "a b");
-    assert!(matches!(
-        normalize_goal("\u{0085} \n"),
-        Err(CoreError::EmptyGoal)
-    ));
-    // Keys of earlier releases kept it, and are still accepted from a store.
-    for key in ["a b", "a\u{0085}b"] {
-        assert!(is_stored_goal_key("A\u{0085}b", key), "{key:?}");
-    }
-    assert!(is_stored_goal_key("\u{0085}", "\u{0085}"));
-    for (goal, key) in [("a\u{0085}b", "ab"), ("a b", "a\u{0085}b"), (" ", "")] {
-        assert!(!is_stored_goal_key(goal, key), "{goal:?} {key:?}");
-    }
+    // Exact ECMAScript whitespace: U+0085 NEXT LINE is NOT whitespace, while U+00A0/U+2028/U+3000/FEFF are.
+    let nel = normalize_goal("a\u{0085}b").expect("nel goal");
+    assert_eq!(nel.text, "a\u{0085}b");
+    assert_eq!(nel.key, "a\u{0085}b");
+    // Only text for people is put on one line.
     assert_eq!(
         single_line("\u{0085}a\r\nb\u{0085}c\u{2028}d\u{2029}e\u{1b}[2Kf\u{0b}g\n"),
         "a b c d e [2Kf g"

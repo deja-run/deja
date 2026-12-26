@@ -767,13 +767,15 @@ fn junit_files_are_only_read_from_the_path_that_a_report_recorded() {
         .map(|report| report["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids[0], "run-new", "{list:#}");
-    // Listed once per file, and not if the path alone rules it out.
+    // Listed once per file, and only if it can be shown.
     for id in [
         "run-old",
         "latest",
         "run-absolute",
         "run-parent",
         "run-config",
+        "run-link",
+        "run-notes",
     ] {
         assert!(!ids.contains(&id), "{id}: {list:#}");
     }
@@ -818,6 +820,81 @@ fn junit_files_are_only_read_from_the_path_that_a_report_recorded() {
     }
 }
 
+/// A command that fails early replaces the JUnit file and writes no run report. The file must not get
+/// the result of the run before.
+#[test]
+fn a_junit_file_that_was_replaced_or_deleted_does_not_keep_its_old_result() {
+    let ws = Ws::empty("junit-stale");
+    let passed = "<testsuites><testsuite><testcase status=\"SUCCESS\"/></testsuite></testsuites>";
+    let failed = "<testsuites><testsuite><testcase status=\"ERROR\"><failure message=\"m\"/></testcase></testsuite></testsuites>";
+    let start = SystemTime::now() - Duration::from_secs(1000);
+    let write = |path: &str, text: &str, seconds: u64| {
+        ws.write(path, text);
+        fs::File::options()
+            .write(true)
+            .open(ws.0.join(path))
+            .unwrap()
+            .set_modified(start + Duration::from_secs(seconds))
+            .unwrap();
+    };
+    let report = |id: &str, passed: bool, seconds: u64| {
+        let outcome = if passed { "passed" } else { "failed" };
+        let report = json!({
+            "outcome": outcome, "passed": passed, "identity": {"goal": id},
+            "artifacts": [{"kind": "junit", "path": format!("out/{id}.xml")}],
+        });
+        let path = format!(".deja/reports/{id}.json");
+        write(&path, &report.to_string(), seconds);
+    };
+    // More deleted files than the list can hold, all newer than the others.
+    for index in 0..60 {
+        report(&format!("deleted-{index}"), true, 100 + index);
+    }
+    for (id, passes, xml, written) in [
+        ("good", true, passed, 9),
+        ("bad", false, failed, 9),
+        ("replaced", true, failed, 11),
+        ("replaced-by-a-pass", true, passed, 11),
+        ("same-time", true, failed, 10),
+    ] {
+        report(id, passes, 10);
+        write(&format!("out/{id}.xml"), xml, written);
+    }
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let mut found: Vec<Value> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| {
+            json!([
+                report["id"],
+                report["goal"],
+                report["outcome"],
+                report["passed"],
+                report["isCurrent"]
+            ])
+        })
+        .collect();
+    found.sort_by_key(|row| row[0].to_string());
+    assert_eq!(
+        json!(found),
+        json!([
+            ["bad", "bad", "failed", false, true],
+            ["good", "good", "passed", true, true],
+            ["replaced", null, "unknown", null, false],
+            ["replaced-by-a-pass", null, "unknown", null, false],
+            ["same-time", null, "unknown", null, false],
+        ])
+    );
+    for listed in list["reports"].as_array().unwrap() {
+        let id = listed["id"].as_str().unwrap();
+        assert_eq!(server.get(&format!("/api/junit/{id}")).status, 200, "{id}");
+    }
+    assert_eq!(server.get("/api/junit/deleted-0").status, 404);
+}
+
 /// The real path from `--junit` to the dashboard.
 #[test]
 fn junit_of_a_real_run_can_be_viewed() {
@@ -841,6 +918,7 @@ fn junit_of_a_real_run_can_be_viewed() {
     let report = &list["reports"][0];
     assert_eq!(report["path"], "out/junit.xml", "{list:#}");
     assert_eq!(report["goal"], "not remembered");
+    assert_eq!(report["isCurrent"], true, "{list:#}");
     let id = report["id"].as_str().unwrap();
     let xml = server.get(&format!("/api/junit/{id}")).json()["xml"].clone();
     assert_eq!(
