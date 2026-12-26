@@ -4,9 +4,14 @@
 //! absolute form, can be recorded, replayed and faulted. A `CONNECT` tunnel carries encrypted traffic
 //! that the proxy cannot read, so a recording passes it on without storing it, and a replay refuses it.
 //!
+//! With a [`CertAuthority`], the proxy ends the encryption of such a tunnel itself, with a certificate
+//! that only clients accept that trust this CA. The requests inside are then handled like all others.
+//! The connection to the server is a new one, and its certificate is checked as usual.
+//!
 //! A replay never opens a connection to a server: what is not in the cassette gets a `502`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -17,26 +22,32 @@ use deja_core::network::{is_token, path_and_query};
 use deja_core::{
     CassetteEntry, CassetteRedactor, CassetteRequest, Exchange, FaultAction, FaultRule,
     MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES, NetworkCassette, match_cassette_entry,
-    match_fault_rule,
 };
 use deja_store::now_iso8601;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_util::sync::CancellationToken;
 
 use crate::fs_safe::{
     FileIdentity, ensure_confined_parent_dir, read_to_string_nofollow_bounded,
     write_atomic_nofollow_excl_with_mode, write_new_confined_with_mode,
 };
+use crate::net_ca::CertAuthority;
 use crate::output::RedactionContext;
 
 /// Tells flows and apps the address of the proxy.
 pub const NET_PROXY_ENV: &str = "DEJA_NET_PROXY";
+/// The same address, under the name that says what it is.
+pub const NET_PROXY_URL_ENV: &str = "DEJA_NET_PROXY_URL";
+/// Tells the browser driver which CA to trust, as the base64 SHA-256 of its public key.
+pub const NET_CA_SPKI_ENV: &str = "DEJA_NET_CA_SPKI";
 /// Response header that says what the proxy did when an answer is not simply the server's.
 pub const DIAGNOSTIC_HEADER: &str = "X-Deja-Net";
 
@@ -47,10 +58,12 @@ const MAX_RECORDED_BYTES: usize = 64 * 1024 * 1024;
 /// Base64 of [`MAX_RECORDED_BYTES`], with room for the headers.
 const MAX_CASSETTE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 512;
-/// How many missed requests are remembered for the report.
+/// How many missed requests, and how many hosts, are remembered for the report.
 const MAX_LISTED_MISSES: usize = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// For the client's part of the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long open requests may take to finish when the proxy stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -67,6 +80,88 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// The first byte of every TLS connection.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+/// A fault rule that can be limited to one server: `POST:https://api.example.com/checkout=503`.
+/// Without a server it is a plain [`FaultRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetFault {
+    /// Scheme, host and port, without a path.
+    server: Option<Url>,
+    rule: FaultRule,
+}
+
+impl NetFault {
+    /// The rule behind `--offline`.
+    #[must_use]
+    pub fn offline() -> Self {
+        FaultRule::offline().into()
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let parse = |rule: &str| FaultRule::parse(rule).map_err(|err| err.to_string());
+        // A path always starts with `/` or `*`, so a scheme there cannot mean anything else.
+        let target = raw.split_once(':').and_then(|(method, target)| {
+            let (scheme, rest) = target.split_once("://")?;
+            matches!(scheme, "http" | "https").then_some((method, scheme, rest))
+        });
+        let Some((method, scheme, rest)) = target else {
+            return parse(raw).map(Into::into);
+        };
+        let invalid =
+            || format!("invalid fault rule {raw:?}: use METHOD:https://HOST/PATH_GLOB=ACTION");
+        let (host, path) = rest.split_at(rest.find('/').ok_or_else(invalid)?);
+        let server = Url::parse(&format!("{scheme}://{host}/"))
+            .ok()
+            .filter(|url| {
+                let has_glob = url.host_str().is_none_or(|host| host.contains('*'));
+                !has_glob && !host.contains(['@', '?', '#', '\\'])
+            })
+            .ok_or_else(invalid)?;
+        // `/*` is everything on that server. As `*`, it also covers tunnels.
+        let path = match path.strip_prefix("/*=") {
+            Some(action) => format!("*={action}"),
+            None => path.to_string(),
+        };
+        Ok(Self {
+            server: Some(server),
+            rule: parse(&format!("{method}:{path}"))?,
+        })
+    }
+
+    fn is_for(&self, url: Option<&Url>) -> bool {
+        self.server
+            .as_ref()
+            .is_none_or(|server| url.is_some_and(|url| url.origin() == server.origin()))
+    }
+
+    fn matches(&self, method: &str, url: Option<&Url>, path_and_query: &str) -> bool {
+        self.is_for(url) && self.rule.matches(method, path_and_query)
+    }
+
+    /// Whether the rule applies to a tunnel to `server`, whose requests nobody can see.
+    fn matches_tunnel(&self, server: Option<&Url>) -> bool {
+        self.is_for(server) && self.rule.matches_everything()
+    }
+}
+
+impl From<FaultRule> for NetFault {
+    fn from(rule: FaultRule) -> Self {
+        Self { server: None, rule }
+    }
+}
+
+impl fmt::Display for NetFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(server) = &self.server {
+            write!(f, "[{server}] ")?;
+        }
+        self.rule.fmt(f)
+    }
+}
+
 /// Where answers come from when no fault rule gives one.
 #[derive(Debug, Clone)]
 pub enum NetMode {
@@ -81,10 +176,15 @@ pub enum NetMode {
 #[derive(Debug, Clone)]
 pub struct NetProxyOptions {
     pub mode: NetMode,
-    pub faults: Vec<FaultRule>,
+    /// The first rule that matches a request wins.
+    pub faults: Vec<NetFault>,
     /// `0` picks a free port.
     pub port: u16,
     pub redaction: RedactionContext,
+    /// Reads HTTPS with certificates of this CA. `None` passes tunnels on unread.
+    pub ca: Option<Arc<CertAuthority>>,
+    /// Certificates that servers may use besides the ones that this computer trusts.
+    pub server_roots: Vec<CertificateDer<'static>>,
 }
 
 /// What the proxy did.
@@ -107,6 +207,8 @@ pub struct NetStats {
     pub encoded: u64,
     /// Requests that the server did not answer.
     pub upstream_errors: u64,
+    /// HTTPS connections that the client gave up, mostly because it does not trust the CA.
+    pub tls_failed: u64,
 }
 
 /// Everything a stopped proxy leaves behind.
@@ -115,11 +217,15 @@ pub struct NetOutcome {
     pub stats: NetStats,
     /// The first requests that were not in the cassette, redacted.
     pub misses: Vec<String>,
+    /// The first hosts for which a client gave up an HTTPS connection.
+    pub untrusted_hosts: Vec<String>,
+    /// Whether the proxy had a CA to read HTTPS with.
+    pub reads_https: bool,
     /// The recording, in [`NetMode::Record`].
     pub cassette: Option<NetworkCassette>,
 }
 
-/// A running proxy.
+/// A running proxy. [`NetProxy::stop`] ends it properly. Dropping it closes the port too, a moment later.
 #[derive(Debug)]
 pub struct NetProxy {
     addr: SocketAddr,
@@ -131,9 +237,10 @@ pub struct NetProxy {
 #[derive(Debug)]
 struct Shared {
     mode: NetMode,
-    faults: Vec<FaultRule>,
+    faults: Vec<NetFault>,
     port: u16,
     redaction: RedactionContext,
+    ca: Option<Arc<CertAuthority>>,
     client: Client,
     /// How long a server may pause in the middle of an answer to a recording.
     idle_timeout: Duration,
@@ -144,6 +251,7 @@ struct Shared {
 struct State {
     stats: NetStats,
     misses: Vec<String>,
+    untrusted_hosts: Vec<String>,
     /// Recorded entries with the position in which their request arrived.
     recorded: Vec<(u64, CassetteEntry)>,
     recorded_bytes: usize,
@@ -159,7 +267,12 @@ impl NetProxy {
     async fn start_with(options: NetProxyOptions, idle_timeout: Duration) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).await?;
         let addr = listener.local_addr()?;
+        let mut server_roots = Vec::with_capacity(options.server_roots.len());
+        for root in &options.server_roots {
+            server_roots.push(reqwest::Certificate::from_der(root).map_err(io::Error::other)?);
+        }
         let client = Client::builder()
+            .tls_certs_merge(server_roots)
             // This is the proxy. One from the environment could even be this one.
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -172,6 +285,7 @@ impl NetProxy {
             faults: options.faults,
             port: addr.port(),
             redaction: options.redaction,
+            ca: options.ca,
             client,
             idle_timeout,
             state: Mutex::default(),
@@ -191,10 +305,15 @@ impl NetProxy {
         format!("http://{}", self.addr)
     }
 
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
     /// Finishes open requests, for a short time, and returns what happened.
-    pub async fn stop(self) -> NetOutcome {
+    pub async fn stop(mut self) -> NetOutcome {
         self.stop.cancel();
-        let _ = self.accepting.await;
+        let _ = (&mut self.accepting).await;
         let mut state = self.shared.state();
         let mut recorded = std::mem::take(&mut state.recorded);
         recorded.sort_by_key(|(position, _)| *position);
@@ -202,9 +321,18 @@ impl NetProxy {
         NetOutcome {
             stats: state.stats,
             misses: std::mem::take(&mut state.misses),
+            untrusted_hosts: std::mem::take(&mut state.untrusted_hosts),
+            reads_https: self.shared.ca.is_some(),
             cassette: matches!(self.shared.mode, NetMode::Record)
                 .then(|| NetworkCassette::new(now_iso8601(), entries)),
         }
+    }
+}
+
+/// A task goes on when its handle is dropped, so it has to be told.
+impl Drop for NetProxy {
+    fn drop(&mut self) {
+        self.stop.cancel();
     }
 }
 
@@ -327,40 +455,133 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>, stop: CancellationTo
     connections.shutdown().await;
 }
 
-type Connection = BufReader<TcpStream>;
+/// A TCP connection, or the decrypted inside of one.
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+type Connection = BufReader<Box<dyn Stream>>;
 
 /// Whether the connection can take another request.
 type KeepAlive = bool;
 
 async fn serve(stream: TcpStream, shared: Arc<Shared>, stop: CancellationToken) {
     let _ = stream.set_nodelay(true);
-    let mut connection = BufReader::new(stream);
+    let mut connection: Connection = BufReader::new(Box::new(stream));
+    let connect = serve_requests(&mut connection, None, &shared, &stop).await;
+    if let (Some(connect), Some(ca)) = (connect, &shared.ca) {
+        // The client is gone, or gets no answer it could read.
+        let _ = intercept(connection, &connect, ca, &shared, &stop).await;
+    }
+}
+
+/// Answers requests until the connection ends. `server` is set inside a decrypted tunnel. Returns a
+/// `CONNECT` that is to be decrypted.
+async fn serve_requests(
+    connection: &mut Connection,
+    server: Option<&Url>,
+    shared: &Shared,
+    stop: &CancellationToken,
+) -> Option<Request> {
     loop {
         let request = tokio::select! {
             biased;
-            () = stop.cancelled() => return,
-            request = read_request(&mut connection) => request,
+            () = stop.cancelled() => return None,
+            request = read_request(connection) => request,
         };
         let request = match request {
             Ok(Some(request)) => request,
-            Ok(None) | Err(RequestError::Io) => return,
+            Ok(None) | Err(RequestError::Io) => return None,
             Err(RequestError::Refused(status, reason)) => {
                 let _ = Answer::diagnostic(status, "bad-request", reason)
-                    .send(&mut connection, false, false)
+                    .send(connection, false, false)
                     .await;
                 // Unread data would make the system reset the connection and drop the answer.
                 let _ = connection.get_mut().shutdown().await;
                 let mut sink = tokio::io::sink();
-                let drain = tokio::io::copy(&mut connection, &mut sink);
+                let drain = tokio::io::copy(connection, &mut sink);
                 let _ = tokio::time::timeout(Duration::from_millis(500), drain).await;
-                return;
+                return None;
             }
         };
-        match shared.handle(&mut connection, &request).await {
+        if request.method == "CONNECT" && server.is_none() && shared.ca.is_some() {
+            return Some(request);
+        }
+        match shared.handle(connection, &request, server).await {
             Ok(true) if request.keep_alive => {}
-            _ => return,
+            Ok(_) => {
+                // TLS clients take an end without a goodbye for an answer that was cut off.
+                let _ = connection.get_mut().shutdown().await;
+                return None;
+            }
+            Err(_) => return None,
         }
     }
+}
+
+/// Ends the encryption of a tunnel and answers the requests in it.
+async fn intercept(
+    mut connection: Connection,
+    connect: &Request,
+    ca: &Arc<CertAuthority>,
+    shared: &Shared,
+    stop: &CancellationToken,
+) -> io::Result<()> {
+    let Some(server) = tunnel_server(&connect.target) else {
+        shared.count_request();
+        return Answer::diagnostic(
+            StatusCode::BAD_REQUEST,
+            "bad-request",
+            "`CONNECT` needs a host and a port",
+        )
+        .send(&mut connection, false, false)
+        .await
+        .map(drop);
+    };
+    connection.write_all(ESTABLISHED).await?;
+    connection.flush().await?;
+    let first = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Ok(()),
+        first = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.fill_buf()) => {
+            first??.first().copied()
+        }
+    };
+    match first {
+        // Browsers open connections that they then never use.
+        None => return Ok(()),
+        Some(TLS_HANDSHAKE_RECORD) => {}
+        // For example `ws://`, which browsers also send through a tunnel.
+        Some(_) => {
+            shared.count_request();
+            return shared
+                .tunnel(&mut connection, connect, true)
+                .await
+                .map(drop);
+        }
+    }
+    let host = server.host_str().unwrap_or_default();
+    let config = ca.server_config(host).map_err(io::Error::other)?;
+    // Goes on when the proxy stops, because a client that gives up is worth a warning.
+    let handshake = TlsAcceptor::from(config).accept(connection);
+    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+        shared.count_request();
+        shared.state().tls_failed(host);
+        return Ok(());
+    };
+    let mut connection: Connection = BufReader::new(Box::new(stream));
+    serve_requests(&mut connection, Some(&server), shared, stop).await;
+    Ok(())
+}
+
+/// The server that a `CONNECT` asks for, as an `https` URL without a path.
+fn tunnel_server(target: &str) -> Option<Url> {
+    let (host, port) = target.rsplit_once(':')?;
+    let is_plain = !host.contains(['/', '\\', '?', '#', '@']);
+    let has_port = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if !is_plain || !has_port {
+        return None;
+    }
+    Url::parse(&format!("https://{target}/")).ok()
 }
 
 #[derive(Debug)]
@@ -523,6 +744,7 @@ async fn read_body(
         connection
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await?;
+        connection.flush().await?;
     }
     let mut body = Vec::new();
     if let Some(length) = length {
@@ -670,6 +892,15 @@ fn end_to_end_headers(headers: &[(String, String)]) -> impl Iterator<Item = &(St
     })
 }
 
+/// The `Upgrade` header of a request that opens a WebSocket.
+fn websocket_upgrade(request: &Request) -> Option<&str> {
+    let is_upgrade = header(&request.headers, "connection")?
+        .split(',')
+        .any(|option| option.trim().eq_ignore_ascii_case("upgrade"));
+    header(&request.headers, "upgrade")
+        .filter(|value| is_upgrade && value.eq_ignore_ascii_case("websocket"))
+}
+
 /// Whether a `Content-Encoding` says that the body is compressed or otherwise encoded.
 fn is_encoded(headers: &[(String, String)]) -> bool {
     headers
@@ -694,21 +925,30 @@ impl Shared {
         }
     }
 
+    /// Returns the position of the request among all others.
+    fn count_request(&self) -> u64 {
+        let stats = &mut self.state().stats;
+        stats.requests += 1;
+        stats.requests
+    }
+
+    /// Answers one request. `server` is set inside a decrypted tunnel.
     async fn handle(
         &self,
         connection: &mut Connection,
         request: &Request,
+        server: Option<&Url>,
     ) -> io::Result<KeepAlive> {
-        let position = {
-            let mut state = self.state();
-            state.stats.requests += 1;
-            state.stats.requests
-        };
-        if request.method == "CONNECT" {
-            return self.tunnel(connection, request).await;
+        let position = self.count_request();
+        if request.method == "CONNECT" && server.is_none() {
+            return self.tunnel(connection, request, false).await;
         }
         let is_head = request.method == "HEAD";
-        let url = match self.target_url(request) {
+        let url = match server {
+            Some(server) => tunnelled_url(request, server).map(Some),
+            None => self.target_url(request),
+        };
+        let url = match url {
             Ok(url) => url,
             Err(reason) => {
                 return Answer::diagnostic(StatusCode::BAD_REQUEST, "bad-request", reason)
@@ -720,7 +960,11 @@ impl Shared {
             .as_ref()
             .map_or(request.target.as_str(), |url| path_and_query(url.as_str()));
 
-        let rule = match_fault_rule(&self.faults, &request.method, path);
+        let rule = self
+            .faults
+            .iter()
+            .find(|fault| fault.matches(&request.method, url.as_ref(), path))
+            .map(|fault| &fault.rule);
         if let Some(answer) = self.fault(rule).await {
             let keep_alive = request.keep_alive && !is_offline(rule);
             return answer
@@ -883,7 +1127,13 @@ impl Shared {
                 .upstream_failed(connection, request, "the method is invalid")
                 .await;
         };
+        let upgrade = websocket_upgrade(request);
         let mut upstream = self.client.request(method, url.clone());
+        if let Some(upgrade) = upgrade {
+            upstream = upstream
+                .header("connection", "Upgrade")
+                .header("upgrade", upgrade);
+        }
         for (name, value) in end_to_end_headers(&request.headers) {
             let name = name.to_ascii_lowercase();
             let is_replaced = matches!(name.as_str(), "host" | "content-length" | "expect")
@@ -902,9 +1152,12 @@ impl Shared {
         let mut response = match tokio::time::timeout(UPSTREAM_TIMEOUT, upstream.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
-                return self
-                    .upstream_failed(connection, request, "the server could not be reached")
-                    .await;
+                let reason = if url.scheme() == "https" {
+                    "the server could not be reached, or this computer does not trust its certificate"
+                } else {
+                    "the server could not be reached"
+                };
+                return self.upstream_failed(connection, request, reason).await;
             }
             Err(_) => {
                 return self
@@ -925,6 +1178,20 @@ impl Shared {
         // Before `end_to_end_headers`, because `Connection` can name any header.
         let is_encoded = is_encoded(&headers);
         let headers: Vec<_> = end_to_end_headers(&headers).cloned().collect();
+        if let Some(upgrade) = upgrade.filter(|_| status == 101) {
+            let mut upgraded = response.upgrade().await.map_err(io::Error::other)?;
+            // Messages have no place in a cassette.
+            self.state().stats.unrecorded += u64::from(is_recording);
+            let mut headers = headers;
+            headers.push(("Connection".to_string(), "Upgrade".to_string()));
+            headers.push(("Upgrade".to_string(), upgrade.to_string()));
+            connection
+                .write_all(&head(status, &headers, None, true))
+                .await?;
+            connection.flush().await?;
+            tokio::io::copy_bidirectional(connection, &mut upgraded).await?;
+            return Ok(false);
+        }
         let is_head = request.method == "HEAD";
         let has_no_body = is_head || matches!(status, 204 | 304);
         // Without a body, `Content-Encoding` only describes what another request would get.
@@ -991,10 +1258,9 @@ impl Shared {
                 match tokio::time::timeout(self.idle_timeout, response.chunk()).await {
                     Ok(chunk) => chunk,
                     Err(_) => {
-                        // The headers are sent, so only closing the connection can tell the client.
+                        // The headers are sent, so only cutting the connection can tell the client.
                         self.state().stats.upstream_errors += 1;
-                        let _ = connection.get_mut().shutdown().await;
-                        return Ok(false);
+                        return Err(ErrorKind::TimedOut.into());
                     }
                 }
             };
@@ -1047,21 +1313,32 @@ impl Shared {
         }
     }
 
-    /// Handles `CONNECT`. The proxy cannot see which paths are requested inside, so only fault rules
-    /// for all requests apply.
+    /// Passes a tunnel on unread. The proxy cannot see which paths are requested inside, so only fault
+    /// rules for all requests apply. After the client was told that the tunnel is `established`, only
+    /// closing the connection can refuse it.
     async fn tunnel(
         &self,
         connection: &mut Connection,
         request: &Request,
+        established: bool,
     ) -> io::Result<KeepAlive> {
-        let rule = self.faults.iter().find(|rule| rule.matches_everything());
-        if let Some(answer) = self.fault(rule).await {
-            return answer.send(connection, false, false).await;
-        }
-        if matches!(self.mode, NetMode::Replay(_)) {
+        let server = tunnel_server(&request.target);
+        let rule = self
+            .faults
+            .iter()
+            .find(|fault| fault.matches_tunnel(server.as_ref()))
+            .map(|fault| &fault.rule);
+        let mut refusal = self.fault(rule).await;
+        if refusal.is_none() && matches!(self.mode, NetMode::Replay(_)) {
             let target = self.redactor().url(&request.target);
             self.state().miss(format!("CONNECT {target}"));
-            return Self::miss_answer().send(connection, false, false).await;
+            refusal = Some(Self::miss_answer());
+        }
+        if let Some(refusal) = refusal {
+            if !established {
+                refusal.send(connection, false, false).await?;
+            }
+            return Ok(false);
         }
         let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&request.target)
@@ -1071,19 +1348,42 @@ impl Shared {
             TcpStream::connect(addrs.as_slice()).await
         });
         let Ok(Ok(mut upstream)) = opened.await else {
+            if established {
+                self.state().stats.upstream_errors += 1;
+                return Ok(false);
+            }
             return self
                 .upstream_failed(connection, request, "the server could not be reached")
                 .await
                 .map(|_| false);
         };
         self.state().stats.tunnelled += 1;
-        connection
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        connection.flush().await?;
+        if !established {
+            connection.write_all(ESTABLISHED).await?;
+            connection.flush().await?;
+        }
         tokio::io::copy_bidirectional(connection, &mut upstream).await?;
         Ok(false)
     }
+}
+
+/// The URL that a request inside a tunnel to `server` asks for.
+fn tunnelled_url(request: &Request, server: &Url) -> Result<Url, &'static str> {
+    if !request.target.starts_with('/') {
+        return Err("a request in a tunnel must start with a path");
+    }
+    let is_same_server = header(&request.headers, "host").is_none_or(|host| {
+        Url::parse(&format!("https://{host}/")).is_ok_and(|url| url.origin() == server.origin())
+    });
+    if !is_same_server {
+        return Err("the `Host` header names another server than `CONNECT`");
+    }
+    // Not `Url::join`: a target like `//other.example.com/` would leave the server.
+    let base = server.as_str().trim_end_matches('/');
+    let mut url =
+        Url::parse(&format!("{base}{}", request.target)).map_err(|_| "the URL is invalid")?;
+    url.set_fragment(None);
+    Ok(url)
 }
 
 impl State {
@@ -1091,6 +1391,14 @@ impl State {
         self.stats.missed += 1;
         if self.misses.len() < MAX_LISTED_MISSES && !self.misses.contains(&request) {
             self.misses.push(request);
+        }
+    }
+
+    fn tls_failed(&mut self, host: &str) {
+        self.stats.tls_failed += 1;
+        let hosts = &mut self.untrusted_hosts;
+        if hosts.len() < MAX_LISTED_MISSES && !hosts.iter().any(|known| known == host) {
+            hosts.push(host.to_string());
         }
     }
 }
@@ -1237,6 +1545,8 @@ mod tests {
             faults: Vec::new(),
             port: 0,
             redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
+            ca: None,
+            server_roots: Vec::new(),
         };
         let proxy = NetProxy::start_with(options, Duration::from_millis(100))
             .await
@@ -1256,5 +1566,34 @@ mod tests {
         assert_eq!(outcome.stats.upstream_errors, 1);
         assert!(outcome.cassette.unwrap().entries.is_empty());
         stalled.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_proxy_closes_its_port() {
+        let proxy = NetProxy::start(NetProxyOptions {
+            mode: NetMode::Passthrough,
+            faults: Vec::new(),
+            port: 0,
+            redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
+            ca: None,
+            server_roots: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let port = proxy.port();
+        let shared = Arc::downgrade(&proxy.shared);
+        let mut open = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        drop(proxy);
+        let closed = async {
+            // An open connection ends too.
+            let _ = open.read(&mut [0]).await;
+            while shared.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the task has to end");
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
 }

@@ -164,6 +164,8 @@ pub enum Commands {
 
 /// Network flags of `deja run` and `deja test`.
 #[derive(Debug, Clone, Default, Args)]
+#[command(group = clap::ArgGroup::new("net_work").multiple(true)
+    .args(["record_net", "replay_net", "net_fault", "offline"]))]
 pub struct NetFlags {
     /// Record the app's HTTP traffic to this cassette (`.json`, inside the workspace).
     #[arg(long, value_name = "CASSETTE", conflicts_with = "replay_net")]
@@ -174,13 +176,30 @@ pub struct NetFlags {
     pub replay_net: Option<PathBuf>,
 
     /// Break matching requests (repeatable; the first match wins): `POST:/api/checkout=503`,
-    /// `GET:/api/*=delay:400`, or `*:/api/feed=offline`.
+    /// `GET:/api/*=delay:400`, `*:/api/feed=offline`, or `*:https://api.example.com/*=503`.
     #[arg(long, value_name = "RULE")]
     pub net_fault: Vec<String>,
 
     /// Fail every request that goes through the proxy, like `--net-fault '*=offline'`.
     #[arg(long)]
     pub offline: bool,
+
+    /// Also read HTTPS, with certificates of a local CA that the app has to trust (see `deja net ca`).
+    /// Chromium does so by itself. Needs one of the network flags above.
+    #[arg(long, requires = "net_work")]
+    pub https: bool,
+
+    /// Directory of the CA (default: `.deja/ca` in the workspace). Created if it has none.
+    #[arg(long, value_name = "DIR", requires = "https")]
+    pub ca_dir: Option<PathBuf>,
+
+    /// Install the CA on the iOS simulators of this run. It stays there.
+    #[arg(long, requires = "https")]
+    pub trust_ca: bool,
+
+    /// Android: use the proxy for the whole device until the run ends, and then restore its setting.
+    #[arg(long, requires = "net_work")]
+    pub auto_proxy: bool,
 }
 
 impl NetFlags {
@@ -208,6 +227,49 @@ pub enum NetCommand {
 
     /// Show the requests in a cassette, without the bodies.
     Inspect(NetInspectArgs),
+
+    /// Manage the local CA that `--https` needs.
+    Ca(NetCaArgs),
+}
+
+/// Arguments for `deja net ca <subcommand>`.
+#[derive(Debug, Args)]
+pub struct NetCaArgs {
+    #[command(subcommand)]
+    pub command: NetCaCommand,
+
+    /// Directory of the CA (default: `.deja/ca` in the current directory).
+    #[arg(long, value_name = "DIR", global = true)]
+    pub ca_dir: Option<PathBuf>,
+}
+
+/// Subcommands under `deja net ca`.
+#[derive(Debug, Subcommand)]
+pub enum NetCaCommand {
+    /// Create the CA, or keep the one that is there.
+    Init,
+
+    /// Print the path of the CA certificate.
+    Path,
+
+    /// Print the path and the hashes of the CA certificate.
+    Info,
+
+    /// Make a device trust the CA.
+    Trust(NetCaTrustArgs),
+}
+
+/// Arguments for `deja net ca trust`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("device").required(true).args(["ios_udid", "android_serial"]))]
+pub struct NetCaTrustArgs {
+    /// Install the CA on this booted iOS simulator.
+    #[arg(long, value_name = "UDID")]
+    pub ios_udid: Option<String>,
+
+    /// Print how an app on this Android device can trust the CA. Changes nothing.
+    #[arg(long, value_name = "SERIAL")]
+    pub android_serial: Option<String>,
 }
 
 /// Arguments for `deja net proxy`.
@@ -230,6 +292,14 @@ pub struct NetProxyArgs {
     /// Fail every request.
     #[arg(long)]
     pub offline: bool,
+
+    /// Also read HTTPS, for clients that trust the local CA (see `deja net ca`).
+    #[arg(long)]
+    pub https: bool,
+
+    /// Directory of the CA (default: `.deja/ca` in the current directory). Created if it has none.
+    #[arg(long, value_name = "DIR", requires = "https")]
+    pub ca_dir: Option<PathBuf>,
 
     /// Port to listen on (default: any free one).
     #[arg(
@@ -1321,6 +1391,10 @@ mod tests {
             &["--checkpoints", "--no-checkpoints"],
             &["--platform", "windows"],
             &["--record-net", "a.json", "--replay-net", "a.json"],
+            &["--https"],
+            &["--auto-proxy"],
+            &["--offline", "--trust-ca"],
+            &["--offline", "--ca-dir", "ca"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -1329,6 +1403,9 @@ mod tests {
         let faults = parse(&["--net-fault", "*:/a=503", "--net-fault", "*=offline"]).unwrap();
         assert_eq!(faults.net.net_fault, ["*:/a=503", "*=offline"]);
         assert!(faults.net.is_active());
+        let https = ["--record-net", "a.json", "--https", "--trust-ca"];
+        let https = parse(&[&https[..], &["--ca-dir", "ca", "--auto-proxy"]].concat()).unwrap();
+        assert!(https.net.https && https.net.trust_ca && https.net.auto_proxy);
     }
 
     #[test]
@@ -1338,6 +1415,10 @@ mod tests {
             &["net", "proxy", "--replay", "a.json", "--fault", "*=503"],
             &["net", "proxy", "--offline", "--port", "8080"],
             &["net", "inspect", "a.json", "--json"],
+            &["net", "proxy", "--offline", "--https", "--ca-dir", "ca"],
+            &["net", "ca", "init", "--ca-dir", "ca"],
+            &["net", "ca", "--ca-dir", "ca", "info", "--json"],
+            &["net", "ca", "trust", "--ios-udid", "x"],
             &["checkpoints", "list", "--json"],
             &["checkpoints", "prune", "--all"],
             &["checkpoints", "prune", "--max-age-days", "3"],
@@ -1348,6 +1429,17 @@ mod tests {
         for bad in [
             &["net", "proxy"][..],
             &["net", "proxy", "--port", "8080"],
+            &["net", "proxy", "--https"],
+            &["net", "ca", "trust"],
+            &[
+                "net",
+                "ca",
+                "trust",
+                "--ios-udid",
+                "x",
+                "--android-serial",
+                "y",
+            ],
             &["net", "proxy", "--record", "a.json", "--replay", "a.json"],
             &["checkpoints", "prune", "--all", "--max-age-days", "3"],
         ] {

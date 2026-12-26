@@ -19,7 +19,7 @@ use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::NetSession;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
 use crate::glob::compile_glob;
-use crate::net_proxy::NET_PROXY_ENV;
+use crate::net_proxy::{NET_PROXY_ENV, NET_PROXY_URL_ENV};
 
 /// Maximum `deja.config.json` file size (1 MiB).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -182,8 +182,9 @@ impl LoadedConfig {
     /// project's own `HTTP_PROXY` and `HTTPS_PROXY` stay as they are.
     pub fn attach_net(&mut self, net: Option<Arc<NetSession>>) {
         if let Some(net) = net.as_ref().filter(|net| net.failure.is_none()) {
-            self.env
-                .insert(NET_PROXY_ENV.to_string(), net.proxy_url.clone());
+            for name in [NET_PROXY_ENV, NET_PROXY_URL_ENV] {
+                self.env.insert(name.to_string(), net.proxy_url.clone());
+            }
             for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
                 self.env
                     .entry(name.to_string())

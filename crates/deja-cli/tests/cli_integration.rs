@@ -17,8 +17,8 @@ use executable::make_executable;
 
 use deja_cli::driver_factory::{
     DoctorCheck, DoctorCheckStatus, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
-    DriverFactoryError, FactoryFuture, RealDriverFactory, SharedStagedBuild,
-    stage_and_verify_ios_app_bundle, verify_ios_app_bundle,
+    DriverFactoryError, FactoryFuture, ProxyGuard, ProxyWiring, RealDriverFactory,
+    SharedStagedBuild, stage_and_verify_ios_app_bundle, verify_ios_app_bundle,
 };
 use deja_cli::output::OutputSink;
 use deja_cli::{CliDeps, EMBEDDED_AGENT_GUIDE_MD, run_cli_from_args};
@@ -5051,6 +5051,24 @@ struct BatchMockFactory {
     stage_real_ios_bundle: bool,
     on_goal: Option<AsyncGoalHook>,
     created_with: Arc<Mutex<Vec<DriverContext>>>,
+    /// What `attach_proxy` got, and `detach <device>` for every end of it.
+    wired: Arc<Mutex<Vec<String>>>,
+    /// The ports of the proxies in `wired`.
+    wired_ports: Arc<Mutex<Vec<u16>>>,
+    fail_wiring_devices: BTreeMap<String, String>,
+}
+
+struct MockProxyGuard {
+    device: String,
+    wired: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProxyGuard for MockProxyGuard {
+    fn detach(&mut self) -> Result<(), String> {
+        let line = format!("detach {}", self.device);
+        self.wired.lock().unwrap().push(line);
+        Err(format!("{} kept its proxy", self.device))
+    }
 }
 
 impl BatchMockFactory {
@@ -5073,6 +5091,9 @@ impl BatchMockFactory {
             stage_real_ios_bundle: false,
             on_goal: None,
             created_with: Arc::new(Mutex::new(Vec::new())),
+            wired: Arc::new(Mutex::new(Vec::new())),
+            wired_ports: Arc::new(Mutex::new(Vec::new())),
+            fail_wiring_devices: BTreeMap::new(),
         }
     }
 
@@ -5103,6 +5124,31 @@ impl BatchMockFactory {
 }
 
 impl DriverFactory for BatchMockFactory {
+    fn attach_proxy<'a>(
+        &'a self,
+        wiring: &'a ProxyWiring,
+        _cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Box<dyn ProxyGuard>>, DriverFactoryError>> {
+        Box::pin(async move {
+            assert_ne!(wiring.port, 0);
+            self.wired_ports.lock().unwrap().push(wiring.port);
+            self.wired.lock().unwrap().push(format!(
+                "{} {} system={} ca={}",
+                wiring.platform,
+                wiring.device,
+                wiring.system_proxy,
+                wiring.trusted_ca.as_ref().is_some_and(|ca| ca.is_file())
+            ));
+            if let Some(err) = self.fail_wiring_devices.get(&wiring.device) {
+                return Err(DriverFactoryError::Runtime(err.clone()));
+            }
+            Ok(Some(Box::new(MockProxyGuard {
+                device: wiring.device.clone(),
+                wired: Arc::clone(&self.wired),
+            }) as Box<dyn ProxyGuard>))
+        })
+    }
+
     fn resolve_runtime<'a>(
         &'a self,
         ctx: &'a DriverContext,
@@ -14681,4 +14727,335 @@ async fn deja114_trace_shows_the_redacted_crash_report() {
     assert_eq!(trace["steps"][1]["error"]["category"], "app_crash");
     let crash = trace["crashReport"].as_str().unwrap();
     assert!(crash.contains("app_name"), "{crash}");
+}
+
+// ===========================================================================
+// `--https`, `--trust-ca` and `--auto-proxy`
+// ===========================================================================
+
+#[tokio::test]
+async fn https_faults_reach_flow_scripts_and_devices_are_wired_for_the_run() {
+    let ws = TempWs::new("net-https");
+    write_suite_config(&ws, json!({}));
+    // Nothing resolves this name, so only the proxy can answer.
+    ws.write(
+        "net/order.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- evalScript: ${{output.res = http.get('https://shop.invalid/order')}}\n- assertTrue: ${{output.res.status == 503}}\n- assertTrue: ${{DEJA_NET_PROXY_URL == DEJA_NET_PROXY}}\n- assertVisible: Done\n"
+        ),
+    );
+    let fault = "GET:https://shop.invalid/order=503";
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "net", "--net-fault", fault];
+    let (code, _) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "the proxy cannot read HTTPS without `--https`");
+    assert!(!ws.path.join(".deja/ca").exists());
+    let wired = |factory: &BatchMockFactory| {
+        let mut wired = factory.wired.lock().unwrap();
+        wired.drain(..).collect::<Vec<_>>()
+    };
+    let detached = format!("detach {TEST_UDID}");
+    assert_eq!(
+        wired(&factory),
+        [
+            format!("ios {TEST_UDID} system=false ca=false"),
+            detached.clone()
+        ]
+    );
+
+    let https = [&argv[..], &["--https"]].concat();
+    let (code, out) = run_deja(&ws, &factory, &https).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    for note in [
+        "created a local CA",
+        "faulted=1",
+        "`--trust-ca`",
+        "connectionProxyDictionary",
+        "kept its proxy",
+    ] {
+        assert!(out.stderr.contains(note), "{note}: {}", out.stderr);
+    }
+    assert!(ws.path.join(".deja/ca/ca.pem").is_file());
+    assert_eq!(wired(&factory).len(), 2);
+
+    let (code, out) = run_deja(&ws, &factory, &[&https[..], &["--trust-ca"]].concat()).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stderr.contains("created a local CA"), "{}", out.stderr);
+    assert!(!out.stderr.contains("`--trust-ca`"), "{}", out.stderr);
+    assert_eq!(
+        wired(&factory),
+        [format!("ios {TEST_UDID} system=false ca=true"), detached]
+    );
+
+    // A device that cannot be prepared only matters if that was asked for.
+    let mut failing = BatchMockFactory::new(Some("ios-27.2"));
+    failing
+        .fail_wiring_devices
+        .insert(TEST_UDID.to_string(), "no such device".to_string());
+    let failing = Arc::new(failing);
+    let (code, out) = run_deja(&ws, &failing, &https).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("no such device"), "{}", out.stderr);
+    let created = failing.total_create_calls();
+    let (code, out) = run_deja(&ws, &failing, &[&https[..], &["--trust-ca"]].concat()).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("no such device"), "{}", out.stderr);
+    assert_eq!(failing.total_create_calls(), created);
+}
+
+#[tokio::test]
+async fn every_android_device_of_a_run_gets_the_proxy_once() {
+    let ws = TempWs::new("net-android");
+    write_suite_config(
+        &ws,
+        json!({
+            "platform": "android",
+            "adapter": "maestro-android/v1",
+            "device": "emulator-5554",
+        }),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let run = |extra: &'static [&'static str]| {
+        let argv = [&["deja", "test", "flows", "--offline"], extra].concat();
+        let ws = &ws;
+        async move {
+            let factory = Arc::new(BatchMockFactory::new(Some("android-36")));
+            let (_, out) = run_deja(ws, &factory, &argv).await;
+            let wired = factory.wired.lock().unwrap().clone();
+            (wired, out.stderr)
+        }
+    };
+    let (wired, stderr) = run(&["--auto-proxy"]).await;
+    assert_eq!(
+        wired,
+        [
+            "android emulator-5554 system=true ca=false",
+            "detach emulator-5554"
+        ]
+    );
+    assert!(
+        stderr.contains("apps on the device use the proxy"),
+        "{stderr}"
+    );
+    const DEVICES: &str = "emulator-1,emulator-1,emulator-2,emulator-3";
+    let (wired, _) = run(&["--devices", DEVICES, "--shards", "2"]).await;
+    assert_eq!(
+        wired,
+        [
+            "android emulator-1 system=false ca=false",
+            "android emulator-2 system=false ca=false",
+            "detach emulator-1",
+            "detach emulator-2"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_setup_undoes_other_devices_and_closes_the_proxy() {
+    let ws = TempWs::new("net-setup-fails");
+    write_suite_config(
+        &ws,
+        json!({
+            "platform": "android",
+            "adapter": "maestro-android/v1",
+            "device": "emulator-5554",
+        }),
+    );
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let mut factory = BatchMockFactory::new(Some("android-36"));
+    factory
+        .fail_wiring_devices
+        .insert("emulator-2".to_string(), "it is locked".to_string());
+    let factory = Arc::new(factory);
+    let argv = [
+        "deja",
+        "test",
+        "flows",
+        "--offline",
+        "--auto-proxy",
+        "--devices",
+        "emulator-1,emulator-2,emulator-3",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    for shown in ["it is locked", "emulator-1 kept its proxy"] {
+        assert!(out.stderr.contains(shown), "{shown}: {}", out.stderr);
+    }
+    assert_eq!(
+        *factory.wired.lock().unwrap(),
+        [
+            "android emulator-1 system=true ca=false",
+            "android emulator-2 system=true ca=false",
+            "detach emulator-1"
+        ]
+    );
+    assert_eq!(factory.total_create_calls(), 0);
+    let port = factory.wired_ports.lock().unwrap()[0];
+    let connected = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+    assert!(connected.is_err(), "the proxy still listens on {port}");
+}
+
+#[tokio::test]
+async fn only_devices_of_an_accepted_command_are_wired() {
+    const UPPER: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
+    const LOWER: &str = "ba555783-ac7e-46e3-b749-34f9499b2c2b";
+    let ws = TempWs::new("net-targets");
+    write_suite_config(&ws, json!({ "device": LOWER }));
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let run = async |argv: &str| {
+        let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+        let argv = format!("deja {argv} --offline --https --trust-ca");
+        let argv: Vec<&str> = argv.split(' ').collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        let wired = factory.wired.lock().unwrap().clone();
+        (code, wired, out.stdout + &out.stderr)
+    };
+    let two = format!("{UPPER},{TEST_UDID}");
+    for (argv, reason) in [
+        (
+            "test flows --platform android".to_string(),
+            "does not match the config",
+        ),
+        ("test flows --shards 2".to_string(), "`--shards 2` needs"),
+        ("test flows --shard 3/2".to_string(), "`--shard`"),
+        (
+            format!("test flows --devices {UPPER},nonsense"),
+            "must be a simulator UDID",
+        ),
+        (format!("run a --devices {two}"), "only valid with"),
+        (
+            format!("run --all --devices {two} --device {UPPER}"),
+            "cannot combine",
+        ),
+        ("run a --retries 11".to_string(), "between 0 and 10"),
+    ] {
+        let (code, wired, shown) = run(&argv).await;
+        assert_eq!(code, 2, "{argv}: {shown}");
+        assert!(shown.contains(reason), "{argv}: {shown}");
+        assert!(wired.is_empty(), "{argv}: {wired:?}");
+        assert!(!ws.path.join(".deja/ca").exists(), "{argv}");
+    }
+    let both = format!("test flows --devices {LOWER},{UPPER}");
+    for argv in ["test flows", &both] {
+        let (_, wired, shown) = run(argv).await;
+        let expected = [
+            format!("ios {UPPER} system=false ca=true"),
+            format!("detach {UPPER}"),
+        ];
+        assert_eq!(wired, expected, "{argv}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn outputs_cannot_replace_the_ca() {
+    let ws = TempWs::new("net-ca-paths");
+    let configure = |extra: Value| write_suite_config(&ws, extra);
+    configure(json!({}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "a");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let run = async |argv: &[&str]| {
+        let argv = [&["deja"], argv, &["--offline", "--https"]].concat();
+        run_deja(&ws, &factory, &argv).await
+    };
+    let refused = async |argv: &[&str]| {
+        let (code, out) = run(argv).await;
+        assert_eq!(code, 2, "{argv:?}: {}", out.stderr);
+        let shown = out.stdout + &out.stderr;
+        assert!(
+            shown.contains("an output has the path of the CA"),
+            "{argv:?}: {shown}"
+        );
+    };
+    // Also before there is a CA.
+    refused(&["test", "flows", "--report", ".deja/ca/CA.pem"]).await;
+    assert!(!ws.path.join(".deja/ca").exists());
+
+    run(&["test", "flows"]).await;
+    run(&["test", "flows", "--ca-dir", "own"]).await;
+    let files = [
+        ".deja/ca/ca.pem",
+        ".deja/ca/ca-key.pem",
+        "own/ca.pem",
+        "own/ca-key.pem",
+    ];
+    let read = || files.map(|file| fs::read(ws.path.join(file)).unwrap());
+    let before = read();
+    for file in files {
+        let dir = file.rsplit_once('/').unwrap().0;
+        let ca_dir = ["--ca-dir", dir];
+        let trace = format!("--trace={file}");
+        for output in [
+            &["test", "flows", "--junit", file][..],
+            &["test", "flows", "--report", file],
+            &["test", "flows", "--markdown-summary", file],
+            &["test", "flows", &trace],
+            &["test", "flows", "-e", "broken", "--junit", file],
+            &["run", "a", "--junit", file],
+            &["run", "a", "--report", file],
+            &["run", "a", &trace],
+        ] {
+            refused(&[output, &ca_dir].concat()).await;
+        }
+        configure(json!({ "junit": file }));
+        refused(&[&["test", "flows"][..], &ca_dir].concat()).await;
+        refused(&[&["run", "a"][..], &ca_dir].concat()).await;
+        configure(json!({}));
+    }
+    assert!(read() == before, "a CA file was changed");
+}
+
+#[tokio::test]
+async fn a_checkpoint_belongs_to_the_ca_it_was_made_with() {
+    use clap::Parser;
+    use deja_cli::cli::{Cli, Commands};
+    use deja_cli::commands::net::{NetRequest, begin};
+    use deja_cli::config::CommandCapability;
+
+    let ws = TempWs::new("net-ca-signature");
+    write_suite_config(&ws, json!({}));
+    let signature = async |flags: &str| {
+        let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+        let (deps, _) = make_deps(
+            &ws.path,
+            factory as Arc<dyn DriverFactory>,
+            default_probes(),
+            CancellationToken::new(),
+        );
+        let argv = format!("deja test flows --net-fault GET:/a=503 {flags}");
+        let cli = Cli::try_parse_from(argv.split_whitespace()).unwrap();
+        let Some(Commands::Test(args)) = cli.command else {
+            unreachable!()
+        };
+        let request = NetRequest {
+            command: "test",
+            flags: &args.net,
+            explicit_config: None,
+            capability: CommandCapability::Test {
+                installed_app: false,
+            },
+            usage: Ok(()),
+            platform: None,
+            devices: Vec::new(),
+            shards: None,
+            env: &[],
+            junit: None,
+            outputs: Vec::new(),
+            json_mode: false,
+            summary: false,
+        };
+        let active = begin(request, &deps).await.unwrap().unwrap();
+        let session = active.deps().net.clone().unwrap();
+        assert_eq!(session.failure, None);
+        active.finish(0).await;
+        session.signature.clone()
+    };
+    let plain = signature("").await;
+    let first = signature("--https --ca-dir first").await;
+    let second = signature("--https --ca-dir second").await;
+    assert_eq!(first, signature("--https --ca-dir first").await);
+    assert_ne!(first, second);
+    let fingerprint = deja_cli::net_ca::CertAuthority::load(&ws.path.join("first"))
+        .unwrap()
+        .fingerprint();
+    assert_eq!(first, format!("{plain}\nhttps:{fingerprint}"));
 }
