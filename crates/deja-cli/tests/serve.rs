@@ -498,6 +498,7 @@ fn a_new_project_has_an_empty_dashboard() {
     assert_eq!(server.get("/api/graph").json()["graph"]["nodes"], json!([]));
     assert_eq!(server.get("/api/traces").json()["traces"], json!([]));
     assert_eq!(server.get("/api/shots").json()["sets"], json!([]));
+    assert_eq!(server.get("/api/junit").json()["reports"], json!([]));
     assert!(!ws.0.join(".deja").exists(), "serving writes nothing");
 }
 
@@ -703,4 +704,147 @@ fn signals_stop_the_server_although_a_connection_is_open() {
         assert_eq!(status.code(), Some(code), "{signal}");
         assert!(TcpStream::connect(("127.0.0.1", server.port)).is_err());
     }
+}
+
+/// A client names a run report. Only the path in that report is read, and only inside the workspace.
+#[test]
+fn junit_files_are_only_read_from_the_path_that_a_report_recorded() {
+    let ws = Ws::empty("junit");
+    let outside = Ws::empty("junit-outside");
+    let marker = "outside-marker";
+    let suite = |name: &str| format!("<testsuites><testsuite name=\"{name}\"/></testsuites>");
+    outside.write("junit.xml", suite(marker));
+    ws.write("private.xml", suite(marker));
+    ws.write("out/notes.xml", format!("<notes>{marker}</notes>"));
+    ws.write(
+        "out/junit.xml",
+        // The secret is also there with an escaped character.
+        format!("<?xml version=\"1.0\"?>\n<testsuites><testsuite name=\"{SECRET} Hunter2&#45;Horse\" tests=\"1\"/></testsuites>"),
+    );
+    std::os::unix::fs::symlink(outside.0.join("junit.xml"), ws.0.join("out/link.xml")).unwrap();
+    let report = |id: &str, path: &str| {
+        let report = json!({
+            "schemaVersion": 1, "outcome": "passed", "passed": true,
+            "identity": {"goal": format!("login {SECRET}")},
+            "artifacts": [{"kind": "yaml", "path": "private.xml"}, {"kind": "junit", "path": path}],
+        });
+        ws.write(&format!(".deja/reports/{id}.json"), report.to_string());
+    };
+    report("run-old", "out/junit.xml");
+    let recent = SystemTime::now() + Duration::from_secs(5);
+    report("run-new", "out/junit.xml");
+    fs::File::options()
+        .write(true)
+        .open(ws.0.join(".deja/reports/run-new.json"))
+        .unwrap()
+        .set_modified(recent)
+        .unwrap();
+    report("latest", "out/junit.xml");
+    let absolute = outside.0.join("junit.xml");
+    let sibling = format!(
+        "../{}/junit.xml",
+        outside.0.file_name().unwrap().to_str().unwrap()
+    );
+    report("run-absolute", absolute.to_str().unwrap());
+    report("run-parent", &sibling);
+    report("run-link", "out/link.xml");
+    report("run-notes", "out/notes.xml");
+    report("run-config", "deja.config.json");
+    ws.write(
+        ".deja/reports/run-plain.json",
+        json!({"outcome": "passed", "passed": true, "artifacts": [{"kind": "yaml", "path": "private.xml"}]})
+            .to_string(),
+    );
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit");
+    assert!(!list.text().to_lowercase().contains("hunter2"));
+    let list = list.json();
+    let ids: Vec<&str> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| report["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids[0], "run-new", "{list:#}");
+    // Listed once per file, and not if the path alone rules it out.
+    for id in [
+        "run-old",
+        "latest",
+        "run-absolute",
+        "run-parent",
+        "run-config",
+    ] {
+        assert!(!ids.contains(&id), "{id}: {list:#}");
+    }
+
+    let answer = server.get("/api/junit/run-new");
+    assert!(answer.head.contains("Content-Type: application/json"));
+    assert!(!answer.text().contains(['<', '>']));
+    let answer = answer.json();
+    assert_eq!(answer["path"], "out/junit.xml");
+    let xml = answer["xml"].as_str().unwrap();
+    assert!(xml.contains("<testsuite name=") && xml.contains("tests=\"1\""));
+    assert!(!xml.contains("Hunter2") && !xml.contains("&#45;"), "{xml}");
+
+    for path in [
+        "/api/junit/run-absolute",
+        "/api/junit/run-parent",
+        "/api/junit/run-link",
+        "/api/junit/run-notes",
+        "/api/junit/run-config",
+        "/api/junit/run-plain",
+        "/api/junit/missing",
+        "/api/junit/",
+        "/api/junit/..",
+        "/api/junit/private.xml",
+        "/api/junit/../../private.xml",
+        "/api/junit/%2e%2e%2f%2e%2e%2fprivate",
+        "/api/junit/..%5c..%5cprivate",
+        "/api/junit/out/junit.xml",
+        "/api/junit/run-new.json",
+        "/api/junit/run-plain?path=private.xml",
+        "/api/artifacts/../out/junit.xml",
+    ] {
+        let answer = server.get(path);
+        assert!(
+            matches!(answer.status, 400 | 403 | 404),
+            "{path}: {}",
+            answer.status
+        );
+        let text = answer.text();
+        assert!(!text.contains(marker), "{path}: {text}");
+        assert!(!text.contains(ws.0.to_str().unwrap()), "{path}: {text}");
+    }
+}
+
+/// The real path from `--junit` to the dashboard.
+#[test]
+fn junit_of_a_real_run_can_be_viewed() {
+    let ws = Ws::empty("junit-run");
+    let config = json!({
+        "workspaceRoot": ".", "platform": "web", "appId": "http://127.0.0.1:9", "browser": "chromium",
+        "adapter": "maestro-web/v1", "device": "chromium", "buildPath": "build",
+    });
+    ws.write("deja.config.json", config.to_string());
+    ws.write("build/index.html", "<p>hi</p>");
+    let output = Command::new(env!("CARGO_BIN_EXE_deja"))
+        .args(["run", "not remembered", "--junit", "out/junit.xml"])
+        .current_dir(&ws.0)
+        .env("DEJA_NO_DAEMON", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let report = &list["reports"][0];
+    assert_eq!(report["path"], "out/junit.xml", "{list:#}");
+    assert_eq!(report["goal"], "not remembered");
+    let id = report["id"].as_str().unwrap();
+    let xml = server.get(&format!("/api/junit/{id}")).json()["xml"].clone();
+    assert_eq!(
+        xml.as_str().unwrap(),
+        fs::read_to_string(ws.0.join("out/junit.xml")).unwrap()
+    );
 }

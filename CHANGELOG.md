@@ -4,6 +4,22 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
+- [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
+- A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
+
+### Changed
+
+- CI also runs on macOS for changes to the CLI, flow, store, core, MCP and explore crates.
+- U+0085 (NEXT LINE) counts as whitespace in goals, like `\r` and `\n`. A goal that was remembered with this character has to be remembered again; the rest of its store stays valid.
+
+### Fixed
+
+- A goal with a line break or control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
+- The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

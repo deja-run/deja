@@ -70,19 +70,45 @@ pub fn trim_es_whitespace(s: &str) -> &str {
     s.trim_matches(is_js_whitespace)
 }
 
-/// Trim, lowercase, and collapse whitespace in a goal, matching TypeScript `normalizeGoal`.
-pub fn normalize_goal(goal: &str) -> Result<Goal, CoreError> {
-    let text = trim_es_whitespace(goal).to_string();
-    let lower = text.to_lowercase();
-    let key = lower
-        .split(is_js_whitespace)
+/// ECMAScript whitespace, and U+0085 (NEXT LINE), which ends a line in some terminals and parsers.
+fn is_goal_whitespace(ch: char) -> bool {
+    is_js_whitespace(ch) || ch == '\u{0085}'
+}
+
+fn join_words(text: &str, is_separator: impl Fn(char) -> bool) -> String {
+    text.split(is_separator)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+/// Trim, lowercase, and collapse whitespace in a goal. Like TypeScript `normalizeGoal`, except that
+/// U+0085 counts as whitespace too.
+pub fn normalize_goal(goal: &str) -> Result<Goal, CoreError> {
+    let text = goal.trim_matches(is_goal_whitespace).to_string();
+    let key = join_words(&text.to_lowercase(), is_goal_whitespace);
     if key.is_empty() {
         return Err(CoreError::EmptyGoal);
     }
     Ok(Goal { text, key })
+}
+
+/// Whether `key` is a key of `goal` that this or an earlier release stored. Up to 0.5.0, keys kept
+/// U+0085. Such a row is old, not corrupt.
+#[must_use]
+pub fn is_stored_goal_key(goal: &str, key: &str) -> bool {
+    !key.is_empty()
+        && (normalize_goal(goal).is_ok_and(|goal| goal.key == key)
+            || join_words(&trim_es_whitespace(goal).to_lowercase(), is_js_whitespace) == key)
+}
+
+/// `text` on one line, for output that people or scripts read line by line. Each run of line
+/// separators and control characters (`\r`, `\n`, U+0085, U+2028, ESC and so on) becomes one space.
+#[must_use]
+pub fn single_line(text: &str) -> String {
+    join_words(text, |ch| {
+        ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+    })
 }
 
 /// Exact cache identity for a walk.

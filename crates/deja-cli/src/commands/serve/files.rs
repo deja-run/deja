@@ -1,4 +1,5 @@
-//! The only way `deja serve` finds files: below `.deja/`, and never through a symbolic link.
+//! The only way `deja serve` finds files: below `.deja/`, and never through a symbolic link. The one
+//! exception is a JUnit report, which is read from exactly the path that a run report recorded.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -12,6 +13,7 @@ use crate::trace::html::is_png;
 
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_JUNIT_BYTES: u64 = 8 * 1024 * 1024;
 /// [`deja_store::SQLITE_MEMORY_PATH`], relative to `.deja/`.
 const STORE: &str = "memory/walks.sqlite";
 
@@ -193,9 +195,41 @@ impl DejaDir {
         }
     }
 
+    /// The JUnit file that a run report recorded as `recorded`, a path relative to the workspace. It
+    /// may be outside `.deja/`, so callers must never pass a path that a client sent.
+    pub(super) fn read_junit(&self, recorded: &str) -> Result<String, Refusal> {
+        if !is_junit_path(recorded) {
+            return Err(Refusal::Forbidden);
+        }
+        let workspace = self.root.parent().ok_or(Refusal::NotFound)?;
+        let workspace = Self {
+            root: fs::canonicalize(workspace).map_err(|_| Refusal::NotFound)?,
+        };
+        let xml = String::from_utf8(workspace.read(recorded, MAX_JUNIT_BYTES)?)
+            .map_err(|_| Refusal::Forbidden)?;
+        if is_junit(&xml) {
+            Ok(xml)
+        } else {
+            Err(Refusal::Forbidden)
+        }
+    }
+
     /// Names and modification times of the directories in `relative`. Empty if it cannot be read.
     pub(super) fn directories(&self, relative: &str) -> Vec<(String, SystemTime)> {
-        let list = |dir: &Path| Some(list_directories(fs::read_dir(dir).ok()?));
+        self.entries(relative, Metadata::is_dir)
+    }
+
+    /// Like [`Self::directories`], for regular files.
+    pub(super) fn regular_files(&self, relative: &str) -> Vec<(String, SystemTime)> {
+        self.entries(relative, Metadata::is_file)
+    }
+
+    fn entries(
+        &self,
+        relative: &str,
+        is_wanted: impl Fn(&Metadata) -> bool,
+    ) -> Vec<(String, SystemTime)> {
+        let list = |dir: &Path| Some(list_entries(fs::read_dir(dir).ok()?, is_wanted));
         let listed = self.with_dir(relative, list).ok().flatten();
         listed.unwrap_or_default()
     }
@@ -217,12 +251,48 @@ fn read_bounded(file: impl Read, len: u64, max_bytes: u64) -> Result<Vec<u8>, Re
     Ok(bytes)
 }
 
-fn list_directories(entries: fs::ReadDir) -> Vec<(String, SystemTime)> {
+/// Whether a path that a report recorded can be served: a plain path in the workspace to an XML file.
+/// Paths outside the workspace are recorded as absolute ones.
+pub(super) fn is_junit_path(recorded: &str) -> bool {
+    recorded.split('/').all(is_plain_name)
+        && Path::new(recorded)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+}
+
+/// Whether the root element is one of JUnit. Other XML files stay private, and so does anything with
+/// a document type, which Déjà never writes.
+fn is_junit(xml: &str) -> bool {
+    let mut rest = xml.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!--") {
+            "-->"
+        } else {
+            break;
+        };
+        let Some((_, after)) = rest.split_once(end) else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    ["<testsuites", "<testsuite"].iter().any(|root| {
+        rest.strip_prefix(root).is_some_and(|after| {
+            after.starts_with(|ch: char| ch.is_whitespace() || "/>".contains(ch))
+        })
+    })
+}
+
+fn list_entries(
+    entries: fs::ReadDir,
+    is_wanted: impl Fn(&Metadata) -> bool,
+) -> Vec<(String, SystemTime)> {
     entries
         .flatten()
         .filter_map(|entry| {
             // Not followed if it is a symbolic link.
-            let meta = entry.metadata().ok().filter(Metadata::is_dir)?;
+            let meta = entry.metadata().ok().filter(|meta| is_wanted(meta))?;
             let name = entry.file_name().into_string().ok()?;
             is_plain_name(&name).then(|| {
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -307,6 +377,86 @@ mod tests {
         huge.set_len(MAX_PNG_BYTES + 1).unwrap();
         let files = DejaDir::new(&ws.0);
         assert_eq!(files.read_png("shots/huge.png"), Err(Refusal::Forbidden));
+    }
+
+    #[test]
+    fn only_junit_files_in_the_workspace_are_read_as_junit() {
+        const XML: &str = "<?xml version=\"1.0\"?>\n<!-- a -->\n<testsuites tests=\"0\"/>\n";
+        let ws = TempDir::new();
+        fs::create_dir_all(ws.0.join("ws/out")).unwrap();
+        for (name, text) in [
+            ("ws/out/junit.xml", XML),
+            ("ws/junit.XML", "<testsuite>\n</testsuite>"),
+            ("ws/out/junit.txt", XML),
+            ("ws/out/pom.xml", "<project><testsuites/></project>"),
+            ("ws/out/almost.xml", "<testsuitesX/>"),
+            (
+                "ws/out/entity.xml",
+                "<!DOCTYPE a [<!ENTITY b 'c'>]><testsuites/>",
+            ),
+            ("ws/out/comment.xml", "<!-- <testsuites/>"),
+            ("ws/out/empty.xml", ""),
+            ("outside.xml", XML),
+        ] {
+            fs::write(ws.0.join(name), text).unwrap();
+        }
+        fs::write(ws.0.join("ws/out/latin1.xml"), b"<testsuites a='\xe9'/>").unwrap();
+        // Sparse, so it takes no space. Refused by its length, before it is read.
+        let huge = File::create(ws.0.join("ws/out/huge.xml")).unwrap();
+        huge.set_len(MAX_JUNIT_BYTES + 1).unwrap();
+
+        let files = DejaDir::new(&ws.0.join("ws"));
+        assert_eq!(files.read_junit("out/junit.xml").unwrap(), XML);
+        assert!(files.read_junit("junit.XML").is_ok());
+        let absolute = ws.0.join("ws/out/junit.xml");
+        for path in [
+            "",
+            absolute.to_str().unwrap(),
+            "../outside.xml",
+            "out/../../outside.xml",
+            "out/../out/junit.xml",
+            "./out/junit.xml",
+            "out//junit.xml",
+            "..\\outside.xml",
+            "C:/junit.xml",
+            "out/junit.xml\0",
+            "out/junit.txt",
+            "out/pom.xml",
+            "out/almost.xml",
+            "out/entity.xml",
+            "out/comment.xml",
+            "out/empty.xml",
+            "out/latin1.xml",
+            "out/huge.xml",
+        ] {
+            assert_eq!(files.read_junit(path), Err(Refusal::Forbidden), "{path:?}");
+        }
+        for path in ["out/missing.xml", "missing/junit.xml"] {
+            assert_eq!(files.read_junit(path), Err(Refusal::NotFound), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn junit_files_behind_links_are_refused() {
+        use std::os::unix::fs::symlink;
+        let ws = TempDir::new();
+        fs::create_dir_all(ws.0.join("ws")).unwrap();
+        fs::create_dir_all(ws.0.join("outside")).unwrap();
+        for name in ["outside/junit.xml", "ws/junit.xml"] {
+            fs::write(ws.0.join(name), "<testsuites/>").unwrap();
+        }
+        symlink(ws.0.join("outside"), ws.0.join("ws/dir")).unwrap();
+        symlink(ws.0.join("outside/junit.xml"), ws.0.join("ws/file.xml")).unwrap();
+        symlink("junit.xml", ws.0.join("ws/inside.xml")).unwrap();
+        let files = DejaDir::new(&ws.0.join("ws"));
+        for path in ["dir/junit.xml", "file.xml", "inside.xml"] {
+            assert_eq!(files.read_junit(path), Err(Refusal::Forbidden), "{path}");
+        }
+        // The workspace itself may be reached through a link.
+        symlink(ws.0.join("ws"), ws.0.join("alias")).unwrap();
+        let files = DejaDir::new(&ws.0.join("alias"));
+        assert!(files.read_junit("junit.xml").is_ok());
     }
 
     #[cfg(unix)]

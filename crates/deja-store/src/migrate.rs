@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, ExplorationDetails, RepairProvenance, StoredFlowFile,
     StoredValidation, StoredWalk, WalkOrigin, WalkValidation, check_manifest_flow_path,
-    normalize_goal, read_stored_flow_files,
+    is_stored_goal_key, read_stored_flow_files,
 };
 use rusqlite::params;
 use serde_json::Value;
@@ -356,9 +356,7 @@ fn validate_legacy_walk(value: &Value, schema_version: u32) -> Result<StoredWalk
 
     let goal = req_non_empty_str(obj, "goal")?;
     let goal_key = req_non_empty_str(obj, "goalKey")?;
-    let norm = normalize_goal(&goal)
-        .map_err(|_| StoreError::InvalidWalkMemory("walk entry has empty goal".to_string()))?;
-    if norm.key != goal_key {
+    if !is_stored_goal_key(&goal, &goal_key) {
         return Err(StoreError::InvalidWalkMemory(
             "walk goalKey does not match normalized goal".to_string(),
         ));

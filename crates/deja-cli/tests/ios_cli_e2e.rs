@@ -3,6 +3,8 @@
 //!
 //! Run explicitly with a dedicated temporary simulator UDID:
 //! `DEJA_IOS_TEST_UDID=<UDID> cargo test --locked --offline -p deja-cli --test ios_cli_e2e -- --ignored --nocapture`
+//! or let `scripts/verify-ios-live.sh` create and delete that simulator.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_driver_ios::validate_udid;
 use serde_json::{Value, json};
+
+#[path = "support/parity.rs"]
+mod parity;
 
 const SANITIZED_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -318,4 +323,108 @@ fn live_ios_cli_end_to_end_lifecycle_without_maestro_or_java() {
     assert_eq!(gate_json["verdict"], "passed");
     assert!(ev_path.is_file());
     assert!(ws.path().join(".deja/gate/e2e-evidence.txt").is_file());
+}
+
+/// Compiles the one source file of the parity app. Needs no Xcode project.
+fn build_parity_app(app: &Path) {
+    let source = parity::fixture_dir().join("ios");
+    fs::create_dir_all(app).unwrap();
+    fs::copy(source.join("Info.plist"), app.join("Info.plist")).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let output = Command::new("/usr/bin/xcrun")
+        .args(["--sdk", "iphonesimulator", "swiftc", "-parse-as-library"])
+        .args(["-target", &format!("{arch}-apple-ios17.0-simulator"), "-o"])
+        .arg(app.join("Parity"))
+        .arg(source.join("ParityApp.swift"))
+        .env("PATH", SANITIZED_SYSTEM_PATH)
+        .output()
+        .expect("spawn swiftc");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Every command that the platforms share, and the whole CLI and MCP loop, on a real simulator.
+#[test]
+#[ignore = "requires live macOS Xcode + dedicated temporary iOS Simulator (DEJA_IOS_TEST_UDID)"]
+fn live_ios_parity_suite() {
+    /// Stops the daemon that this test started, which has a directory of its own.
+    struct DaemonGuard(PathBuf);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_deja"))
+                .args(["daemon", "stop"])
+                .env("DEJA_DAEMON_DIR", &self.0)
+                .output();
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let udid = require_test_udid();
+    let ws = TempDirGuard::new("parity-ws");
+    let bin = TempDirGuard::new("parity-bin");
+    // Short, because the path of a socket may only have 104 bytes.
+    let daemon = DaemonGuard(PathBuf::from(format!("/tmp/dj-ip-{}", std::process::id())));
+    let app = ws.path().join("build/Parity.app");
+    build_parity_app(&app);
+
+    let order = ws.path().join("order.txt");
+    let simctl = |args: &[&str]| {
+        let status = Command::new("/usr/bin/xcrun")
+            .arg("simctl")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "is the simulator booted? {args:?}");
+    };
+    let order_path = order.to_str().unwrap();
+    // Otherwise iOS asks before it opens the link. That prompt is not part of the app, so a flow does
+    // not see it.
+    let approval = "com.apple.CoreSimulator.CoreSimulatorBridge-->dejaparity";
+    for (domain, key, value) in [
+        ("-g", "DEJA_PARITY_ORDER_FILE", order_path),
+        (
+            "com.apple.launchservices.schemeapproval",
+            approval,
+            "dev.deja.parity",
+        ),
+    ] {
+        simctl(&[
+            "spawn", &udid, "defaults", "write", domain, key, "-string", value,
+        ]);
+    }
+    // iOS reads the approval when it starts.
+    simctl(&["shutdown", &udid]);
+    simctl(&["bootstatus", &udid, "-b"]);
+
+    parity::Parity {
+        ws: ws.path(),
+        env: vec![
+            ("PATH".to_string(), parity::clean_path(bin.path())),
+            (
+                "DEJA_DAEMON_DIR".to_string(),
+                daemon.0.to_str().unwrap().to_string(),
+            ),
+        ],
+        config: json!({
+            "platform": "ios",
+            "adapter": "maestro-ios/v1",
+            "device": udid,
+            "buildPath": "build/Parity.app",
+            "timeoutMs": 300_000,
+            "verificationTimeoutMs": 300_000,
+            "crashReportGraceMs": 0,
+            "disableAnimations": true,
+        }),
+        app_id: "dev.deja.parity",
+        link: "dejaparity://item/7",
+        set_order: &|value| fs::write(&order, value).unwrap(),
+        change_build: &|| fs::write(app.join("next-build.txt"), "2").unwrap(),
+    }
+    .run_suite();
 }

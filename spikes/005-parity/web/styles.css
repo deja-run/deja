@@ -1,0 +1,5 @@
+body { font: 16px/1.3 system-ui, sans-serif; margin: 16px; }
+p, h1, #welcome { margin: 6px 0; }
+#carousel { display: flex; width: 320px; height: 60px; overflow-x: auto; background: #eef; }
+.card { flex: 0 0 320px; }
+#rows li { height: 60px; }

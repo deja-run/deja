@@ -16,6 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+#[cfg(unix)]
+#[path = "support/parity.rs"]
+mod parity;
+
 const SANITIZED_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'";
 
@@ -146,7 +150,17 @@ fn handle_http_conn(mut stream: TcpStream, root: &Path, order_number: &Arc<Mutex
     let pathname = raw_target.split(['?', '#']).next().unwrap_or("/");
 
     if pathname == "/api/order" {
-        let ord = order_number.lock().unwrap().clone();
+        let ord = {
+            let mut order = order_number.lock().unwrap();
+            // `A|B` is `A` for one request, then `B`.
+            match order.split_once('|').map(|(a, b)| (a.into(), b.into())) {
+                Some((first, rest)) => {
+                    *order = rest;
+                    first
+                }
+                None => order.clone(),
+            }
+        };
         let body = format!(r#"{{"orderNumber":"{ord}"}}"#);
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1239,4 +1253,62 @@ fn live_web_replays_and_breaks_the_network_without_a_server() {
         rule,
     ];
     assert!(test(&args).contains("faulted=1"));
+}
+
+/// Every command that the platforms share, and the whole CLI and MCP loop, against a real browser.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_parity_suite() {
+    let ws = TempDirGuard::new("parity-ws");
+    let isolated_tmp = TempDirGuard::new("parity-tmp");
+    let bin = TempDirGuard::new("parity-bin");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    for file in fs::read_dir(parity::fixture_dir().join("web"))
+        .unwrap()
+        .flatten()
+    {
+        fs::copy(file.path(), public.join(file.file_name())).unwrap();
+    }
+    let server = FixtureWebServer::start(public.clone(), "WC-1001");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let mut env = vec![
+        ("PATH".to_string(), parity::clean_path(bin.path())),
+        (
+            "TMPDIR".to_string(),
+            isolated_tmp.path().to_str().unwrap().to_string(),
+        ),
+        ("DEJA_NO_DAEMON".to_string(), "1".to_string()),
+    ];
+    for name in ["DEJA_CHROME", "CHROME_PATH"] {
+        if let Ok(path) = std::env::var(name) {
+            env.push((name.to_string(), path));
+        }
+    }
+    parity::Parity {
+        ws: ws.path(),
+        env,
+        config: serde_json::json!({
+            "platform": "web",
+            "adapter": "maestro-web/v1",
+            "browser": "chromium",
+            "device": "chromium",
+            "buildPath": "public",
+            "timeoutMs": 120_000,
+        }),
+        app_id: &origin,
+        link: &format!("{origin}/?item=7"),
+        set_order: &|order| server.set_order_number(order),
+        change_build: &|| fs::write(public.join("next-build.txt"), "2").unwrap(),
+    }
+    .run_suite();
+
+    let leftovers: Vec<_> = fs::read_dir(isolated_tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("deja-web-profile-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

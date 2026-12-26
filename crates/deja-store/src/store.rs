@@ -16,7 +16,7 @@ use deja_core::{
     LookupHit, LookupMiss, LookupResult, RepairProvenance, StoredClosureCheck, StoredFlowFile,
     StoredValidation, StoredWalk, WalkIdentity, WalkOrigin, WalkValidation,
     check_manifest_flow_path, check_stored_subflows, cmp_utf16, collect_flow_closure,
-    fingerprint_file_cancellable, fingerprint_tree_cancellable, normalize_goal,
+    fingerprint_file_cancellable, fingerprint_tree_cancellable, is_stored_goal_key, normalize_goal,
     plan_stored_closure, read_stored_flow_files,
 };
 use rusqlite::{
@@ -2442,9 +2442,7 @@ fn validate_walk_row_struct(raw: RawWalkRow) -> Result<ValidatedWalkRow, StoreEr
         &raw.integrity_sha256,
     )?;
 
-    let norm = normalize_goal(&raw.goal)
-        .map_err(|_| StoreError::InvalidWalkMemory("walk row has empty goal".to_string()))?;
-    if norm.key != raw.goal_key
+    if !is_stored_goal_key(&raw.goal, &raw.goal_key)
         || !is_non_empty(&raw.app_id)
         || !is_non_empty(&raw.platform)
         || raw.flow_schema_version != DEFAULT_FLOW_SCHEMA_VERSION
