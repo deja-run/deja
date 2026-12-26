@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::contracts::{MAX_OBSERVED_ELEMENTS, ROUTE_GRAPH_SCHEMA_VERSION, SCREEN_FINGERPRINT_V2};
+use crate::observation::ObservationSource;
 
 /// `fromScreen` of a `launch` edge: the app was not running, so there is no screen before it.
 pub const LAUNCH_SCREEN: &str = "launch";
@@ -41,6 +42,9 @@ pub struct ObservedElement {
     /// `x`, `y`, width, and height in coarse steps of the viewport. Not part of the fingerprint.
     #[serde(default)]
     pub bounds_bucket: [u16; 4],
+    /// Whether the tree has this element, or OCR read it. Not part of the fingerprint.
+    #[serde(default)]
+    pub source: ObservationSource,
 }
 
 /// The stable identity of an element on its screen: its id, else its label without volatile parts,

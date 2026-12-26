@@ -12,6 +12,7 @@ mod explorer;
 mod frontier;
 pub mod heal;
 mod llm_http;
+pub mod ocr;
 mod openai;
 mod passive;
 pub mod receipt_check;
@@ -42,6 +43,7 @@ pub use heal::{
     heal_flow, keep_fixed_words,
 };
 pub use llm_http::{ENV_API_KEY, ENV_BASE_URL, ENV_MODEL};
+pub use ocr::{OcrError, OcrFallback, OcrFrame, OcrFuture, OcrLine, OcrProvider, VisionOcr};
 pub use openai::OpenAiCompatibleChooser;
 pub use passive::{observe_run, record_run_graph};
 pub use receipt_check::{

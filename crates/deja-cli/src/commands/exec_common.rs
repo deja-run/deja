@@ -16,7 +16,7 @@ use deja_core::{
     RunCommand, RunOutcome, RunResult, WALK_RESULT_SCHEMA_VERSION, WalkFailure, WalkIdentity,
     bytes_hold_forbidden_value, holds_forbidden_value, normalize_goal, parse_walk_manifest,
 };
-use deja_explore::{observe_run, record_run_graph};
+use deja_explore::{OcrError, OcrFallback, VisionOcr, observe_run, record_run_graph};
 pub use deja_flow::validate_closure_app_id_confinement;
 use deja_flow::{
     ClassificationInput, DriverCapability, FailedStepReport, FailureClassifier,
@@ -52,6 +52,38 @@ use crate::script_http::ReqwestScriptHttpClient;
 
 const MAX_GOALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static PREALLOC_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The OCR fallback that the flag or the config asks for, ready to use, or `None` without either.
+///
+/// Call this before the device is touched, so that a system without Vision or a missing toolchain
+/// stops the command early. `secrets` stay hidden also where OCR misreads them.
+pub(crate) async fn prepare_ocr_fallback(
+    requested: bool,
+    secrets: &[String],
+    deps: &CliDeps,
+) -> Result<Option<OcrFallback>, OcrError> {
+    if !requested {
+        return Ok(None);
+    }
+    let home_override = deps
+        .env
+        .get("DEJA_HOME")
+        .filter(|home| !home.trim().is_empty())
+        .map(Path::new);
+    let home = deja_driver_ios::cache::resolve_deja_home(home_override)
+        .map_err(|err| OcrError::Failed(err.to_string()))?;
+    let vision = VisionOcr::new(&home)?;
+    vision.prepare(&deps.cancel).await?;
+    Ok(Some(OcrFallback::new(Arc::new(vision), secrets)))
+}
+
+/// The error code of a command that cannot offer the fallback.
+pub(crate) const fn ocr_error_code(err: &OcrError) -> &'static str {
+    match err {
+        OcrError::UnsupportedPlatform(_) => "OCR_UNSUPPORTED",
+        _ => "OCR_ERROR",
+    }
+}
 
 /// Target identity filter used when selecting goals from a multi-platform `deja.walks.json`
 /// manifest (`deja run --goals <manifest>`, `deja run --all`, `deja gate --goals <manifest>`).

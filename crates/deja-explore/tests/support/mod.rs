@@ -22,13 +22,21 @@ pub struct SavedStates {
     pub are_stale: bool,
 }
 
-/// Screens of `(id, label)` buttons. Tapping a button named in `links` opens another screen.
+/// Screens of `(id, label)` buttons. Without an id, it is only a text. Tapping a button named in `links` opens another screen.
 #[derive(Clone)]
 pub struct App {
     caps: DriverCapabilities,
     screens: Vec<Vec<(&'static str, &'static str)>>,
     links: Vec<(usize, &'static str, usize)>,
     pub crash: Option<DriverCrashSignal>,
+    /// A screen that the accessibility tree says nothing about, and its screenshot.
+    pub canvas: Option<(usize, Vec<u8>)>,
+    /// What reading the tree of the `canvas` screen fails with. `None` gives an empty tree.
+    pub canvas_error: Option<fn() -> DriverError>,
+    /// The tree of the `canvas` screen has one button without an id and a name.
+    pub canvas_has_unnamed_control: bool,
+    /// The size of the screen that the driver knows from launching the app.
+    pub launch_viewport: Option<UiSize>,
     /// `None` when the device cannot save app states.
     pub saved_states: Option<SavedStates>,
     /// The next separate keychain reset fails, and the clean launch after it opens an app that ignores
@@ -55,6 +63,10 @@ impl App {
             screens,
             links,
             crash: None,
+            canvas: None,
+            canvas_error: None,
+            canvas_has_unnamed_control: false,
+            launch_viewport: None,
             saved_states: None,
             hiccup: Arc::default(),
             ignores_next_taps: Arc::default(),
@@ -92,7 +104,7 @@ impl App {
         Box::pin(async { Ok(()) })
     }
 
-    fn frame(row: usize) -> UiRect {
+    pub fn frame(row: usize) -> UiRect {
         UiRect::new(20.0, 100.0 + 60.0 * row as f64, 200.0, 44.0)
     }
 }
@@ -159,13 +171,28 @@ impl PlatformDriver for App {
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
-            let nodes = self.screens[*self.screen.lock().unwrap()]
+            let screen = *self.screen.lock().unwrap();
+            let is_canvas = self.canvas.as_ref().is_some_and(|(at, _)| *at == screen);
+            if is_canvas && let Some(error) = self.canvas_error {
+                return Err(error());
+            }
+            let shown: &[(&str, &str)] = match (is_canvas, self.canvas_has_unnamed_control) {
+                (false, _) => &self.screens[screen],
+                (true, true) => &[("", "")],
+                (true, false) => &[],
+            };
+            let nodes = shown
                 .iter()
                 .enumerate()
                 .map(|(i, (id, label))| UiNode {
                     index: i,
                     source: "app".to_string(),
-                    element_type: "Button".to_string(),
+                    element_type: if id.is_empty() && !is_canvas {
+                        "StaticText"
+                    } else {
+                        "Button"
+                    }
+                    .to_string(),
                     identifier: (*id).to_string(),
                     label: (*label).to_string(),
                     enabled: true,
@@ -263,6 +290,9 @@ impl PlatformDriver for App {
     fn back<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
         self.act("back")
     }
+    fn last_viewport<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async { Ok(self.launch_viewport) })
+    }
     /// Only asked by a run that may use checkpoints.
     fn checkpoint_scope<'a>(
         &'a self,
@@ -300,7 +330,9 @@ impl PlatformDriver for App {
         _: &'a str,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        Box::pin(async { Ok(Vec::new()) })
+        self.calls.lock().unwrap().push("screenshot");
+        let picture = self.canvas.as_ref().map(|(_, picture)| picture.clone());
+        Box::pin(async { Ok(picture.unwrap_or_default()) })
     }
     fn check_app_crash<'a>(
         &'a self,

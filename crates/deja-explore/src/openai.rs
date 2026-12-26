@@ -122,7 +122,17 @@ fn describe(context: &ChooseContext<'_>) -> String {
         .filter(|el| el.interactive)
         .collect();
     for el in elements.iter().take(MAX_ELEMENTS) {
-        let _ = writeln!(out, "{} | {} | {}", el.element_key, el.role, el.label);
+        let _ = write!(out, "{} | {} | {}", el.element_key, el.role, el.label);
+        out.push_str(if el.source.is_pixels() {
+            " | pixels\n"
+        } else {
+            "\n"
+        });
+    }
+    if elements.iter().any(|el| el.source.is_pixels()) {
+        out.push_str(
+            "Elements marked pixels were read from a screenshot. They can be tapped, but never asserted.\n",
+        );
     }
     if elements.len() > MAX_ELEMENTS {
         let _ = writeln!(out, "and {} more; scroll", elements.len() - MAX_ELEMENTS);
@@ -178,6 +188,7 @@ mod tests {
                 label: "Log in".into(),
                 interactive: true,
                 bounds_bucket: [0; 4],
+                source: Default::default(),
             }],
         };
         let context = ChooseContext {

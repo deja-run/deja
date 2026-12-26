@@ -261,6 +261,13 @@ pub fn propose_deterministic_selector_patch_with(
         replacement.unique_text,
         replacement.spelling_of_text,
     );
+    let (new_id, new_text) = if replacement.source.is_pixels() {
+        // Replay never matches text from pixels, so only the place can be written.
+        let point = point_repair(step, &target, replacement).map_err(unsupported)?;
+        (Some(point.clone()), Some(point))
+    } else {
+        (new_id, new_text)
+    };
     let finds = |selector: &str, value: &Option<String>| {
         let pattern = SelectorPattern::new(selector);
         value.as_ref().is_some_and(|value| pattern.matches(value))
@@ -326,7 +333,7 @@ pub fn propose_deterministic_selector_patch_with(
         key: last_key,
         old_value,
         new_key: (!target.is_scalar).then_some(new_key),
-        as_mapping: target.is_scalar && new_key == "id",
+        as_mapping: (target.is_scalar && new_key != "text").then_some(new_key),
         new_value: &new_value,
     };
     let region = step_region(original_yaml, step, &flow.steps);
@@ -340,6 +347,47 @@ pub fn propose_deterministic_selector_patch_with(
         .ok_or_else(|| unsupported("its selector is written in a form that cannot be edited"))?;
     validate_assertion_locked_patch(original_yaml, &patched, cfg)?;
     Ok(patched)
+}
+
+/// The `point` that replaces the selector of a tap, or why it cannot.
+fn point_repair(
+    step: &FlatStep,
+    target: &SelectorTarget,
+    replacement: &ScoredCandidate,
+) -> Result<(&'static str, String), &'static str> {
+    /// Keys next to the selector that mean the same for a point.
+    const KEEP: &[&str] = &[
+        "id",
+        "text",
+        "label",
+        "optional",
+        "repeat",
+        "delay",
+        "retryTapIfNoChange",
+        "waitToSettleTimeoutMs",
+    ];
+    if !matches!(
+        step.command.as_str(),
+        "tapOn" | "longPressOn" | "doubleTapOn"
+    ) {
+        return Err("text that was only read from pixels can only be tapped");
+    }
+    let has_other_criteria = match step.parameters() {
+        Some(YamlValue::Map(entries)) => {
+            entries.iter().any(|(key, _)| !KEEP.contains(&key.as_str()))
+        }
+        _ => false,
+    };
+    if has_other_criteria || (target.id.is_some() && target.text.is_some()) {
+        return Err("its selector says more than one `id` or text, which a point cannot replace");
+    }
+    if !replacement.unique_text {
+        return Err("the text is on the screen more than once");
+    }
+    let point = replacement.point.clone();
+    point
+        .map(|point| ("point", point))
+        .ok_or("nobody knows where the text is")
 }
 
 fn same_documents(left: &[YamlValue], right: &[YamlValue]) -> bool {
@@ -387,8 +435,8 @@ struct ScalarEdit<'a> {
     old_value: &'a str,
     /// What `key` becomes, or `None` to keep it.
     new_key: Option<&'a str>,
-    /// Write `{ id: ... }` where a plain text was.
-    as_mapping: bool,
+    /// Write a mapping with this key, such as `{ id: ... }`, where a plain text was.
+    as_mapping: Option<&'a str>,
     new_value: &'a str,
 }
 
@@ -425,8 +473,8 @@ impl ScalarEdit<'_> {
                     .map(|(old, quote)| {
                         let new_key = self.new_key.unwrap_or(self.key);
                         let new_value = quote(self.new_value);
-                        let new_value = if self.as_mapping {
-                            format!("{{ id: {} }}", quote_double(self.new_value))
+                        let new_value = if let Some(key) = self.as_mapping {
+                            format!("{{ {key}: {} }}", quote_double(self.new_value))
                         } else {
                             new_value
                         };

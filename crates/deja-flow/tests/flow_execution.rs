@@ -6544,6 +6544,72 @@ fn controls_with_the_same_key_get_handles_of_their_own() {
     assert_eq!(screen.elements[2].element_key, "text=order #");
 }
 
+/// The hard rule of replay: whatever OCR read never makes a step or an assertion pass.
+#[tokio::test]
+async fn replay_never_accepts_text_that_was_read_from_pixels() {
+    let ws = TempDir::new("pixels-fail-closed");
+    let screen = |source: deja_core::ObservationSource| {
+        let frame = UiRect::new(20.0, 100.0, 200.0, 44.0);
+        let mut play = node(0, None, "play", "Play", frame);
+        play.observation_source = source;
+        hierarchy_of(vec![play])
+    };
+    for (step, passes_on_tree) in [
+        ("- tapOn: Play", true),
+        ("- longPressOn: Play", true),
+        ("- assertVisible: Play", true),
+        ("- assertVisible:\n    id: play", true),
+        (
+            "- extendedWaitUntil:\n    visible: Play\n    timeout: 50",
+            true,
+        ),
+        // Pixels do not prove that something is gone, either.
+        ("- assertNotVisible: Other", true),
+        ("- assertNotVisible: Play", false),
+    ] {
+        for source in [
+            deja_core::ObservationSource::Tree,
+            deja_core::ObservationSource::Pixels,
+        ] {
+            let driver = MockDriver::full();
+            driver.set_screen(screen(source));
+            let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+            cfg.default_step_timeout = Duration::from_millis(50);
+            let yaml = format!("appId: dev.deja.checkout\n---\n{step}\n");
+            let outcome = FlowExecutor::new(cfg)
+                .execute_yaml(&driver, &yaml, &CancellationToken::new())
+                .await;
+            let expected = passes_on_tree && !source.is_pixels();
+            assert_eq!(
+                outcome.passed, expected,
+                "{step} on {source:?}: {:?}",
+                outcome.failed_step
+            );
+        }
+    }
+    // A condition on such a screen is not met.
+    for condition in ["visible: Play", "notVisible: Other"] {
+        let driver = MockDriver::full();
+        driver.set_screen(screen(deja_core::ObservationSource::Pixels));
+        let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+        cfg.default_step_timeout = Duration::from_millis(50);
+        let yaml = format!(
+            "appId: dev.deja.checkout\n---\n- runFlow:\n    when:\n      {condition}\n    commands:\n      - back\n"
+        );
+        let outcome = FlowExecutor::new(cfg)
+            .execute_yaml(&driver, &yaml, &CancellationToken::new())
+            .await;
+        assert!(outcome.passed, "{condition}: {:?}", outcome.failed_step);
+        assert!(
+            !driver
+                .events()
+                .iter()
+                .any(|event| format!("{event:?}").starts_with("Back")),
+            "{condition}"
+        );
+    }
+}
+
 /// A white 10x10 PNG whose first `changed` pixels are black.
 fn picture(changed: usize) -> Vec<u8> {
     let mut rgba = [0, 0, 0, 255].repeat(changed);

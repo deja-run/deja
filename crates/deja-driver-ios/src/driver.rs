@@ -16,9 +16,9 @@ use deja_core::{LaunchArgumentValue, provider_key_redactor, redact_combined};
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
     DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
-    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
-    UiRect, UiSize, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
-    build_visible_context_for_target, wait_local,
+    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, TreeAccess, TreeBusyBreaker,
+    TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext,
+    WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -80,6 +80,8 @@ pub struct IosDriverConfig {
     /// When `true` (default), configures simulator `ReduceMotionEnabled = 1` on attach and
     /// advertises [`DriverCapability::DisableAnimations`]. Set to `false` to opt out.
     pub disable_animations: bool,
+    /// When consecutive `409` and timed-out captures open the tree-busy circuit breaker.
+    pub tree_busy: TreeBusyConfig,
 }
 
 impl IosDriverConfig {
@@ -95,6 +97,7 @@ impl IosDriverConfig {
             crash_report_grace: Duration::from_secs(2),
             auto_boot_simulator: true,
             disable_animations: true,
+            tree_busy: TreeBusyConfig::default(),
         }
     }
 
@@ -352,22 +355,29 @@ impl std::fmt::Debug for ClearStateTestHook {
     }
 }
 
+/// A file in a directory of its own that only this user can open. Both are gone when this is dropped.
 pub(crate) struct TempFileGuard {
+    dir: PathBuf,
     path: PathBuf,
 }
 
 impl TempFileGuard {
-    pub(crate) fn new(prefix: &str, ext: &str) -> Self {
+    pub(crate) fn new(prefix: &str, ext: &str) -> std::io::Result<Self> {
         let nonce = SCREENSHOT_NONCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "deja-ios-{prefix}-{}-{nanos}-{nonce}.{ext}",
+        let dir = std::env::temp_dir().join(format!(
+            "deja-ios-{prefix}-{}-{nanos}-{nonce}",
             std::process::id()
         ));
-        Self { path }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let path = dir.join(format!("{prefix}.{ext}"));
+        Ok(Self { dir, path })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -377,7 +387,7 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -413,6 +423,9 @@ pub struct IosDriver {
     lifecycle: AsyncMutex<()>,
     attach_count: AtomicU64,
     runner_pid: AtomicU32,
+    tree_busy: TreeBusyBreaker,
+    /// See [`PlatformDriver::last_viewport`].
+    viewport: StdMutex<Option<UiSize>>,
     #[cfg(test)]
     max_server_post_action_delay_ms: u64,
     #[cfg(test)]
@@ -432,6 +445,7 @@ impl IosDriver {
         let udid = validate_udid(&config.udid)?;
         let simctl = Simctl::with_env(config.env.clone());
         let capabilities = ios_capabilities(config.disable_animations);
+        let tree_busy = TreeBusyBreaker::new(config.tree_busy);
         Ok(Self {
             udid,
             config,
@@ -443,6 +457,8 @@ impl IosDriver {
             lifecycle: AsyncMutex::new(()),
             attach_count: AtomicU64::new(0),
             runner_pid: AtomicU32::new(0),
+            tree_busy,
+            viewport: StdMutex::new(None),
             #[cfg(test)]
             max_server_post_action_delay_ms: MAX_SERVER_POST_ACTION_DELAY_MS,
             #[cfg(test)]
@@ -1100,6 +1116,34 @@ impl IosDriver {
         }
     }
 
+    /// Counts a capture that XCTest did not finish. `Err` once the breaker is open.
+    fn record_tree_busy(
+        &self,
+        kind: TreeBusyKind,
+        operation: &str,
+        reason: &str,
+    ) -> std::result::Result<(), DriverError> {
+        match self.tree_busy.record_busy(kind) {
+            Some(open) => Err(open.into_error(operation, reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn remember_viewport(&self, tree: &HierarchyResponse) {
+        if !tree.unchanged
+            && let Some(size) = extract_viewport(&tree.nodes)
+        {
+            *self.viewport.lock().unwrap_or_else(|p| p.into_inner()) = Some(size);
+        }
+    }
+
+    /// Refuses at once while the tree-busy breaker is open.
+    fn admit_tree_capture(&self, operation: &str) -> std::result::Result<TreeAccess, DriverError> {
+        self.tree_busy.admit().map_err(|open| {
+            open.into_error(operation, "waiting for the screen to become readable again")
+        })
+    }
+
     async fn call_agent<T, Fut>(
         &self,
         handle: &SessionHandle,
@@ -1157,6 +1201,15 @@ impl IosDriver {
                 handle.mark_dirty();
                 self.invalidate_session_if_matching(handle.client.base_url())
                     .await;
+                if is_tree_capture(operation) {
+                    // A server-side wait can also overrun because the element came late.
+                    let kind = if operation == "hierarchy" {
+                        TreeBusyKind::Timeout
+                    } else {
+                        TreeBusyKind::Refused
+                    };
+                    self.record_tree_busy(kind, operation, "no answer before the deadline")?;
+                }
                 return Err(DriverError::Transport {
                     operation: operation.to_string(),
                     detail: format!(
@@ -1172,6 +1225,12 @@ impl IosDriver {
         match res {
             Ok(val) => {
                 rpc_guard.disarm();
+                match operation {
+                    "hierarchy" => self.tree_busy.reset(),
+                    // Whether it saw a tree is up to its caller.
+                    "wait_for_selector" => {}
+                    _ => self.tree_busy.expect_new_screen(),
+                }
                 Ok(val)
             }
             Err(err) => {
@@ -1189,8 +1248,21 @@ impl IosDriver {
                     handle.mark_dirty();
                     self.invalidate_session_if_matching(handle.client.base_url())
                         .await;
+                    if is_tree_capture(operation) {
+                        let kind = TreeBusyKind::Timeout;
+                        self.record_tree_busy(kind, operation, "the capture timed out")?;
+                    }
                 } else {
                     rpc_guard.disarm();
+                    if is_tree_capture(operation)
+                        && let IosDriverError::AgentHttpStatus {
+                            status: 409,
+                            ref body,
+                            ..
+                        } = err
+                    {
+                        self.record_tree_busy(TreeBusyKind::Refused, operation, body)?;
+                    }
                 }
                 Err(map_agent_err(
                     operation,
@@ -1369,6 +1441,34 @@ impl IosDriver {
         req: &WaitSelectorRequest,
         cancel: &CancellationToken,
     ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
+        let started = Instant::now();
+        let probe = match self.admit_tree_capture("wait_for_selector")? {
+            TreeAccess::Normal => return self.server_wait_once(req, None, cancel).await,
+            TreeAccess::Probe => self.tree_busy.config().probe_timeout,
+        };
+        let mut first = req.clone();
+        first.timeout = req.timeout.min(probe_wait(probe));
+        let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
+        let remaining = req.timeout.saturating_sub(started.elapsed());
+        if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
+            return Ok(outcome);
+        }
+        // The tree is readable again, so the element gets the rest of its time.
+        let polls = outcome.polls;
+        first.timeout = remaining;
+        outcome = self.server_wait_once(&first, None, cancel).await?;
+        outcome.polls = outcome.polls.saturating_add(polls);
+        outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(outcome)
+    }
+
+    /// One `/waitForSelector` request, which must be answered within `limit`.
+    async fn server_wait_once(
+        &self,
+        req: &WaitSelectorRequest,
+        limit: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
         let handle = self.get_handle_or_start(cancel).await?;
         let timeout_ms = u64::try_from(req.timeout.as_millis()).unwrap_or(60_000);
         let wire_req = WaitForSelectorRequest {
@@ -1391,6 +1491,7 @@ impl IosDriver {
                 .request_timeout
                 .min(ZERO_TIMEOUT_SINGLE_PROBE_CAP)
         };
+        let rpc_timeout = limit.map_or(rpc_timeout, |limit| rpc_timeout.min(limit));
 
         let resp = self
             .call_agent_with_timeout(
@@ -1402,6 +1503,9 @@ impl IosDriver {
             )
             .await?;
 
+        if let Some(tree) = &resp.hierarchy {
+            self.remember_viewport(tree);
+        }
         let ui_hierarchy = resp.hierarchy.as_ref().map(hierarchy_response_to_ui);
         let matched_node = resp.node.as_ref().map(hierarchy_node_to_ui_node);
         // Prefer building VisibleContext from the raw `ui_hierarchy` whenever present so exact
@@ -1431,15 +1535,22 @@ impl IosDriver {
         let obtained_fresh =
             resp.matched || !resp.hierarchy_hash.is_empty() || ui_hierarchy.is_some();
         if !resp.matched && !obtained_fresh {
+            self.record_tree_busy(
+                TreeBusyKind::Refused,
+                "wait_for_selector",
+                "server-side waitForSelector captured no readable UI hierarchy snapshot",
+            )?;
             return Err(DriverError::Transport {
                 operation: "wait_for_selector".to_string(),
                 detail: format!(
                     "server-side waitForSelector completed {} poll(s) without capturing a readable UI hierarchy snapshot",
                     resp.polls
                 ),
-                transient: false,
+                // Another try can read it, and OCR can stand in: see `is_unreadable_tree`.
+                transient: true,
             });
         }
+        self.tree_busy.reset();
         let settled_early = !req.timeout.is_zero()
             && resp.matched
             && Duration::from_millis(resp.elapsed_ms) < req.timeout;
@@ -1498,6 +1609,8 @@ impl PlatformDriver for IosDriver {
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.ensure_session_handle(cancel).await?;
+            // Whoever starts something new gets to look once.
+            self.tree_busy.expect_new_screen();
             Ok(())
         })
     }
@@ -1541,6 +1654,8 @@ impl PlatformDriver for IosDriver {
                 .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
 
             let handle = self.ensure_session_handle(cancel).await?;
+            self.tree_busy.reset();
+            *self.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
             // Hold simulator ownership across all pre-launch and `simctl launch` mutations so a
             // concurrent `shutdown()` cannot release the simulator lock mid-launch.
@@ -1656,7 +1771,8 @@ impl PlatformDriver for IosDriver {
                     app_id: bundle_id.clone(),
                     timeout_ms: Some(request_ms),
                     include_system_ui: Some(false),
-                    return_hierarchy: Some(false),
+                    // Its tree tells the size of the screen, and may be the only one that can be read.
+                    return_hierarchy: Some(true),
                 };
 
                 let mut rpc_guard = InFlightRpcGuard::new(Arc::clone(&handle.dirty));
@@ -1689,6 +1805,9 @@ impl PlatformDriver for IosDriver {
                 match res {
                     Ok(resp) if resp.ok && resp.state == "running_foreground" => {
                         rpc_guard.disarm();
+                        if let Some(tree) = &resp.hierarchy {
+                            self.remember_viewport(tree);
+                        }
                         return Ok(());
                     }
                     Ok(resp) if resp.state == "not_running" => {
@@ -2131,19 +2250,33 @@ impl PlatformDriver for IosDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
+            let time_limit = match self.admit_tree_capture("hierarchy")? {
+                TreeAccess::Normal => None,
+                TreeAccess::Probe => Some(self.tree_busy.config().probe_timeout),
+            };
             let handle = self.get_handle_or_start(cancel).await?;
             let resp = self
-                .call_agent(
+                .call_agent_with_timeout(
                     &handle,
                     "hierarchy",
                     handle
                         .client
                         .hierarchy_with_known_hash(app_id, include_system_ui, known_hash),
+                    time_limit,
                     cancel,
                 )
                 .await?;
+            self.remember_viewport(&resp);
             Ok(hierarchy_response_to_ui(&resp))
         })
+    }
+
+    fn last_viewport<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<UiSize>> {
+        let size = *self.viewport.lock().unwrap_or_else(|p| p.into_inner());
+        Box::pin(async move { Ok(size) })
     }
 
     fn tap_point<'a>(
@@ -2424,7 +2557,9 @@ impl PlatformDriver for IosDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            let guard = TempFileGuard::new("screenshot", "png");
+            // `simctl` can only write a file: some versions take `-` for a file name, and refuse
+            // `/dev/stdout`.
+            let guard = TempFileGuard::new("screenshot", "png")?;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(DriverError::Cancelled),
@@ -2759,6 +2894,9 @@ impl PlatformDriver for IosDriver {
                     cancel,
                 )
                 .await?;
+            if resp.hierarchy.is_some() {
+                self.tree_busy.reset();
+            }
             Ok(ActOutcome {
                 action_ok: resp.ok,
                 elapsed_ms: if resp.elapsed_ms > 0 {
@@ -3164,6 +3302,17 @@ fn is_app_alive_state(state: &str) -> bool {
         state,
         "running_foreground" | "running_background" | "running_background_suspended"
     )
+}
+
+/// Whether the runner has to read the accessibility tree for `operation`.
+fn is_tree_capture(operation: &str) -> bool {
+    matches!(operation, "hierarchy" | "wait_for_selector")
+}
+
+/// How long the agent may wait when it has to answer within `limit`. The rest is for the answer: a healthy
+/// screen without the element must not look like a busy one.
+fn probe_wait(limit: Duration) -> Duration {
+    limit.saturating_sub(Duration::from_millis(SERVER_WAIT_GRACE_MS).min(limit / 2))
 }
 
 fn is_dead_session_error(err: &IosDriverError) -> bool {
@@ -4518,7 +4667,17 @@ exit 0
                             "state": "running_foreground",
                             "stateCode": 4,
                             "elapsedMs": 10,
-                            "nodeCount": 2
+                            "nodeCount": 2,
+                            "hierarchy": {
+                                "appId": "dev.deja.ios.checkout",
+                                "state": "running_foreground",
+                                "stateCode": 4,
+                                "truncated": false,
+                                "unchanged": false,
+                                "nodeCount": 1,
+                                "hierarchyHash": "28940cf4aa2f4599",
+                                "nodes": [sample_hierarchy_node(0, "Application", "", "Shop")],
+                            }
                         })
                         .to_string(),
                     ),
@@ -4590,6 +4749,13 @@ exit 0
             .await
             .expect("launch_app should succeed");
         assert_eq!(driver.runner_pid(), Some(7777));
+        let warmup = mock.recorded().into_iter().find(|r| r.target == "/warmup");
+        assert_eq!(warmup.unwrap().body.unwrap()["returnHierarchy"], true);
+        assert_eq!(
+            driver.last_viewport(&cancel).await.unwrap(),
+            Some(UiSize::new(393.0, 852.0)),
+            "known before any step looks at the tree"
+        );
 
         let logged = std::fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains(&format!(
@@ -4611,6 +4777,13 @@ exit 0
             .await
             .expect("screenshot");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let file = logged
+            .lines()
+            .find_map(|call| call.split_once("--type=png "))
+            .map(|(_, path)| std::path::Path::new(path))
+            .expect("simctl got a path");
+        assert!(!file.exists() && !file.parent().unwrap().exists());
 
         // 3. add_media, open_link success + open_link failure -> NavigationFailed.
         driver
@@ -4790,7 +4963,7 @@ exit 0
         assert!(matches!(
             driver.wait_for_selector(&req, &cancel).await,
             Err(DriverError::Transport {
-                transient: false,
+                transient: true,
                 ..
             })
         ));
@@ -6011,6 +6184,221 @@ exit 0
         assert_eq!(act["y"], 620.0, "{act}");
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn a_never_idle_screen_opens_the_tree_busy_breaker_and_an_action_or_launch_probes_again()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let is_busy = Arc::new(AtomicBool::new(true));
+        let busy = Arc::clone(&is_busy);
+        let mock = MockAgent::start(Arc::new(move |req| {
+            if req.target.starts_with("/hierarchy") {
+                if busy.load(Ordering::SeqCst) {
+                    return (409, r#"{"error":"runner busy"}"#.to_string());
+                }
+                let tree = json!({
+                    "appId": "dev.deja.game", "state": "running_foreground",
+                    "stateCode": 4, "truncated": false, "unchanged": false, "nodeCount": 0,
+                    "hierarchyHash": "28940cf4aa2f4599", "nodes": [],
+                });
+                return (200, tree.to_string());
+            }
+            (200, r#"{"ok":true}"#.to_string())
+        }))
+        .await;
+        let captures = || {
+            let recorded = mock.recorded();
+            let tree = recorded
+                .iter()
+                .filter(|r| r.target.starts_with("/hierarchy"));
+            tree.count()
+        };
+        let mut cfg = IosDriverConfig::new(TEST_UDID);
+        cfg.tree_busy.threshold = 3;
+        cfg.tree_busy.cooldown = Duration::from_secs(60);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, mock.client()).expect("driver");
+        let cancel = CancellationToken::new();
+        let look = || driver.hierarchy("dev.deja.game", false, None, &cancel);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                look().await,
+                Err(DriverError::Transport {
+                    transient: true,
+                    ..
+                })
+            ));
+        }
+        for _ in 0..10 {
+            let err = look().await.unwrap_err();
+            assert!(
+                matches!(err, DriverError::TreeBusy { consecutive: 3, .. }),
+                "{err:?}"
+            );
+        }
+        assert_eq!(captures(), 3, "an open breaker does not ask the runner");
+
+        // A tap can lead to another screen: one probe, which opens it again.
+        let point = UiPoint::new(10.0, 10.0);
+        driver
+            .tap_point("dev.deja.game", point, &cancel)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(look().await, Err(DriverError::TreeBusy { .. })));
+        }
+        assert_eq!(captures(), 4);
+
+        is_busy.store(false, Ordering::SeqCst);
+        driver
+            .tap_point("dev.deja.game", point, &cancel)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            look().await.expect("a readable tree closes it");
+        }
+        is_busy.store(true, Ordering::SeqCst);
+        assert!(matches!(look().await, Err(DriverError::Transport { .. })));
+    }
+
+    #[tokio::test]
+    async fn timed_out_captures_open_the_tree_busy_breaker() {
+        let mock = MockAgent::start_async(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                (200, "{}".to_string())
+            })
+        }))
+        .await;
+        let mut cfg = IosDriverConfig::new(TEST_UDID);
+        cfg.tree_busy.timeout_threshold = 1;
+        let client = mock.client_with_timeout(Duration::from_millis(60));
+        let driver = IosDriver::with_mock_client_for_tests(cfg, client).expect("driver");
+        let cancel = CancellationToken::new();
+        for _ in 0..2 {
+            // The second one does not even start a new runner.
+            let err = driver
+                .hierarchy("dev.deja.game", false, None, &cancel)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_are_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let guard = super::TempFileGuard::new("private", "png").unwrap();
+        let dir = guard.path().parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(guard.path(), b"picture").unwrap();
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_side_wait_without_any_tree_is_an_unreadable_tree_and_not_a_miss() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let has_tree = Arc::new(AtomicBool::new(false));
+        let has_tree_in = Arc::clone(&has_tree);
+        let mock = MockAgent::start(Arc::new(move |req| {
+            if req.target != "/waitForSelector" {
+                return (200, r#"{"ok":true}"#.to_string());
+            }
+            let is_readable = has_tree_in.load(Ordering::SeqCst);
+            let hash = if is_readable { "0123456789abcdef" } else { "" };
+            let answer = json!({
+                "matched": false, "elapsedMs": 5, "polls": 3,
+                "hierarchyHash": hash, "visibleSample": [],
+            });
+            (200, answer.to_string())
+        }))
+        .await;
+        let cfg = IosDriverConfig::new(TEST_UDID);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, mock.client()).expect("driver");
+        let cancel = CancellationToken::new();
+        let req = WaitSelectorRequest::visible(
+            "dev.deja.game",
+            Selector::by_text("Play"),
+            Duration::from_millis(100),
+        );
+        let err = driver.wait_for_selector(&req, &cancel).await.unwrap_err();
+        assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+        assert!(err.is_unreadable_tree(), "{err:?}");
+        has_tree.store(true, Ordering::SeqCst);
+        let miss = driver
+            .wait_for_selector(&req, &cancel)
+            .await
+            .expect("a miss");
+        assert!(!miss.matched && miss.obtained_fresh_observation);
+    }
+
+    #[tokio::test]
+    async fn the_probe_of_a_server_side_wait_is_short_and_the_wait_goes_on_if_it_succeeds() {
+        for is_healthy in [false, true] {
+            let mock = MockAgent::start_async(Arc::new(move |req| {
+                Box::pin(async move {
+                    if req.target != "/waitForSelector" {
+                        return (200, r#"{"ok":true}"#.to_string());
+                    }
+                    let wait_ms = req.body.unwrap()["timeoutMs"].as_u64().unwrap();
+                    if !is_healthy {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                    }
+                    // The element comes only after the time of the probe.
+                    let is_probe = wait_ms <= 400;
+                    if is_probe {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                    let answer = json!({
+                        "matched": !is_probe, "elapsedMs": wait_ms, "polls": 2,
+                        "hierarchyHash": "0123456789abcdef", "visibleSample": [],
+                    });
+                    (200, answer.to_string())
+                })
+            }))
+            .await;
+            let mut cfg = IosDriverConfig::new(TEST_UDID);
+            cfg.tree_busy.threshold = 1;
+            cfg.tree_busy.cooldown = Duration::ZERO;
+            cfg.tree_busy.probe_timeout = Duration::from_millis(400);
+            let driver = IosDriver::with_mock_client_for_tests(cfg, mock.client()).expect("driver");
+            let opened = driver.tree_busy.record_busy(super::TreeBusyKind::Refused);
+            assert!(opened.is_some());
+            let req = WaitSelectorRequest::visible(
+                "dev.deja.game",
+                Selector::by_text("Play"),
+                Duration::from_secs(10),
+            );
+            let started = Instant::now();
+            let waited = driver
+                .wait_for_selector(&req, &CancellationToken::new())
+                .await;
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let asked: Vec<u64> = mock
+                .recorded()
+                .iter()
+                .filter(|r| r.target == "/waitForSelector")
+                .map(|r| r.body.as_ref().unwrap()["timeoutMs"].as_u64().unwrap())
+                .collect();
+            assert!(asked[0] < 400, "{asked:?}");
+            if is_healthy {
+                let outcome = waited.expect("the element came");
+                assert!(outcome.matched);
+                assert_eq!((outcome.polls, asked.len()), (4, 2), "{asked:?}");
+                assert!((9_000..10_000).contains(&asked[1]), "{asked:?}");
+            } else {
+                let err = waited.unwrap_err();
+                assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+                assert_eq!(asked.len(), 1);
+            }
+        }
     }
 
     #[tokio::test]

@@ -1288,6 +1288,7 @@ remembers nothing and exits `3`.
 | `--out <flow.yaml>` | Write the verified flow to this new file inside the workspace. An existing file is never replaced |
 | `--remember` | Also save it, as `deja remember` does. With `manifest`, this needs `--out`, since your project owns its flows |
 | `--deterministic` | Never ask a model |
+| `--ocr-fallback` | Read screens without an accessibility tree from a screenshot. macOS only, off by default. See [below](#screens-without-an-accessibility-tree---ocr-fallback) |
 | `--device`, `--store` | As for `deja run` |
 
 - **Without a model** it uses the words of the goal and the UI graph, and tries the closest unused element
@@ -1301,6 +1302,35 @@ remembers nothing and exits `3`.
 - It stops early when three actions in a row change nothing or when it repeats itself.
 - **Use a test account.** Exploring taps real buttons in the app.
 - Read the flow before you commit it. A passing flow proves that it works, not that it checks what you meant.
+
+#### Screens without an accessibility tree: `--ocr-fallback`
+
+Games, Canvas and Metal views can have an empty accessibility tree, and an animation that never stops can make the
+tree unreadable. With `--ocr-fallback`, or `"ocrFallback": true` in the config, `deja explore` and `deja heal` then read the
+text of a screenshot instead. It is off by default, and no other command uses it, not even `deja test --heal`.
+
+- **It runs on your Mac.** Apple Vision reads the text through a small Swift program. Déjà compiles it once with
+  `xcrun swiftc` and keeps it in `$DEJA_HOME/ocr`. On other systems the command exits `2` with `OCR_UNSUPPORTED`.
+- **The screenshot stays on this computer.** The Swift program gets it through a pipe, and Android and Web screenshots are only
+  ever in memory. On iOS, `simctl` can only write a file, so the picture is for a moment in a temporary directory that only your
+  user can open. Déjà deletes it right after reading it, before the text is recognized.
+- **The text is redacted before anything uses it,** and only then can it reach a model that you set up. A line with a
+  configured secret is hidden completely, also if OCR split it or misread a character. This finds one wrong character in
+  secrets of 6 or more characters, and two from 12 characters on, so a very similar word can be hidden too.
+- **Every element says where it came from.** `source` is `tree` or `pixels`, also in the `steps` of `deja explore --json`.
+  Data that was saved without a `source` counts as `tree`.
+- **Replay never uses pixels.** No selector and no assertion of a flow matches a `pixels` element, and such a screen does
+  not prove that something is gone. So a flow taps such an element by its place (`tapOn: {point: "50%,40%"}`), and
+  cannot assert its text. The goal must end on a screen that the tree can read.
+- **Check point taps on every screen size you use.** A point does not move with the layout, and a replay does not wait for the
+  canvas to finish drawing.
+- The app must have a readable tree when it launches. On iOS, Déjà also needs that tree to learn the size of the screen, and the
+  fallback stops with `OCR_ERROR` if the screen was rotated since.
+
+**Tree-busy circuit breaker (iOS and Android).** With or without OCR, Déjà stops asking for a tree that cannot be read: after 5 busy
+answers, or 2 timeouts, in a row within 60 seconds. For the next 5 seconds each request fails at once, and a step that needs the
+tree fails with `failedStep.kind` `tree_busy`. After that, or after an action that can change the screen, one
+request tries again. A tree that can be read, or a launch of the app, resets the count, so normal screens never notice it.
 
 ### App-state checkpoints
 
@@ -1845,6 +1875,9 @@ for steps that do the same thing, such as `tapOn: Save` and `tapOn: {text: Save}
 in `.deja/patches/`, and records the repair in the store and, for a manifest goal, in `deja.walks.json`. It refuses if a file has changed
 since the check, if a path has a symbolic link, or if a path leaves the workspace. It never commits.
 
+- **Screens without an accessibility tree:** with [`--ocr-fallback`](#screens-without-an-accessibility-tree---ocr-fallback), Déjà also looks for the
+  missing element in the text of a screenshot. The repair then taps a point. The assertion lock and the clean run on the
+  tree stay the same. It cannot be used with `--candidate`.
 - **App data:** `deja heal` clears the app's data before each run. It does not do this for an [installed app](#installed-and-system-apps-ios)
   that Déjà did not install: there it only restarts the app.
 - **Screenshots** that the flow takes during a heal are thrown away, so they do not replace yours.

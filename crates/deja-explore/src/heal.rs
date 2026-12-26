@@ -23,6 +23,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::chooser::{ElementChoice, ElementChooser, MAX_CHOICES};
+use crate::ocr::{OcrFallback, is_opaque, point_spec};
 use crate::screen::candidate_elements;
 
 /// Schema version of [`HealReport`].
@@ -199,6 +200,9 @@ pub struct HealRequest<'a> {
     /// install.
     pub may_clear_state: bool,
     pub chooser: Option<&'a dyn ElementChooser>,
+    /// Reads text from a screenshot if the tree of the failing screen is empty or unreadable. `None` never
+    /// does. The runs themselves only ever use the tree.
+    pub ocr: Option<&'a OcrFallback>,
 }
 
 /// Repairs a flow whose element or navigation target moved, and refuses to touch anything else.
@@ -300,6 +304,28 @@ impl Run {
         !is_masked(text) && self.redact(text) == text
     }
 
+    /// Whether a crash report was found, whatever the failure was classified as: a dead app has no tree
+    /// either, and that comes first.
+    fn has_crashed(&self) -> bool {
+        self.category() == Some(FailureCategory::AppCrash)
+            || self
+                .outcome
+                .failed_step
+                .as_ref()
+                .is_some_and(|step| step.crash_signal.is_some())
+    }
+
+    /// Whether the step failed because the accessibility tree could not be read. A flow that ran out of
+    /// time and an app that crashed are something else.
+    fn is_tree_unreadable(&self) -> bool {
+        self.outcome.tree_was_unreadable
+            && !self.has_crashed()
+            && matches!(
+                self.category(),
+                Some(FailureCategory::Runner | FailureCategory::Timeout)
+            )
+    }
+
     fn message(&self) -> String {
         let step = self.outcome.failed_step.as_ref();
         let text = step.map_or_else(
@@ -347,11 +373,13 @@ impl Healer<'_> {
         }
         let category = baseline.category();
         let refusal = match category {
+            _ if baseline.has_crashed() => Some("the app crashed; fix the crash, not the flow"),
             Some(FailureCategory::Selector | FailureCategory::Navigation) => None,
+            // The step may be fine but for a screen that only pixels can tell something about.
+            _ if self.request.ocr.is_some() && baseline.is_tree_unreadable() => None,
             Some(FailureCategory::ProductAssertion) => {
                 Some("an assertion failed; fix the app, not the flow")
             }
-            Some(FailureCategory::AppCrash) => Some("the app crashed; fix the crash, not the flow"),
             Some(FailureCategory::Timeout) => {
                 Some("the flow ran out of time, which a repair of the flow would hide")
             }
@@ -415,6 +443,9 @@ impl Healer<'_> {
                 crash_signal: Some(&signal),
                 raw_artifact_path: None,
             });
+            if let Some(step) = &mut outcome.failed_step {
+                step.crash_signal = Some(signal);
+            }
         }
         Ok(Run {
             outcome,
@@ -463,12 +494,16 @@ impl Healer<'_> {
                 .failed_step
                 .as_ref()
                 .map_or(0, |s| s.step_index);
-            let elements: Vec<CandidateElement> = failed
+            let mut on_screen: Vec<CandidateElement> = failed
                 .outcome
                 .last_hierarchy
                 .as_ref()
                 .map(candidate_elements)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if let Some(from_pixels) = self.elements_from_pixels(&failed).await {
+                on_screen = from_pixels;
+            }
+            let elements: Vec<CandidateElement> = on_screen
                 .into_iter()
                 .filter(|e| {
                     [&e.id, &e.label, &e.text]
@@ -580,6 +615,51 @@ impl Healer<'_> {
         }
     }
 
+    /// What the failing screen says, if the caller opted in and its tree says nothing.
+    async fn elements_from_pixels(&mut self, failed: &Run) -> Option<Vec<CandidateElement>> {
+        let ocr = self.request.ocr?;
+        let tree = failed.outcome.last_hierarchy.as_ref();
+        let is_busy = failed.is_tree_unreadable();
+        if !is_busy && tree.is_some_and(|tree| !is_opaque(tree)) {
+            return None;
+        }
+        let mut viewport = tree.and_then(|tree| tree.viewport);
+        if viewport.is_none_or(|size| !size.is_positive()) {
+            // The first step after a launch has not seen a tree yet, but the launch has.
+            let driver = self.request.driver;
+            viewport = driver.last_viewport(self.cancel).await.unwrap_or(None);
+        }
+        let redact = |text: &str| failed.redact(text);
+        let app_id = self.request.app_id;
+        let pixels = ocr
+            .read_screen(self.request.driver, app_id, viewport, &redact, self.cancel)
+            .await;
+        match pixels {
+            Ok(pixels) => {
+                let screen = pixels.effective_viewport();
+                let points = pixels
+                    .nodes
+                    .iter()
+                    .map(|node| point_spec(node.frame, screen, !is_busy));
+                // One for each node: all of them are on screen and have text.
+                let mut elements = candidate_elements(&pixels);
+                for (element, point) in elements.iter_mut().zip(points) {
+                    element.point = Some(point);
+                }
+                elements.retain(|element| element.enabled);
+                self.notes.push(format!(
+                    "the accessibility tree says nothing here, so {} texts were read from pixels",
+                    elements.len()
+                ));
+                Some(elements)
+            }
+            Err(err) => {
+                self.notes.push(failed.redact(&err.to_string()));
+                None
+            }
+        }
+    }
+
     async fn ask_model(
         &mut self,
         command: &str,
@@ -605,6 +685,7 @@ impl Healer<'_> {
                 id: candidate.id.clone(),
                 text: candidate.text.clone(),
                 role: candidate.role.clone(),
+                source: candidate.source,
             })
             .collect();
         let hidden = |text: &Option<String>| text.as_deref().map(|text| failed.redact(text));

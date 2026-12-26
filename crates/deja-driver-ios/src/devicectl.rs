@@ -104,8 +104,12 @@ impl Devicectl {
     /// The iPhones and iPads that this Mac knows, connected or not. Fails before Xcode 15, which had no
     /// `devicectl`.
     pub async fn list_devices(&self) -> Result<Vec<PhysicalDevice>> {
+        let failed = |detail: String| {
+            IosDriverError::Toolchain(format!("`xcrun devicectl list devices` {detail}"))
+        };
         // Apple promises a stable format only for the file, not for the output.
-        let file = TempFileGuard::new("devicectl", "json");
+        let file = TempFileGuard::new("devicectl", "json")
+            .map_err(|err| failed(format!("has no place for its result: {err}")))?;
         let mut command = Command::new("xcrun");
         command
             .args(["devicectl", "list", "devices", "--timeout"])
@@ -122,9 +126,6 @@ impl Devicectl {
         if let Some(developer_dir) = &self.env.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
-        let failed = |detail: String| {
-            IosDriverError::Toolchain(format!("`xcrun devicectl list devices` {detail}"))
-        };
         let output = tokio::time::timeout(PROCESS_TIMEOUT, command.output())
             .await
             .map_err(|_| failed("did not finish in time".to_string()))?

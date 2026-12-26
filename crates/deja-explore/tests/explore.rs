@@ -2,24 +2,26 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deja_core::{UiTransitionGraph, create_redactor, spellings};
+use deja_core::{ObservationSource, UiTransitionGraph, create_redactor, spellings};
 use deja_explore::{
     ChooseContext, Chooser, ChooserError, ChooserFuture, ExploreAction, ExploreError,
-    ExploreOptions, ExploreReport, GraphFrontierChooser, StopReason, explore_goal,
+    ExploreOptions, ExploreReport, GraphFrontierChooser, OcrFallback, OcrFrame, OcrFuture,
+    OcrProvider, StopReason, explore_goal,
 };
 use deja_flow::{
-    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture,
-    FlowExecutionConfig, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams,
-    UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
+    CancellationToken, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
+    DriverFuture, FlowExecutionConfig, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
+    SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
 };
 use deja_store::{SqliteStoreOptions, SqliteWalkStore};
 
 const APP: &str = "dev.deja.shop";
 
-/// `(type, id, label)`
+/// `(type, id, label)`. The tree does not have rows of the type `Canvas`: they are only drawn. With one
+/// of the type `Busy`, there is no tree at all.
 type Row = (&'static str, &'static str, String);
 
 /// Screens as `(name, rows)`. The first one is where the app starts.
@@ -161,10 +163,19 @@ impl PlatformDriver for App {
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         let state = self.state.lock().unwrap();
-        let nodes = self
-            .rows(state.stack.last().unwrap())
+        let rows = self.rows(state.stack.last().unwrap());
+        if rows.iter().any(|(kind, ..)| *kind == "Busy") {
+            return Box::pin(std::future::ready(Err(DriverError::TreeBusy {
+                operation: "hierarchy".into(),
+                consecutive: 5,
+                retry_after_ms: 5000,
+                detail: "never idle".into(),
+            })));
+        }
+        let nodes = rows
             .iter()
             .enumerate()
+            .filter(|(_, (kind, ..))| *kind != "Canvas")
             .map(|(index, (kind, id, label))| UiNode {
                 index,
                 element_type: (*kind).to_string(),
@@ -317,7 +328,28 @@ impl PlatformDriver for App {
         _: &'a str,
         _: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        done(Vec::new())
+        let mut state = self.state.lock().unwrap();
+        state.log.push("screenshot".into());
+        let (width, height) = (390.0, 844.0);
+        let lines: Vec<_> = self
+            .rows(state.stack.last().unwrap())
+            .iter()
+            .enumerate()
+            .map(|(index, (_, _, label))| {
+                let frame = Self::frame(index);
+                serde_json::json!({
+                    "text": label,
+                    "confidence": 1.0,
+                    "x": frame.x / width,
+                    // Like Vision, from the bottom.
+                    "y": 1.0 - frame.bottom() / height,
+                    "width": frame.width / width,
+                    "height": frame.height / height,
+                })
+            })
+            .collect();
+        let picture = serde_json::json!({ "width": 390, "height": 844, "lines": lines });
+        done(picture.to_string().into_bytes())
     }
     fn check_app_crash<'a>(
         &'a self,
@@ -391,6 +423,7 @@ fn options(goal: &str) -> ExploreOptions {
         forbidden_values: vec![],
         verification_timeout: Duration::from_secs(5),
         settle_interval: Duration::ZERO,
+        ocr: None,
     }
 }
 
@@ -935,4 +968,118 @@ async fn choosers_never_see_stored_text_that_is_secret_by_now() {
     assert!(seen.contains("Shop of <redacted"), "{seen}");
     // Keys leave out digits, so look for the letters.
     assert!(!seen.contains("hunter"), "{seen}");
+}
+
+/// Reads the "pictures" of [`App`], which say what is on them.
+#[derive(Debug)]
+struct FakeOcr;
+
+impl OcrProvider for FakeOcr {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    fn recognize<'a>(&'a self, image: &'a [u8], _: &'a CancellationToken) -> OcrFuture<'a> {
+        let frame: OcrFrame = serde_json::from_slice(image).unwrap();
+        Box::pin(std::future::ready(Ok(frame)))
+    }
+}
+
+/// A game: `Play` opens a menu that only pixels show, and its button opens a native screen.
+fn game(menu: &'static str) -> App {
+    App {
+        screens: vec![
+            ("home", vec![row("Button", "play", "Play")]),
+            (
+                "canvas",
+                vec![
+                    row(menu, "", "Welcome hunter22"),
+                    row(menu, "", "Start level"),
+                ],
+            ),
+            ("level", vec![row("Heading", "", "Level complete")]),
+        ],
+        taps: vec![
+            ("home", "Play", "canvas"),
+            ("canvas", "Start level", "level"),
+        ],
+        ..shop()
+    }
+}
+
+fn options_with_ocr(goal: &str) -> ExploreOptions {
+    ExploreOptions {
+        ocr: Some(OcrFallback::new(Arc::new(FakeOcr), ["hunter22"])),
+        ..options(goal)
+    }
+}
+
+#[tokio::test]
+async fn ocr_finds_a_way_through_a_screen_without_a_tree() {
+    for (menu, point) in [("Canvas", "\"31%,14%\""), ("Busy", "\"120,120\"")] {
+        let app = game(menu);
+        let model = Scripted::new([
+            tap("id=play"),
+            assert_text("Start level"),
+            tap("text=start level"),
+            assert_text("Level complete"),
+            ExploreAction::Done,
+        ]);
+        let report = explore(&app, &model, &options_with_ocr("Complete a level")).await;
+        assert!(report.passed, "{menu}: {report:#?}");
+        let steps: Vec<_> = report.steps.iter().map(|s| (s.ok, s.source)).collect();
+        let (tree, pixels) = (ObservationSource::Tree, ObservationSource::Pixels);
+        assert_eq!(
+            steps,
+            [
+                (true, tree),
+                // What only pixels say is no evidence.
+                (false, pixels),
+                (true, pixels),
+                (true, tree),
+                (true, tree)
+            ],
+            "{menu}"
+        );
+        assert!(report.steps[1].note.contains("never assert"));
+        let yaml = report.yaml.as_deref().unwrap();
+        assert!(
+            yaml.contains(&format!("- tapOn:\n    point: {point}\n")),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("Start level"), "{yaml}");
+
+        let seen = model.seen.lock().unwrap().join("\n");
+        assert!(seen.contains("Start level"));
+        assert!(!seen.contains("hunter22"), "{seen}");
+
+        // The run that verifies the flow comes last, and never looks at pixels.
+        let log = app.log();
+        let verified = log.iter().rposition(|call| call == "launch").unwrap();
+        assert!(log[..verified].contains(&"screenshot".to_string()));
+        assert_eq!(
+            log[verified..],
+            ["launch", "tap Play", "tap Start level"],
+            "{menu}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pixels_are_only_read_after_opting_in_and_when_the_tree_says_nothing() {
+    let app = game("Canvas");
+    let model = Scripted::new([tap("id=play"), tap("text=start level")]);
+    let report = explore(&app, &model, &options("Complete a level")).await;
+    assert!(!report.passed);
+    assert_eq!(app.log(), ["launch", "tap Play"]);
+
+    let app = shop();
+    let report = explore(
+        &app,
+        &GraphFrontierChooser,
+        &options_with_ocr("Open the settings"),
+    )
+    .await;
+    assert!(report.passed, "{report:#?}");
+    assert!(!app.log().contains(&"screenshot".to_string()));
 }

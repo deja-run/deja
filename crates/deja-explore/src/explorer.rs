@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deja_core::{
-    GraphActionKind, MAX_OBSERVED_ELEMENTS, UiTransitionGraph, find_flow_references,
-    find_flow_strings, holds_forbidden_value, normalize_volatile_text, redact_combined,
-    trim_es_whitespace,
+    GraphActionKind, MAX_OBSERVED_ELEMENTS, ObservationSource, UiTransitionGraph,
+    find_flow_references, find_flow_strings, holds_forbidden_value, normalize_volatile_text,
+    redact_combined, trim_es_whitespace,
 };
 use deja_flow::{
     CancellationToken, DriverCapability, DriverError, FailedStepReport, FlowExecutionConfig,
     FlowExecutor, GraphObservations, ObservationContext, ObservedScreen, PlatformDriver,
-    ScreenTexts, StepObservation, StepObservationLog, UiHierarchy, UiNode,
+    ScreenTexts, StepObservation, StepObservationLog, UiHierarchy, UiNode, UiPoint, UiSize,
     count_assertions_in_flow_yaml, find_element, graph_observations, literal_pattern,
     live_controls, observe_screen, parse_flow, redacted_line, static_texts,
     validate_flow_app_id_confinement,
@@ -23,6 +23,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
 
+use crate::ocr::{OcrError, OcrFallback, OcrScreenError, is_opaque, point_spec};
 use crate::{ChooseContext, Chooser, ChooserError, ExploreAction, HistoryEntry};
 
 pub const DEFAULT_MAX_STEPS: usize = 15;
@@ -35,6 +36,11 @@ const MAX_INPUT_CHARS: usize = 500;
 const MAX_NOTE_CHARS: usize = 200;
 /// Polls until two in a row show the same screen. A screen that never settles is used as it is.
 const SETTLE_POLLS: usize = 12;
+/// Polls that must show a tree without any names before its pixels are read. An app that starts has one
+/// for a moment, too.
+const OPAQUE_POLLS: usize = 3;
+/// Screenshots read for one look, at most. Something always moves in a game.
+const MAX_PIXEL_READS: usize = 3;
 /// Time limit for one action, which is a flow of its own.
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -56,6 +62,8 @@ pub struct ExploreOptions {
     pub verification_timeout: Duration,
     /// Time between two looks at a screen that is still moving.
     pub settle_interval: Duration,
+    /// Reads text from screenshots while the accessibility tree is empty or unreadable. `None` never does.
+    pub ocr: Option<OcrFallback>,
 }
 
 /// Why an exploration ended.
@@ -83,6 +91,8 @@ pub struct ExploreStep {
     #[serde(flatten)]
     pub action: ExploreAction,
     pub ok: bool,
+    /// Where the screen of this action was read from.
+    pub source: ObservationSource,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
 }
@@ -122,6 +132,8 @@ pub enum ExploreError {
         "the written flow would contain a configured fixture credential or secret value, so it was discarded"
     )]
     ForbiddenValue,
+    #[error("the OCR fallback failed: {0}")]
+    Ocr(OcrError),
     #[error("exploration cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -137,6 +149,15 @@ impl From<DriverError> for ExploreError {
     }
 }
 
+impl From<OcrScreenError> for ExploreError {
+    fn from(err: OcrScreenError) -> Self {
+        match err {
+            OcrScreenError::Driver(err) => err.into(),
+            OcrScreenError::Ocr(err) => Self::Ocr(err),
+        }
+    }
+}
+
 /// The app at one moment.
 struct Shot {
     hierarchy: Arc<UiHierarchy>,
@@ -146,11 +167,16 @@ struct Shot {
     names: ScreenTexts,
     /// Changes with anything on the screen, also with what was typed or selected.
     state: String,
+    source: ObservationSource,
+    /// `false` if the driver could not read a tree at all.
+    tree_is_readable: bool,
 }
 
 /// An action as flow steps.
 struct Plan {
     yaml: String,
+    /// The part of `yaml` left to run after a tap on something that only pixels show.
+    after_tap: Option<(UiPoint, String)>,
     /// `None` for an assertion, which leads nowhere.
     kind: Option<GraphActionKind>,
     target: Option<UiNode>,
@@ -174,6 +200,8 @@ struct Explorer<'a> {
     options: &'a ExploreOptions,
     cancel: &'a CancellationToken,
     new_screens: usize,
+    /// Size of the screen, from the last tree that had it.
+    viewport: Option<UiSize>,
 }
 
 /// Explores the app on `driver` for a way to `options.goal`.
@@ -203,6 +231,7 @@ pub async fn explore_goal(
         options,
         cancel,
         new_screens: 0,
+        viewport: None,
     };
     // Earlier runs may not have known every secret of this one, and choosers see the graph.
     let known = std::mem::replace(explorer.graph, UiTransitionGraph::new("", ""));
@@ -416,7 +445,7 @@ impl Explorer<'_> {
             let started = Instant::now();
             let (target, result) = match self.plan(&action, &shot) {
                 Ok(plan) => {
-                    let result = self.act(&plan.yaml).await?;
+                    let result = self.carry_out(&plan).await?;
                     (Some(plan), result)
                 }
                 Err(refusal) => (None, Err(refusal)),
@@ -560,9 +589,10 @@ impl Explorer<'_> {
     }
 
     /// Looks until the screen stops moving and shows something.
-    async fn look(&self) -> Result<Shot, ExploreError> {
-        let redact = |text: &str| self.redact(text);
+    async fn look(&mut self) -> Result<Shot, ExploreError> {
         let mut last: Option<Shot> = None;
+        let mut opaque_polls = 0;
+        let mut pixel_reads = 0;
         for poll in 0..SETTLE_POLLS {
             if poll > 0 {
                 tokio::select! {
@@ -571,37 +601,115 @@ impl Explorer<'_> {
                     () = tokio::time::sleep(self.options.settle_interval) => {}
                 }
             }
-            let hierarchy = match self
+            let is_last_poll = poll + 1 == SETTLE_POLLS;
+            let has_ocr = self.options.ocr.is_some();
+            let captured = self
                 .driver
                 .hierarchy(&self.options.app_id, false, None, self.cancel)
-                .await
-            {
-                Ok(hierarchy) => hierarchy,
+                .await;
+            let mut is_early = false;
+            let (hierarchy, tree_is_readable) = match captured {
+                Ok(tree) => {
+                    self.viewport = tree.viewport.filter(|v| v.is_positive()).or(self.viewport);
+                    if has_ocr && is_opaque(&tree) {
+                        opaque_polls += 1;
+                        is_early = opaque_polls < OPAQUE_POLLS;
+                    } else {
+                        opaque_polls = 0;
+                    }
+                    if opaque_polls >= OPAQUE_POLLS {
+                        pixel_reads += 1;
+                        let pixels = self.read_pixels().await?;
+                        // Without any text, the tree is as good.
+                        let is_blank = pixels.nodes.is_empty();
+                        (if is_blank { tree } else { pixels }, true)
+                    } else {
+                        (tree, true)
+                    }
+                }
                 Err(DriverError::Transport {
                     transient: true, ..
-                }) if poll + 1 < SETTLE_POLLS => continue,
+                }) if !is_last_poll => continue,
+                Err(err) if has_ocr && err.is_unreadable_tree() => {
+                    debug!(error = %self.redact(&err.to_string()), "reading the screenshot instead");
+                    pixel_reads += 1;
+                    (self.read_pixels().await?, false)
+                }
                 Err(err) => return Err(err.into()),
             };
-            let state = hierarchy.hierarchy_hash_hex();
-            if let Some(last) = &last
-                && last.state == state
-                && !(last.screen.elements.is_empty() && last.texts.is_empty())
-            {
+            let shot = self.shot(hierarchy, tree_is_readable);
+            let is_settled = last.as_ref().is_some_and(|last| {
+                last.state == shot.state
+                    && !(last.screen.elements.is_empty() && last.texts.is_empty())
+            });
+            last = Some(shot);
+            if !is_early && (is_settled || pixel_reads >= MAX_PIXEL_READS) {
                 break;
             }
-            last = Some(Shot {
-                screen: observe_screen(&hierarchy, &redact),
-                texts: static_texts(&hierarchy, &redact),
-                names: ScreenTexts::of(&hierarchy, &redact),
-                hierarchy: Arc::new(hierarchy),
-                state,
-            });
         }
         last.ok_or_else(|| {
             ExploreError::Driver(DriverError::SessionClosed(
                 "the driver returned no screen".to_string(),
             ))
         })
+    }
+
+    /// What the screenshot says, redacted. Only call it with [`ExploreOptions::ocr`].
+    async fn read_pixels(&mut self) -> Result<UiHierarchy, ExploreError> {
+        if self.viewport.is_none() {
+            self.viewport = self.driver.last_viewport(self.cancel).await.unwrap_or(None);
+        }
+        let Some(ocr) = &self.options.ocr else {
+            return Ok(UiHierarchy::default());
+        };
+        let redact = |text: &str| self.redact(text);
+        let app_id = &self.options.app_id;
+        Ok(ocr
+            .read_screen(self.driver, app_id, self.viewport, &redact, self.cancel)
+            .await?)
+    }
+
+    fn shot(&self, hierarchy: UiHierarchy, tree_is_readable: bool) -> Shot {
+        let redact = |text: &str| self.redact(text);
+        let is_pixels = hierarchy.has_pixel_nodes() || !tree_is_readable;
+        let state = if is_pixels {
+            // The boxes are never the same twice.
+            let texts: Vec<&str> = hierarchy.nodes.iter().map(|n| n.label.as_str()).collect();
+            format!("pixels\n{}", texts.join("\n"))
+        } else {
+            hierarchy.hierarchy_hash_hex()
+        };
+        Shot {
+            screen: observe_screen(&hierarchy, &redact),
+            texts: static_texts(&hierarchy, &redact),
+            names: ScreenTexts::of(&hierarchy, &redact),
+            hierarchy: Arc::new(hierarchy),
+            state,
+            source: if is_pixels {
+                ObservationSource::Pixels
+            } else {
+                ObservationSource::Tree
+            },
+            tree_is_readable,
+        }
+    }
+
+    /// Does what `plan` says. The inner error is a failure of the app, redacted.
+    async fn carry_out(&self, plan: &Plan) -> Result<Result<(), String>, ExploreError> {
+        let Some((point, rest)) = &plan.after_tap else {
+            return self.act(&plan.yaml).await;
+        };
+        // The executor would look at the tree first, which says nothing here.
+        let tapped = self
+            .driver
+            .tap_point(&self.options.app_id, *point, self.cancel)
+            .await;
+        match tapped {
+            Ok(()) if rest.is_empty() => Ok(Ok(())),
+            Ok(()) => self.act(rest).await,
+            Err(DriverError::Cancelled) => Err(ExploreError::Cancelled),
+            Err(err) => Ok(Err(self.redacted_line(&err.to_string(), MAX_NOTE_CHARS))),
+        }
     }
 
     fn launch_step(&self) -> String {
@@ -692,43 +800,60 @@ impl Explorer<'_> {
             let selector = self
                 .selector(shot, node, key)
                 .ok_or("the element has no name that a flow can use")?;
-            Ok((format!("- tapOn:\n{selector}"), node.clone()))
+            if node.observation_source.is_pixels() {
+                // Replay never matches text from pixels, so the flow gets the place.
+                let screen = shot.hierarchy.effective_viewport();
+                let point = point_spec(node.frame, screen, shot.tree_is_readable);
+                let yaml = format!("- tapOn:\n    point: {}\n", quoted(&point));
+                return Ok((yaml, node.clone(), Some(node.tap_point())));
+            }
+            Ok((format!("- tapOn:\n{selector}"), node.clone(), None))
         };
         Ok(match action {
             ExploreAction::TapOn { element } => {
-                let (yaml, node) = tap(element)?;
+                let (yaml, node, pixels) = tap(element)?;
                 Plan {
                     yaml,
+                    after_tap: pixels.map(|point| (point, String::new())),
                     kind: Some(GraphActionKind::Tap),
                     target: Some(node),
                 }
             }
             ExploreAction::InputText { element, text } => {
                 self.check_input(text)?;
-                let (mut yaml, target) = match element {
+                let (yaml, target, pixels) = match element {
                     Some(element) => {
-                        let (yaml, node) = tap(element)?;
-                        (yaml, Some(node))
+                        let (yaml, node, pixels) = tap(element)?;
+                        (yaml, Some(node), pixels)
                     }
-                    None => (String::new(), None),
+                    None => (String::new(), None, None),
                 };
-                let _ = writeln!(yaml, "- inputText: {}", quoted(text));
+                let input = format!("- inputText: {}\n", quoted(text));
                 Plan {
-                    yaml,
+                    yaml: format!("{yaml}{input}"),
+                    after_tap: pixels.map(|point| (point, input)),
                     kind: Some(GraphActionKind::Input),
                     target,
                 }
             }
             ExploreAction::Scroll => Plan {
                 yaml: "- scroll\n".to_string(),
+                after_tap: None,
                 kind: Some(GraphActionKind::Scroll),
                 target: None,
             },
             ExploreAction::Back => Plan {
                 yaml: "- back\n".to_string(),
+                after_tap: None,
                 kind: Some(GraphActionKind::Back),
                 target: None,
             },
+            ExploreAction::AssertVisible { .. } if shot.source.is_pixels() => {
+                return Err(
+                    "this screen was only read from pixels, which a flow can tap but never assert; go to a screen whose texts the accessibility tree has"
+                        .to_string(),
+                );
+            }
             ExploreAction::AssertVisible { text } => {
                 let shown = shot
                     .names
@@ -739,6 +864,7 @@ impl Explorer<'_> {
                 }
                 Plan {
                     yaml: format!("- assertVisible: {}\n", quoted(&literal_pattern(shown))),
+                    after_tap: None,
                     kind: None,
                     target: None,
                 }
@@ -916,6 +1042,7 @@ fn push_step(
         screen_fingerprint: shot.screen.fingerprint.clone(),
         action: action.clone(),
         ok,
+        source: shot.source,
         note: note.to_string(),
     });
 }

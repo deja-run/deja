@@ -10,7 +10,7 @@ use deja_core::{
     check_manifest_flow_path, collect_flow_closure,
 };
 use deja_explore::{
-    Chooser, ExploreError, ExploreOptions, ExploreReport, GraphFrontierChooser,
+    Chooser, ExploreError, ExploreOptions, ExploreReport, GraphFrontierChooser, OcrFallback,
     OpenAiCompatibleChooser, StopReason, explore_goal,
 };
 use deja_flow::{DriverError, FlowExecutionConfig};
@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use crate::CliDeps;
 use crate::cli::ExploreArgs;
 use crate::commands::exec_common::{
-    build_consumer_flows, build_driver_context, make_walk_identity, parse_goal_tokens,
+    build_consumer_flows, build_driver_context, make_walk_identity, ocr_error_code,
+    parse_goal_tokens, prepare_ocr_fallback,
 };
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::DriverFactoryError;
@@ -35,7 +36,7 @@ use crate::fs_safe::{
     FileIdentity, create_private_dir_confined, lexical_normalize, path_inside, remove_created_file,
     temp_nonce, write_new_confined,
 };
-use crate::output::{RedactionContext, workspace_relative_display};
+use crate::output::{RedactionContext, hidden_values, workspace_relative_display};
 
 const EXPLORE_SCHEMA_VERSION: u32 = 1;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -200,6 +201,14 @@ async fn explore(
         }
     };
 
+    let ocr = prepare_ocr_fallback(
+        args.ocr_fallback || config.ocr_fallback,
+        &hidden_values(&config.forbidden_values, &config.env),
+        deps,
+    )
+    .await
+    .map_err(|err| CommandError::usage(ocr_error_code(&err), err.to_string()))?;
+
     let mut store_options = SqliteStoreOptions::new(&config.workspace_root);
     if let Some(store) = &args.store {
         store_options = store_options.with_store_id(store);
@@ -213,6 +222,7 @@ async fn explore(
         redaction,
         out.as_deref(),
         chooser.as_ref(),
+        ocr,
         &store,
     )
     .await;
@@ -229,6 +239,7 @@ async fn explore_with_store(
     redaction: &RedactionContext,
     out: Option<&Path>,
     chooser: &dyn Chooser,
+    ocr: Option<OcrFallback>,
     store: &SqliteWalkStore,
 ) -> Result<Finished, CommandError> {
     let build_path = config
@@ -271,6 +282,7 @@ async fn explore_with_store(
         forbidden_values: config.forbidden_values.clone(),
         verification_timeout: Duration::from_millis(config.verification_timeout_ms),
         settle_interval: SETTLE_INTERVAL,
+        ocr,
     };
     let explored: Result<ExploreReport, CommandError> = async {
         driver.ensure_session(&deps.cancel).await?;
@@ -292,6 +304,11 @@ async fn explore_with_store(
             err @ ExploreError::ForbiddenValue => {
                 CommandError::usage("FORBIDDEN_SECRET", err.to_string())
             }
+            ExploreError::Ocr(err) => CommandError {
+                code: ocr_error_code(&err),
+                message: err.to_string(),
+                exit: EXIT_FAILURE,
+            },
             ExploreError::InvalidOptions(message) => CommandError::usage("USAGE_ERROR", message),
         })
     }

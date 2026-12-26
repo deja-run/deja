@@ -1318,6 +1318,7 @@ async fn heal_suite_flow(
                 limits: HealLimits::default(),
                 candidate_yaml: None,
                 chooser: heal.chooser.as_ref().map(|c| c as &dyn ElementChooser),
+                ocr: None,
                 cancel: &ctx.deps.cancel,
             })
             .await;

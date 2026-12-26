@@ -340,6 +340,7 @@ async fn explore_with_store(
         forbidden_values: config.forbidden_values.clone(),
         verification_timeout: Duration::from_millis(config.verification_timeout_ms),
         settle_interval: EXPLORE_SETTLE_INTERVAL,
+        ocr: None,
     };
 
     let mut graph = store.load_graph(&config.app_id, &config.platform, None)?;
@@ -352,6 +353,7 @@ async fn explore_with_store(
             err @ ExploreError::ForbiddenValue => {
                 ExploreFailure::Error("FORBIDDEN_SECRET", err.to_string())
             }
+            ExploreError::Ocr(err) => ExploreFailure::Error("OCR_ERROR", err.to_string()),
             ExploreError::InvalidOptions(msg) => ExploreFailure::Error("INVALID_INPUT", msg),
         })?;
 
