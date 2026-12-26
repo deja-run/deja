@@ -4,7 +4,8 @@
 mod live;
 mod micro;
 
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -281,7 +282,7 @@ async fn bench(
     let json_out = args.out.as_ref().or(args.json_file.as_ref());
     let resolve = |path: &PathBuf| deps.cwd.join(path);
     if let (Some(json), Some(markdown)) = (json_out, &args.markdown)
-        && resolve(json) == resolve(markdown)
+        && same_output(&resolve(json), &resolve(markdown))?
     {
         return Err(BenchError::Usage(
             "the JSON and the Markdown report need different files".to_string(),
@@ -358,6 +359,44 @@ async fn bench(
     Ok(exit_code(&report))
 }
 
+/// Whether two output files are the same one, also through `..`, symbolic links, or on macOS another
+/// case. Neither file has to exist yet.
+fn same_output(left: &Path, right: &Path) -> Result<bool, BenchError> {
+    let resolve = |path: &Path| {
+        resolve_output(path)
+            .map_err(|err| BenchError::Usage(format!("cannot use {}: {err}", path.display())))
+    };
+    let (left, right) = (resolve(left)?, resolve(right)?);
+    if cfg!(any(target_os = "macos", windows)) {
+        let fold = |path: &Path| path.to_string_lossy().to_lowercase();
+        return Ok(fold(&left) == fold(&right));
+    }
+    Ok(left == right)
+}
+
+/// Follows an absolute path the way the operating system does: `..` after a symbolic link leaves the
+/// directory that the link points to. Missing directories count as plain ones, as they will be created.
+fn resolve_output(path: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other);
+                match std::fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// A failed live goal has no timing, so it comes before a regression.
 fn exit_code(report: &BenchReport) -> u8 {
     if report.live.as_ref().is_some_and(|l| !l.failures.is_empty()) {
@@ -425,8 +464,10 @@ fn compare(
     let mut rows: Vec<ComparedBench> = current
         .iter()
         .map(|bench| {
-            let base = baseline.benchmarks.iter().find(|b| b.name == bench.name);
-            let same = base.filter(|b| b.workload == bench.workload);
+            // Two goals can have the same name after redaction, so look for the workload as well.
+            let mut named = baseline.benchmarks.iter().filter(|b| b.name == bench.name);
+            let base = named.clone().next();
+            let same = named.find(|b| b.workload == bench.workload);
             let status = match (base, same) {
                 (None, _) => CompareStatus::NoBaseline,
                 (Some(_), None) => CompareStatus::WorkloadChanged,
@@ -650,6 +691,43 @@ mod tests {
             compare(&current[1..], &baseline, 25.0, 1.0),
             Err(BenchError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn equal_names_are_told_apart_by_their_workload() {
+        let mut other = result("live:ios:<redacted>", 1.0);
+        other.workload = "w2".to_string();
+        let name = "live:ios:<redacted>";
+        let baseline = report(vec![other, result(name, 50.0)]);
+        let got = compare(&[result(name, 50.0)], &baseline, 25.0, 1.0).unwrap();
+        assert_eq!(got.benchmarks[0].status, CompareStatus::Ok);
+        assert_eq!(got.benchmarks[0].baseline_p50_ms, Some(50.0));
+    }
+
+    #[test]
+    fn output_aliases_are_the_same_file() {
+        let root = std::env::temp_dir().join(format!("deja-bench-out-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("real/deep")).unwrap();
+        let same = |a: &str, b: &str| same_output(&root.join(a), &root.join(b)).unwrap();
+        assert!(same("bench.json", "missing/../bench.json"));
+        assert!(same("bench.json", "real/./../bench.json"));
+        assert!(!same("bench.json", "bench.md"));
+        assert!(!same("bench.json", "real/bench.json"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("real/deep"), root.join("link")).unwrap();
+            assert!(same("link/bench.json", "real/deep/bench.json"));
+            // `link/..` is `real`, not the directory that holds `link`.
+            assert!(same("link/../bench.json", "real/bench.json"));
+            assert!(!same("link/../bench.json", "bench.json"));
+            std::fs::write(root.join("bench.md"), "").unwrap();
+            symlink(root.join("bench.md"), root.join("alias.json")).unwrap();
+            assert!(same("alias.json", "bench.md"));
+        }
+        #[cfg(target_os = "macos")]
+        assert!(same("New.json", "new.json"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

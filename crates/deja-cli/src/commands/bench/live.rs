@@ -4,20 +4,21 @@ use std::path::Path;
 use std::time::Instant;
 
 use clap::Parser as _;
-use deja_core::parse_walk_manifest;
+use deja_core::normalize_goal;
 use deja_store::{SqliteStoreOptions, SqliteWalkStore};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
-use super::{BenchError, BenchResult, MAX_INPUT_BYTES, cell, read_json};
+use super::{BenchError, BenchResult, cell, read_json};
 use crate::CliDeps;
 use crate::cli::{BenchArgs, Cli, Commands};
 use crate::commands;
+use crate::commands::exec_common::{GoalTargetFilter, build_consumer_flows};
 use crate::config::{
     CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, LoadedConfig, load_config,
 };
 use crate::exit_codes::EXIT_OK;
-use crate::fs_safe::read_to_string_nofollow_bounded;
 use crate::output::{OutputSink, RedactionContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,9 +140,10 @@ pub(super) async fn run(
         &config.forbidden_values,
         &deps.env,
     );
-    let goals = if args.goals.is_empty() {
-        remembered_goals(&config)
-            .map_err(|message| BenchError::Usage(redaction.redact_str(&message)))?
+    let remembered = remembered_goals(&config)
+        .map_err(|message| BenchError::Usage(redaction.redact_str(&message)))?;
+    let goals: Vec<String> = if args.goals.is_empty() {
+        remembered.iter().map(|known| known.goal.clone()).collect()
     } else {
         args.goals.clone()
     };
@@ -156,8 +158,8 @@ pub(super) async fn run(
     let mut flows = Vec::new();
     for goal in &goals {
         let shown = redaction.redact_str(goal);
-        let samples = match time_goal(goal, args.live_iterations, explicit_config, deps).await? {
-            Ok(samples) => samples,
+        let run = match time_goal(goal, args.live_iterations, explicit_config, deps).await? {
+            Ok(run) => run,
             Err((exit_code, outcome)) => {
                 failures.push(LiveFailure {
                     goal: shown,
@@ -167,10 +169,15 @@ pub(super) async fn run(
                 continue;
             }
         };
+        let key = normalize_goal(goal).ok().map(|goal| goal.key);
+        let revision = remembered
+            .iter()
+            .find(|known| normalize_goal(&known.goal).ok().map(|goal| goal.key) == key)
+            .map(|known| known.revision.as_str());
         let result = BenchResult::new(
             format!("live:{}:{shown}", config.platform),
-            "warm `deja run`, wall clock".to_string(),
-            &samples,
+            live_workload(&config, revision, &run),
+            &run.samples_ms,
         )?;
         if let Some(flow) = reference.and_then(|r| r.flows.iter().find(|f| f.name == *goal)) {
             flows.push(ReferenceRow {
@@ -196,31 +203,27 @@ pub(super) async fn run(
     Ok((report, results))
 }
 
-/// Goals of the manifest, or else of the default store, that belong to the configured app.
-fn remembered_goals(config: &LoadedConfig) -> Result<Vec<String>, String> {
-    let ours = |app_id: &str, platform: &str, adapter: Option<&str>, browser: Option<&str>| {
-        app_id == config.app_id
-            && platform == config.platform
-            && (config.adapter.is_none() || adapter == config.adapter.as_deref())
-            && browser == config.browser.as_deref()
-    };
-    if let Some(manifest) = &config.manifest {
-        let path = config.workspace_root.join(manifest);
-        let text = read_to_string_nofollow_bounded(&path, MAX_INPUT_BYTES)
-            .map_err(|err| format!("cannot read {manifest}: {err}"))?;
-        let manifest = parse_walk_manifest(&text).map_err(|err| err.to_string())?;
+/// A remembered goal of the configured app.
+struct RememberedGoal {
+    goal: String,
+    /// Changes with every file of its flow.
+    revision: String,
+}
+
+/// Goals of the manifest, or else of the default store, that belong to the configured app. A manifest
+/// that does not exist yet has none.
+fn remembered_goals(config: &LoadedConfig) -> Result<Vec<RememberedGoal>, String> {
+    let filter = GoalTargetFilter::from_config(config);
+    if let Some(flows) = build_consumer_flows(config)? {
+        let manifest = flows.load().map_err(|err| err.to_string())?;
         return Ok(manifest
             .walks
             .into_iter()
-            .filter(|w| {
-                ours(
-                    &w.app_id,
-                    &w.platform,
-                    Some(&w.adapter),
-                    w.browser.as_deref(),
-                )
+            .filter(|walk| filter.matches_manifest_walk(walk))
+            .map(|walk| RememberedGoal {
+                goal: walk.goal,
+                revision: walk.closure_sha256,
             })
-            .map(|w| w.goal)
             .collect());
     }
     let store = SqliteWalkStore::open_readonly(SqliteStoreOptions::new(&config.workspace_root))
@@ -228,17 +231,49 @@ fn remembered_goals(config: &LoadedConfig) -> Result<Vec<String>, String> {
     let walks = store.list_walks().map_err(|err| err.to_string())?;
     Ok(walks
         .into_iter()
-        .filter(|w| {
-            w.last_validation.passed
-                && ours(
-                    &w.app_id,
-                    &w.platform,
-                    w.adapter.as_deref(),
-                    w.browser.as_deref(),
-                )
+        .filter(|walk| {
+            walk.last_validation.passed
+                && walk.app_id == filter.app_id
+                && walk.platform == filter.platform
+                && walk.adapter.as_deref() == filter.adapter
+                && walk.browser.as_deref() == filter.browser
         })
-        .map(|w| w.goal)
+        .map(|walk| {
+            let subflows = walk.subflow_files.iter().flatten();
+            let hashes: Vec<&str> = std::iter::once(walk.flow_sha256.as_str())
+                .chain(subflows.map(|file| file.sha256.as_str()))
+                .collect();
+            RememberedGoal {
+                revision: hashes.join(","),
+                goal: walk.goal,
+            }
+        })
         .collect())
+}
+
+/// Names what a live benchmark ran, so that equal goal names of two projects, a changed flow, or another
+/// OS version are not compared. It is a hash, since the app and flows may be private.
+fn live_workload(config: &LoadedConfig, revision: Option<&str>, run: &TimedGoal) -> String {
+    let parts = json!([
+        config.app_id,
+        config.platform,
+        config.adapter,
+        config.browser,
+        config.screen_size,
+        run.runtime,
+        revision,
+        run.flow_sha256,
+    ]);
+    let digest = hex::encode(Sha256::digest(parts.to_string()));
+    format!("warm `deja run`, wall clock, workload {}", &digest[..16])
+}
+
+/// The samples of a goal, and what its last run reported.
+struct TimedGoal {
+    samples_ms: Vec<f64>,
+    /// For example `ios-27.2`.
+    runtime: Option<String>,
+    flow_sha256: Option<String>,
 }
 
 /// Runs `goal` once to warm up the driver, then `iterations` times with a clock. `Err` has the exit
@@ -248,14 +283,18 @@ async fn time_goal(
     iterations: u32,
     explicit_config: Option<&Path>,
     deps: &CliDeps,
-) -> Result<Result<Vec<f64>, (u8, String)>, BenchError> {
+) -> Result<Result<TimedGoal, (u8, String)>, BenchError> {
     let cli = Cli::try_parse_from(["deja", "run", "--", goal])
         .map_err(|err| BenchError::Usage(err.to_string()))?;
     let Some(Commands::Run(run_args)) = cli.command else {
         unreachable!("`deja run` parses as `run`");
     };
 
-    let mut samples = Vec::with_capacity(iterations as usize);
+    let mut timed = TimedGoal {
+        samples_ms: Vec::with_capacity(iterations as usize),
+        runtime: None,
+        flow_sha256: None,
+    };
     for i in 0..=iterations {
         if deps.cancel.is_cancelled() {
             return Err(BenchError::Cancelled);
@@ -271,19 +310,20 @@ async fn time_goal(
         if deps.cancel.is_cancelled() {
             return Err(BenchError::Cancelled);
         }
+        let captured = captured.lock().map(|c| c.clone()).unwrap_or_default();
+        let report: Value = serde_json::from_str(&captured.stdout).unwrap_or_default();
+        let field = |name: &str| report[name].as_str().map(str::to_string);
         if code != EXIT_OK {
-            let captured = captured.lock().map(|c| c.clone()).unwrap_or_default();
-            let outcome = serde_json::from_str::<Value>(&captured.stdout)
-                .ok()
-                .and_then(|report| Some(report["outcome"].as_str()?.to_string()))
-                .unwrap_or_else(|| "error".to_string());
+            let outcome = field("outcome").unwrap_or_else(|| "error".to_string());
             return Ok(Err((code, outcome)));
         }
+        timed.runtime = field("runtime");
+        timed.flow_sha256 = field("yamlSha256");
         if i > 0 {
-            samples.push(elapsed_ms);
+            timed.samples_ms.push(elapsed_ms);
         }
     }
-    Ok(Ok(samples))
+    Ok(Ok(timed))
 }
 
 pub(super) fn markdown_lines(live: &LiveReport) -> Vec<String> {

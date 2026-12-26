@@ -917,6 +917,8 @@ deja bench --live --live-reference docs/benchmarks/ios-maestro-vs-deja.json
 
 - For each remembered goal of the app, or each `--goal`, it runs `deja run` once to warm up and then
   `--live-iterations` times (default 3). The result is the wall clock time of the command, as `live:<platform>:<goal>`.
+- `workload` in the JSON has a hash of the app, the flow with its subflows, and the OS or browser version with its
+  screen size. With `--baseline`, a goal is only compared if it is the same, or else shown as `workload changed`.
 - These are normal runs: they count in `deja stats` and for `deja gate`, and a failed one is recorded as failed.
 - Without a config or remembered goals, live runs are skipped with a note. A goal that does not pass has no
   timing, and the command exits `1`.

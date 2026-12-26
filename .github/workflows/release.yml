@@ -113,6 +113,8 @@ jobs:
         with:
           name: deja-${{ matrix.artifact_target }}
           path: dist-bin/deja-${{ env.VERSION }}-${{ matrix.artifact_target }}
+          # A failed job that runs again already uploaded its binary.
+          overwrite: true
       - name: Install Chromium for the smoke test
         # GitHub's Arm image has no browser.
         if: ${{ matrix.artifact_target == 'linux-arm64' }}

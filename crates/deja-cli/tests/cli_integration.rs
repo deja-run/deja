@@ -9661,12 +9661,77 @@ async fn bench_writes_reports_and_compares_them() {
         ),
         (vec!["report.json"], "needs `--json`"),
         (vec!["--out", "x", "--markdown", "x"], "different files"),
+        (
+            vec!["--out", "x", "--markdown", "reports/../x"],
+            "different files",
+        ),
         (vec!["--max-regression-pct", "5"], "--baseline"),
         (vec!["--goal", "checkout"], "--live"),
     ] {
         let (code, out) = run_with(&ws, &driver, &with(&extra)).await;
         assert_eq!(code, 2, "{extra:?}: {out:?}");
         assert!(out.stderr.contains(message), "{extra:?}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn bench_live_compares_a_goal_only_with_the_same_workload() {
+    let live = ["deja", "bench", "--iterations", "1", "--live", "--json"];
+    let live = [&live[..], &["--live-iterations", "1"]].concat();
+    let setup = |name: &str, label: &str| {
+        let ws = TempWs::new(name);
+        write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+        write_suite_flow(&ws, "flows/a.yaml", "", label);
+        ws
+    };
+    let seed = |ws: &TempWs| {
+        let walk = (
+            "goal a",
+            TEST_APP_ID,
+            "ios",
+            "maestro-ios/v1",
+            "flows/a.yaml",
+        );
+        seed_manifest_walk(ws, &[walk]);
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    // A configured manifest that was not written yet has no goals.
+    let ws = setup("bench-workload", "a");
+    let (code, out) = run_deja(&ws, &factory, &live).await;
+    assert_eq!(code, 0, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rep["live"]["status"], "skipped", "{rep}");
+
+    let verify = ["deja", "run", "goal a", "--verify"];
+    seed(&ws);
+    let (code, out) = run_deja(&ws, &factory, &verify).await;
+    assert_eq!(code, 0, "{out:?}");
+    let (code, out) = run_deja(&ws, &factory, &live).await;
+    assert_eq!(code, 0, "{out:?}");
+    let first: Value = serde_json::from_str(&out.stdout).unwrap();
+    let workload = first["benchmarks"][5]["workload"].as_str().unwrap();
+    assert!(!workload.contains(TEST_APP_ID), "{workload}");
+    assert!(!workload.contains("flows/a.yaml"), "{workload}");
+
+    // The same goal name in another project, with another flow.
+    let other = setup("bench-workload-other", "b");
+    seed(&other);
+    let (code, verified) = run_deja(&other, &factory, &verify).await;
+    assert_eq!(code, 0, "{verified:?}");
+    for (ws, status) in [(&ws, "ok"), (&other, "workload-changed")] {
+        ws.write("base.json", &out.stdout);
+        let args = [
+            &live[..],
+            &["--baseline", "base.json", "--min-delta-ms", "1e9"],
+        ]
+        .concat();
+        let (code, out) = run_deja(ws, &factory, &args).await;
+        assert_eq!(code, 0, "{out:?}");
+        let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+        let row = &rep["comparison"]["benchmarks"][5];
+        assert_eq!(row["name"], "live:ios:goal a");
+        assert_eq!(row["status"], status, "{rep}");
     }
 }
 
