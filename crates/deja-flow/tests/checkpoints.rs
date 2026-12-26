@@ -71,6 +71,13 @@ struct Model {
     /// Delay inside `snapshot_app_state`.
     snapshot_delay: Option<Duration>,
     fail_snapshot: bool,
+    /// The driver finds out before the snapshot that it cannot save this app.
+    unsupported_app: bool,
+    /// The driver refuses to look up checkpoints now.
+    unsupported_scope: bool,
+    /// `restore_app_state` sets `unsupported_scope`, or else `scope` to `scope_after_restore`.
+    refuse_scope_after_restore: bool,
+    scope_after_restore: Option<String>,
     fail_restore: bool,
     fail_keychain_clear: bool,
     /// Runs at the start of `restore_app_state`.
@@ -89,18 +96,28 @@ struct Model {
 }
 
 struct AppModel {
+    platform: &'static str,
     caps: DriverCapabilities,
     m: Mutex<Model>,
 }
 
 impl AppModel {
     fn new() -> Self {
+        Self::on("ios")
+    }
+
+    /// Like the real drivers, the one for Web cannot clear a keychain.
+    fn on(platform: &'static str) -> Self {
+        let mut caps = DriverCapabilities::with([
+            DriverCapability::AccessibilityTree,
+            DriverCapability::ClearState,
+        ]);
+        if platform != "web" {
+            caps.insert(DriverCapability::ClearKeychain);
+        }
         Self {
-            caps: DriverCapabilities::with([
-                DriverCapability::AccessibilityTree,
-                DriverCapability::ClearState,
-                DriverCapability::ClearKeychain,
-            ]),
+            platform,
+            caps,
             m: Mutex::new(Model {
                 scope: Some("mock:device-1:runtime-1".to_string()),
                 ..Model::default()
@@ -151,7 +168,7 @@ fn ok() -> DriverFuture<'static, ()> {
 
 impl PlatformDriver for AppModel {
     fn platform(&self) -> &'static str {
-        "ios"
+        self.platform
     }
 
     fn capabilities(&self) -> &DriverCapabilities {
@@ -162,6 +179,16 @@ impl PlatformDriver for AppModel {
         &'a self,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Option<String>> {
+        if self.with(|m| m.unsupported_scope) {
+            return Box::pin(async {
+                Err(deja_flow::UnsupportedCapability {
+                    platform: self.platform.to_string(),
+                    capability: DriverCapability::StateCheckpoints,
+                    reason: "another user is active".to_string(),
+                }
+                .into())
+            });
+        }
         let scope = self.with(|m| m.scope.clone());
         Box::pin(async move { Ok(scope) })
     }
@@ -175,6 +202,14 @@ impl PlatformDriver for AppModel {
         Box::pin(async move {
             assert!(dest.is_absolute());
             assert!(!dest.exists(), "snapshot destination must not exist yet");
+            if self.with(|m| m.unsupported_app) {
+                return Err(deja_flow::UnsupportedCapability {
+                    platform: self.platform.to_string(),
+                    capability: DriverCapability::StateCheckpoints,
+                    reason: "this app cannot be saved".to_string(),
+                }
+                .into());
+            }
             let (delay, fail) = self.with(|m| (m.snapshot_delay, m.fail_snapshot));
             if fail {
                 self.with(|m| m.running = false);
@@ -215,6 +250,12 @@ impl PlatformDriver for AppModel {
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
+            self.with(|m| {
+                m.unsupported_scope |= std::mem::take(&mut m.refuse_scope_after_restore);
+                if let Some(scope) = m.scope_after_restore.take() {
+                    m.scope = Some(scope);
+                }
+            });
             if self.with(|m| m.fail_restore) {
                 return Err(simulated("restore"));
             }
@@ -274,21 +315,24 @@ impl PlatformDriver for AppModel {
         ok()
     }
 
-    fn stop_app<'a>(&'a self, _app_id: &'a str, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
-        self.with(|m| m.running = false);
+    fn stop_app<'a>(&'a self, app_id: &'a str, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.with(|m| m.running &= app_id == "app.other");
         ok()
     }
 
-    fn kill_app<'a>(&'a self, _app_id: &'a str, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
-        self.with(|m| m.running = false);
+    fn kill_app<'a>(&'a self, app_id: &'a str, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.with(|m| m.running &= app_id == "app.other");
         ok()
     }
 
     fn clear_state<'a>(
         &'a self,
-        _app_id: &'a str,
+        app_id: &'a str,
         _c: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
+        if app_id == "app.other" {
+            return ok();
+        }
         self.with(|m| {
             m.logged_in = false;
             m.running = false;
@@ -297,7 +341,7 @@ impl PlatformDriver for AppModel {
     }
 
     fn clear_keychain<'a>(&'a self, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
-        if self.with(|m| m.fail_keychain_clear) {
+        if self.platform == "web" || self.with(|m| m.fail_keychain_clear) {
             return Box::pin(async { Err(simulated("clear_keychain")) });
         }
         self.with(|m| {
@@ -931,6 +975,21 @@ async fn a_prefix_that_compares_screenshots_always_runs() {
     assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
     let reason = report(&outcome).reason.clone().unwrap_or_default();
     assert!(reason.contains("screenshots"), "{reason}");
+
+    // Also in `onFlowStart`, directly and in a file.
+    let compare = "- assertScreenshot: home.png\n";
+    let run_file = format!("{CLEAN_LAUNCH}- runFlow: login.yaml\n");
+    for (hooks, login) in [
+        (format!("{CLEAN_LAUNCH}{compare}"), LOGIN_PLAIN.to_string()),
+        (run_file, format!("{LOGIN_PLAIN}{compare}")),
+    ] {
+        let fx = Fixture::new(&root_with_hooks(&hooks, REST), &login);
+        fs::write(fx.ws.0.join("home.png"), PNG).expect("baseline");
+        let outcome = fx.run(&AppModel::new(), true).await;
+        assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+        let reason = self::reason(&outcome);
+        assert!(reason.contains("screenshots"), "{reason}");
+    }
 }
 
 #[tokio::test]
@@ -1114,6 +1173,692 @@ async fn a_workspace_on_flow_start_hook_makes_every_flow_ineligible() {
     assert!(outcome.passed, "{:?}", outcome.failed_step);
     assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
     driver.with(|m| assert_eq!(m.snapshots, 0));
+}
+
+/// `onFlowStart` with `hooks`, then `steps`. Both are YAML lists without indentation.
+fn root_with_hooks(hooks: &str, steps: &str) -> String {
+    let hooks: String = hooks.lines().map(|line| format!("  {line}\n")).collect();
+    format!("appId: app.test\nonFlowStart:\n{hooks}---\n{steps}")
+}
+
+const CLEAN_LAUNCH: &str = "- launchApp:\n    clearState: true\n    clearKeychain: true\n";
+const REST: &str = "- inputText: rest\n- assertVisible: Home\n";
+
+#[tokio::test]
+async fn an_on_flow_start_prefix_is_created_then_restored() {
+    let inline = format!("{CLEAN_LAUNCH}- inputText: login\n- assertVisible: Home\n");
+    let launch_and_file = format!("{CLEAN_LAUNCH}- runFlow: login.yaml\n");
+    let then_file = format!("- runFlow: login.yaml\n{REST}");
+    for (name, hooks, steps, login) in [
+        ("inline steps", inline.as_str(), REST, LOGIN_PLAIN),
+        ("launch and file", &launch_and_file, REST, LOGIN_PLAIN),
+        ("file", "- runFlow: login.yaml\n", REST, LOGIN_WITH_LAUNCH),
+        ("launch, then file", CLEAN_LAUNCH, &then_file, LOGIN_PLAIN),
+    ] {
+        let fx = Fixture::new(&root_with_hooks(hooks, steps), login);
+        let driver = AppModel::new();
+        let mut assertions = Vec::new();
+        for (expected, logins) in [(CheckpointStatus::Created, 1), (CheckpointStatus::Hit, 1)] {
+            let outcome = fx.run(&driver, true).await;
+            assert!(outcome.passed, "{name}: {:?}", outcome.failed_step);
+            assert_eq!(
+                status(&outcome),
+                expected,
+                "{name}: {:?}",
+                outcome.checkpoint
+            );
+            assertions.push(outcome.assertions_executed);
+            driver.with(|m| {
+                assert_eq!(m.logins, logins, "{name}");
+                assert_eq!(m.clean_launches, 1, "{name}");
+            });
+        }
+        // The prefix runs once, and the steps after it on every run.
+        driver.with(|m| assert_eq!(m.inputs, ["login", "rest", "rest"], "{name}"));
+        assert_eq!(assertions[0], assertions[1] + 1, "{name}: only the login's");
+    }
+}
+
+/// The hooks before the prefix and the steps after it keep their order and their place in the file.
+#[tokio::test]
+async fn a_failure_in_or_after_an_on_flow_start_prefix_names_its_own_line() {
+    let hooks = format!("{CLEAN_LAUNCH}- inputText: login\n- assertVisible: Gone\n");
+    let fx = Fixture::new(&root_with_hooks(&hooks, REST), LOGIN_PLAIN);
+    let driver = AppModel::new();
+    let outcome = fx.run(&driver, true).await;
+    let source = outcome
+        .failed_step
+        .expect("failure")
+        .source
+        .expect("source");
+    assert_eq!(source.flow_line, Some(7));
+    driver.with(|m| {
+        assert_eq!(m.snapshots, 0, "a prefix that fails is never saved");
+        assert_eq!(m.inputs, ["login"]);
+    });
+
+    let hooks = format!("{CLEAN_LAUNCH}- inputText: login\n");
+    let steps = "- inputText: rest\n- assertVisible: Gone\n";
+    let fx = Fixture::new(&root_with_hooks(&hooks, steps), LOGIN_PLAIN);
+    let driver = AppModel::new();
+    for expected in [CheckpointStatus::Created, CheckpointStatus::Created] {
+        let outcome = fx.run(&driver, true).await;
+        assert!(!outcome.passed);
+        assert_eq!(status(&outcome), expected);
+        assert!(report(&outcome).invalidated);
+        let source = outcome
+            .failed_step
+            .expect("failure")
+            .source
+            .expect("source");
+        assert_eq!(source.flow_line, Some(9));
+    }
+    driver.with(|m| assert_eq!(m.inputs, ["login", "rest", "login", "rest"]));
+}
+
+#[tokio::test]
+async fn any_edit_of_on_flow_start_creates_a_new_checkpoint() {
+    let hooks = format!("{CLEAN_LAUNCH}- runFlow: login.yaml\n");
+    let fx = Fixture::new(&root_with_hooks(&hooks, REST), LOGIN_PLAIN);
+    let driver = AppModel::new();
+    let root = |text: String| fs::write(fx.ws.0.join("root.yaml"), text).expect("root");
+    let expect = async |expected| assert_eq!(status(&fx.run(&driver, true).await), expected);
+    expect(CheckpointStatus::Created).await;
+    expect(CheckpointStatus::Hit).await;
+
+    // What comes after the prefix is not part of it.
+    root(root_with_hooks(
+        &hooks,
+        &format!("- inputText: other\n{REST}"),
+    ));
+    expect(CheckpointStatus::Hit).await;
+    // Another step, in the hook itself.
+    let more = format!("{hooks}- inputText: more\n");
+    root(root_with_hooks(&more, REST));
+    expect(CheckpointStatus::Created).await;
+    expect(CheckpointStatus::Hit).await;
+    // A flow that the hook runs, and one that this flow runs.
+    let nested = format!("{LOGIN_PLAIN}- runFlow: nested.yaml\n");
+    fs::write(fx.ws.0.join("nested.yaml"), LOGIN_PLAIN).expect("nested");
+    fs::write(fx.ws.0.join("login.yaml"), nested).expect("login");
+    expect(CheckpointStatus::Created).await;
+    expect(CheckpointStatus::Hit).await;
+    let edited = LOGIN_PLAIN.replace("---\n", "---\n- inputText: extra\n");
+    fs::write(fx.ws.0.join("nested.yaml"), edited).expect("nested");
+    expect(CheckpointStatus::Created).await;
+    expect(CheckpointStatus::Hit).await;
+    // A variable of the flow.
+    root(root_with_hooks(&more, REST).replace("onFlowStart", "env:\n  MODE: b\nonFlowStart"));
+    expect(CheckpointStatus::Created).await;
+}
+
+#[tokio::test]
+async fn an_on_flow_start_that_can_differ_between_runs_is_ineligible() {
+    let conditional = "onFlowStart has optional or conditional steps";
+    let in_file = "onFlowStart runs a flow with optional or conditional steps";
+    let optional_login = format!("{LOGIN_PLAIN}- tapOn:\n    text: Skip\n    optional: true\n");
+    let when_login = format!(
+        "{LOGIN_PLAIN}- runFlow:\n    when:\n      visible: Skip\n    commands:\n      - back\n"
+    );
+    let file = "- runFlow: login.yaml\n";
+    for (name, first, hooks, login, expected) in [
+        (
+            "optional",
+            CLEAN_LAUNCH,
+            "- tapOn:\n    text: Skip\n    optional: true\n",
+            LOGIN_PLAIN,
+            conditional,
+        ),
+        (
+            "optional file",
+            CLEAN_LAUNCH,
+            "- runFlow:\n    file: login.yaml\n    optional: true\n",
+            LOGIN_PLAIN,
+            conditional,
+        ),
+        (
+            "when",
+            CLEAN_LAUNCH,
+            "- runFlow:\n    file: login.yaml\n    when:\n      visible: Login\n",
+            LOGIN_PLAIN,
+            conditional,
+        ),
+        (
+            "nested when",
+            CLEAN_LAUNCH,
+            "- runFlow:\n    commands:\n      - runFlow:\n          file: login.yaml\n          when:\n            visible: Login\n",
+            LOGIN_PLAIN,
+            conditional,
+        ),
+        (
+            "retry",
+            CLEAN_LAUNCH,
+            "- retry:\n    maxRetries: 1\n    commands:\n      - inputText: login\n",
+            LOGIN_PLAIN,
+            conditional,
+        ),
+        (
+            "optional in the file",
+            CLEAN_LAUNCH,
+            file,
+            &optional_login,
+            in_file,
+        ),
+        ("when in the file", CLEAN_LAUNCH, file, &when_login, in_file),
+        (
+            "script",
+            CLEAN_LAUNCH,
+            "- evalScript: ${output.x = 1}\n- inputText: login\n",
+            LOGIN_PLAIN,
+            "JavaScript",
+        ),
+        (
+            "random",
+            CLEAN_LAUNCH,
+            "- inputRandomNumber\n- inputText: login\n",
+            LOGIN_PLAIN,
+            "random",
+        ),
+        (
+            "screenshot",
+            CLEAN_LAUNCH,
+            "- takeScreenshot: s\n- inputText: login\n",
+            LOGIN_PLAIN,
+            "screenshots",
+        ),
+        (
+            "another launch",
+            CLEAN_LAUNCH,
+            "- launchApp\n- inputText: login\n",
+            LOGIN_PLAIN,
+            "more than once",
+        ),
+        (
+            "no clean launch",
+            "- launchApp\n",
+            "- inputText: login\n",
+            LOGIN_PLAIN,
+            "does not start with a clean launch",
+        ),
+    ] {
+        let hooks = format!("{first}{hooks}");
+        let steps = "- assertVisible:\n    text: Home\n    optional: true\n";
+        let fx = Fixture::new(&root_with_hooks(&hooks, steps), login);
+        let driver = AppModel::new();
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{name}: {:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), CheckpointStatus::Ineligible, "{name}");
+        assert!(
+            reason(&outcome).contains(expected),
+            "{name}: {}",
+            reason(&outcome)
+        );
+        driver.with(|m| assert_eq!((m.snapshots, m.restores), (0, 0), "{name}"));
+    }
+}
+
+/// `clearState` also deletes the credentials there, so there is no keychain to clear.
+#[tokio::test]
+async fn on_android_and_web_a_clean_launch_needs_no_keychain() {
+    let clean = "- launchApp:\n    clearState: true\n";
+    let launch_in_file = LOGIN_WITH_LAUNCH.replace("    clearKeychain: true\n", "");
+    for platform in ["android", "web"] {
+        for (root, login) in [
+            (
+                root_with("- assertVisible: Home\n").replace("    clearKeychain: true\n", ""),
+                LOGIN_PLAIN,
+            ),
+            (ROOT_RUN_ONLY.to_string(), launch_in_file.as_str()),
+            (
+                root_with_hooks(&format!("{clean}- runFlow: login.yaml\n"), REST),
+                LOGIN_PLAIN,
+            ),
+        ] {
+            let fx = Fixture::new(&root, login);
+            let driver = AppModel::on(platform);
+            driver.with(|m| m.fail_keychain_clear = true);
+            for expected in [CheckpointStatus::Created, CheckpointStatus::Hit] {
+                let outcome = fx.run(&driver, true).await;
+                assert!(outcome.passed, "{platform}: {:?}", outcome.failed_step);
+                assert_eq!(
+                    status(&outcome),
+                    expected,
+                    "{platform}: {:?}",
+                    outcome.checkpoint
+                );
+            }
+            driver.with(|m| assert_eq!((m.logins, m.restores, m.keychain_clears), (1, 1, 0)));
+            let entries = deja_flow::list_checkpoints(&fx.store.0.join("checkpoints")).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].platform.as_deref(), Some(platform));
+        }
+    }
+}
+
+/// A Web flow names its app with `url`.
+#[tokio::test]
+async fn a_subflow_can_name_the_app_of_its_clean_launch_with_url() {
+    let login = "url: http://127.0.0.1:4174\n---\n- launchApp:\n    clearState: true\n- inputText: login\n- assertVisible: Home\n";
+    let fx = Fixture::new(ROOT_RUN_ONLY, login);
+    let driver = AppModel::on("web");
+    for expected in [CheckpointStatus::Created, CheckpointStatus::Hit] {
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected);
+    }
+    let entries = deja_flow::list_checkpoints(&fx.store.0.join("checkpoints")).unwrap();
+    assert_eq!(entries[0].app_id.as_deref(), Some("http://127.0.0.1:4174"));
+}
+
+/// The driver says so before it touches the app, so the run can go on, and no step runs twice.
+#[tokio::test]
+async fn an_app_that_cannot_be_saved_runs_like_without_checkpoints() {
+    let hooks = format!("{CLEAN_LAUNCH}- inputText: login\n");
+    for root in [root_with(REST), root_with_hooks(&hooks, REST)] {
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let driver = AppModel::on("android");
+        driver.with(|m| m.unsupported_app = true);
+        for run in 1..=2 {
+            let outcome = fx.run(&driver, true).await;
+            assert!(outcome.passed, "{:?}", outcome.failed_step);
+            assert_eq!(status(&outcome), CheckpointStatus::Unsupported);
+            assert_eq!(reason(&outcome), "this app cannot be saved");
+            driver.with(|m| {
+                assert_eq!((m.logins, m.clean_launches, m.relaunches), (run, run, 0));
+            });
+        }
+        let store = fs::read_dir(fx.store.0.join("checkpoints")).unwrap();
+        assert_eq!(store.count(), 0, "nothing may be left behind");
+    }
+}
+
+#[tokio::test]
+async fn a_driver_that_refuses_the_lookup_never_restores() {
+    let fx = Fixture::new(&root_with(REST), LOGIN_PLAIN);
+    let driver = AppModel::on("android");
+    assert_eq!(
+        status(&fx.run(&driver, true).await),
+        CheckpointStatus::Created
+    );
+    driver.with(|m| m.unsupported_scope = true);
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Unsupported);
+    assert_eq!(reason(&outcome), "another user is active");
+    driver.with(|m| assert_eq!((m.logins, m.restores), (2, 0)));
+}
+
+/// Another Android user became active during the restore. A cold replay would clear the wrong app.
+#[tokio::test]
+async fn a_restore_on_a_changed_device_fails_the_run_and_keeps_the_checkpoint() {
+    let root = root_with(REST).replacen("---", "onFlowComplete:\n  - inputText: complete\n---", 1);
+    for refuses in [true, false] {
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let driver = Arc::new(AppModel::on("android"));
+        let created = fx.run(&driver, true).await;
+        assert_eq!(status(&created), CheckpointStatus::Created);
+        let scope = driver.with(|m| m.scope.clone());
+        let inputs = driver.with(|m| m.inputs.len());
+        driver.with(|m| {
+            m.fail_restore = true;
+            m.refuse_scope_after_restore = refuses;
+            m.scope_after_restore = Some("mock:device-2:runtime-1".to_string());
+        });
+        let outcome = fx.run(&driver, true).await;
+        assert!(!outcome.passed);
+        let failed = outcome.failed_step.as_ref().unwrap();
+        assert_eq!(failed.command, "checkpoint");
+        assert!(failed.message.contains("the flow did not start"));
+        assert_eq!(status(&outcome), CheckpointStatus::Unsupported);
+        assert!(!report(&outcome).invalidated);
+        let expected = if refuses {
+            "another user is active"
+        } else {
+            "the device changed"
+        };
+        assert!(reason(&outcome).contains(expected), "{}", reason(&outcome));
+        driver.with(|m| {
+            assert_eq!(m.clean_launches, 1, "no cold replay");
+            assert_eq!(m.inputs.len(), inputs, "no step and no hook ran");
+            m.fail_restore = false;
+            m.unsupported_scope = false;
+            m.scope = scope;
+        });
+        let outcome = fx.run(&driver, true).await;
+        assert_eq!(status(&outcome), CheckpointStatus::Hit);
+    }
+}
+
+/// Every level runs the next one twice, so there are 2^14 ways to the last one.
+fn write_fan_out(fx: &Fixture, last: &str, env: bool) {
+    const LEVELS: usize = 14;
+    for level in 1..=LEVELS {
+        let run_next = |letter: &str| {
+            let file = format!("- runFlow:\n    file: level{}.yaml\n", level + 1);
+            if env {
+                format!("{file}    env:\n      WAY: ${{WAY}}{letter}\n")
+            } else {
+                file
+            }
+        };
+        let steps = if level == LEVELS {
+            last.to_string()
+        } else {
+            run_next("a") + &run_next("b")
+        };
+        let text = format!("appId: app.test\n---\n{steps}");
+        fs::write(fx.ws.0.join(format!("level{level}.yaml")), text).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repeated_subflows_do_not_multiply_the_planning() {
+    let branch =
+        |when: &str, file: &str| format!("- runFlow:\n    when:\n      {when}\n    file: {file}\n");
+    let never = "visible: Never there";
+    let login = |extra: &str| format!("{LOGIN_PLAIN}{extra}");
+    let keychain = "    clearKeychain: true\n";
+
+    // The same variables: each file is checked once, and what the last one does still counts.
+    for (last, expected) in [
+        ("- assertVisible: Home\n", CheckpointStatus::Created),
+        ("- stopApp: app.other\n", CheckpointStatus::Ineligible),
+    ] {
+        let fx = Fixture::new(&root_with(REST), &login(&branch(never, "level1.yaml")));
+        write_fan_out(&fx, last, false);
+        let driver = AppModel::new();
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+
+    // Different variables on every way: there is a limit.
+    let fx = Fixture::new(&root_with(REST), &login(&branch(never, "level1.yaml")));
+    write_fan_out(&fx, "- stopApp\n", true);
+    let driver = AppModel::new();
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    assert!(reason(&outcome).contains("too many nested flows"));
+
+    // A branch for another platform is not looked at.
+    let android = "platform: Android";
+    let fx = Fixture::new(&root_with(REST), &login(&branch(android, "level1.yaml")));
+    write_fan_out(&fx, "- stopApp: app.other\n", true);
+    for (platform, expected) in [
+        ("ios", CheckpointStatus::Created),
+        ("ios", CheckpointStatus::Hit),
+    ] {
+        let outcome = fx.run(&AppModel::on(platform), true).await;
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+
+    // The steps after the prefix of a Web flow.
+    for (when, last, expected) in [
+        (never, "- assertVisible: Home\n", CheckpointStatus::Created),
+        (never, "- back\n", CheckpointStatus::Ineligible),
+        (android, "- back\n", CheckpointStatus::Created),
+    ] {
+        let root = root_with(&branch(when, "level1.yaml")).replace(keychain, "");
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        write_fan_out(&fx, last, true);
+        let outcome = fx.run(&AppModel::on("web"), true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+}
+
+/// Nothing else has looked at a branch that does not run, so it can be of any depth.
+#[tokio::test]
+async fn deep_subflows_after_a_web_prefix_are_not_followed_to_the_end() {
+    let limit = deja_flow::MAX_FLOW_DEPTH;
+    for (levels, expected) in [
+        (limit, CheckpointStatus::Created),
+        (limit + 1, CheckpointStatus::Ineligible),
+        (3_000, CheckpointStatus::Ineligible),
+    ] {
+        let branch = "- runFlow:\n    when:\n      visible: Never there\n    file: level1.yaml\n";
+        let root = root_with(branch).replace("    clearKeychain: true\n", "");
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        for level in 1..=levels {
+            let step = if level == levels {
+                "- assertVisible: Home\n".to_string()
+            } else {
+                format!("- runFlow: level{}.yaml\n", level + 1)
+            };
+            let text = format!("appId: app.test\n---\n{step}");
+            fs::write(fx.ws.0.join(format!("level{level}.yaml")), text).unwrap();
+        }
+        let outcome = fx.run(&AppModel::on("web"), true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+        if expected == CheckpointStatus::Ineligible {
+            assert!(reason(&outcome).contains("nested too deeply"));
+        }
+    }
+}
+
+/// A hit would skip what the prefix does to the other app.
+#[tokio::test]
+async fn a_prefix_that_changes_another_app_is_ineligible() {
+    const LOGIN_STEPS: &str = "- inputText: login\n- assertVisible: Home\n";
+    let hooks = |extra: &str| {
+        let steps = format!("{CLEAN_LAUNCH}{extra}{LOGIN_STEPS}");
+        root_with_hooks(&steps, REST)
+    };
+    let with_env = |root: String| {
+        root.replacen(
+            "appId: app.test\n",
+            "appId: app.test\nenv:\n  OTHER: app.other\n  SAME: app.test\n",
+            1,
+        )
+    };
+    let file = |header: &str, step: &str| format!("{header}\n---\n{step}{LOGIN_STEPS}");
+    let run_file = root_with_hooks(&format!("{CLEAN_LAUNCH}- runFlow: login.yaml\n"), REST);
+    let run_file_with_env = root_with_hooks(
+        &format!(
+            "{CLEAN_LAUNCH}- runFlow:\n    file: login.yaml\n    env:\n      TARGET: ${{OTHER}}\n"
+        ),
+        REST,
+    );
+    let header_of_other = "appId: app.other\n---\n- launchApp:\n    appId: app.test\n    clearState: true\n    clearKeychain: true\n- inputText: login\n- assertVisible: Home\n";
+    let cases = [
+        // (is it eligible, root, login.yaml)
+        (
+            false,
+            hooks("- clearState: app.other\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            hooks("- stopApp: app.other\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            hooks("- killApp: app.other\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            with_env(hooks("- stopApp: ${OTHER}\n")),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            hooks("- stopApp: ${UNKNOWN}\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            hooks("- repeat:\n    times: 2\n    commands:\n      - stopApp: app.other\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (
+            false,
+            hooks("- runFlow:\n    commands:\n      - stopApp: app.other\n"),
+            LOGIN_PLAIN.to_string(),
+        ),
+        // The app of a file is the one in its header.
+        (
+            false,
+            run_file.clone(),
+            file("appId: app.other", "- stopApp\n"),
+        ),
+        (
+            false,
+            with_env(run_file_with_env),
+            file("appId: app.test", "- stopApp: ${TARGET}\n"),
+        ),
+        // Without `onFlowStart` too.
+        (
+            false,
+            root_with(REST),
+            file("appId: app.test", "- clearState: app.other\n"),
+        ),
+        // After the file, the steps are about the app of the root flow again.
+        (
+            false,
+            root_with_hooks("- runFlow: login.yaml\n- stopApp\n", REST)
+                .replacen("app.test", "app.root", 1),
+            LOGIN_WITH_LAUNCH.to_string(),
+        ),
+        (
+            true,
+            with_env(hooks("- stopApp: ${SAME}\n")),
+            LOGIN_PLAIN.to_string(),
+        ),
+        (true, run_file, file("appId: app.test", "- stopApp\n")),
+        (
+            true,
+            root_with_hooks("- runFlow: login.yaml\n", REST),
+            header_of_other.to_string(),
+        ),
+    ];
+    for (is_eligible, root, login) in cases {
+        let fx = Fixture::new(&root, &login);
+        let driver = AppModel::new();
+        let outcome = fx.run(&driver, true).await;
+        if is_eligible {
+            // Stopping the app ends such a run before a checkpoint is due, but it was planned.
+            let status = outcome.checkpoint.as_ref().map(|report| report.status);
+            assert_ne!(status, Some(CheckpointStatus::Ineligible), "{root}{login}");
+        } else {
+            assert_eq!(
+                status(&outcome),
+                CheckpointStatus::Ineligible,
+                "{root}{login}"
+            );
+            let expected = "the prefix launches, stops or clears another app";
+            assert_eq!(reason(&outcome), expected);
+            driver.with(|m| assert_eq!(m.snapshots, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_web_flow_that_can_go_back_after_its_prefix_replays_cold() {
+    let in_file = |step: &str| format!("appId: app.test\n---\n{step}");
+    let conditional = |platform: &str| {
+        format!("- runFlow:\n    when:\n      platform: {platform}\n    commands:\n      - back\n")
+    };
+    let complete = root_with(REST).replacen("---", "onFlowComplete:\n  - back\n---", 1);
+    let cases = [
+        // (does it need the history, root, later.yaml)
+        (true, root_with("- back\n"), String::new()),
+        (true, root_with("- pressKey: BACK\n"), String::new()),
+        (
+            true,
+            root_with("- repeat:\n    times: 2\n    commands:\n      - back\n"),
+            String::new(),
+        ),
+        (
+            true,
+            root_with("- retry:\n    maxRetries: 1\n    commands:\n      - back\n"),
+            String::new(),
+        ),
+        (true, root_with(&conditional("Web")), String::new()),
+        (
+            true,
+            root_with("- runFlow: later.yaml\n"),
+            in_file("- back\n"),
+        ),
+        (true, complete, String::new()),
+        (
+            true,
+            root_with_hooks(&format!("{CLEAN_LAUNCH}- inputText: login\n"), "- back\n"),
+            String::new(),
+        ),
+        (false, root_with(&conditional("Android")), String::new()),
+        (
+            false,
+            root_with("- pressKey: Enter\n- runFlow: later.yaml\n"),
+            in_file("- assertVisible: Home\n"),
+        ),
+    ];
+    for (needs_history, root, later) in cases {
+        for platform in ["web", "android"] {
+            let root = root
+                .replace("      clearKeychain: true\n", "")
+                .replace("    clearKeychain: true\n", "");
+            let fx = Fixture::new(&root, LOGIN_PLAIN);
+            fs::write(fx.ws.0.join("later.yaml"), &later).unwrap();
+            let driver = AppModel::on(platform);
+            let outcome = fx.run(&driver, true).await;
+            if needs_history && platform == "web" {
+                assert_eq!(status(&outcome), CheckpointStatus::Ineligible, "{root}");
+                assert!(reason(&outcome).contains("go back in the browser history"));
+                driver.with(|m| assert_eq!(m.snapshots, 0));
+            } else {
+                driver.with(|m| assert_eq!(m.snapshots, 1, "{platform} {root}"));
+            }
+        }
+    }
+    // Steps of the prefix itself may go back, and hooks of the workspace count too.
+    let login = LOGIN_PLAIN.replace("- assertVisible", "- back\n- assertVisible");
+    let root = root_with(REST).replace("    clearKeychain: true\n", "");
+    let fx = Fixture::new(&root, &login);
+    let mut driver = AppModel::on("web");
+    driver.caps.insert(DriverCapability::SystemBack);
+    fx.run(&driver, true).await;
+    driver.with(|m| assert_eq!(m.snapshots, 1));
+    let hooks = fx.workspace_hooks("onFlowComplete:\n  - back\n");
+    let outcome = fx
+        .run_with(&driver, true, |config| {
+            *config = config.clone().with_workspace_hooks(hooks);
+        })
+        .await;
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    driver.with(|m| assert_eq!(m.restores, 0));
+}
+
+/// The URL of a Web app can have a token.
+#[tokio::test]
+async fn manifests_never_have_more_of_a_url_than_its_origin() {
+    const URL: &str = "http://ada:pa55@127.0.0.1:4174/s3cr3t/start?token=s3cr3t#s3cr3t";
+    let root = root_with(REST)
+        .replace("    clearKeychain: true\n", "")
+        .replace("app.test", &format!("\"{URL}\""));
+    for forgets in [false, true] {
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let driver = AppModel::on("web");
+        // Then the checkpoint is remembered as unverifiable.
+        driver.with(|m| m.forget_on_relaunch = forgets);
+        fx.run(&driver, true).await;
+        let store = fx.store.0.join("checkpoints");
+        let entries = deja_flow::list_checkpoints(&store).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app_id.as_deref(), Some("http://127.0.0.1:4174"));
+        let manifest = store.join(&entries[0].key).join("manifest.json");
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"http://127.0.0.1:4174\""), "{text}");
+        assert!(!text.contains("s3cr3t") && !text.contains("pa55"), "{text}");
+
+        // An older manifest is only shown without the rest.
+        fs::write(&manifest, text.replace("http://127.0.0.1:4174", URL)).unwrap();
+        let entries = deja_flow::list_checkpoints(&store).unwrap();
+        assert_eq!(entries[0].app_id.as_deref(), Some("http://127.0.0.1:4174"));
+    }
 }
 
 #[tokio::test]

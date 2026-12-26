@@ -39,6 +39,8 @@ pub struct NetSession {
     pub signature: String,
     /// Whether restoring a checkpoint, which skips requests, leaves later answers as they are.
     pub allows_checkpoints: bool,
+    /// Whether all answers come from a cassette, so that a request it does not have fails.
+    pub is_replay: bool,
     /// The CA of the proxy, with `--https`.
     pub ca: Option<NetCa>,
     /// Why there is no proxy. The command then reports this like its own errors, also in its JUnit file,
@@ -333,6 +335,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             proxy_url: String::new(),
             signature: String::new(),
             allows_checkpoints: false,
+            is_replay: false,
             ca: None,
             failure: Some(redaction.redact_str(message)),
         }));
@@ -459,6 +462,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         proxy_url: proxy.url(),
         signature,
         allows_checkpoints: plan.allows_checkpoints,
+        is_replay: flags.replay_net.is_some(),
         ca: ca.map(|ca| NetCa {
             spki_sha256: ca.spki_sha256(),
             cert_der: ca.cert_der().to_vec(),

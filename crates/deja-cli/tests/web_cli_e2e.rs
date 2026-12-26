@@ -1318,3 +1318,180 @@ fn live_web_parity_suite() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// The shared sign-in steps run once. Later runs get its cookies, `localStorage`, `sessionStorage` and
+/// page from the checkpoint, and still check everything that comes after it.
+#[test]
+#[ignore = "requires live local Chromium / Google Chrome binary"]
+fn live_web_checkpoint_skips_the_sign_in_and_still_checks_the_rest() {
+    let ws = TempDirGuard::new("ckpt-ws");
+    let tmp = TempDirGuard::new("ckpt-tmp");
+    let home = tmp.path().join("home");
+    let public = ws.path().join("public");
+    fs::create_dir_all(&public).unwrap();
+    fs::write(
+        public.join("index.html"),
+        "<!doctype html><title>Shop</title><button id=go>Sign in</button><p id=out></p><p id=order></p><a id=account>Account</a><script src=app.js></script>",
+    )
+    .unwrap();
+    let server = FixtureWebServer::start(public.clone(), "WC-1001");
+    // The login service is another origin, with storage of its own.
+    let login = FixtureWebServer::start(public.clone(), "");
+    fs::write(
+        public.join("login.html"),
+        "<!doctype html><title>Login</title><p id=out></p><script src=login.js></script>",
+    )
+    .unwrap();
+    fs::write(
+        public.join("login.js"),
+        r##"if (location.search) {
+  localStorage.setItem("sso", "live-s3cr3t")
+  location.replace(decodeURIComponent(location.search.slice(1)))
+} else {
+  document.getElementById("out").textContent =
+    localStorage.getItem("sso") === "live-s3cr3t" ? "Still known" : "Unknown"
+}
+"##,
+    )
+    .unwrap();
+    // Signing in changes the URL and all three kinds of storage. The home page needs all of them.
+    fs::write(
+        public.join("app.js"),
+        r##"const login = "LOGIN"
+const el = id => document.getElementById(id)
+el("account").href = login
+const signedIn = () => [
+  document.cookie.includes("sid=live-s3cr3t"),
+  localStorage.getItem("user") === "ada \u{1F600}",
+  sessionStorage.getItem("tab") === "one",
+  location.search === "?view=home" && location.hash === "#top",
+].every(Boolean)
+if (location.search === "?idb") indexedDB.open("app")
+if (location.search) {
+  el("go").remove()
+  el("out").textContent = signedIn() ? "Welcome back" : "Session lost"
+  fetch("/api/order").then(r => r.json()).then(o => { el("order").textContent = "Order " + o.orderNumber })
+} else {
+  el("go").onclick = () => {
+    document.cookie = "sid=live-s3cr3t; path=/"
+    localStorage.setItem("user", "ada \u{1F600}")
+    sessionStorage.setItem("tab", "one")
+    location.href = login + "?" + encodeURIComponent(location.origin + "/index.html?view=home#top")
+  }
+}
+"##
+        .replace("LOGIN", &format!("http://127.0.0.1:{}/login.html", login.port())),
+    )
+    .unwrap();
+    let app = format!("http://127.0.0.1:{}/", server.port());
+    let config = serde_json::json!({
+        "workspaceRoot": ".",
+        "platform": "web",
+        "appId": app,
+        "adapter": "maestro-web/v1",
+        "browser": "chromium",
+        "device": "chromium",
+        "buildPath": "public"
+    });
+    fs::write(ws.path().join("deja.config.json"), config.to_string()).unwrap();
+    let sign_in =
+        "- launchApp:\n    clearState: true\n- tapOn: Sign in\n- assertVisible: Welcome back\n";
+    let write = |name: &str, text: &str| fs::write(ws.path().join(name), text).unwrap();
+    write("sign-in.yaml", &format!("url: {app}\n---\n{sign_in}"));
+    write(
+        "order.yaml",
+        &format!(
+            "url: {app}\n---\n- runFlow: sign-in.yaml\n- assertVisible: Order WC-1001\n- tapOn: Account\n- assertVisible: Still known\n"
+        ),
+    );
+    write(
+        "hook.yaml",
+        &format!(
+            "url: {app}\nonFlowStart:\n  - runFlow: sign-in.yaml\n---\n- assertVisible: Order WC-1001\n"
+        ),
+    );
+    write(
+        "idb-start.yaml",
+        &format!(
+            "url: {app}\n---\n- launchApp:\n    clearState: true\n- openLink: {app}?idb\n- assertVisible: Session lost\n"
+        ),
+    );
+    write(
+        "idb.yaml",
+        &format!("url: {app}\n---\n- runFlow: idb-start.yaml\n- assertVisible: Order WC-1001\n"),
+    );
+    let home_text = home.to_string_lossy().into_owned();
+    let deja = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deja"));
+        cmd.current_dir(ws.path())
+            .args(args)
+            .env("PATH", clean_path())
+            .env("TMPDIR", tmp.path())
+            .env("DEJA_HOME", &home_text)
+            .env("DEJA_NO_DAEMON", "1")
+            .env_remove("DEJA_DEVICE")
+            .stdin(Stdio::null());
+        let out = cmd.output().expect("spawn deja binary");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(!stdout.contains("s3cr3t") && !stderr.contains("s3cr3t"));
+        (out.status.code(), stdout, stderr)
+    };
+    let list = || -> Value {
+        let (code, stdout, stderr) = deja(&["checkpoints", "list", "--json"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        serde_json::from_str(&stdout).unwrap()
+    };
+
+    for (flow, status) in [
+        ("order.yaml", "created"),
+        ("order.yaml", "restored (prefix skipped)"),
+        ("hook.yaml", "created"),
+        ("hook.yaml", "restored (prefix skipped)"),
+    ] {
+        let (code, stdout, stderr) = deja(&["test", flow, "--checkpoints"]);
+        assert_eq!(code, Some(0), "{flow} {status}\n{stdout}\n{stderr}");
+        assert!(stderr.contains(status), "{flow} {status}\n{stderr}");
+    }
+    let entries = list();
+    let entries = entries["checkpoints"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["platform"], "web");
+        let state = home
+            .join("checkpoints")
+            .join(entry["key"].as_str().unwrap())
+            .join("state/storage-state.json");
+        assert!(fs::read_to_string(&state).unwrap().contains("live-s3cr3t"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&state).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    // A hit never hides what is wrong after the prefix.
+    server.set_order_number("WC-9999");
+    let (code, stdout, stderr) = deja(&["test", "order.yaml", "--checkpoints"]);
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    server.set_order_number("WC-1001");
+
+    // A damaged file means one ordinary replay.
+    let (code, _, stderr) = deja(&["test", "hook.yaml", "--checkpoints"]);
+    assert!(code == Some(0) && stderr.contains("restored"), "{stderr}");
+    for entry in list()["checkpoints"].as_array().unwrap() {
+        let key = entry["key"].as_str().unwrap();
+        let state = home.join("checkpoints").join(key).join("state");
+        if state.exists() {
+            fs::write(state.join("storage-state.json"), "live-s3cr3t").unwrap();
+        }
+    }
+    let (code, stdout, stderr) = deja(&["test", "hook.yaml", "--checkpoints"]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(stderr.contains("replayed"), "{stderr}");
+
+    let (code, stdout, stderr) = deja(&["test", "idb.yaml", "--checkpoints"]);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert!(stderr.contains("IndexedDB"), "{stderr}");
+}
