@@ -771,6 +771,9 @@ struct RuntimeState {
     call_stack: Vec<PathBuf>,
     last_hierarchy: Option<UiHierarchy>,
     last_hierarchy_is_fresh: bool,
+    /// An action was not followed by a look at the tree, so the screen can have been rotated since
+    /// `last_hierarchy`.
+    viewport_may_have_changed: bool,
     /// `step_counter` when the last look at the tree failed with [`DriverError::is_unreadable_tree`], unless
     /// the step went on without it.
     unreadable_tree_at: Option<usize>,
@@ -1226,6 +1229,7 @@ impl FlowExecutor {
             call_stack: root_file.into_iter().collect(),
             last_hierarchy: None,
             last_hierarchy_is_fresh: false,
+            viewport_may_have_changed: false,
             unreadable_tree_at: None,
             readable_tree_at: None,
             screenshots: Vec::new(),
@@ -4902,6 +4906,7 @@ impl FlowExecutor {
             } else if outcome.hierarchy_error.is_some() {
                 state.last_hierarchy = None;
             }
+            state.viewport_may_have_changed |= !look_after;
             state.last_hierarchy_is_fresh = got_complete_hierarchy;
             return Ok(got_complete_hierarchy);
         }
@@ -5298,26 +5303,8 @@ impl FlowExecutor {
             state.recorder.set_target(&node);
             tap_dispatch_point(&selector, &node)
         } else if let Some(pt_spec) = selector.point {
-            let viewport = if !pt_spec.uses_percent() {
-                UiSize::new(
-                    crate::driver::DEFAULT_VIEWPORT_WIDTH,
-                    crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-                )
-            } else if let Some(ref h) = state.last_hierarchy {
-                h.effective_viewport()
-            } else if driver
-                .capabilities()
-                .supports(DriverCapability::AccessibilityTree)
-            {
-                self.fetch_fresh_hierarchy(driver, &app_id, state, cancel)
-                    .await
-                    .map(|h| h.effective_viewport())
-                    .unwrap_or_else(|_| {
-                        UiSize::new(
-                            crate::driver::DEFAULT_VIEWPORT_WIDTH,
-                            crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-                        )
-                    })
+            let viewport = if pt_spec.uses_percent() {
+                self.current_viewport(driver, &app_id, state, cancel).await
             } else {
                 UiSize::new(
                     crate::driver::DEFAULT_VIEWPORT_WIDTH,
@@ -7394,8 +7381,14 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> UiSize {
-        if let Some(ref h) = state.last_hierarchy {
-            return h.effective_viewport();
+        let known = state
+            .last_hierarchy
+            .as_ref()
+            .map(UiHierarchy::effective_viewport);
+        if let Some(known) = known
+            && (state.last_hierarchy_is_fresh || !state.viewport_may_have_changed)
+        {
+            return known;
         }
         if driver
             .capabilities()
@@ -7404,12 +7397,14 @@ impl FlowExecutor {
                 .fetch_fresh_hierarchy(driver, app_id, state, cancel)
                 .await
         {
+            state.viewport_may_have_changed = false;
             return h.effective_viewport();
         }
-        UiSize::new(
+        // The last known size is a better guess than any other.
+        known.unwrap_or(UiSize::new(
             crate::driver::DEFAULT_VIEWPORT_WIDTH,
             crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-        )
+        ))
     }
 }
 

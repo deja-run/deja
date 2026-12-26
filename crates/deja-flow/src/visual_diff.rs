@@ -200,7 +200,8 @@ fn decimal(percent: f64) -> Option<(u64, u32)> {
 pub(crate) fn remaining_percent(percent: f64) -> f64 {
     let exact = || {
         let (digits, decimals) = decimal(percent)?;
-        let left = (100 * 10_u128.checked_pow(decimals)?).checked_sub(u128::from(digits))?;
+        let whole = 10_u128.checked_pow(decimals)?.checked_mul(100)?;
+        let left = whole.checked_sub(u128::from(digits))?;
         format!("{left}e-{decimals}").parse().ok()
     };
     exact().unwrap_or(100.0 - percent)
@@ -479,6 +480,11 @@ mod tests {
             (0.0, 100.0),
             (100.0, 0.0),
             (99.00000000001, 0.99999999999),
+            // Too small to matter, and too long for whole numbers.
+            (1e-36, 100.0),
+            (1e-37, 100.0),
+            (1e-38, 100.0),
+            (1e-300, 100.0),
         ] {
             assert_eq!(remaining_percent(percent), rest);
         }

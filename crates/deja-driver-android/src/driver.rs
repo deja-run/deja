@@ -1196,13 +1196,15 @@ impl AndroidDriver {
         first.return_hierarchy = true;
         let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
         drop(guard);
-        // The capture can end after the time of this wait. It may show the element already, and another one of
-        // such a screen is slow.
-        recheck_last_capture(&first, self.platform(), &mut outcome);
+        // The capture can end after the time of the probe, but in that of the caller. It may show the element
+        // already, and another one of such a screen is slow.
+        let remaining = req.timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            recheck_last_capture(&first, self.platform(), &mut outcome);
+        }
         if !req.return_hierarchy {
             outcome.hierarchy = None;
         }
-        let remaining = req.timeout.saturating_sub(started.elapsed());
         if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
             return Ok(outcome);
         }
@@ -3946,6 +3948,35 @@ esac
         assert_eq!(outcome.matched_node.unwrap().label, "Play");
         assert_eq!(outcome.hierarchy, None, "nobody asked for it");
         assert_eq!(waits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_ends_after_the_time_of_the_caller_is_no_match() {
+        let (port, server) = spawn_mock_agent(move |_method, path, _body| {
+            if path != "/waitForSelector" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            // Longer than the caller waits, but not than the probe may take.
+            std::thread::sleep(Duration::from_millis(250));
+            let answer = json!({
+                "matched": false, "elapsedMs": 250, "polls": 1, "visibleSample": [],
+                "hierarchyHash": "28940cf4aa2f4599", "hierarchy": play_screen(),
+            });
+            (200, answer.to_string())
+        })
+        .await;
+        let cancel = CancellationToken::new();
+        for (timeout_ms, is_match) in [(100, false), (10_000, true)] {
+            let req = WaitSelectorRequest::visible(
+                "com.example.app",
+                Selector::by_text("Play"),
+                Duration::from_millis(timeout_ms),
+            );
+            let drv = driver_with_open_breaker(port, Duration::ZERO);
+            let outcome = drv.wait_for_selector(&req, &cancel).await.unwrap();
+            assert_eq!(outcome.matched, is_match, "{timeout_ms} ms");
+        }
         server.abort();
     }
 

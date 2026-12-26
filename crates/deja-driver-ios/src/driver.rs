@@ -1537,13 +1537,15 @@ impl IosDriver {
         first.return_hierarchy = true;
         let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
         drop(guard);
-        // The capture can end after the time of this wait. It may show the element already, and another one of
-        // such a screen is slow.
-        recheck_last_capture(&first, self.platform(), &mut outcome);
+        // The capture can end after the time of the probe, but in that of the caller. It may show the element
+        // already, and another one of such a screen is slow.
+        let remaining = req.timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            recheck_last_capture(&first, self.platform(), &mut outcome);
+        }
         if !req.return_hierarchy {
             outcome.hierarchy = None;
         }
-        let remaining = req.timeout.saturating_sub(started.elapsed());
         if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
             return Ok(outcome);
         }
@@ -6389,6 +6391,70 @@ exit 0
         let recorded = mock.recorded();
         let waits = recorded.iter().filter(|r| r.target == "/waitForSelector");
         assert_eq!(waits.count(), 1);
+    }
+
+    /// The runner answers every wait late with a miss and a screen that says `label`.
+    async fn late_miss(label: &'static str) -> MockAgent {
+        MockAgent::start_async(Arc::new(move |req| {
+            Box::pin(async move {
+                if req.target != "/waitForSelector" {
+                    return (200, r#"{"ok":true}"#.to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let answer = json!({
+                    "matched": false, "elapsedMs": 250, "polls": 1, "visibleSample": [],
+                    "hierarchyHash": "28940cf4aa2f4599",
+                    "hierarchy": {
+                        "appId": "dev.deja.game", "state": "running_foreground", "stateCode": 4,
+                        "truncated": false, "unchanged": false, "nodeCount": 1,
+                        "hierarchyHash": "28940cf4aa2f4599",
+                        "nodes": [sample_hierarchy_node(0, "StaticText", "", label)],
+                    },
+                });
+                (200, answer.to_string())
+            })
+        }))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_ends_after_the_time_of_the_caller_is_no_match() {
+        let mock = late_miss("Play").await;
+        let cancel = CancellationToken::new();
+        // The probe may take longer than the first caller waits.
+        for (timeout_ms, is_match) in [(100, false), (10_000, true)] {
+            let req = WaitSelectorRequest::visible(
+                "dev.deja.game",
+                Selector::by_text("Play"),
+                Duration::from_millis(timeout_ms),
+            );
+            let driver = driver_with_open_breaker(&mock, Duration::ZERO);
+            let outcome = driver.wait_for_selector(&req, &cancel).await.unwrap();
+            assert_eq!(outcome.matched, is_match, "{timeout_ms} ms");
+        }
+    }
+
+    /// For Swift, both are the same text, so the runner is right that it is still there.
+    #[tokio::test]
+    async fn a_probe_never_confirms_that_an_accented_text_is_gone() {
+        let mock = late_miss("Cafe\u{301}").await;
+        let mut req = WaitSelectorRequest::visible(
+            "dev.deja.game",
+            Selector::by_text("Caf\u{e9}"),
+            Duration::from_secs(2),
+        );
+        req.not_visible = true;
+        let driver = driver_with_open_breaker(&mock, Duration::ZERO);
+        let cancel = CancellationToken::new();
+        let outcome = driver.wait_for_selector(&req, &cancel).await.unwrap();
+        assert!(!outcome.matched);
+        let recorded = mock.recorded();
+        let waits = recorded.iter().filter(|r| r.target == "/waitForSelector");
+        assert_eq!(
+            waits.count(),
+            2,
+            "the runner decides in the rest of the time"
+        );
     }
 
     #[tokio::test]

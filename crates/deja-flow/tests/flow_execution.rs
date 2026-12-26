@@ -6714,6 +6714,49 @@ async fn a_tap_on_a_place_does_not_ask_for_the_tree_after_it() {
     }
 }
 
+/// The tap on the place turns the screen. Nobody has looked at it since.
+#[tokio::test]
+async fn a_percentage_after_a_tap_on_a_place_uses_the_size_of_the_turned_screen() {
+    let screen = |width, height| {
+        let mut screen = hierarchy_of(vec![node(
+            0,
+            None,
+            "",
+            "Play",
+            UiRect::new(20.0, 100.0, 200.0, 44.0),
+        )]);
+        screen.viewport = Some(UiSize::new(width, height));
+        screen
+    };
+    let steps = "- assertVisible: Play\n- tapOn:\n    point: 10,10\n- tapOn:\n    point: 50%,50%";
+    for (is_readable, expected) in [(true, (422.0, 195.0)), (false, (195.0, 422.0))] {
+        let driver = MockDriver::with_caps(
+            "ios",
+            DriverCapabilities::with([
+                DriverCapability::AccessibilityTree,
+                DriverCapability::CompoundAct,
+            ]),
+        );
+        driver.push_hierarchy(screen(390.0, 844.0));
+        driver.set_screen(screen(390.0, 844.0));
+        driver.push_tap_screen(screen(844.0, 390.0));
+        // Without a new size, the last known one is the best guess.
+        driver.state.lock().unwrap().fail_all_hierarchies_transient = !is_readable;
+        let outcome = run_step(&driver, steps).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        let taps: Vec<_> = driver
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::Tap(x, y) => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(taps, [(10.0, 10.0), expected]);
+        assert_eq!(driver.state.lock().unwrap().asked_for_tree, [false, false]);
+    }
+}
+
 #[tokio::test]
 async fn a_css_tap_that_changes_nothing_is_retried() {
     for (changes, taps) in [(false, 2), (true, 1)] {

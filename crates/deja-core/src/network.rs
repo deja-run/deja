@@ -203,16 +203,32 @@ pub struct CassetteRequest<'a> {
     pub url: Option<&'a str>,
     pub path_and_query: &'a str,
     pub body_sha256: &'a str,
+    /// [`CassetteRedactor::legacy_request_body_sha256`], for entries of older recordings.
+    pub legacy_body_sha256: Option<&'a str>,
 }
 
 /// Finds the entry that answers `request`, and marks it as used.
 ///
 /// Repeated requests get the recorded answers one after the other, and then the last one again and
-/// again. The method, URL and body must all be equal: anything else is a miss, never a guess.
+/// again. The method, URL and body must all be equal: anything else is a miss, never a guess. The legacy hash
+/// of the body only counts if no entry has the current one.
 pub fn match_cassette_entry(
     entries: &[CassetteEntry],
     used: &mut BTreeSet<usize>,
     request: &CassetteRequest<'_>,
+) -> Option<usize> {
+    let hashes = [Some(request.body_sha256), request.legacy_body_sha256];
+    hashes
+        .into_iter()
+        .flatten()
+        .find_map(|body_sha256| match_body(entries, used, request, body_sha256))
+}
+
+fn match_body(
+    entries: &[CassetteEntry],
+    used: &mut BTreeSet<usize>,
+    request: &CassetteRequest<'_>,
+    body_sha256: &str,
 ) -> Option<usize> {
     let mut last = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -220,9 +236,7 @@ pub fn match_cassette_entry(
             Some(url) => entry.url == url,
             None => entry.path_and_query == request.path_and_query,
         };
-        if same_target
-            && entry.method == request.method
-            && entry.request_body_sha256 == request.body_sha256
+        if same_target && entry.method == request.method && entry.request_body_sha256 == body_sha256
         {
             if used.insert(index) {
                 return Some(index);
@@ -527,6 +541,18 @@ impl CassetteRedactor<'_> {
         }
     }
 
+    /// What older versions recorded for a form with a binary file: the hash of the body as it was sent, with its
+    /// secrets. Only to find such entries, never to record it. `None` if [`Self::request_body_sha256`] gives
+    /// the same.
+    #[must_use]
+    pub fn legacy_request_body_sha256(&self, body: &[u8]) -> Option<String> {
+        if std::str::from_utf8(body).is_ok() {
+            return None;
+        }
+        let legacy = hex::encode(Sha256::digest(body));
+        (legacy != self.request_body_sha256(body)).then_some(legacy)
+    }
+
     /// Builds the redacted entry for one exchange.
     #[must_use]
     pub fn entry(&self, exchange: &Exchange<'_>) -> CassetteEntry {
@@ -792,12 +818,18 @@ mod tests {
         url: &str,
         body: &[u8],
     ) -> Option<usize> {
-        let body_sha256 = with_redactor(|redactor| redactor.request_body_sha256(body));
+        let (body_sha256, legacy) = with_redactor(|redactor| {
+            (
+                redactor.request_body_sha256(body),
+                redactor.legacy_request_body_sha256(body),
+            )
+        });
         let request = CassetteRequest {
             method,
             url: Some(url),
             path_and_query: path_and_query(url),
             body_sha256: &body_sha256,
+            legacy_body_sha256: legacy.as_deref(),
         };
         match_cassette_entry(entries, used, &request)
     }
@@ -832,6 +864,48 @@ mod tests {
                 let once = redactor.url(raw);
                 assert_eq!(once, expected);
                 assert_eq!(redactor.url(&once), once, "must not change again");
+            }
+        });
+    }
+
+    #[test]
+    fn forms_in_old_recordings_with_the_hash_of_the_whole_body_are_still_found() {
+        let form = |password: &str| {
+            let text =
+                format!("--b0\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n{password}");
+            let file =
+                b"\r\n--b0\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n\xff\r\n--b0--\r\n";
+            [text.as_bytes(), file].concat()
+        };
+        let url = "http://h/upload";
+        let body = form("fixture-pass");
+        let raw = hex::encode(Sha256::digest(&body));
+        let new = entry("POST", url, &body, b"new");
+        assert_ne!(
+            new.request_body_sha256, raw,
+            "the secret is never recorded again"
+        );
+        let old = CassetteEntry {
+            request_body_sha256: raw,
+            ..new.clone()
+        };
+
+        let mut used = BTreeSet::new();
+        let only_old = [old.clone()];
+        for _ in 0..2 {
+            assert_eq!(find(&only_old, &mut used, "POST", url, &body), Some(0));
+        }
+        assert_eq!(
+            find(&only_old, &mut used, "POST", url, &form("other")),
+            None
+        );
+        // A current entry comes first, wherever it is.
+        let mut used = BTreeSet::new();
+        assert_eq!(find(&[old, new], &mut used, "POST", url, &body), Some(1));
+
+        with_redactor(|redactor| {
+            for same in [&b"password=fixture-pass"[..], b"\xff", &form("other")] {
+                assert_eq!(redactor.legacy_request_body_sha256(same), None);
             }
         });
     }

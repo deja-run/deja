@@ -1044,6 +1044,7 @@ impl Shared {
         let url = url.map(|url| redactor.url(url.as_str()));
         let path = redactor.url(path);
         let body_sha256 = redactor.request_body_sha256(&request.body);
+        let legacy_body_sha256 = redactor.legacy_request_body_sha256(&request.body);
         let mut state = self.state();
         let found = match_cassette_entry(
             &cassette.entries,
@@ -1053,6 +1054,7 @@ impl Shared {
                 url: url.as_deref(),
                 path_and_query: &path,
                 body_sha256: &body_sha256,
+                legacy_body_sha256: legacy_body_sha256.as_deref(),
             },
         );
         let recorded = found.and_then(|index| {
