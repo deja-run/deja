@@ -27,6 +27,7 @@ settings() {
 }
 dumpsys() {
   if [ "$1" = location ]; then
+    [ -f "$D/no-list" ] && return "$(cat "$D/no-list")"
     for p in gps network; do
       if [ -f "$D/provider.$p" ]; then echo "    $p provider [mock]:"; else echo "    $p provider:"; fi
     done
@@ -415,6 +416,35 @@ async fn the_permission_goes_back_if_no_test_provider_was_added() {
     device.state.restore(&device.adb, PHONE).await;
     assert!(!device.state.needs_restore());
     assert_eq!(device.read("mock-mode").as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn a_failed_list_of_providers_does_not_prove_that_they_are_gone() {
+    // A missing service only leaves the list empty.
+    for (exit_code, blocking) in [("1", false), ("1", true), ("0", false), ("0", true)] {
+        let device = Device::new("no-list");
+        device.locate(PHONE, 1.0, 2.0).await.unwrap();
+        let restore = async || {
+            if blocking {
+                device.state.restore_blocking(&device.adb, PHONE);
+            } else {
+                device.state.restore(&device.adb, PHONE).await;
+            }
+        };
+        device.write("no-remove.gps", "");
+        device.write("no-list", exit_code);
+        restore().await;
+        assert!(device.state.is_remembered(TEST_PROVIDER_KEYS[0]));
+        assert!(!device.state.is_remembered(TEST_PROVIDER_KEYS[1]));
+        assert_eq!(device.read("mock-mode").as_deref(), Some("allow"));
+
+        // The next list shows that it is gone.
+        device.remove("no-list");
+        device.remove("provider.gps");
+        restore().await;
+        assert!(!device.state.needs_restore());
+        assert_eq!(device.read("mock-mode").as_deref(), Some("default"));
+    }
 }
 
 #[tokio::test]

@@ -1969,16 +1969,19 @@ pub struct AnimationScaleGuard {
     adb_path: PathBuf,
     serial: String,
     env: BTreeMap<String, String>,
-    /// See [`Self::only_on`].
-    lock_key: Option<String>,
+    /// [`device_lock_key`] of the only device that this may change.
+    lock_key: String,
     originals: Vec<(&'static str, Option<String>)>,
     pending: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
 }
 
 impl AnimationScaleGuard {
+    /// `lock_key` is the [`device_lock_key`] of `serial`. If another phone has that address by now, it is
+    /// not changed, neither here nor when the values are restored.
     pub async fn disable_animations(
         adb: &Adb,
         serial: &str,
+        lock_key: &str,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let canonical = validate_serial(serial)?;
@@ -1986,7 +1989,14 @@ impl AnimationScaleGuard {
 
         for key in ANIMATION_SCALE_KEYS {
             let raw = adb
-                .shell(&canonical, &["settings", "get", "global", key], cancel)
+                .shell(
+                    &canonical,
+                    &[&only_on_device(
+                        lock_key,
+                        &format!("settings get global {key}"),
+                    )],
+                    cancel,
+                )
                 .await?;
             let trimmed = raw.trim();
             let orig = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
@@ -2001,7 +2011,7 @@ impl AnimationScaleGuard {
             adb_path: adb.path().to_path_buf(),
             serial: canonical.clone(),
             env: adb.env().clone(),
-            lock_key: None,
+            lock_key: lock_key.to_string(),
             originals: originals.clone(),
             pending: std::sync::Mutex::new(Vec::with_capacity(originals.len())),
         };
@@ -2013,7 +2023,14 @@ impl AnimationScaleGuard {
                 .unwrap_or_else(|p| p.into_inner())
                 .push((key, orig));
             if let Err(err) = adb
-                .shell(&canonical, &["settings", "put", "global", key, "0"], cancel)
+                .shell(
+                    &canonical,
+                    &[&only_on_device(
+                        lock_key,
+                        &format!("settings put global {key} 0"),
+                    )],
+                    cancel,
+                )
                 .await
             {
                 guard.restore().await;
@@ -2024,21 +2041,12 @@ impl AnimationScaleGuard {
         Ok(guard)
     }
 
-    /// Restores the values only on the device with this [`device_lock_key`].
-    pub(crate) fn only_on(mut self, lock_key: &str) -> Self {
-        self.lock_key = Some(lock_key.to_string());
-        self
-    }
-
     fn restore_args(&self, key: &str, original: Option<&str>) -> [String; 4] {
         let command = match original {
             Some(value) => format!("settings put global {key} {value}"),
             None => format!("settings delete global {key}"),
         };
-        let command = match &self.lock_key {
-            Some(lock_key) => only_on_device(lock_key, &command),
-            None => command,
-        };
+        let command = only_on_device(&self.lock_key, &command);
         ["-s", &self.serial, "shell", &command].map(str::to_string)
     }
 
@@ -2157,35 +2165,50 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The phone is replaced after the setup, or during it, once the first scale has changed.
     #[cfg(unix)]
     #[tokio::test]
-    async fn animation_scales_only_go_back_to_the_phone_they_came_from() {
-        let dir = temp_dir("scales");
-        let (bin, log, hardware) = (dir.join("adb"), dir.join("log"), dir.join("hardware"));
-        let script = format!(
-            "#!/bin/sh\nshift 3\ngetprop() {{ cat '{}'; }}\nsettings() {{ echo \"$*\" >> '{}'; [ \"$1\" = put ] || echo 0.5; }}\neval \"$*\"\n",
-            hardware.display(),
-            log.display()
-        );
-        write_exec(&bin, &script);
-        fs::write(&hardware, "A").unwrap();
-        let adb = Adb::from_path(bin, BTreeMap::new());
-        let cancel = CancellationToken::new();
-        let mut guard = AnimationScaleGuard::disable_animations(&adb, "10.0.0.5:5555", &cancel)
-            .await
-            .unwrap()
-            .only_on("hw-A");
-        let restored = || {
-            let log = fs::read_to_string(&log).unwrap();
-            log.matches(" 0.5").count()
-        };
-        fs::write(&hardware, "B").unwrap();
-        guard.restore().await;
-        assert_eq!(restored(), 0);
-        fs::write(&hardware, "A").unwrap();
-        drop(guard);
-        assert_eq!(restored(), 3);
-        let _ = fs::remove_dir_all(&dir);
+    async fn animation_scales_only_change_on_the_phone_they_came_from() {
+        for during_setup in [false, true] {
+            let dir = temp_dir("scales");
+            let bin = dir.join("adb");
+            let script = r#"#!/bin/sh
+D="$(dirname "$0")"
+shift 3
+getprop() { cat "$D/hardware"; }
+settings() {
+  if [ "$1" = get ]; then echo 0.5; return; fi
+  echo "$(cat "$D/hardware") $*" >> "$D/log"
+  if [ -f "$D/swap" ]; then echo B > "$D/hardware"; fi
+}
+eval "$*"
+"#;
+            write_exec(&bin, script);
+            fs::write(dir.join("hardware"), "A").unwrap();
+            if during_setup {
+                fs::write(dir.join("swap"), "").unwrap();
+            }
+            let adb = Adb::from_path(bin, BTreeMap::new());
+            let cancel = CancellationToken::new();
+            let guard =
+                AnimationScaleGuard::disable_animations(&adb, "10.0.0.5:5555", "hw-A", &cancel)
+                    .await;
+            let log = || fs::read_to_string(dir.join("log")).unwrap();
+            if during_setup {
+                assert!(guard.is_err());
+                assert_eq!(log(), "A put global window_animation_scale 0\n");
+            } else {
+                let mut guard = guard.unwrap();
+                fs::write(dir.join("hardware"), "B").unwrap();
+                guard.restore().await;
+                assert_eq!(log().matches(" 0.5").count(), 0);
+                fs::write(dir.join("hardware"), "A").unwrap();
+                drop(guard);
+                assert_eq!(log().matches(" 0.5").count(), 3);
+                assert!(!log().contains("B "), "{}", log());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
@@ -2711,9 +2734,14 @@ esac
 
         // Animation scale guard saves originals, zeroes, and restores exact values (including `null` -> delete).
         {
-            let mut guard = AnimationScaleGuard::disable_animations(&adb, "emulator-5554", &cancel)
-                .await
-                .expect("disable animations");
+            let mut guard = AnimationScaleGuard::disable_animations(
+                &adb,
+                "emulator-5554",
+                "emulator-5554",
+                &cancel,
+            )
+            .await
+            .expect("disable animations");
             guard.restore().await;
         }
 
@@ -3043,9 +3071,14 @@ esac
         // 8. `AnimationScaleGuard`: 2nd setting fails during async `restore()`, so `Drop` retries
         //    ONLY the still-pending 2nd setting and does NOT re-run the already-restored 1st & 3rd!
         {
-            let mut guard = AnimationScaleGuard::disable_animations(&adb, "emulator-5554", &cancel)
-                .await
-                .expect("disable animations");
+            let mut guard = AnimationScaleGuard::disable_animations(
+                &adb,
+                "emulator-5554",
+                "emulator-5554",
+                &cancel,
+            )
+            .await
+            .expect("disable animations");
             guard.restore().await;
         }
 

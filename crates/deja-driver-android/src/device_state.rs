@@ -386,11 +386,12 @@ impl DeviceState {
                 .await?;
         }
         for (provider, key) in providers() {
-            // Before Android 12 there are no such commands, so what counts is that no provider is left.
+            // Before Android 12 there are no such commands, so what counts is that no provider is left. Only a
+            // list that `dumpsys` could print proves that. For a missing service it prints none and exits with 0.
             self.remember(
                 key,
                 format!(
-                    "cmd location providers remove-test-provider {provider} || ! dumpsys location | grep -qF '{provider} provider [mock]'"
+                    "cmd location providers remove-test-provider {provider} || {{ list=$(dumpsys location) && case \"$list\" in ''|*'{provider} provider [mock]'*) false ;; esac; }}"
                 ),
             );
             let command = format!(

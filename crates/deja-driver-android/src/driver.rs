@@ -690,10 +690,9 @@ impl AndroidDriver {
         // 4. Optional animation scale guard (`disable_animations == true` by default).
         let mut animation_guard = if self.config.disable_animations {
             Some(
-                AnimationScaleGuard::disable_animations(&adb, &self.serial, cancel)
+                AnimationScaleGuard::disable_animations(&adb, &self.serial, &lock_key, cancel)
                     .await
-                    .map_err(|err| map_android_err("disable_animations", err))?
-                    .only_on(&lock_key),
+                    .map_err(|err| map_android_err("disable_animations", err))?,
             )
         } else {
             None
@@ -927,26 +926,22 @@ impl AndroidDriver {
             .resolve_adb()
             .map_err(|err| map_android_err(operation, err))?;
         let lease = self.acquire_device_ownership(operation, cancel).await?;
-        // The session may not have noticed yet that its phone is gone.
-        if is_wireless_or_tcp_serial(&self.serial) {
-            let key = self
-                .resolve_lock_key(&adb, cancel)
-                .await
-                .map_err(|err| map_android_err(operation, err))?;
-            let held = self
-                .device_lock_slot()
-                .as_ref()
-                .map(|lock| lock.serial().to_string());
-            if let Some(held) = held.filter(|held| *held != key) {
-                return Err(map_android_err(
-                    operation,
-                    self.device_replaced(&held, &key),
-                ));
-            }
-        }
         Ok((adb, lease))
     }
 
+    /// Fails if another phone has the address of the session by now, which the session may not have noticed yet.
+    async fn verify_locked_device(&self, cancel: &CancellationToken) -> Result<()> {
+        if !is_wireless_or_tcp_serial(&self.serial) {
+            return Ok(());
+        }
+        let key = self.resolve_lock_key(&self.resolve_adb()?, cancel).await?;
+        match self.device_lock_slot().as_ref() {
+            Some(lock) if lock.serial() != key => Err(self.device_replaced(lock.serial(), &key)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The right to change the device with `adb`, which is checked to be the locked one.
     async fn acquire_device_ownership(
         &self,
         operation: &str,
@@ -974,6 +969,9 @@ impl AndroidDriver {
 
         let already_owned = self.lock_session().handle().is_some();
         let temp_lock = if already_owned {
+            self.verify_locked_device(cancel)
+                .await
+                .map_err(|err| map_android_err(operation, err))?;
             None
         } else {
             let adb = self
@@ -3200,6 +3198,46 @@ esac
             assert_eq!(fixture.restores(), 0, "{}", fixture.log());
             assert!(!fixture.is_key_locked("hw-PHONE-A"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_warm_session_never_runs_app_commands_on_another_phone_at_its_address() {
+        let fixture = SessionFixture::with_serial("warm-apps", TCP_SERIAL).await;
+        let cancel = CancellationToken::new();
+        let (drv, app) = (&fixture.drv, "com.example.app");
+        fixture.connect("PHONE-A");
+        drv.ensure_session(&cancel).await.unwrap();
+
+        fixture.connect("PHONE-B");
+        let launch = LaunchOptions {
+            clear_state: true,
+            ..LaunchOptions::default()
+        };
+        let link = deja_flow::OpenLinkOptions::default();
+        let before = fixture.log().lines().count();
+        for (name, result) in [
+            ("clear_state", drv.clear_state(app, &cancel).await),
+            ("stop_app", drv.stop_app(app, &cancel).await),
+            ("kill_app", drv.kill_app(app, &cancel).await),
+            ("launch_app", drv.launch_app(app, &launch, &cancel).await),
+            (
+                "open_link",
+                drv.open_link(Some(app), "app://x", &link, &cancel).await,
+            ),
+            ("add_media", drv.add_media(&[], &cancel).await),
+        ] {
+            let err = result.expect_err(name).to_string();
+            assert!(err.contains("reported `PHONE-B`"), "{name}: {err}");
+        }
+        for line in fixture.log().lines().skip(before) {
+            let only_asks = line == "devices -l" || line.ends_with("getprop ro.serialno");
+            assert!(only_asks, "{line}");
+        }
+
+        fixture.connect("PHONE-A");
+        let _ = drv.clear_state(app, &cancel).await;
+        assert!(fixture.log().contains("pm clear"), "{}", fixture.log());
     }
 
     #[tokio::test]
