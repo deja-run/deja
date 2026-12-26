@@ -1,0 +1,5 @@
+appId: dev.deja.parity
+---
+- tapOn: { id: field }
+- inputText: ${TEXT}
+- assertVisible: "Typed: ${TEXT}"

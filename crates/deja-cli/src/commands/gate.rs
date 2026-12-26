@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use deja_core::{
     DEFAULT_FLOW_SCHEMA_VERSION, GateFlakyFailure, GateIdentity, GateOutcome, RunOutcome,
-    fingerprint_file, fingerprint_tree,
+    fingerprint_file, fingerprint_tree, single_line,
 };
 use deja_driver_web::WebViewport;
 use deja_store::{
@@ -590,7 +590,7 @@ pub fn render_gate_table_from_json(val: &Value) -> Result<String, String> {
     {
         out.push_str("\nGOAL\tOUTCOME\tVALIDATED_AT\tSTORES\tDETAIL\n");
         for g in goals {
-            let goal = g.get("goal").and_then(Value::as_str).unwrap_or("");
+            let goal = single_line(g.get("goal").and_then(Value::as_str).unwrap_or(""));
             let outcome = g
                 .get("outcome")
                 .and_then(Value::as_str)

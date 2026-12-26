@@ -1,0 +1,139 @@
+appId: dev.deja.parity
+env:
+  STEP: "2"
+---
+- launchApp
+- assertVisible: Déjà parity
+- assertVisible:
+    id: order
+    text: Order WC-1001
+
+# Conditions: a file, inline commands with env, and a platform.
+- runFlow:
+    when:
+      visible: Welcome back
+    file: sub/dismiss.yaml
+- assertNotVisible: Welcome back
+- runFlow:
+    when:
+      visible: Welcome back
+    commands:
+      - assertTrue: ${false}
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - evalScript: ${output.device = 'ios'}
+- runFlow:
+    when:
+      platform: Web
+    commands:
+      - evalScript: ${output.device = 'web'}
+- assertTrue: ${output.device == maestro.platform}
+- runFlow:
+    file: sub/type.yaml
+    env:
+      TEXT: from a file
+- runFlow:
+    env:
+      TEXT: inline
+    commands:
+      - tapOn: { id: field }
+      - eraseText: 12
+      - inputText: "${TEXT}${1 + 1}"
+      - assertVisible: "Typed: inline2"
+
+# Keys and the clipboard.
+- pressKey: Backspace
+- assertVisible: "Typed: inline"
+- pressKey: Enter
+- assertVisible: "Submitted: inline"
+- copyTextFrom: { id: copy_source }
+- assertTrue: ${maestro.copiedText == 'Code 4711'}
+- tapOn: { id: field }
+- eraseText: 12
+- pasteText
+- assertVisible: "Typed: Code 4711"
+- eraseText: 12
+- setClipboard: "set ${output.device}"
+- pasteText
+- assertVisible: "Typed: set (ios|web)"
+
+# Generated input.
+- eraseText: 12
+- inputRandomNumber: { length: 5 }
+- assertVisible: "Typed: [0-9]{5}"
+- eraseText: 12
+- inputRandomText: { length: 6 }
+- assertVisible: "Typed: [A-Za-z0-9]{6}"
+- eraseText: 12
+- inputRandomEmail
+- assertVisible: "Typed: .+@example\\.com"
+- eraseText: 30
+- inputRandomPersonName
+- assertVisible: "Typed: [A-Z].+ [A-Z].+"
+- eraseText: 30
+- inputRandomCityName
+- assertVisible: "Typed: [A-Z].+"
+- eraseText: 30
+- pressKey: Enter
+- assertVisible: "Submitted: ?"
+
+# Gestures.
+- longPressOn: { id: hold }
+- assertVisible: Held
+- doubleTapOn: { id: double }
+- assertVisible: Doubled
+
+# Loops, retries and waits.
+- repeat:
+    times: 3
+    commands:
+      - tapOn: { id: increment }
+- assertVisible: "Count: 3"
+- repeat:
+    while:
+      notVisible: "Count: 5"
+    commands:
+      - tapOn: { id: increment }
+- assertVisible: "Count: 5"
+- retry:
+    maxRetries: 2
+    commands:
+      - tapOn: { id: unstable }
+      - extendedWaitUntil:
+          visible: Worked
+          timeout: 1000
+- tapOn: { id: load }
+- extendedWaitUntil:
+    visible: Loaded
+    timeout: 10000
+- extendedWaitUntil:
+    notVisible: Loading
+    timeout: 5000
+
+# Scripts.
+- runScript:
+    file: scripts/total.js
+    env:
+      PRICE: "20"
+- evalScript: ${output.total += Number(STEP)}
+- assertTrue: ${output.total == 42}
+
+# Scrolling, last because it moves the page.
+- swipe:
+    from: { id: carousel }
+    direction: LEFT
+- assertVisible: Swiped
+- scrollUntilVisible:
+    element: { id: bottom }
+    direction: DOWN
+- assertVisible: The very end
+- assertNotVisible: { id: title }
+- scrollUntilVisible:
+    element: { id: title }
+    direction: UP
+- swipe:
+    start: 50%, 80%
+    end: 50%, 20%
+- assertNotVisible: { id: title }

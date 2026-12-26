@@ -687,8 +687,35 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     return [make("div", "bar", left, "and", right, make("label", "", overlay, " Overlay the difference (black is equal)")), body];
   };
 
+  // JUnit
+  const junitView = async () => {
+    const { reports } = await get("/api/junit");
+    if (!reports.length) return [card("JUnit", empty("No JUnit files yet. deja run <goal> --junit out/junit.xml writes one. Only files in the workspace are shown."))];
+    const detail = make("div");
+    let selected = null;
+    const open = guard(async (report) => {
+      selected = report.id;
+      rows.forEach((row, at) => row.setAttribute("aria-pressed", String(reports[at].id === selected)));
+      let data;
+      try {
+        data = await get(`/api/junit/${encodeURIComponent(report.id)}`);
+      } catch (error) {
+        if (selected === report.id) throw error;
+        return;
+      }
+      if (selected === report.id) detail.replaceChildren(card(data.path, make("pre", "", data.xml)));
+    }, detail);
+    const rows = reports.map((report) => {
+      const row = button("", () => open(report), "item");
+      row.append(badge(report.outcome), ` ${report.isCurrent ? report.goal ?? "Several flows" : "Changed since the last recorded run"}`, make("small", "", `${time(report.modifiedUnixMs)} · ${report.path}`));
+      return row;
+    });
+    open(reports[0]);
+    return [make("div", "split", make("section", "card", make("div", "list", ...rows)), detail)];
+  };
+
   // Navigation
-  const VIEWS = { overview: ["Overview", overview], graph: ["UI graph", graphView], traces: ["Traces & fixes", tracesView], shots: ["Screenshots", shotsView] };
+  const VIEWS = { overview: ["Overview", overview], graph: ["UI graph", graphView], traces: ["Traces & fixes", tracesView], shots: ["Screenshots", shotsView], junit: ["JUnit", junitView] };
   const problem = (error, into) => {
     if (error instanceof Unauthorized) {
       if (token) byId("login-note").textContent = error.message;

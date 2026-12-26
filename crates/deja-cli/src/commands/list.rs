@@ -114,7 +114,7 @@ pub fn run(args: &ListArgs, explicit_config: Option<&Path>, json_mode: bool, dep
             let fp_short: String = walk.build_fingerprint.chars().take(12).collect();
             deps.output.writeln_stdout(&format!(
                 "{} | {} | {} | {} | {} | {} | {}",
-                redaction.redact_str(&walk.goal),
+                redaction.redact_line(&walk.goal),
                 walk.platform,
                 redaction.redact_str(&walk.app_id),
                 fp_short,
