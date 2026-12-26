@@ -3240,11 +3240,12 @@ async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
         known_hash: None,
     };
 
-    // An older client's exact frames: `AcquireLease` without the new field.
+    // An older client's exact frames: `AcquireLease` without the new fields.
     let mut acquire = serde_json::to_value(ClientMessage::AcquireLease {
         ctx: WireDriverContext::from_driver_context(&ctx),
         session_key: "old".to_string(),
         supports_no_keyboard_focus: true,
+        supports_tree_busy: true,
     })
     .unwrap();
     assert_eq!(
@@ -3252,6 +3253,13 @@ async fn deja99_clients_that_predate_no_keyboard_focus_get_a_transport_error() {
             .as_object_mut()
             .unwrap()
             .remove("supports_no_keyboard_focus"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        acquire
+            .as_object_mut()
+            .unwrap()
+            .remove("supports_tree_busy"),
         Some(json!(true))
     );
     let (read, mut write) = tokio::net::UnixStream::connect(&paths.socket)

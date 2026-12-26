@@ -444,6 +444,7 @@ impl DaemonClient {
                     ctx: wire_ctx,
                     session_key,
                     supports_no_keyboard_focus: true,
+                    supports_tree_busy: true,
                 },
                 cancel,
                 None,

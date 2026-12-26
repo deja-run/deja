@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::contracts::SourceDiff;
+use crate::observation::ObservationSource;
 
 pub use guard::validate_assertion_locked_patch;
 pub use matcher::rank_selector_candidates;
@@ -195,6 +196,11 @@ pub struct CandidateElement {
     pub enabled: bool,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default)]
+    pub source: ObservationSource,
+    /// Where to tap an element that OCR read from pixels, as `x,y` or `x%,y%`. No selector finds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
 }
 
 impl CandidateElement {
@@ -229,6 +235,11 @@ pub struct ScoredCandidate {
     /// this is about [`patch::selector_for`] the `id`, and not about equal ones.
     pub unique_id: bool,
     pub unique_text: bool,
+    #[serde(default)]
+    pub source: ObservationSource,
+    /// See [`CandidateElement::point`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
     /// How to write each of the two, so that it is unique.
     #[serde(skip)]
     spelling_of_id: Spelling,

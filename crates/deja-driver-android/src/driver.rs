@@ -18,9 +18,10 @@ use deja_core::provider_key_redactor;
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
     DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
-    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
-    UiRect, UiSize, UnsupportedCapability, VisibleContext, WaitSelectorOutcome,
-    WaitSelectorRequest, build_visible_context, wait_local,
+    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, TreeAccess, TreeBusyBreaker,
+    TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
+    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
+    build_visible_context, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -53,7 +54,6 @@ const MAX_SERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVER_WAIT_GRACE_MS: u64 = 500;
 const ZERO_TIMEOUT_SINGLE_PROBE_CAP: Duration = Duration::from_secs(10);
 const MAX_SERVER_POST_ACTION_DELAY_MS: u64 = 5_000;
-const DEFAULT_TREE_BUSY_THRESHOLD: u32 = 5;
 const DEFAULT_WAKE_CACHE_TTL: Duration = Duration::from_secs(2);
 const KEEP_AWAKE_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -76,8 +76,8 @@ pub struct AndroidDriverConfig {
     pub disable_animations: bool,
     /// Opt-in non-mutating `input keyevent 0` wake-timer keep-alive (`false` by default).
     pub keep_awake: bool,
-    /// Maximum consecutive `409`/empty-tree responses before opening the tree-busy circuit breaker.
-    pub tree_busy_threshold: u32,
+    /// When consecutive `409`, empty-tree, and timed-out captures open the tree-busy circuit breaker.
+    pub tree_busy: TreeBusyConfig,
     /// TTL for cached wakefulness + keyguard lock-screen checks (`DEJA-85`, default 2s).
     pub wake_cache_ttl: Duration,
 }
@@ -95,7 +95,7 @@ impl AndroidDriverConfig {
             crash_report_grace: Duration::from_secs(2),
             disable_animations: true,
             keep_awake: false,
-            tree_busy_threshold: DEFAULT_TREE_BUSY_THRESHOLD,
+            tree_busy: TreeBusyConfig::default(),
             wake_cache_ttl: DEFAULT_WAKE_CACHE_TTL,
         }
     }
@@ -246,7 +246,7 @@ pub struct AndroidDriver {
     lifecycle: AsyncMutex<()>,
     attach_count: AtomicU64,
     agent_pid: AtomicU32,
-    consecutive_tree_busy: AtomicU32,
+    tree_busy: TreeBusyBreaker,
     last_wake_check: StdMutex<Option<Instant>>,
     /// From the output of the last wake check.
     density: StdMutex<Option<f64>>,
@@ -270,6 +270,7 @@ impl AndroidDriver {
     pub fn new(config: AndroidDriverConfig) -> Result<Self> {
         let serial = validate_serial(&config.serial)?;
         let capabilities = android_capabilities(config.disable_animations);
+        let tree_busy = TreeBusyBreaker::new(config.tree_busy);
         Ok(Self {
             serial,
             config,
@@ -279,7 +280,7 @@ impl AndroidDriver {
             lifecycle: AsyncMutex::new(()),
             attach_count: AtomicU64::new(0),
             agent_pid: AtomicU32::new(0),
-            consecutive_tree_busy: AtomicU32::new(0),
+            tree_busy,
             last_wake_check: StdMutex::new(None),
             density: StdMutex::new(None),
             last_keep_awake: StdMutex::new(None),
@@ -550,31 +551,29 @@ impl AndroidDriver {
         }
     }
 
-    fn reset_tree_busy(&self) {
-        self.consecutive_tree_busy.store(0, Ordering::SeqCst);
-    }
-
+    /// Counts a capture that gave no readable tree. `Err` once the breaker is open, which also recycles
+    /// the agent session.
     fn record_tree_busy(
         &self,
         handle: &SessionHandle,
+        kind: TreeBusyKind,
         operation: &str,
         reason: &str,
     ) -> std::result::Result<(), DriverError> {
-        let count = self.consecutive_tree_busy.fetch_add(1, Ordering::SeqCst) + 1;
-        let threshold = self.config.tree_busy_threshold.max(1);
-        if count >= threshold {
-            handle.mark_dirty();
-            return Err(DriverError::Transport {
-                operation: operation.to_string(),
-                detail: AndroidDriverError::TreeBusyCircuitOpen {
-                    consecutive: count,
-                    detail: reason.to_string(),
-                }
-                .to_string(),
-                transient: false,
-            });
+        match self.tree_busy.record_busy(kind) {
+            Some(open) => {
+                handle.mark_dirty();
+                Err(open.into_error(operation, reason))
+            }
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Refuses at once while the tree-busy breaker is open.
+    fn admit_tree_capture(&self, operation: &str) -> std::result::Result<TreeAccess, DriverError> {
+        self.tree_busy.admit().map_err(|open| {
+            open.into_error(operation, "waiting for the screen to become readable again")
+        })
     }
 
     async fn ensure_session_handle(
@@ -843,7 +842,8 @@ impl AndroidDriver {
 
         self.agent_pid.store(health.pid, Ordering::SeqCst);
         self.attach_count.fetch_add(1, Ordering::SeqCst);
-        self.reset_tree_busy();
+        // A new agent does not make a never-idle screen readable, so this is not a reset.
+        self.tree_busy.expect_new_screen();
         let previous = {
             let mut guard = self.lock_session();
             std::mem::replace(&mut *guard, SessionState::Live(Box::new(live)))
@@ -1047,6 +1047,20 @@ impl AndroidDriver {
                 handle.mark_dirty();
                 self.invalidate_session_if_matching(handle.client.base_url())
                     .await;
+                if is_tree_capture(operation) {
+                    // A server-side wait can also overrun because the element came late.
+                    let kind = if operation == "hierarchy" {
+                        TreeBusyKind::Timeout
+                    } else {
+                        TreeBusyKind::Refused
+                    };
+                    self.record_tree_busy(
+                        handle,
+                        kind,
+                        operation,
+                        "no answer before the deadline",
+                    )?;
+                }
                 return Err(DriverError::Transport {
                     operation: operation.to_string(),
                     detail: format!(
@@ -1062,6 +1076,9 @@ impl AndroidDriver {
         match res {
             Ok(val) => {
                 rpc_guard.disarm();
+                if is_input(operation) {
+                    self.tree_busy.expect_new_screen();
+                }
                 Ok(val)
             }
             Err(err) => {
@@ -1072,12 +1089,17 @@ impl AndroidDriver {
                 } = err
                 {
                     rpc_guard.disarm();
-                    self.record_tree_busy(handle, operation, body)?;
+                    self.record_tree_busy(handle, TreeBusyKind::Refused, operation, body)?;
                 }
-                if is_dead_session_error(&err) || is_reqwest_timeout_error(&err) {
+                let timed_out = is_reqwest_timeout_error(&err);
+                if is_dead_session_error(&err) || timed_out {
                     handle.mark_dirty();
                     self.invalidate_session_if_matching(handle.client.base_url())
                         .await;
+                    if timed_out && is_tree_capture(operation) {
+                        let kind = TreeBusyKind::Timeout;
+                        self.record_tree_busy(handle, kind, operation, "the capture timed out")?;
+                    }
                 } else {
                     rpc_guard.disarm();
                 }
@@ -1111,6 +1133,7 @@ impl AndroidDriver {
         req: &WaitSelectorRequest,
         cancel: &CancellationToken,
     ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
+        self.admit_tree_capture("wait_for_selector")?;
         let handle = self.get_handle_or_start(cancel).await?;
         let timeout_ms = u64::try_from(req.timeout.as_millis()).unwrap_or(60_000);
         let wire_req = WaitForSelectorRequest {
@@ -1190,6 +1213,7 @@ impl AndroidDriver {
         if !resp.matched && !obtained_fresh {
             self.record_tree_busy(
                 &handle,
+                TreeBusyKind::Refused,
                 "wait_for_selector",
                 "server-side waitForSelector captured no readable UI hierarchy snapshot",
             )?;
@@ -1202,7 +1226,7 @@ impl AndroidDriver {
                 transient: false,
             });
         }
-        self.reset_tree_busy();
+        self.tree_busy.reset();
 
         let settled_early = !req.timeout.is_zero()
             && resp.matched
@@ -1327,6 +1351,8 @@ impl PlatformDriver for AndroidDriver {
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.ensure_session_handle(cancel).await?;
+            // Whoever starts something new gets to look once.
+            self.tree_busy.expect_new_screen();
             Ok(())
         })
     }
@@ -1351,6 +1377,7 @@ impl PlatformDriver for AndroidDriver {
             let _ = &opts.env;
 
             let handle = self.ensure_session_handle(cancel).await?;
+            self.tree_busy.reset();
             let adb = self
                 .resolve_adb()
                 .map_err(|err| map_android_err("launch_app", err))?;
@@ -1478,7 +1505,7 @@ impl PlatformDriver for AndroidDriver {
                             .await
                             && !h.nodes.is_empty()
                         {
-                            self.reset_tree_busy();
+                            self.tree_busy.reset();
                             return Ok(());
                         }
                         last_detail =
@@ -1743,6 +1770,10 @@ impl PlatformDriver for AndroidDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
+            let time_limit = match self.admit_tree_capture("hierarchy")? {
+                TreeAccess::Normal => None,
+                TreeAccess::Probe => Some(self.tree_busy.config().probe_timeout),
+            };
             let handle = self.get_handle_or_start(cancel).await?;
             let req = HierarchyRequest {
                 app_id: (!app_id.is_empty()).then(|| app_id.to_string()),
@@ -1753,17 +1784,24 @@ impl PlatformDriver for AndroidDriver {
                 max_depth: None,
             };
             let resp = self
-                .call_agent(&handle, "hierarchy", handle.client.hierarchy(&req), cancel)
+                .call_agent_with_timeout(
+                    &handle,
+                    "hierarchy",
+                    handle.client.hierarchy(&req),
+                    time_limit,
+                    cancel,
+                )
                 .await?;
 
             if !resp.unchanged && resp.nodes.is_empty() {
                 self.record_tree_busy(
                     &handle,
+                    TreeBusyKind::Refused,
                     "hierarchy",
                     "accessibility tree returned zero nodes",
                 )?;
             } else {
-                self.reset_tree_busy();
+                self.tree_busy.reset();
             }
 
             let ui = hierarchy_response_to_ui(&resp);
@@ -2254,11 +2292,12 @@ impl PlatformDriver for AndroidDriver {
                     if !raw.unchanged && raw.nodes.is_empty() {
                         self.record_tree_busy(
                             &handle,
+                            TreeBusyKind::Refused,
                             "act_and_observe",
                             "post-action hierarchy returned zero nodes",
                         )?;
                     } else {
-                        self.reset_tree_busy();
+                        self.tree_busy.reset();
                     }
                     Some(
                         self.enrich_viewport_if_needed(hierarchy_response_to_ui(raw), cancel)
@@ -2514,6 +2553,17 @@ fn validate_point(point: UiPoint) -> std::result::Result<(), DriverError> {
         )));
     }
     Ok(())
+}
+
+/// Whether the agent has to read the accessibility tree for `operation`.
+fn is_tree_capture(operation: &str) -> bool {
+    matches!(operation, "hierarchy" | "wait_for_selector")
+}
+
+/// Whether `operation` can lead to another screen.
+fn is_input(operation: &str) -> bool {
+    const READS_ONLY: &[&str] = &["launch_app", "check_app", "get_clipboard", "set_clipboard"];
+    !is_tree_capture(operation) && !READS_ONLY.iter().any(|name| operation.starts_with(name))
 }
 
 fn is_dead_session_error(err: &AndroidDriverError) -> bool {
@@ -3392,7 +3442,8 @@ esac
         .await;
 
         let mut cfg = AndroidDriverConfig::new("emulator-5554");
-        cfg.tree_busy_threshold = 3;
+        cfg.tree_busy.threshold = 3;
+        cfg.tree_busy.cooldown = Duration::from_millis(400);
         let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
         let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
         let cancel = CancellationToken::new();
@@ -3415,18 +3466,107 @@ esac
             assert!(!drv.session_needs_quiesce());
         }
 
-        // 3rd consecutive 409 trips the circuit breaker (non-transient + marks session dirty).
+        // 3rd consecutive 409 trips the circuit breaker (`TreeBusy` + marks session dirty).
         let tripped = drv
             .hierarchy("com.example.app", false, None, &cancel)
             .await
             .expect_err("3rd 409 must trip circuit breaker");
         assert!(matches!(
             tripped,
-            DriverError::Transport { transient: false, ref detail, .. }
-                if detail.contains("tree-busy circuit breaker")
+            DriverError::TreeBusy {
+                consecutive: 3,
+                retry_after_ms: 400,
+                ..
+            }
         ));
+        assert!(tripped.to_string().contains("tree-busy circuit breaker"));
         assert!(drv.session_needs_quiesce());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // While it is open, neither polls nor waits reach the agent.
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            let err = drv
+                .hierarchy("com.example.app", false, None, &cancel)
+                .await
+                .expect_err("open breaker");
+            assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+        }
+        let wait = WaitSelectorRequest::visible(
+            "com.example.app",
+            Selector::by_text("Play"),
+            Duration::from_secs(10),
+        );
+        let err = drv.wait_for_selector(&wait, &cancel).await.unwrap_err();
+        assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tree_busy_breaker_probes_after_the_cooldown_and_ignores_healthy_screens() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (mode_in, served_in) = (Arc::clone(&mode), Arc::clone(&served));
+        let (port, server) = spawn_mock_agent(move |_method, path, _body| {
+            if path != "/hierarchy" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            let n = served_in.fetch_add(1, Ordering::SeqCst);
+            // 1: every other capture is busy, as on a normal screen that moves. 2: healthy.
+            if mode_in.load(Ordering::SeqCst) == 0
+                || (mode_in.load(Ordering::SeqCst) == 1 && n % 2 == 0)
+            {
+                return (409, json!({"error": "agent busy"}).to_string());
+            }
+            let node = json!({
+                "index": 0, "depth": 0, "source": "app", "elementType": "android.widget.TextView",
+                "identifier": "", "label": "Home", "title": "", "enabled": true, "selected": false,
+                "hasFocus": false, "hittable": true, "isOnScreen": true,
+                "frame": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+            });
+            let tree = json!({
+                "appId": "com.example.app", "state": "running_foreground", "truncated": false,
+                "viewport": {"width": 100.0, "height": 200.0},
+                "hierarchyHash": "28940cf4aa2f4599", "unchanged": false, "nodes": [node],
+            });
+            (200, tree.to_string())
+        })
+        .await;
+        let mut cfg = AndroidDriverConfig::new("emulator-5554");
+        cfg.tree_busy.threshold = 2;
+        cfg.tree_busy.cooldown = Duration::from_millis(150);
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+        let cancel = CancellationToken::new();
+        let look = || drv.hierarchy("com.example.app", false, None, &cancel);
+
+        mode.store(1, Ordering::SeqCst);
+        for _ in 0..10 {
+            if let Err(err) = look().await {
+                assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+            }
+        }
+        assert_eq!(served.load(Ordering::SeqCst), 10);
+        assert!(!drv.session_needs_quiesce());
+
+        assert_eq!(
+            drv.tree_busy.record_busy(deja_flow::TreeBusyKind::Refused),
+            None
+        );
+        assert!(
+            drv.tree_busy
+                .record_busy(deja_flow::TreeBusyKind::Refused)
+                .is_some()
+        );
+        assert!(matches!(look().await, Err(DriverError::TreeBusy { .. })));
+        mode.store(2, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        assert_eq!(look().await.expect("probe").nodes.len(), 1);
+        look().await.expect("closed");
+        assert_eq!(served.load(Ordering::SeqCst), 12);
 
         server.abort();
     }

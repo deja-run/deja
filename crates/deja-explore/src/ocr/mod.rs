@@ -1,0 +1,508 @@
+//! Opt-in reading of a screenshot when the accessibility tree says nothing, as for games, Canvas, and
+//! Metal views.
+//!
+//! Only exploration and repair use this, and only if the caller asks for it. Everything it returns is
+//! tagged [`ObservationSource::Pixels`], which no selector and no assertion of a flow ever matches, so
+//! replay stays on the exact tree. Text is redacted before it leaves this module.
+
+mod vision;
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use deja_core::ObservationSource;
+use deja_flow::{
+    CancellationToken, DriverError, PlatformDriver, UiHierarchy, UiNode, UiRect, UiSize,
+    live_controls, static_texts,
+};
+use serde::Deserialize;
+use thiserror::Error;
+
+pub use vision::VisionOcr;
+
+/// Type of an element that OCR found.
+pub const OCR_ELEMENT_TYPE: &str = "OcrText";
+/// What stands for a line that holds a secret.
+const MASK: &str = "[REDACTED]";
+const MIN_CONFIDENCE: f64 = 0.3;
+const MAX_LINES: usize = 200;
+/// Shorter secrets would hide half the screen when compared loosely. Exact redaction still finds them.
+const MIN_FOLDED_SECRET: usize = 4;
+/// How far the shapes of the screenshot and the screen may differ.
+const MAX_ASPECT_ERROR: f64 = 0.03;
+
+/// Why a screenshot could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OcrError {
+    #[error(
+        "the OCR fallback is only available on macOS, where it uses Apple Vision (this is {0}); run without `--ocr-fallback`"
+    )]
+    UnsupportedPlatform(String),
+    #[error(
+        "the OCR helper could not be built with `xcrun swiftc` (are the Xcode tools installed?): {0}"
+    )]
+    Toolchain(String),
+    #[error("text recognition failed: {0}")]
+    Failed(String),
+    #[error("text recognition timed out")]
+    TimedOut,
+    #[error("text recognition was cancelled")]
+    Cancelled,
+    /// Boxes could not be turned into places to tap.
+    #[error("the screenshot cannot be mapped to the screen: {0}")]
+    UnknownGeometry(String),
+}
+
+/// One line of text as the recognizer reports it: a box in fractions of the image, with the origin at
+/// the bottom left. Not redacted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OcrLine {
+    pub text: String,
+    /// `0.0..=1.0`.
+    pub confidence: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// All text of one image. Not redacted.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct OcrFrame {
+    /// Pixels.
+    pub width: u32,
+    pub height: u32,
+    pub lines: Vec<OcrLine>,
+}
+
+pub type OcrFuture<'a> = Pin<Box<dyn Future<Output = Result<OcrFrame, OcrError>> + Send + 'a>>;
+
+/// Recognizes text in an image, on this machine.
+pub trait OcrProvider: fmt::Debug + Send + Sync {
+    /// Short name for diagnostics.
+    fn name(&self) -> &str;
+
+    /// `image` is a PNG or JPEG.
+    fn recognize<'a>(&'a self, image: &'a [u8], cancel: &'a CancellationToken) -> OcrFuture<'a>;
+}
+
+/// The opt-in: without one of these, nothing ever reads pixels.
+#[derive(Clone)]
+pub struct OcrFallback {
+    provider: Arc<dyn OcrProvider>,
+    /// Folded, see [`fold`].
+    secrets: BTreeSet<String>,
+}
+
+impl fmt::Debug for OcrFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OcrFallback")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OcrFallback {
+    /// `secrets` are values that must stay hidden also if OCR misreads a character or splits them. They
+    /// come on top of the caller's redaction.
+    pub fn new<S: AsRef<str>>(
+        provider: Arc<dyn OcrProvider>,
+        secrets: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let secrets = secrets
+            .into_iter()
+            .map(|secret| secret.as_ref().chars().filter_map(fold).collect::<String>())
+            .filter(|secret| secret.chars().count() >= MIN_FOLDED_SECRET)
+            .collect();
+        Self { provider, secrets }
+    }
+
+    /// Takes a screenshot and returns what it says as a hierarchy of [`ObservationSource::Pixels`]
+    /// nodes, redacted. `viewport` is the size of the screen as the tree reports it, if it is known.
+    pub(crate) async fn read_screen(
+        &self,
+        driver: &dyn PlatformDriver,
+        app_id: &str,
+        viewport: Option<UiSize>,
+        redact: &(dyn Fn(&str) -> String + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<UiHierarchy, OcrScreenError> {
+        let image = driver.take_screenshot(app_id, cancel).await?;
+        let frame = self.provider.recognize(&image, cancel).await?;
+        let screen = screen_size(driver.platform(), &frame, viewport)?;
+        Ok(UiHierarchy {
+            app_id: app_id.to_string(),
+            viewport: Some(screen),
+            nodes: self.nodes(&frame, screen, redact),
+            ..UiHierarchy::default()
+        })
+    }
+
+    /// `frame` as nodes in reading order, in the coordinates of `screen`.
+    fn nodes(
+        &self,
+        frame: &OcrFrame,
+        screen: UiSize,
+        redact: &(dyn Fn(&str) -> String + Sync),
+    ) -> Vec<UiNode> {
+        let mut lines: Vec<(&OcrLine, UiRect)> = frame
+            .lines
+            .iter()
+            .filter(|line| line.confidence >= MIN_CONFIDENCE && !line.text.trim().is_empty())
+            .filter_map(|line| Some((line, screen_rect(line, screen)?)))
+            .collect();
+        sort_for_reading(&mut lines);
+        lines.truncate(MAX_LINES);
+
+        let texts: Vec<&str> = lines.iter().map(|(line, _)| line.text.as_str()).collect();
+        redact_lines(&texts, &self.secrets, redact)
+            .into_iter()
+            .zip(lines)
+            .enumerate()
+            .map(|(index, ((label, is_public), (_, frame)))| UiNode {
+                index,
+                observation_source: ObservationSource::Pixels,
+                element_type: OCR_ELEMENT_TYPE.to_string(),
+                label,
+                // Like every control that only a secret names: nobody may choose it.
+                enabled: is_public,
+                hittable: is_public,
+                is_on_screen: true,
+                frame,
+                ..UiNode::default()
+            })
+            .collect()
+    }
+}
+
+/// Why [`OcrFallback::read_screen`] failed.
+#[derive(Debug)]
+pub(crate) enum OcrScreenError {
+    Driver(DriverError),
+    Ocr(OcrError),
+}
+
+impl From<DriverError> for OcrScreenError {
+    fn from(err: DriverError) -> Self {
+        Self::Driver(err)
+    }
+}
+
+impl From<OcrError> for OcrScreenError {
+    fn from(err: OcrError) -> Self {
+        match err {
+            OcrError::Cancelled => Self::Driver(DriverError::Cancelled),
+            err => Self::Ocr(err),
+        }
+    }
+}
+
+impl fmt::Display for OcrScreenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Driver(err) => err.fmt(f),
+            Self::Ocr(err) => err.fmt(f),
+        }
+    }
+}
+
+/// Whether the tree names nothing that a flow could use.
+pub(crate) fn is_opaque(hierarchy: &UiHierarchy) -> bool {
+    let as_is = |text: &str| text.to_string();
+    live_controls(hierarchy, &as_is).is_empty() && static_texts(hierarchy, &as_is).is_empty()
+}
+
+/// Whether `err` means that the tree of this screen cannot be read, rather than that something broke.
+pub(crate) const fn is_tree_unreadable(err: &DriverError) -> bool {
+    matches!(
+        err,
+        DriverError::TreeBusy { .. } | DriverError::Timeout { .. }
+    )
+}
+
+/// The size of the screen in the units of taps.
+///
+/// Android taps in the pixels of the screenshot. Everything else taps in points, which only the tree
+/// knows: a guess would tap somewhere else.
+fn screen_size(
+    platform: &str,
+    frame: &OcrFrame,
+    viewport: Option<UiSize>,
+) -> Result<UiSize, OcrError> {
+    let image = UiSize::new(f64::from(frame.width), f64::from(frame.height));
+    if !image.is_positive() {
+        return Err(OcrError::UnknownGeometry("it is empty".to_string()));
+    }
+    if platform == "android" {
+        return Ok(image);
+    }
+    let viewport = viewport.filter(|size| size.is_positive()).ok_or_else(|| {
+        OcrError::UnknownGeometry("the app never reported the size of its screen".to_string())
+    })?;
+    let error = (image.width / image.height) / (viewport.width / viewport.height) - 1.0;
+    if error.abs() > MAX_ASPECT_ERROR {
+        return Err(OcrError::UnknownGeometry(
+            "they have different shapes, as after a rotation".to_string(),
+        ));
+    }
+    Ok(viewport)
+}
+
+/// From fractions with the origin at the bottom left to `screen` coordinates with the origin at the top
+/// left, cut at the edges. `None` if nothing is left.
+fn screen_rect(line: &OcrLine, screen: UiSize) -> Option<UiRect> {
+    let part = |value: f64| value.clamp(0.0, 1.0);
+    let (left, right) = (part(line.x), part(line.x + line.width));
+    let (top, bottom) = (part(1.0 - line.y - line.height), part(1.0 - line.y));
+    let rect = UiRect::new(
+        left * screen.width,
+        top * screen.height,
+        (right - left) * screen.width,
+        (bottom - top) * screen.height,
+    );
+    // Also false for NaN.
+    (rect.width > 0.0 && rect.height > 0.0 && rect.x.is_finite() && rect.y.is_finite())
+        .then_some(rect)
+}
+
+/// From top to bottom, and from left to right in one row, whose boxes never line up exactly.
+fn sort_for_reading(lines: &mut [(&OcrLine, UiRect)]) {
+    lines.sort_by(|(_, a), (_, b)| a.center().y.total_cmp(&b.center().y));
+    let mut start = 0;
+    while start < lines.len() {
+        let bottom = lines[start].1.bottom();
+        let len = lines[start..]
+            .iter()
+            .take_while(|(_, rect)| rect.center().y < bottom)
+            .count()
+            .max(1);
+        lines[start..start + len].sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
+        start += len;
+    }
+}
+
+/// What is left of a character once everything that OCR confuses is the same. `None` for spaces and
+/// punctuation.
+fn fold(ch: char) -> Option<char> {
+    let ch = ch.to_lowercase().next().unwrap_or(ch);
+    match ch {
+        'o' => Some('0'),
+        'l' | 'i' | '|' => Some('1'),
+        'z' => Some('2'),
+        's' | '$' => Some('5'),
+        'b' => Some('8'),
+        ch if ch.is_alphanumeric() => Some(ch),
+        _ => None,
+    }
+}
+
+/// Redacts `texts`, which are in reading order, and tells which of them held no secret.
+///
+/// On top of `redact` this finds secrets that OCR misread, spaced out, or split over several lines.
+fn redact_lines(
+    texts: &[&str],
+    secrets: &BTreeSet<String>,
+    redact: &dyn Fn(&str) -> String,
+) -> Vec<(String, bool)> {
+    // Everything as one folded text, with the line of each character.
+    let (folded, line_of): (Vec<char>, Vec<usize>) = texts
+        .iter()
+        .enumerate()
+        .flat_map(|(line, text)| text.chars().filter_map(fold).map(move |ch| (ch, line)))
+        .unzip();
+    let mut hides_secret = vec![false; texts.len()];
+    for secret in secrets {
+        let secret: Vec<char> = secret.chars().collect();
+        for (at, _) in folded
+            .windows(secret.len())
+            .enumerate()
+            .filter(|(_, window)| **window == secret[..])
+        {
+            for line in &line_of[at..at + secret.len()] {
+                hides_secret[*line] = true;
+            }
+        }
+    }
+    texts
+        .iter()
+        .zip(hides_secret)
+        .map(|(text, hides_secret)| {
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let shown = redact(&redact(&line));
+            // What is still secret without the spaces was spaced out by OCR.
+            let packed: String = shown.split_whitespace().collect();
+            if hides_secret || redact(&packed) != packed {
+                return (MASK.to_string(), false);
+            }
+            let is_public = shown == line;
+            (shown, is_public)
+        })
+        .collect()
+}
+
+/// The place of `rect` for a `point` of a flow, in whole numbers, as Maestro wants them.
+///
+/// A percentage fits other screens too, but the executor needs the tree for it, and a rounded one can
+/// miss a small target.
+pub(crate) fn point_spec(rect: UiRect, screen: UiSize, tree_is_readable: bool) -> String {
+    let center = rect.center();
+    let percent = |value: f64, extent: f64| (value / extent * 100.0).round();
+    let (x, y) = (
+        percent(center.x, screen.width),
+        percent(center.y, screen.height),
+    );
+    let (at_x, at_y) = (x / 100.0 * screen.width, y / 100.0 * screen.height);
+    let hits = at_x >= rect.x && at_x <= rect.right() && at_y >= rect.y && at_y <= rect.bottom();
+    if tree_is_readable && hits {
+        format!("{x}%,{y}%")
+    } else {
+        format!("{},{}", center.x.round(), center.y.round())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Nothing;
+
+    impl OcrProvider for Nothing {
+        fn name(&self) -> &str {
+            "nothing"
+        }
+
+        fn recognize<'a>(&'a self, _: &'a [u8], _: &'a CancellationToken) -> OcrFuture<'a> {
+            Box::pin(std::future::ready(Ok(OcrFrame::default())))
+        }
+    }
+
+    fn line(text: &str, x: f64, y: f64, width: f64, height: f64) -> OcrLine {
+        OcrLine {
+            text: text.to_string(),
+            confidence: 1.0,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn close(rect: UiRect, expected: [f64; 4]) -> bool {
+        [rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| (got - want).abs() < 1e-6)
+    }
+
+    #[test]
+    fn boxes_move_from_the_bottom_left_to_the_top_left() {
+        let screen = UiSize::new(400.0, 800.0);
+        let rect = |x, y, w, h| screen_rect(&line("a", x, y, w, h), screen);
+        // At the bottom of the image is a small `y` for Vision and a large one for taps.
+        assert!(close(
+            rect(0.25, 0.0, 0.5, 0.1).unwrap(),
+            [100.0, 720.0, 200.0, 80.0]
+        ));
+        assert!(close(
+            rect(0.0, 0.9, 1.0, 0.1).unwrap(),
+            [0.0, 0.0, 400.0, 80.0]
+        ));
+        assert!(close(
+            rect(-0.1, 0.95, 0.2, 0.1).unwrap(),
+            [0.0, 0.0, 40.0, 40.0]
+        ));
+        for gone in [
+            rect(1.0, 0.5, 0.1, 0.1),
+            rect(0.5, 0.5, 0.0, 0.1),
+            rect(f64::NAN, 0.5, 0.1, 0.1),
+        ] {
+            assert_eq!(gone, None);
+        }
+    }
+
+    #[test]
+    fn taps_use_the_units_of_the_platform_or_nothing() {
+        let frame = OcrFrame {
+            width: 1170,
+            height: 2532,
+            lines: Vec::new(),
+        };
+        let points = Some(UiSize::new(390.0, 844.0));
+        assert_eq!(
+            screen_size("android", &frame, points),
+            Ok(UiSize::new(1170.0, 2532.0))
+        );
+        assert_eq!(
+            screen_size("ios", &frame, points),
+            Ok(UiSize::new(390.0, 844.0))
+        );
+        for unusable in [None, Some(UiSize::new(844.0, 390.0))] {
+            assert!(matches!(
+                screen_size("ios", &frame, unusable),
+                Err(OcrError::UnknownGeometry(_))
+            ));
+        }
+        assert!(screen_size("android", &OcrFrame::default(), None).is_err());
+    }
+
+    #[test]
+    fn nodes_are_tagged_sorted_and_redacted() {
+        let fallback = OcrFallback::new(Arc::new(Nothing), ["Hunter2-Zoo"]);
+        assert!(!format!("{fallback:?}").to_lowercase().contains("hunter"));
+        let redact = |text: &str| text.replace("ann@example.com", "[EMAIL]");
+        let frame = OcrFrame {
+            width: 100,
+            height: 100,
+            lines: vec![
+                line("PLAY", 0.4, 0.1, 0.2, 0.1),
+                line("Hi ann@example.com", 0.1, 0.8, 0.5, 0.1),
+                // Misread and split.
+                line("code: hunterz", 0.1, 0.6, 0.5, 0.1),
+                line("- z0O !", 0.1, 0.5, 0.5, 0.1),
+                line("ann @example. com", 0.1, 0.4, 0.5, 0.1),
+                OcrLine {
+                    confidence: 0.1,
+                    ..line("noise", 0.1, 0.3, 0.5, 0.1)
+                },
+            ],
+        };
+        let nodes = fallback.nodes(&frame, UiSize::new(100.0, 100.0), &redact);
+        let seen: Vec<(&str, bool)> = nodes
+            .iter()
+            .map(|node| (node.label.as_str(), node.enabled))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Hi [EMAIL]", false),
+                (MASK, false),
+                (MASK, false),
+                (MASK, false),
+                ("PLAY", true)
+            ]
+        );
+        for (index, node) in nodes.iter().enumerate() {
+            assert_eq!(node.index, index);
+            assert_eq!(node.observation_source, ObservationSource::Pixels);
+            assert_eq!(
+                serde_json::to_value(node).unwrap()["observationSource"],
+                "pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn points_are_whole_and_hit_their_target() {
+        let screen = UiSize::new(390.0, 844.0);
+        let wide = UiRect::new(100.0, 400.0, 190.0, 44.0);
+        assert_eq!(point_spec(wide, screen, true), "50%,50%");
+        assert_eq!(point_spec(wide, screen, false), "195,422");
+        // 1% of the height is more than this line.
+        let thin = UiRect::new(100.0, 401.0, 190.0, 3.0);
+        assert_eq!(point_spec(thin, screen, true), "195,403");
+    }
+}

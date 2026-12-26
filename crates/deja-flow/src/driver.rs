@@ -357,6 +357,14 @@ pub(crate) fn is_valid_hex_hash(hash: &str) -> bool {
 }
 
 impl UiHierarchy {
+    /// Whether OCR read any of this from pixels. Such a hierarchy never proves that something is absent.
+    #[must_use]
+    pub fn has_pixel_nodes(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.observation_source.is_pixels())
+    }
+
     /// Projects all nodes into [`HashableNode`] records for deterministic FNV-1a hashing.
     pub fn as_hashable(&self) -> Vec<HashableNode<'_>> {
         self.nodes.iter().map(UiNode::as_hashable).collect()
@@ -749,6 +757,18 @@ pub enum DriverError {
         operation: String,
         detail: String,
         transient: bool,
+    },
+
+    /// The accessibility tree of an animated or opaque screen stayed unreadable, so the driver does not
+    /// ask for it again before `retry_after_ms`. See [`crate::tree_busy`].
+    #[error(
+        "accessibility tree-busy circuit breaker open after {consecutive} consecutive failures during {operation} (next try in {retry_after_ms}ms): {detail}"
+    )]
+    TreeBusy {
+        operation: String,
+        consecutive: u32,
+        retry_after_ms: u64,
+        detail: String,
     },
 
     #[error("driver session closed: {0}")]
@@ -1241,6 +1261,21 @@ pub trait PlatformDriver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nodes_say_where_they_were_read_and_old_snapshots_still_load() {
+        let mut node = UiNode::default();
+        let mut json = serde_json::to_value(&node).unwrap();
+        assert_eq!(json["observationSource"], "tree");
+        json.as_object_mut().unwrap().remove("observationSource");
+        let old: UiNode = serde_json::from_value(json).unwrap();
+        assert_eq!(old.observation_source, ObservationSource::Tree);
+        node.observation_source = ObservationSource::Pixels;
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(json["observationSource"], "pixels");
+        let back: UiNode = serde_json::from_value(json).unwrap();
+        assert!(back.observation_source.is_pixels());
+    }
 
     #[test]
     fn points_between_take_the_short_way_around() {

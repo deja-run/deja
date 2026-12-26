@@ -3390,6 +3390,7 @@ impl FlowExecutor {
             DriverError::Transport { .. } | DriverError::SessionClosed(_) => {
                 (StepFailureKind::Transport, None)
             }
+            DriverError::TreeBusy { .. } => (StepFailureKind::TreeBusy, None),
             DriverError::NoKeyboardFocus { .. } => (StepFailureKind::NoKeyboardFocus, None),
             DriverError::InvalidArgument(_) => (StepFailureKind::ParseOrConfinement, None),
             DriverError::Io(_) => (StepFailureKind::Transport, None),
@@ -6265,8 +6266,8 @@ impl FlowExecutor {
         }
 
         if let Some((ref compiled, _)) = compiled_not_vis {
-            if hierarchy.truncated {
-                // Never falsely satisfy `notVisible` on a truncated hierarchy capture.
+            if hierarchy.truncated || hierarchy.has_pixel_nodes() {
+                // Never falsely satisfy `notVisible` on a truncated hierarchy capture, or on pixels.
                 return Ok(false);
             }
             if compiled.match_one(&hierarchy.nodes).is_some() {

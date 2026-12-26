@@ -50,6 +50,7 @@ fn node(screen: char, build: char, at: &str, label: &str) -> ScreenNode {
             label: label.into(),
             interactive: true,
             bounds_bucket: [0, 1, 2, 3],
+            source: Default::default(),
         }],
         visit_count: 40,
         first_seen_at: at.into(),

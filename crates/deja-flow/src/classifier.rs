@@ -20,6 +20,8 @@ pub enum StepFailureKind {
     Cancelled,
     UnsupportedCapability,
     Transport,
+    /// The accessibility tree stayed unreadable, see [`crate::tree_busy`]. Classified like [`Self::Transport`].
+    TreeBusy,
     ParseOrConfinement,
     LimitExceeded,
     AppCrash,
@@ -150,6 +152,7 @@ impl FailureClassifier {
                 StepFailureKind::Cancelled
                     | StepFailureKind::UnsupportedCapability
                     | StepFailureKind::Transport
+                    | StepFailureKind::TreeBusy
                     | StepFailureKind::ParseOrConfinement
                     | StepFailureKind::LimitExceeded
             )

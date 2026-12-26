@@ -118,11 +118,6 @@ pub enum AndroidDriverError {
     #[error("Android instrumentation exited before becoming ready (exit={status:?}): {output}")]
     AgentExitedEarly { status: Option<i32>, output: String },
 
-    #[error(
-        "Android accessibility tree-busy circuit breaker opened after {consecutive} consecutive failures: {detail}"
-    )]
-    TreeBusyCircuitOpen { consecutive: u32, detail: String },
-
     #[error("invalid screenshot payload: {0}")]
     InvalidScreenshot(String),
 

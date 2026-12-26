@@ -500,7 +500,7 @@ impl From<WireFactoryError> for DriverFactoryError {
     }
 }
 
-/// Lossless wire representation of all 11 [`DriverError`] variants.
+/// Lossless wire representation of all 12 [`DriverError`] variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WireDriverError {
@@ -530,6 +530,12 @@ pub enum WireDriverError {
         operation: String,
         detail: String,
         transient: bool,
+    },
+    TreeBusy {
+        operation: String,
+        consecutive: u32,
+        retry_after_ms: u64,
+        detail: String,
     },
     SessionClosed {
         message: String,
@@ -620,6 +626,17 @@ impl From<DriverError> for WireDriverError {
                 detail,
                 transient,
             },
+            DriverError::TreeBusy {
+                operation,
+                consecutive,
+                retry_after_ms,
+                detail,
+            } => Self::TreeBusy {
+                operation,
+                consecutive,
+                retry_after_ms,
+                detail,
+            },
             DriverError::SessionClosed(message) => Self::SessionClosed { message },
             DriverError::Io(io_err) => Self::Io {
                 io_kind: error_kind_to_wire(io_err.kind()).to_string(),
@@ -660,6 +677,17 @@ impl From<WireDriverError> for DriverError {
                 operation,
                 detail,
                 transient,
+            },
+            WireDriverError::TreeBusy {
+                operation,
+                consecutive,
+                retry_after_ms,
+                detail,
+            } => Self::TreeBusy {
+                operation,
+                consecutive,
+                retry_after_ms,
+                detail,
             },
             WireDriverError::SessionClosed { message } => Self::SessionClosed(message),
             WireDriverError::Io { io_kind, message } => {
@@ -795,6 +823,13 @@ pub enum WireDriverValue {
     WaitSelectorOutcome(Box<WireWaitSelectorOutcome>),
 }
 
+/// Driver errors added after the first protocol version that a client can decode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientErrorSupport {
+    pub no_keyboard_focus: bool,
+    pub tree_busy: bool,
+}
+
 /// RPC result envelope matching `Result<WireDriverValue, WireDriverError>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -807,13 +842,25 @@ impl WireDriverResult {
     /// Replaces an error the client cannot decode, which would make it drop the connection, with
     /// one that every client version knows.
     #[must_use]
-    pub fn for_client(self, supports_no_keyboard_focus: bool) -> Self {
+    pub fn for_client(self, client: ClientErrorSupport) -> Self {
         match self {
             Self::Err {
                 error: WireDriverError::NoKeyboardFocus { detail },
-            } if !supports_no_keyboard_focus => Self::Err {
+            } if !client.no_keyboard_focus => Self::Err {
                 error: WireDriverError::Transport {
                     operation: "inputText".to_string(),
+                    detail,
+                    transient: false,
+                },
+            },
+            Self::Err {
+                error:
+                    WireDriverError::TreeBusy {
+                        operation, detail, ..
+                    },
+            } if !client.tree_busy => Self::Err {
+                error: WireDriverError::Transport {
+                    operation,
                     detail,
                     transient: false,
                 },
@@ -902,6 +949,9 @@ pub enum ClientMessage {
         /// omit it and get [`WireDriverError::Transport`] instead.
         #[serde(default)]
         supports_no_keyboard_focus: bool,
+        /// The same for [`WireDriverError::TreeBusy`].
+        #[serde(default)]
+        supports_tree_busy: bool,
     },
     Rpc {
         id: u64,
@@ -1236,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_driver_error_variants_round_trip_losslessly() {
+    fn all_twelve_driver_error_variants_round_trip_losslessly() {
         let cases = vec![
             DriverError::Unsupported(UnsupportedCapability {
                 platform: "web".to_string(),
@@ -1272,11 +1322,17 @@ mod tests {
                 detail: "socket reset".to_string(),
                 transient: true,
             },
+            DriverError::TreeBusy {
+                operation: "hierarchy".to_string(),
+                consecutive: 5,
+                retry_after_ms: 4_200,
+                detail: "HTTP 409".to_string(),
+            },
             DriverError::SessionClosed("gone".to_string()),
             DriverError::Io(io::Error::new(ErrorKind::BrokenPipe, "broken pipe")),
         ];
 
-        assert_eq!(cases.len(), 11);
+        assert_eq!(cases.len(), 12);
         for orig in cases {
             let orig_str = orig.to_string();
             let orig_variant = std::mem::discriminant(&orig);
@@ -1307,15 +1363,20 @@ mod tests {
     }
 
     #[test]
-    fn only_no_keyboard_focus_is_downgraded_for_older_clients() {
+    fn only_newer_errors_are_downgraded_for_older_clients() {
         let focus = WireDriverResult::Err {
             error: WireDriverError::NoKeyboardFocus {
                 detail: "nothing focused".to_string(),
             },
         };
-        assert_eq!(focus.clone().for_client(true), focus);
+        let old = ClientErrorSupport::default();
+        let new = ClientErrorSupport {
+            no_keyboard_focus: true,
+            tree_busy: true,
+        };
+        assert_eq!(focus.clone().for_client(new), focus);
         assert_eq!(
-            serde_json::to_value(focus.for_client(false)).expect("serialize"),
+            serde_json::to_value(focus.for_client(old)).expect("serialize"),
             serde_json::json!({
                 "status": "err",
                 "error": {
@@ -1329,7 +1390,29 @@ mod tests {
         let other = WireDriverResult::Err {
             error: WireDriverError::Cancelled,
         };
-        assert_eq!(other.clone().for_client(false), other);
+        assert_eq!(other.clone().for_client(old), other);
+
+        let busy = WireDriverResult::Err {
+            error: WireDriverError::TreeBusy {
+                operation: "snapshotHierarchy".to_string(),
+                consecutive: 5,
+                retry_after_ms: 5000,
+                detail: "never idle".to_string(),
+            },
+        };
+        assert_eq!(busy.clone().for_client(new), busy);
+        assert_eq!(
+            serde_json::to_value(busy.for_client(old)).expect("serialize"),
+            serde_json::json!({
+                "status": "err",
+                "error": {
+                    "kind": "transport",
+                    "operation": "snapshotHierarchy",
+                    "detail": "never idle",
+                    "transient": false
+                }
+            })
+        );
     }
 
     #[tokio::test]

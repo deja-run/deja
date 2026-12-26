@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deja_core::{
@@ -13,9 +13,9 @@ use deja_core::{
 use deja_explore::{
     AppliedHeal, ApplyContext, ApplyError, CleanState, ElementChoice, ElementChooser,
     ElementChooserFuture, FlowName, FlowOwner, HealLimits, HealReport, HealRequest, HealSource,
-    HealStatus, ReceiptCheckContext, ReceiptManifest, ResolvedFlow, apply_heal,
-    check_added_forbidden_values, check_receipt, heal_flow, is_healed_closure, manifest_index,
-    manifest_sha256, resolve_flow, stored_closure,
+    HealStatus, OcrFallback, OcrFrame, OcrFuture, OcrLine, OcrProvider, ReceiptCheckContext,
+    ReceiptManifest, ResolvedFlow, apply_heal, check_added_forbidden_values, check_receipt,
+    heal_flow, is_healed_closure, manifest_index, manifest_sha256, resolve_flow, stored_closure,
 };
 use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
 use deja_store::{
@@ -79,6 +79,7 @@ struct Options<'a> {
     chooser: Option<&'a dyn ElementChooser>,
     limits: HealLimits,
     forbidden: Option<&'a str>,
+    ocr: Option<&'a OcrFallback>,
 }
 
 async fn heal(ws: &Workspace, app: &App, options: Options<'_>) -> HealReport {
@@ -120,6 +121,7 @@ async fn heal_closure(
             candidate_yaml: options.candidate,
             may_clear_state: !options.keep_state,
             chooser: options.chooser,
+            ocr: options.ocr,
         },
         &CancellationToken::new(),
     )
@@ -1052,10 +1054,79 @@ async fn stops_when_cancelled() {
             candidate_yaml: None,
             may_clear_state: true,
             chooser: None,
+            ocr: None,
         },
         &cancel,
     )
     .await;
     assert_eq!(report.status, HealStatus::Cancelled);
     assert!(report.patch.is_none());
+}
+
+/// Finds `Save note` where the first row of [`App`] is.
+#[derive(Debug)]
+struct FakeOcr;
+
+impl OcrProvider for FakeOcr {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    fn recognize<'a>(&'a self, _: &'a [u8], _: &'a CancellationToken) -> OcrFuture<'a> {
+        let frame = App::frame(0);
+        Box::pin(std::future::ready(Ok(OcrFrame {
+            width: 1170,
+            height: 2532,
+            lines: vec![OcrLine {
+                text: "Save note".to_string(),
+                confidence: 1.0,
+                x: frame.x / 390.0,
+                y: 1.0 - frame.bottom() / 844.0,
+                width: frame.width / 390.0,
+                height: frame.height / 844.0,
+            }],
+        })))
+    }
+}
+
+#[tokio::test]
+async fn heals_a_step_on_a_canvas_with_a_point_only_after_opting_in() {
+    let ws = Workspace::with_flow("canvas", FLOW);
+    let mut app = App::renamed();
+    app.canvas = Some((0, Vec::new()));
+
+    let report = heal(&ws, &app, Options::default()).await;
+    assert_ne!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 0);
+
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 1, "the runs only use the tree");
+    let diff = &report.diff.as_ref().unwrap().contents;
+    assert!(diff.contains("point: \"31%,14%\""), "{diff}");
+    assert!(!diff.contains("Save note"), "{diff}");
+    assert!(
+        report.notes.iter().any(|note| note.contains("pixels")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[tokio::test]
+async fn ocr_is_not_used_where_the_tree_has_names() {
+    let ws = Workspace::with_flow("canvas-unused", FLOW);
+    let app = App::renamed();
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert_eq!(app.count("screenshot"), 0);
 }

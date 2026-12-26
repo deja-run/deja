@@ -1,8 +1,9 @@
-//! Explicit driver capability contracts, observation provenance, and visible-element error context.
+//! Explicit driver capability contracts and visible-element error context.
 //!
 //! Backends advertise only the capabilities they genuinely support and fail closed with
 //! [`UnsupportedCapability`] rather than silently emulating missing platform primitives.
 
+pub use deja_core::ObservationSource;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -130,27 +131,6 @@ impl DriverCapabilities {
     }
 }
 
-/// Provenance of observed UI text/elements so fuzzy OCR hits are never silently
-/// confused with exact accessibility tree nodes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ObservationSource {
-    /// Exact OS accessibility or DOM tree node.
-    #[default]
-    Tree,
-    /// Inferred from screenshot pixels via local OCR fallback (e.g. Canvas/Metal/game views).
-    Pixels,
-}
-
-impl ObservationSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tree => "tree",
-            Self::Pixels => "pixels",
-        }
-    }
-}
-
 /// Compact, bounded snapshot of what IS currently visible on screen, attached to
 /// selector-miss and assertion errors so exploration, repair, and MCP agents do not
 /// need a second round-trip to inspect why a step failed.
@@ -230,7 +210,7 @@ impl VisibleContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverCapabilities, DriverCapability, ObservationSource, VisibleContext};
+    use super::{DriverCapabilities, DriverCapability, VisibleContext};
 
     #[test]
     fn capabilities_require_fails_closed_for_unsupported_op() {
@@ -255,13 +235,6 @@ mod tests {
             .expect_err("system_back must fail closed on iOS");
         assert!(err.to_string().contains("system_back"));
         assert!(err.to_string().contains("iOS has no system Back button"));
-    }
-
-    #[test]
-    fn observation_source_labels_are_distinct() {
-        assert_eq!(ObservationSource::Tree.as_str(), "tree");
-        assert_eq!(ObservationSource::Pixels.as_str(), "pixels");
-        assert_ne!(ObservationSource::Tree, ObservationSource::Pixels);
     }
 
     #[test]

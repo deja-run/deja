@@ -15,6 +15,7 @@ pub mod graph;
 pub mod heal;
 pub mod manifest;
 pub mod network;
+pub mod observation;
 pub mod receipt;
 pub mod redaction;
 pub mod secret_scan;
@@ -94,6 +95,7 @@ pub use network::{
     Exchange, FaultAction, FaultRule, MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES,
     NetworkCassette, NetworkError, match_cassette_entry, match_fault_rule,
 };
+pub use observation::ObservationSource;
 pub use receipt::{
     RECEIPT_OUTCOME_PASSED, RECEIPT_SCHEMA_VERSION, ReceiptError, ReceiptGoalEntry, ReceiptSubject,
     VerificationReceipt, compute_receipt_sha256, format_receipt_markdown, is_receipt_text,

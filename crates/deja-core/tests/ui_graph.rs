@@ -2,8 +2,8 @@
 
 use deja_core::{
     BrokenEdgeReason, GraphActionKind, GraphEdge, LAUNCH_SCREEN, MAX_OBSERVED_ELEMENTS,
-    ObservedElement, ScreenNode, UiTransitionGraph, compute_screen_fingerprint_v2, diff_graphs,
-    element_key, normalize_volatile_text,
+    ObservationSource, ObservedElement, ScreenNode, UiTransitionGraph,
+    compute_screen_fingerprint_v2, diff_graphs, element_key, normalize_volatile_text,
 };
 
 fn el(role: &str, id: &str, label: &str, interactive: bool) -> ObservedElement {
@@ -14,6 +14,7 @@ fn el(role: &str, id: &str, label: &str, interactive: bool) -> ObservedElement {
         label: label.into(),
         interactive,
         bounds_bucket: [1, 2, 3, 4],
+        source: Default::default(),
     }
 }
 
@@ -545,4 +546,22 @@ fn redacting_a_stored_graph_covers_keys_and_joins_what_became_equal() {
     };
     assert_eq!((edge.success_count, edge.failure_count), (3, 1));
     assert_eq!(edge.selector, "text=<x>");
+}
+
+#[test]
+fn elements_say_where_they_were_read_and_old_graphs_still_load() {
+    let from_tree = el("button", "save", "Save", true);
+    let from_pixels = ObservedElement {
+        source: ObservationSource::Pixels,
+        ..from_tree.clone()
+    };
+    let mut json = serde_json::to_value(&from_tree).unwrap();
+    assert_eq!(json["source"], "tree");
+    assert_eq!(
+        serde_json::to_value(&from_pixels).unwrap()["source"],
+        "pixels"
+    );
+    json.as_object_mut().unwrap().remove("source");
+    let old: ObservedElement = serde_json::from_value(json).unwrap();
+    assert_eq!(old, from_tree);
 }

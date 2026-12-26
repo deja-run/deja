@@ -20,6 +20,7 @@ mod staging;
 mod template;
 pub mod timing;
 pub mod trace;
+pub mod tree_busy;
 pub mod workspace_config;
 
 /// Canonical crate identifier used by workspace smoke checks.
@@ -96,6 +97,7 @@ pub use trace::{
     CAPTURE_TIMEOUT, MAX_TRACE_NODES_PER_STEP, StepTrace, StepTraceSink, capture,
     summarize_hierarchy,
 };
+pub use tree_busy::{TreeAccess, TreeBusyBreaker, TreeBusyConfig, TreeBusyKind, TreeBusyOpen};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceHooks, matching_flow_files,
