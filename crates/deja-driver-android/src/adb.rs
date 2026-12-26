@@ -81,6 +81,19 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
     }
 }
 
+/// A shell command that runs `command` only on the device with the [`device_lock_key`] `lock_key`, and fails on
+/// any other. A TCP address can belong to another phone by now, and only the device itself can check that
+/// without a gap. The other keys always name the same device.
+pub(crate) fn only_on_device(lock_key: &str, command: &str) -> String {
+    match lock_key.strip_prefix("hw-") {
+        Some(hardware_serial) => format!(
+            "[ \"$(getprop ro.serialno)\" = {} ] && {{ {command}; }}",
+            shell_quote(hardware_serial)
+        ),
+        None => command.to_string(),
+    }
+}
+
 /// `path` without symlinks. The socket may not exist yet, so this resolves the nearest directory that does
 /// and keeps the rest of the path. A symlink to a missing file is followed too: the path must not change
 /// once the server creates the socket.
@@ -1102,6 +1115,38 @@ impl Adb {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// [`Self::shell`] for `Drop`: whether `command` succeeded, or `None` if it did not finish in time.
+    pub(crate) fn shell_blocking(&self, serial: &str, command: &str) -> Option<bool> {
+        let mut cmd = std::process::Command::new(&self.path);
+        cmd.args(["-s", serial, "shell", command]);
+        apply_adb_env_std(&mut cmd, &self.env);
+        run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT).map(|status| status.success())
+    }
+
+    /// Runs a console command of the emulator `serial`. `adb` exits with 0 even if the console refuses
+    /// it, so only its answer counts.
+    pub(crate) async fn emu(
+        &self,
+        serial: &str,
+        console_args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let canonical = validate_serial(serial)?;
+        let mut args = vec!["-s", &canonical, "emu"];
+        args.extend_from_slice(console_args);
+        let out = self.run_ok(&args, cancel).await?;
+        let answer = String::from_utf8_lossy(&out.stdout);
+        if answer.lines().any(|line| line.trim() == "OK") {
+            return Ok(());
+        }
+        Err(AndroidDriverError::CommandFailed {
+            program: "adb".to_string(),
+            args: args.join(" "),
+            status: out.status.code(),
+            stderr: answer.trim().to_string(),
+        })
+    }
+
     /// Queries `getprop <key>` on `serial`.
     pub async fn getprop(
         &self,
@@ -1924,14 +1969,19 @@ pub struct AnimationScaleGuard {
     adb_path: PathBuf,
     serial: String,
     env: BTreeMap<String, String>,
+    /// [`device_lock_key`] of the only device that this may change.
+    lock_key: String,
     originals: Vec<(&'static str, Option<String>)>,
     pending: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
 }
 
 impl AnimationScaleGuard {
+    /// `lock_key` is the [`device_lock_key`] of `serial`. If another phone has that address by now, it is
+    /// not changed, neither here nor when the values are restored.
     pub async fn disable_animations(
         adb: &Adb,
         serial: &str,
+        lock_key: &str,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let canonical = validate_serial(serial)?;
@@ -1939,7 +1989,14 @@ impl AnimationScaleGuard {
 
         for key in ANIMATION_SCALE_KEYS {
             let raw = adb
-                .shell(&canonical, &["settings", "get", "global", key], cancel)
+                .shell(
+                    &canonical,
+                    &[&only_on_device(
+                        lock_key,
+                        &format!("settings get global {key}"),
+                    )],
+                    cancel,
+                )
                 .await?;
             let trimmed = raw.trim();
             let orig = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
@@ -1954,6 +2011,7 @@ impl AnimationScaleGuard {
             adb_path: adb.path().to_path_buf(),
             serial: canonical.clone(),
             env: adb.env().clone(),
+            lock_key: lock_key.to_string(),
             originals: originals.clone(),
             pending: std::sync::Mutex::new(Vec::with_capacity(originals.len())),
         };
@@ -1965,7 +2023,14 @@ impl AnimationScaleGuard {
                 .unwrap_or_else(|p| p.into_inner())
                 .push((key, orig));
             if let Err(err) = adb
-                .shell(&canonical, &["settings", "put", "global", key, "0"], cancel)
+                .shell(
+                    &canonical,
+                    &[&only_on_device(
+                        lock_key,
+                        &format!("settings put global {key} 0"),
+                    )],
+                    cancel,
+                )
                 .await
             {
                 guard.restore().await;
@@ -1974,6 +2039,15 @@ impl AnimationScaleGuard {
         }
 
         Ok(guard)
+    }
+
+    fn restore_args(&self, key: &str, original: Option<&str>) -> [String; 4] {
+        let command = match original {
+            Some(value) => format!("settings put global {key} {value}"),
+            None => format!("settings delete global {key}"),
+        };
+        let command = only_on_device(&self.lock_key, &command);
+        ["-s", &self.serial, "shell", &command].map(str::to_string)
     }
 
     #[must_use]
@@ -1989,31 +2063,7 @@ impl AnimationScaleGuard {
             .clone();
         for (key, orig) in snapshot {
             let mut cmd = Command::new(&self.adb_path);
-            match orig {
-                Some(ref val) => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "put",
-                        "global",
-                        key,
-                        val,
-                    ]);
-                }
-                None => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "delete",
-                        "global",
-                        key,
-                    ]);
-                }
-            }
+            cmd.args(self.restore_args(key, orig.as_deref()));
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2046,31 +2096,7 @@ impl Drop for AnimationScaleGuard {
             .clone();
         for (key, orig) in remaining {
             let mut cmd = std::process::Command::new(&self.adb_path);
-            match orig {
-                Some(ref val) => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "put",
-                        "global",
-                        key,
-                        val,
-                    ]);
-                }
-                None => {
-                    cmd.args([
-                        "-s",
-                        &self.serial,
-                        "shell",
-                        "settings",
-                        "delete",
-                        "global",
-                        key,
-                    ]);
-                }
-            }
+            cmd.args(self.restore_args(key, orig.as_deref()));
             apply_adb_env_std(&mut cmd, &self.env);
             let ok = matches!(
                 run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT),
@@ -2137,6 +2163,52 @@ mod tests {
         drop(writer);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The phone is replaced after the setup, or during it, once the first scale has changed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn animation_scales_only_change_on_the_phone_they_came_from() {
+        for during_setup in [false, true] {
+            let dir = temp_dir("scales");
+            let bin = dir.join("adb");
+            let script = r#"#!/bin/sh
+D="$(dirname "$0")"
+shift 3
+getprop() { cat "$D/hardware"; }
+settings() {
+  if [ "$1" = get ]; then echo 0.5; return; fi
+  echo "$(cat "$D/hardware") $*" >> "$D/log"
+  if [ -f "$D/swap" ]; then echo B > "$D/hardware"; fi
+}
+eval "$*"
+"#;
+            write_exec(&bin, script);
+            fs::write(dir.join("hardware"), "A").unwrap();
+            if during_setup {
+                fs::write(dir.join("swap"), "").unwrap();
+            }
+            let adb = Adb::from_path(bin, BTreeMap::new());
+            let cancel = CancellationToken::new();
+            let guard =
+                AnimationScaleGuard::disable_animations(&adb, "10.0.0.5:5555", "hw-A", &cancel)
+                    .await;
+            let log = || fs::read_to_string(dir.join("log")).unwrap();
+            if during_setup {
+                assert!(guard.is_err());
+                assert_eq!(log(), "A put global window_animation_scale 0\n");
+            } else {
+                let mut guard = guard.unwrap();
+                fs::write(dir.join("hardware"), "B").unwrap();
+                guard.restore().await;
+                assert_eq!(log().matches(" 0.5").count(), 0);
+                fs::write(dir.join("hardware"), "A").unwrap();
+                drop(guard);
+                assert_eq!(log().matches(" 0.5").count(), 3);
+                assert!(!log().contains("B "), "{}", log());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
@@ -2313,6 +2385,13 @@ mod tests {
             assert_ne!(key(local), key("[::1]:"));
         }
         drop(v4);
+        // A program that another test starts meanwhile can keep the closed socket open for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         for local in ["", "localhost:"] {
             assert_eq!(key(local), key("[::1]:"));
             assert_ne!(key(local), key("127.0.0.1:"));
@@ -2655,9 +2734,14 @@ esac
 
         // Animation scale guard saves originals, zeroes, and restores exact values (including `null` -> delete).
         {
-            let mut guard = AnimationScaleGuard::disable_animations(&adb, "emulator-5554", &cancel)
-                .await
-                .expect("disable animations");
+            let mut guard = AnimationScaleGuard::disable_animations(
+                &adb,
+                "emulator-5554",
+                "emulator-5554",
+                &cancel,
+            )
+            .await
+            .expect("disable animations");
             guard.restore().await;
         }
 
@@ -2987,9 +3071,14 @@ esac
         // 8. `AnimationScaleGuard`: 2nd setting fails during async `restore()`, so `Drop` retries
         //    ONLY the still-pending 2nd setting and does NOT re-run the already-restored 1st & 3rd!
         {
-            let mut guard = AnimationScaleGuard::disable_animations(&adb, "emulator-5554", &cancel)
-                .await
-                .expect("disable animations");
+            let mut guard = AnimationScaleGuard::disable_animations(
+                &adb,
+                "emulator-5554",
+                "emulator-5554",
+                &cancel,
+            )
+            .await
+            .expect("disable animations");
             guard.restore().await;
         }
 

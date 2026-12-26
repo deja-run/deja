@@ -389,10 +389,16 @@ fn leased_driver_env(
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
     {
-        // The keys of `adb`, and the usual places of the Android SDK.
-        for name in [".android", "Library", "Android"] {
+        // The keys of `adb`, its password for the console of emulators (`setLocation`), and the usual places
+        // of the Android SDK.
+        for name in [
+            ".android",
+            ".emulator_console_auth_token",
+            "Library",
+            "Android",
+        ] {
             if let Ok(target) = std::path::absolute(real_home.join(name))
-                && target.is_dir()
+                && target.exists()
             {
                 // An earlier run may have made the link.
                 let _ = std::os::unix::fs::symlink(target, home.join(name));

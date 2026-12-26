@@ -2,8 +2,12 @@ package dev.deja.agent;
 
 import android.app.ActivityManager;
 import android.app.UiAutomation;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.PersistableBundle;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -51,10 +55,12 @@ public final class HttpServer {
     public static final int MAX_HEADER_BYTES = 16 * 1024;
     public static final int MAX_BODY_BYTES = 1024 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 15_000;
+    private static final String READ_CLIPBOARD_PERMISSION = "android.permission.READ_CLIPBOARD_IN_BACKGROUND";
     private static final int[] WAIT_BACKOFF_MS = new int[]{15, 25, 40, 65, 100, 150};
 
     private final Context context;
     private final UiAutomation uiAutomation;
+    private final ClipboardManager clipboard;
     private final UiActions actions;
     private final byte[] expectedTokenBytes;
     private final String tokenDigest;
@@ -68,9 +74,16 @@ public final class HttpServer {
     private volatile ServerSocket serverSocket;
     private Thread acceptThread;
 
-    public HttpServer(Context context, UiAutomation uiAutomation, String authToken, int requestedPort) {
+    public HttpServer(
+            Context context,
+            UiAutomation uiAutomation,
+            ClipboardManager clipboard,
+            String authToken,
+            int requestedPort
+    ) {
         this.context = context;
         this.uiAutomation = uiAutomation;
+        this.clipboard = clipboard;
         this.actions = new UiActions(uiAutomation);
         this.expectedTokenBytes = authToken.getBytes(StandardCharsets.UTF_8);
         this.tokenDigest = sha256Prefix16(this.expectedTokenBytes);
@@ -230,6 +243,8 @@ public final class HttpServer {
                     return handleWaitForSelector(req.body);
                 case "/appState":
                     return handleAppState(req.body);
+                case "/clipboard":
+                    return handleClipboard(req.body);
                 default:
                     return HttpResponse.error(404, "unknown route " + method + " " + path);
             }
@@ -666,6 +681,50 @@ public final class HttpServer {
         return HttpResponse.json(200, body);
     }
 
+    /** Sets the clipboard to {@code text}, or reads it if there is no {@code text}. */
+    private HttpResponse handleClipboard(byte[] rawBody) throws JSONException {
+        JSONObject json = parseJsonBody(rawBody, false);
+        if (json == null) {
+            return HttpResponse.error(400, "invalid JSON body");
+        }
+        if (clipboard == null) {
+            return HttpResponse.error(501, "this device has no clipboard");
+        }
+        JSONObject body = new JSONObject();
+        body.put("ok", true);
+        if (json.has("text")) {
+            ClipData clip = ClipData.newPlainText("", json.getString("text"));
+            PersistableBundle extras = new PersistableBundle();
+            // Android 13+ shows what was copied on top of the app. Emulators can leave that out, and
+            // devices can at least hide the text.
+            extras.putBoolean("com.android.systemui.SUPPRESS_CLIPBOARD_OVERLAY", true);
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
+            clipboard.setPrimaryClip(clip);
+            return HttpResponse.json(200, body);
+        }
+        // From Android 10 on, only the app on screen may read the clipboard, or the shell.
+        boolean asShell = Build.VERSION.SDK_INT >= 29;
+        if (asShell) {
+            uiAutomation.adoptShellPermissionIdentity(READ_CLIPBOARD_PERMISSION);
+        }
+        try {
+            // Without the permission, Android reports an empty clipboard instead of an error.
+            if (asShell && context.checkSelfPermission(READ_CLIPBOARD_PERMISSION)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return HttpResponse.error(501, "this Android version does not let the agent read the clipboard");
+            }
+            ClipData clip = clipboard.getPrimaryClip();
+            CharSequence text = clip != null && clip.getItemCount() > 0 ? clip.getItemAt(0).getText() : null;
+            body.put("text", text != null ? text.toString() : JSONObject.NULL);
+            return HttpResponse.json(200, body);
+        } finally {
+            if (asShell) {
+                uiAutomation.dropShellPermissionIdentity();
+            }
+        }
+    }
+
     private static HierarchySnapshot.CapturedNode findMatchingNode(
             List<HierarchySnapshot.CapturedNode> nodes,
             String id,
@@ -679,7 +738,9 @@ public final class HttpServer {
             if (!node.isOnScreen) {
                 continue;
             }
-            if (id != null && !matchesValue(node.identifier, id, idPattern, "exact")) {
+            if (id != null
+                    && !matchesValue(node.identifier, id, idPattern, "exact")
+                    && !matchesValue(resourceName(node.identifier), id, idPattern, "exact")) {
                 continue;
             }
             if (text != null) {
@@ -699,6 +760,12 @@ public final class HttpServer {
             }
         }
         return fallback;
+    }
+
+    /** {@code save} for {@code com.example:id/save}. Must match {@code android_id_name} in selector.rs. */
+    private static String resourceName(String identifier) {
+        int start = identifier != null ? identifier.indexOf(":id/") : -1;
+        return start < 0 ? null : identifier.substring(start + 4);
     }
 
     private static boolean matchesValue(String candidate, String patternRaw, Pattern regex, String mode) {

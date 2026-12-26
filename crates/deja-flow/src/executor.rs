@@ -3127,7 +3127,7 @@ impl FlowExecutor {
             // From an earlier lookup of a target that was lost again.
             trace.before_gesture = Some(StepScreen::default());
         }
-        let Ok(compiled) = CompiledSelector::compile(selector) else {
+        let Ok(compiled) = CompiledSelector::compile_for(selector, driver.platform()) else {
             return Ok(Some(target));
         };
         for _ in 0..MAX_GESTURE_CAPTURES {
@@ -3769,15 +3769,22 @@ impl FlowExecutor {
             return Err(failed);
         };
         // The same order as Maestro: visible text, then the placeholder, then the accessibility label.
-        let text = [
-            Some(node.title.as_str()),
-            node.value.as_deref(),
-            node.placeholder_value.as_deref(),
-            Some(node.label.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|text| !text.trim().is_empty());
+        let label_text = Some(node.label.as_str());
+        let title = Some(node.title.as_str());
+        let value = node.value.as_deref();
+        let placeholder = node.placeholder_value.as_deref();
+        let candidates = if driver.platform() == "android" {
+            // Here `title` is the accessibility label, and `label` the visible text. Without visible text,
+            // `label` is the same as `title`. `value` only describes a state, such as "On".
+            let visible = label_text.filter(|_| node.label != node.title);
+            [visible, placeholder, label_text, value]
+        } else {
+            [title, value, placeholder, label_text]
+        };
+        let text = candidates
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty());
         let Some(text) = text else {
             return Err(self.failed_step(
                 step_index,
@@ -4586,7 +4593,7 @@ impl FlowExecutor {
                     }
                     let occluded = require_hittable
                         && wait.hierarchy.as_ref().is_some_and(|h| {
-                            CompiledSelector::compile(&selector)
+                            CompiledSelector::compile_for(&selector, driver.platform())
                                 .ok()
                                 .and_then(|c| c.match_one(&h.nodes))
                                 .is_some_and(|n| !n.hittable)
@@ -5199,17 +5206,20 @@ impl FlowExecutor {
             label.clone(),
         )?;
 
-        let compiled = CompiledSelector::compile(&selector).map_err(|err| FailedStepContext {
-            step_index,
-            command: "scrollUntilVisible".to_string(),
-            label: label.clone(),
-            kind: StepFailureKind::ParseOrConfinement,
-            message: self.scrub(&err.to_string()),
-            failed_app_id: None,
-            visible_context: None,
-            crash_signal: None,
-            source: None,
-        })?;
+        let compiled =
+            CompiledSelector::compile_for(&selector, driver.platform()).map_err(|err| {
+                FailedStepContext {
+                    step_index,
+                    command: "scrollUntilVisible".to_string(),
+                    label: label.clone(),
+                    kind: StepFailureKind::ParseOrConfinement,
+                    message: self.scrub(&err.to_string()),
+                    failed_app_id: None,
+                    visible_context: None,
+                    crash_signal: None,
+                    source: None,
+                }
+            })?;
 
         let started = Instant::now();
         let timeout = Duration::from_millis(step.timeout_ms);
@@ -5505,7 +5515,7 @@ impl FlowExecutor {
         {
             return Ok(Some(found));
         }
-        let Ok(compiled) = CompiledSelector::compile(selector) else {
+        let Ok(compiled) = CompiledSelector::compile_for(selector, driver.platform()) else {
             return Ok(Some(found));
         };
         // Same cache eligibility as `selector::wait_local`: selectors that read unhashed fields,
@@ -6185,8 +6195,8 @@ impl FlowExecutor {
                 .await?;
             let allows_known_hash =
                 !interpolated.uses_unhashed_fields() && interpolated.requires_enabled_everywhere();
-            let compiled =
-                CompiledSelector::compile(&interpolated).map_err(|err| FailedStepContext {
+            let compiled = CompiledSelector::compile_for(&interpolated, driver.platform())
+                .map_err(|err| FailedStepContext {
                     step_index,
                     command: command.to_string(),
                     label: format!("{command} condition"),
@@ -6215,8 +6225,8 @@ impl FlowExecutor {
                 .await?;
             let allows_known_hash =
                 !interpolated.uses_unhashed_fields() && interpolated.requires_enabled_everywhere();
-            let compiled =
-                CompiledSelector::compile(&interpolated).map_err(|err| FailedStepContext {
+            let compiled = CompiledSelector::compile_for(&interpolated, driver.platform())
+                .map_err(|err| FailedStepContext {
                     step_index,
                     command: command.to_string(),
                     label: format!("{command} condition"),

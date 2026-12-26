@@ -163,7 +163,7 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | --- | --- | --- |
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
 | Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
-| Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. Clipboard, location and orientation commands are not supported yet. |
+| Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. |
 | Self-heal of renamed or moved elements | Available | `deja heal`, `deja test --heal`. Assertions never change, and no model is needed. |
 | UI graph and exploration | Available | `deja graph` and `deja explore`. A model is optional. |
 

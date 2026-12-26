@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AndroidDriverError, Result};
 
+pub(crate) const CLIPBOARD_ENDPOINT: &str = "/clipboard";
+
 /// HTTP authentication header required by `deja-android-agent` on all non-`/health` routes.
 pub const AGENT_TOKEN_HEADER: &str = "X-Deja-Token";
 
@@ -48,6 +50,15 @@ pub struct HealthResponse {
 #[serde(rename_all = "camelCase")]
 pub struct AppStateRequest {
     pub app_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardResponse {
+    pub ok: bool,
+    /// Only in the answer to a read, and only if the clipboard holds text.
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -510,6 +521,15 @@ impl AgentClient {
             app_id: app_id.to_string(),
         };
         self.post_json("/appState", &req, None).await
+    }
+
+    /// Sets the device clipboard to `text`, or reads it for `None`.
+    pub async fn clipboard(&self, text: Option<&str>) -> Result<ClipboardResponse> {
+        let body = match text {
+            Some(text) => serde_json::json!({ "text": text }),
+            None => serde_json::json!({}),
+        };
+        self.post_json(CLIPBOARD_ENDPOINT, &body, None).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {

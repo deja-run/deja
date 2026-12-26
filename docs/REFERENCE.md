@@ -8,7 +8,7 @@ Long reference material moved from the README.
 | --- | --- | --- |
 | iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
-| Android | Preview. Runs over `adb` with an embedded UiAutomator agent. Tested against a simulated `adb`; no live-device evidence is published yet | No clipboard, location, orientation or airplane mode commands, and no `clearKeychain` |
+| Android | Preview. Runs over `adb` with an embedded UiAutomator agent. [`scripts/verify-android-live.sh`](../scripts/verify-android-live.sh) checks it on a live emulator; CI only uses a simulated `adb` | Airplane mode needs Android 11 or later. `setLocation` and `travel` need an emulator, or Android 12 or later |
 
 `deja explore` and [`deja heal`](#repair-a-flow-deja-heal) work on the platforms that have a driver. A flow that works on
 one platform is not proof that it works on another. For timings against plain Maestro, see
@@ -308,7 +308,7 @@ values, `takeScreenshot` paths and so on.
 | --- | --- |
 | `output` | An object that lasts for the whole flow, including its subflows and hooks. Put results here. |
 | `NAME` | The flow's `env` variables, as strings. |
-| `maestro.platform`, `maestro.appId`, `maestro.copiedText` | The platform (`ios`, `web`), the app under test, and the text copied last. |
+| `maestro.platform`, `maestro.appId`, `maestro.copiedText` | The platform (`ios`, `android`, `web`), the app under test, and the text copied last. |
 | `json(text)` | Parses JSON. |
 | `console.log(...)` | Writes to Déjà's log. See it with `DEJA_LOG=info`. |
 | `http.get`, `http.post`, `http.put`, `http.delete`, `http.request` | `http.post(url, { headers, body })`. `body` is a string. The result has `ok`, `status`, `body` and `headers`. `http.request` also takes `method`. |
@@ -366,16 +366,19 @@ Log lines and error messages of scripts are then replaced by a note.
 
 | Command | Meaning |
 | --- | --- |
-| `copyTextFrom: <selector>` | Copies the element's text to `maestro.copiedText` and the simulator's clipboard. |
+| `copyTextFrom: <selector>` | Copies the element's text to `maestro.copiedText` and the clipboard of the simulator or Android device. |
 | `setClipboard: <text>` | Does the same with a text you give. |
-| `pasteText` | Types the text copied last. If the flow copied none, types what is on the simulator's clipboard. |
+| `pasteText` | Types the text copied last. If the flow copied none, types what is on that clipboard. |
 | `inputRandomText`, `inputRandomNumber` | Types random letters or digits. Optional `length` (default 8). |
 | `inputRandomEmail`, `inputRandomPersonName`, `inputRandomCityName` | Types a random value of that kind. Emails end in `example.com`. |
 
 On Web only the flow sees the copied text, not the browser. The Simulator app can sync its clipboard with
 your Mac (Edit > Automatically Sync Pasteboard). While that is on, these commands also read and replace the Mac's
-clipboard. Flows that run through the MCP server never use the simulator's clipboard, only the text that the flow
+clipboard. Flows that run through the MCP server never use the device's clipboard, only the text that the flow
 copied itself.
+
+On Android the agent sets and reads the clipboard. An emulator can share its clipboard with your computer too. If
+the device does not let the agent read it, `pasteText` still types what the flow itself copied.
 
 #### Device commands
 
@@ -390,15 +393,25 @@ copied itself.
 - openBrowser: https://example.com
 ```
 
-| Command | iOS Simulator | Web |
-| --- | --- | --- |
-| `setLocation`, `travel` | The simulator keeps the last location after the run. | For this flow only. Pages may read the location without asking. |
-| `setOrientation` | The simulator stays turned after the run. The app must support the orientation. | Swaps the width and height of the page, for this flow only. |
-| `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`. |
-| `setAirplaneMode`, `toggleAirplaneMode` | Not supported: the step fails. | Not supported: the step fails. |
+| Command | iOS Simulator | Android | Web |
+| --- | --- | --- | --- |
+| `setLocation`, `travel` | The simulator keeps the last location after the run. | An emulator keeps the last location after the run. Other devices need Android 12 or later, and get test locations until the session ends. The step fails if another app already sets one. | For this flow only. Pages may read the location without asking. |
+| `setOrientation` | The simulator stays turned after the run. The app must support the orientation. | Turns automatic rotation off until the session ends. An app that does not support the orientation stays as it is, and the step still passes. | Swaps the width and height of the page, for this flow only. |
+| `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`. |
+| `setAirplaneMode`, `toggleAirplaneMode` | Not supported: the step fails. | Until the session ends. Needs Android 11 or later, or root access. | Not supported: the step fails. |
+| `clearKeychain` | Clears the keychain of the simulator. | Does nothing, as in Maestro: an app's credentials are part of its data, which `clearState` deletes. | Not supported: the step fails. |
 
-A `travel` step may take at most one hour. Set the location and orientation at the start of each iOS flow that
-depends on them.
+A `travel` step may take at most one hour. Set the location and orientation at the start of each iOS or Android flow
+that depends on them, and airplane mode at the start of each Android one.
+
+On Android, Déjà puts the rotation, airplane mode and test locations back when the session ends. With the warm daemon
+that is when the daemon drops the device or stops, not after each run. If Déjà is killed with `SIGKILL`, they stay as
+they are. Do not turn on airplane mode on a device that is connected over Wi-Fi: `adb` can lose it, and then Déjà
+cannot turn it off again. If another phone gets the address of a device connected over Wi-Fi, Déjà does not change
+that phone: steps fail until the first one is back, or until you start a new run (with the daemon, after
+`deja daemon stop`).
+
+An `id` on Android matches with or without the package: `save` and `com.example:id/save` are the same element.
 
 `launchApp` accepts the `notifications` permission on iOS, but `simctl` has no way to set it. Déjà prints a warning,
 and the app still shows the system prompt, so tap it in the flow.
