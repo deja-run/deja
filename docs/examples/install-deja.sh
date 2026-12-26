@@ -19,7 +19,9 @@ cache="${DEJA_BIN_CACHE:-$HOME/.cache/deja-bin}"
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) platform="darwin-arm64" ;;
+  Darwin-x86_64) platform="darwin-x64" ;;
   Linux-x86_64) platform="linux-x64" ;;
+  Linux-aarch64) platform="linux-arm64" ;;
   *) echo "No deja binary for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 

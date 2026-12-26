@@ -28,15 +28,19 @@ jobs:
   smoke:
     name: Release smoke ${{ matrix.artifact_target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             artifact_target: darwin-arm64
+          - os: macos-15-intel
+            artifact_target: darwin-x64
           - os: ubuntu-22.04
             artifact_target: linux-x64
+          - os: ubuntu-22.04-arm
+            artifact_target: linux-arm64
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -48,5 +52,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --locked --release --bin deja
+      - name: Install Chromium for the smoke test
+        # GitHub's Arm image has no browser.
+        if: ${{ matrix.artifact_target == 'linux-arm64' }}
+        run: |
+          npx --yes playwright@1.66.1 install --with-deps chromium
+          chrome="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -perm -u+x | head -n 1)"
+          [ -n "$chrome" ] || { echo "Playwright installed no Chromium" >&2; exit 1; }
+          echo "DEJA_CHROME=$chrome" >> "$GITHUB_ENV"
       - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
         run: scripts/release-smoke.sh target/release/deja

@@ -34,6 +34,7 @@ pub const EXIT_MANIFEST_CHECK_FAILED: u8 = 8;
 pub const EXIT_GATE_CLOSED: u8 = 10;
 
 /// `deja stats`: a goal's latest passed run exceeds `--budget-ms` or `--budget-regression-pct`.
+/// `deja bench`: a benchmark is slower than `--baseline` by more than `--max-regression-pct` and `--min-delta-ms`.
 pub const EXIT_BUDGET_EXCEEDED: u8 = 10;
 
 /// `deja gate`: error or undecidable (`invalid`, unreadable/corrupt store, build fingerprint failure, or evidence write failure).

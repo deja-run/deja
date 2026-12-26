@@ -4,7 +4,7 @@ This document tracks **Déjà**'s latency baselines, Amdahl's Law bottlenecks, a
 
 ## Measured Baselines
 
-The figures below come from the benchmark data, recorded run reports and spike evidence in this repository and its history.
+The figures below come from the benchmark data, recorded run reports and spike evidence in this repository and its history. Only the [`deja bench` microbenchmarks](#deja-bench-microbenchmarks) were measured with the current code. The iOS and Maestro numbers were recorded with the versions named in each section, and have not been measured again since.
 
 ### Déjà 0.3.0 vs plain Maestro
 
@@ -22,6 +22,31 @@ Seven passing end-to-end flows of a production SwiftUI app, averaged over three 
 | **Total** | **`546.7 s`** | **`332.3 s`** | **1.6×** |
 
 Split over two shards, the suite's wall time averaged 3m 40s with Déjà and 6m 50s with plain Maestro (its slower shard): 1.86× faster.
+
+### `deja bench` microbenchmarks
+
+Measured on an Apple M5 Pro with macOS, using a release build of the code after `0.5.0` that added `deja bench` (`DEJA-82`). They time Déjà's own work, without a device, so they say nothing about the speed of a flow.
+
+| Benchmark | Iterations | min | p50 | p95 | max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fingerprint_tree_cold` | 50 | 2.11 ms | 2.34 ms | 2.67 ms | 2.69 ms |
+| `fingerprint_tree_cached` | 200 | 565.1 µs | 662.1 µs | 919.5 µs | 1.12 ms |
+| `yaml_closure_sha256` | 100 | 678.2 µs | 722.5 µs | 818.5 µs | 863.3 µs |
+| `store_1000_walks_lookup_upsert` | 200 | 289.5 µs | 338.6 µs | 420.4 µs | 1.09 ms |
+| `selector_match_2048_nodes` | 100 | 417.4 µs | 461.6 µs | 504.5 µs | 674.1 µs |
+
+Peak RSS was 19.4 MiB, sampled with `ps` after each benchmark. The whole run took 0.75 s. These are the numbers of one run. On the same computer under heavy load, medians were up to twice as high, and `fingerprint_tree_cold` once took 128 ms.
+
+To check a change for regressions, record a baseline from a release build on a quiet computer, and compare on that same computer:
+
+```sh
+cargo build --locked --release --bin deja
+target/release/deja bench --json before.json
+# change something and build again
+target/release/deja bench --baseline before.json --max-regression-pct 25   # exits 10 on a regression
+```
+
+`deja bench --live` adds warm runs of your own remembered goals. The [reference](REFERENCE.md#benchmarks-deja-bench) explains each benchmark, the limits and the live mode.
 
 ### Legacy Bun/TypeScript + Maestro 2.12
 
@@ -72,7 +97,7 @@ Measured on Apple Silicon (`iPhone 17`, iOS `27.2`, Xcode `27.2` `27B52`) in [SP
    - Optional local Vision OCR fallback tagged `source: "pixels"` (strictly separated from deterministic `source: "tree"` accessibility nodes) for Canvas/Metal/game surfaces during exploration and repair.
 5. **Continuous measurement (`DEJA-76`, `DEJA-82`)**
    - `deja-flow::timing` provides `RunTimingBreakdown`, `StepTiming`, and `LatencyStats` (`min`/`p50`/`p95`/`max`).
-   - `deja bench` (`DEJA-82`) provides a zero-external-dependency microbenchmark and live E2E regression harness.
+   - `deja bench` (`DEJA-82`) times the hot paths above without extra dependencies, and with `--live` warm runs. With `--baseline` it exits `10` on a regression. See [`deja bench` microbenchmarks](#deja-bench-microbenchmarks).
 
 ## Crate Boundary & Dependency Rules
 

@@ -19,6 +19,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `--checkpoints` works on Android for debuggable apps. It saves their private data without caches. Any other app runs as without checkpoints, and the run says why.
 - `--checkpoints` also skips the `onFlowStart` steps of a flow if they start with a clean launch and have no conditions.
 - `deja checkpoints list` shows the platform of each checkpoint, and `deja checkpoints prune` lists what it removes. Both print small sizes in B or KiB.
+- `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
+- Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
+- `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
 
 ### Fixed
 
