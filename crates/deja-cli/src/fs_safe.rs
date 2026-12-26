@@ -427,37 +427,65 @@ pub fn write_atomic_pair_nofollow_excl(
     Ok(())
 }
 
-/// Replaces two files that belong together, each given as target, bytes and Unix permissions. Both are
-/// checked and staged before the first one is replaced. On an error, the old files are as before.
-pub(crate) fn replace_pair_nofollow(
-    first: (&Path, &[u8], u32),
-    second: (&Path, &[u8], u32),
-) -> io::Result<()> {
-    let (first_tmp, mut first_guard) = stage_temp_file(first.0, first.1, Some(first.2))?;
-    let (second_tmp, mut second_guard) = stage_temp_file(second.0, second.1, Some(second.2))?;
-    check_target_not_symlink_or_dir(first.0)?;
-    check_target_not_symlink_or_dir(second.0)?;
+/// One of two files that belong together.
+#[derive(Clone, Copy)]
+pub(crate) struct PairFile<'a> {
+    pub(crate) target: &'a Path,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) unix_mode: u32,
+}
 
-    let backup = first_tmp.with_extension("old");
-    let backup_guard = TempFileGuard::new(backup.clone());
-    let had_first = first.0.symlink_metadata().is_ok();
-    if had_first {
-        // Some file systems have no hard links.
-        fs::hard_link(first.0, &backup).or_else(|_| fs::copy(first.0, &backup).map(drop))?;
+/// Writes two files that belong together. Existing ones are replaced only with `replace`. Both are staged
+/// before the first one is published, and on an error everything is as before. The error has the index of
+/// the file that could not be written.
+pub(crate) fn write_pair_nofollow(
+    files: [PairFile<'_>; 2],
+    replace: bool,
+) -> Result<(), (usize, io::Error)> {
+    let stage = |index: usize| {
+        let file = files[index];
+        stage_temp_file(file.target, file.bytes, Some(file.unix_mode)).map_err(|err| (index, err))
+    };
+    let (first, _first_guard) = stage(0)?;
+    let (second, _second_guard) = stage(1)?;
+    for (index, file) in files.iter().enumerate() {
+        check_target_not_symlink_or_dir(file.target).map_err(|err| (index, err))?;
     }
-    fs::rename(&first_tmp, first.0)?;
-    first_guard.disarm();
-    if let Err(err) = fs::rename(&second_tmp, second.0) {
-        if had_first {
-            fs::rename(&backup, first.0)?;
+    publish_pair([&first, &second], files, replace)
+}
+
+fn publish_pair(
+    staged: [&Path; 2],
+    files: [PairFile<'_>; 2],
+    replace: bool,
+) -> Result<(), (usize, io::Error)> {
+    let publish = |index: usize| {
+        let file = files[index];
+        if replace {
+            fs::rename(staged[index], file.target)
         } else {
-            fs::remove_file(first.0)?;
+            publish_new(staged[index], file.target, file.bytes, Some(file.unix_mode))
         }
-        return Err(err);
+        .map_err(|err| (index, err))
+    };
+    let first = files[0].target;
+    let backup = staged[0].with_extension("old");
+    let _backup_guard = TempFileGuard::new(backup.clone());
+    let has_backup = replace && first.symlink_metadata().is_ok();
+    if has_backup {
+        // Some file systems have no hard links.
+        fs::hard_link(first, &backup)
+            .or_else(|_| fs::copy(first, &backup).map(drop))
+            .map_err(|err| (0, err))?;
     }
-    second_guard.disarm();
-    drop(backup_guard);
-    Ok(())
+    publish(0)?;
+    publish(1).inspect_err(|_| {
+        let _ = if has_backup {
+            fs::rename(&backup, first)
+        } else {
+            fs::remove_file(first)
+        };
+    })
 }
 
 /// Atomically write `bytes` to `target` strictly inside `canonical_root` with full ancestor
@@ -966,6 +994,58 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deja-fs-safe-{label}-{}", temp_nonce()));
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn a_pair_of_files_is_written_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("deja-pair-{}", std::process::id()));
+        let paths = [dir.join("first"), dir.join("second")];
+        let staged = [dir.join("staged-1.tmp"), dir.join("staged-2.tmp")];
+        let files = [0, 1].map(|index: usize| PairFile {
+            target: &paths[index],
+            bytes: b"new",
+            unix_mode: 0o600,
+        });
+        let start = || {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+        };
+        let left = || fs::read_dir(&dir).unwrap().count();
+
+        // Someone else wrote the second file after the caller looked.
+        start();
+        fs::write(&paths[1], "other").unwrap();
+        let (index, err) = write_pair_nofollow(files, false).unwrap_err();
+        assert_eq!((index, err.kind()), (1, ErrorKind::AlreadyExists));
+        assert!(!paths[0].exists(), "half a pair is left");
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "other");
+        assert_eq!(left(), 1);
+
+        // The second file cannot be published, because it is no longer staged.
+        for old in [None, Some("old")] {
+            start();
+            fs::write(&staged[0], "new").unwrap();
+            if let Some(old) = old {
+                fs::write(&paths[0], old).unwrap();
+            }
+            let (index, _) = publish_pair([&staged[0], &staged[1]], files, true).unwrap_err();
+            assert_eq!(index, 1);
+            assert_eq!(fs::read_to_string(&paths[0]).ok().as_deref(), old);
+            assert_eq!(left(), usize::from(old.is_some()));
+        }
+
+        for replace in [false, true] {
+            start();
+            if replace {
+                fs::write(&paths[0], "old").unwrap();
+            }
+            write_pair_nofollow(files, replace).unwrap();
+            for path in &paths {
+                assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            }
+            assert_eq!(left(), 2);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

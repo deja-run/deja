@@ -239,7 +239,7 @@ deja test .maestro --include-tags smoke --watch --watch-path build/App.app
 | A flow, or a subflow, script or media file that only one selected flow uses | That flow |
 | A file that several selected flows use | All selected flows |
 | `deja.config.json`, the suite's `config.yaml`, or a file its hooks use | All selected flows |
-| Anything in a `--watch-path` (repeatable; a file or a directory) | All selected flows |
+| Anything in a `--watch-path` (repeatable; a file or a directory, but not where Déjà writes, such as `.deja`) | All selected flows |
 | Another YAML or JavaScript file in the suite directory | Nothing, until a flow uses it |
 
 - Déjà compares times and sizes of the files several times per second. It does not look into `.git`, `.deja`, `target`
@@ -1861,7 +1861,7 @@ another workspace or device, or write to another store. Only `deja_gate` can rea
 | `deja_shots` | `flows` (an array of flows and suite directories), `themes?` (`light`, `dark`), `baseline?` (directory), `threshold?` (percent, default 0) | `{ passed, flowsPassed, matchesBaseline?, contactSheet, counts, runs, shots: [{ flow, name, theme, status, diffPct?, path, diffPath? }] }`. `status` is `captured` without a baseline, or else `matched`, `changed`, `size-differs`, `new` or `unreadable-baseline`. With a baseline it judges like `--fail-on-diff`: every status but `matched` fails, also `new`. Files go to `.deja/shots/`. |
 | `deja_stats` | `goal?`, `days?`, `limit?`, `budgetMs?`, `budgetRegressionPct?` | The JSON of `deja stats`: `goals` with pass and flake rates, `medianDurationMs` and `p95DurationMs`, `topFailingSteps`, and `budget` if one was given. No device. |
 | `deja_gate` | `goals?` (default: every goal of the manifest) or `requiredTags?`, `stores?` (default: the server's store), `runtime?` | `{ passed, verdict, counts, missingGoals, failingGoals, goals }`. Decides like `deja gate`, but writes no evidence file and leaves an existing one alone. Every tag must be on a goal's flow. No device. |
-| `deja_net` | `action` (`list` or `inspect`), `cassette` for `inspect`, `directory?` for `list`, `limit?` | `list`: the cassettes in the workspace with hosts and statuses. `inspect`: for each request `method`, `host`, `path`, `queryParameters` and header names, `status`, `responseBytes`, `durationMs`. Never bodies, header values or query values. It starts no proxy. |
+| `deja_net` | `action` (`list` or `inspect`), `cassette` for `inspect`, `directory?` for `list`, `limit?` | `list`: the cassettes in the workspace with hosts and statuses. `inspect`: for each request `method`, `host`, `path`, `queryParameters` and header names, `status`, `responseBytes`, `durationMs`. Never bodies, header values or query values, and known secrets are hidden, also those in `env` of `deja.config.json`. It starts no proxy. |
 | `deja_explore` | `goal`, `maxSteps?`, `maxDepth?`, `deterministic?` | `{ passed, stopReason, yaml, steps, modelCalls, ... }`, see [Explore](#explore-deja-explore). Advertised only with `"mcp": { "explore": true }`; otherwise a call returns `EXPLORE_DISABLED`. It writes no flow file and saves no walk: save `yaml` in the workspace and call `deja_remember`. |
 
 What the server will not do, whatever a tool call says:

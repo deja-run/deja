@@ -58,6 +58,7 @@ impl WatchSet {
         let mut outputs: BTreeSet<PathBuf> = suite.outputs.iter().cloned().collect();
         for output in &suite.outputs {
             let output = resolved(output);
+            outputs.insert(output.clone());
             for dir in extra.iter().chain(&suite.dir) {
                 if let Ok(inside) = output.strip_prefix(resolved(dir)) {
                     outputs.insert(dir.join(inside));
@@ -76,17 +77,30 @@ impl WatchSet {
         }
     }
 
+    /// Whether [`Self::scan`] finds `path` if there is such a file.
+    fn covers(&self, path: &Path) -> bool {
+        let is_below = |root: &Path| {
+            path.strip_prefix(root).is_ok_and(|inside| {
+                let dirs = inside.parent().into_iter().flat_map(Path::components);
+                let mut above = path.ancestors().take_while(|above| *above != root);
+                !dirs
+                    .into_iter()
+                    .any(|dir| IGNORED_DIRS.iter().any(|name| dir.as_os_str() == *name))
+                    && !above.any(|above| self.outputs.contains(above))
+            })
+        };
+        self.files.contains(path)
+            || self.extra.iter().any(|root| is_below(root))
+            || (is_suite_file(path) && self.suite_dir.as_deref().is_some_and(is_below))
+    }
+
     fn scan(&self) -> Snapshot {
         let mut found = Snapshot::new();
         for file in &self.files {
             add_file(file, &mut found);
         }
         if let Some(dir) = &self.suite_dir {
-            scan_dir(dir, &self.outputs, &mut found, &|path| {
-                path.extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| SUITE_EXTENSIONS.contains(&extension))
-            });
+            scan_dir(dir, &self.outputs, &mut found, &is_suite_file);
         }
         for path in &self.extra {
             if path.is_dir() {
@@ -97,6 +111,16 @@ impl WatchSet {
         }
         found
     }
+}
+
+fn is_suite_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SUITE_EXTENSIONS.contains(&extension))
+}
+
+fn is_in_deja_dir(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == ".deja")
 }
 
 fn resolved(path: &Path) -> PathBuf {
@@ -115,8 +139,8 @@ fn add_file(path: &Path, found: &mut Snapshot) {
     }
 }
 
-/// Adds the files below `dir`, but nothing at or below `skipped`. Links to directories are not followed,
-/// so this always ends.
+/// Adds the files below `dir`, but nothing at or below `skipped` or in `.deja`, also not through a link.
+/// Links to directories are not followed, so this always ends.
 fn scan_dir(
     dir: &Path,
     skipped: &BTreeSet<PathBuf>,
@@ -137,7 +161,16 @@ fn scan_dir(
                         pending.push(path);
                     }
                 }
-                Ok(_) if wanted(&path) => add_file(&path, found),
+                Ok(kind) if wanted(&path) => {
+                    if kind.is_symlink() {
+                        let real = resolved(&path);
+                        let is_output = real.ancestors().any(|above| skipped.contains(above));
+                        if is_output || is_in_deja_dir(&real) {
+                            continue;
+                        }
+                    }
+                    add_file(&path, found);
+                }
                 _ => {}
             }
         }
@@ -197,16 +230,18 @@ impl ChangeDetector {
         Some(changed)
     }
 
-    /// Continues with a new set of files. A file that was watched before keeps its old stamp, so a
-    /// change since the last snapshot is still found.
-    fn rebase(&mut self, mut snapshot: Snapshot) {
-        for (path, stamp) in &mut snapshot {
-            if let Some(known) = self.base.get(path) {
-                *stamp = *known;
+    /// Continues with `after` instead of `before`, and `snapshot` is what `after` finds now. A path that
+    /// both cover stays as it was in the last snapshot, there or not, so a change since then is still found.
+    fn rebase(&mut self, snapshot: Snapshot, before: &WatchSet, after: &WatchSet) {
+        let mut base = std::mem::take(&mut self.base);
+        base.retain(|path, _| after.covers(path));
+        for (path, stamp) in snapshot {
+            if !before.covers(&path) {
+                base.entry(path).or_insert(stamp);
             }
         }
-        self.seen = snapshot.clone();
-        self.base = snapshot;
+        self.seen = base.clone();
+        self.base = base;
         self.pending = None;
     }
 }
@@ -286,15 +321,14 @@ fn watch_paths(args: &TestArgs, deps: &CliDeps) -> Result<Vec<PathBuf>, String> 
     let absolute = |path: &PathBuf| {
         let shown = path.display();
         let path = lexical_normalize(&deps.cwd.join(path));
-        if path.components().any(|part| part.as_os_str() == ".deja") {
+        // A link can lead to a directory where Déjà writes.
+        let real = resolved(&path);
+        if is_in_deja_dir(&path) || is_in_deja_dir(&real) {
             return Err(format!(
                 "--watch-path {shown} is in .deja, where Déjà writes during every run"
             ));
         }
-        if traces
-            .as_ref()
-            .is_some_and(|dir| resolved(&path).starts_with(dir))
-        {
+        if traces.as_ref().is_some_and(|dir| real.starts_with(dir)) {
             return Err(format!(
                 "--watch-path {shown} is in the directory of --trace, where every run writes. Choose another --trace directory"
             ));
@@ -471,8 +505,8 @@ pub async fn run(
                     let affected = affected(&changed, &suite, &after, &extra);
                     after.keep_known(&suite);
                     suite = after;
-                    set = WatchSet::new(&suite, &extra);
-                    detector.rebase(scan(&set).await);
+                    let before = std::mem::replace(&mut set, WatchSet::new(&suite, &extra));
+                    detector.rebase(scan(&set).await, &before, &set);
                     match affected {
                         Affected::Nothing => {
                             let names: Vec<String> = changed
@@ -506,9 +540,10 @@ pub async fn run(
                         path.extension()
                             .is_some_and(|extension| extension == "yaml" || extension == "yml")
                     });
+                    let before = set.clone();
                     set.files
                         .extend(yaml.flat_map(|path| named_files(&root, path)));
-                    detector.rebase(scan(&set).await);
+                    detector.rebase(scan(&set).await, &before, &set);
                     uncovered.clone_from(&changed);
                     selection.only = None;
                     "the suite cannot be read".to_string()
@@ -636,10 +671,67 @@ mod tests {
         let start = Instant::now();
         let mut detector = ChangeDetector::new(snapshot(&[("a", 1), ("old", 1)]), Duration::ZERO);
         // `a` was saved again before the new set of files was read.
-        detector.rebase(snapshot(&[("a", 2), ("new", 7)]));
-        assert_eq!(
-            detector.poll(snapshot(&[("a", 2), ("new", 7)]), start),
-            Some(paths(&["a"]))
+        let watching = |files: &[&str]| WatchSet {
+            files: paths(files),
+            ..WatchSet::default()
+        };
+        let now = snapshot(&[("a", 2), ("new", 7)]);
+        detector.rebase(
+            now.clone(),
+            &watching(&["a", "old"]),
+            &watching(&["a", "new"]),
+        );
+        assert_eq!(detector.poll(now, start), Some(paths(&["a"])));
+    }
+
+    #[test]
+    fn files_that_come_and_go_before_a_new_file_joins_are_found() {
+        let before = WatchSet {
+            files: paths(&["lib/gone.js", "lib/back.js", "lib/unused.js"]),
+            suite_dir: Some(PathBuf::from("suite")),
+            extra: vec![PathBuf::from("src")],
+            outputs: paths(&["src/out"]),
+        };
+        let mut after = before.clone();
+        after.files.remove(Path::new("lib/unused.js"));
+        after.files.insert(PathBuf::from("lib/joined.js"));
+        let base = [
+            ("lib/gone.js", 1),
+            ("lib/unused.js", 1),
+            ("src/gone.ts", 1),
+            ("suite/a.yaml", 1),
+        ];
+        let mut detector = ChangeDetector::new(snapshot(&base), Duration::ZERO);
+        let now = snapshot(&[
+            ("lib/back.js", 1),
+            ("lib/joined.js", 1),
+            ("src/new.ts", 1),
+            ("suite/a.yaml", 1),
+            ("suite/new.yaml", 1),
+        ]);
+        detector.rebase(now.clone(), &before, &after);
+        let changed = [
+            "lib/back.js",
+            "lib/gone.js",
+            "src/gone.ts",
+            "src/new.ts",
+            "suite/new.yaml",
+        ];
+        let start = Instant::now();
+        assert_eq!(detector.poll(now.clone(), start), Some(paths(&changed)));
+        assert_eq!(detector.poll(now, start), None);
+
+        for path in [
+            "src/.git/HEAD",
+            "src/out/a/trace.html",
+            "suite/photo.png",
+            "x",
+        ] {
+            assert!(!before.covers(Path::new(path)), "{path}");
+        }
+        assert!(
+            before.covers(Path::new("src/target")),
+            "a file, not a directory"
         );
     }
 
@@ -723,12 +815,23 @@ mod tests {
     fn outputs_are_found_through_links_and_never_hide_the_suite() {
         let root = std::env::temp_dir().join(format!("deja-watch-outputs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        for file in ["real/app.ts", "real/traces/run/trace.html", "suite/a.yaml"] {
+        for file in [
+            "real/app.ts",
+            "real/traces/run/trace.html",
+            "suite/a.yaml",
+            ".deja/reports/latest.json",
+        ] {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "x").unwrap();
         }
-        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        for (target, link) in [
+            ("real", "link"),
+            ("real/traces/run/trace.html", "real/last.html"),
+            (".deja/reports/latest.json", "real/last.json"),
+        ] {
+            std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+        }
         let mut watched = suite(&[], &[]);
         watched.dir = Some(root.join("suite"));
         watched.outputs = vec![root.join("real/traces"), root.join("suite")];

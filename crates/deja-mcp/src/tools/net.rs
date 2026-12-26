@@ -10,8 +10,9 @@ use deja_core::{CassetteEntry, CassetteHeader, CassetteRedactor, NetworkCassette
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::agent::{flow_redaction, respond};
 use super::args::{optional_non_empty_string, optional_u64_in_range, parse_arguments_object};
-use super::{ToolContext, ToolDispatchResult, agent::respond};
+use super::{ToolContext, ToolDispatchResult};
 use crate::fs_safe::{
     parse_safe_relative_segments, read_bytes_nofollow_bounded, verify_no_symlink_components,
     workspace_relative_display,
@@ -29,6 +30,7 @@ const MAX_LISTED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Files and directories that `list` looks at.
 const MAX_VISITED: usize = 20_000;
 const MAX_DEPTH: usize = 12;
+const REDACTED: &str = "<redacted>";
 const IGNORED_DIRS: [&str; 4] = [".git", ".deja", "target", "node_modules"];
 
 type Stopped = (&'static str, String);
@@ -103,13 +105,15 @@ pub(super) async fn handle_net(
     raw_args: &Value,
     cancel: &CancellationToken,
 ) -> ToolDispatchResult {
+    // Requests can hold what a flow typed or sent, such as a secret variable of the configuration.
+    let redaction = flow_redaction(&ctx.config);
     let (request, limit) = match parse(raw_args) {
         Ok(parsed) => parsed,
-        Err(message) => return respond(&ctx.redaction, Err(invalid(message))),
+        Err(message) => return respond(&redaction, Err(invalid(message))),
     };
     let reader = Reader {
         root: ctx.config.canonical_workspace_root.clone(),
-        redaction: ctx.redaction.clone(),
+        redaction: redaction.clone(),
         limit,
         cancel: cancel.clone(),
     };
@@ -123,7 +127,7 @@ pub(super) async fn handle_net(
         result = task => result,
     };
     let result = result.unwrap_or_else(|err| Err(("INTERNAL_ERROR", err.to_string())));
-    respond(&ctx.redaction, result.map(Some))
+    respond(&redaction, result.map(Some))
 }
 
 struct Reader {
@@ -266,13 +270,43 @@ impl Reader {
         let (head, query) = url.split_once('?').unwrap_or((&url, ""));
         let rest = head.split_once("://").map_or(head, |(_, rest)| rest);
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let path: Vec<String> = path.split('/').map(without_token).collect();
+        let part = |part: &str| match self.is_encoded_secret(part) {
+            true => REDACTED.to_string(),
+            false => without_token(part),
+        };
+        let mut path = path.split('/').map(part).collect::<Vec<_>>().join("/");
+        // A secret can have a `/` that is not encoded.
+        if self.is_encoded_secret(&path) {
+            path = format!("/{REDACTED}");
+        }
         let names = query
             .split('&')
             .map(|parameter| parameter.split('=').next().unwrap_or_default())
             .filter(|name| !name.is_empty())
-            .map(without_token);
-        (shown(host), path.join("/"), names.collect())
+            .map(part);
+        let host = match self.is_encoded_secret(host) {
+            true => REDACTED.to_string(),
+            false => shown(host),
+        };
+        (host, path, names.collect())
+    }
+
+    /// Whether `text` holds a known secret once its percent-encoding is undone.
+    fn is_encoded_secret(&self, text: &str) -> bool {
+        /// More layers of encoding than this have no honest use.
+        const MAX_LAYERS: usize = 4;
+        let mut text = text.to_string();
+        for _ in 0..MAX_LAYERS {
+            let decoded = percent_decode(&text);
+            if decoded == text {
+                return false;
+            }
+            if self.redaction.redact_str(&decoded) != decoded {
+                return true;
+            }
+            text = decoded;
+        }
+        true
     }
 
     fn request(&self, entry: &CassetteEntry) -> Value {
@@ -307,11 +341,27 @@ fn header_names(headers: &[CassetteHeader]) -> BTreeSet<String> {
         .collect()
 }
 
+fn percent_decode(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let digit = |at: usize| after.get(at).and_then(|b| char::from(*b).to_digit(16));
+        if let (b'%', Some(high), Some(low)) = (first, digit(0), digit(1)) {
+            out.push((high * 16 + low) as u8);
+            rest = &after[2..];
+        } else {
+            out.push(first);
+            rest = after;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `part` of a URL, unless it looks like a token, as in the path of a sign-in link.
 fn without_token(part: &str) -> String {
     let has = |wanted: fn(&u8) -> bool| part.as_bytes().iter().any(wanted);
     if part.len() >= 20 && has(u8::is_ascii_digit) && has(u8::is_ascii_alphabetic) {
-        "<redacted>".to_string()
+        REDACTED.to_string()
     } else {
         shown(part)
     }

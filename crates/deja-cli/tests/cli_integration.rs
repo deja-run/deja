@@ -15586,6 +15586,34 @@ async fn watch_refuses_flags_that_do_not_fit() {
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.contains(reason), "{args:?}: {message}");
     }
+    // A link can lead to where Déjà or the run writes.
+    #[cfg(unix)]
+    for (target, link) in [
+        (".deja", "state"),
+        (".deja/reports", "reports"),
+        ("out", "traces"),
+    ] {
+        fs::create_dir_all(ws.path.join(target)).unwrap();
+        std::os::unix::fs::symlink(ws.path.join(target), ws.path.join(link)).unwrap();
+        let argv = [
+            "deja",
+            "test",
+            "suite",
+            "--watch",
+            "--trace=out",
+            "--watch-path",
+            link,
+        ];
+        let ran = run_deja(&ws, &factory, &argv);
+        let ran = tokio::time::timeout(Duration::from_secs(20), ran).await;
+        let (code, out) = ran.unwrap_or_else(|_| panic!("{link} is watched"));
+        assert_eq!(code, 2, "{link}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains(&format!("--watch-path {link}")),
+            "{}",
+            out.stderr
+        );
+    }
     // The other watch flags do nothing without `--watch`, so they are refused.
     let argv = ["deja", "test", "suite", "--watch-debounce-ms", "10"];
     assert_eq!(run_deja(&ws, &factory, &argv).await.0, 2);

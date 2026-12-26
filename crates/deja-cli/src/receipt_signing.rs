@@ -21,8 +21,8 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer};
 
 use crate::fs_safe::{
-    check_target_not_symlink_or_dir, create_private_dir_confined, open_read_nofollow,
-    replace_pair_nofollow, write_new_confined_with_mode,
+    PairFile, check_target_not_symlink_or_dir, create_private_dir_confined, open_read_nofollow,
+    write_pair_nofollow,
 };
 use crate::net_ca::to_pem;
 
@@ -406,23 +406,20 @@ pub fn generate(cwd: &Path, out: &Path, force: bool) -> Result<GeneratedKeys, St
     let pkcs8 = key.to_pkcs8v1().map_err(no_key)?;
     let private_pem = to_pem("PRIVATE KEY", pkcs8.as_ref());
     let public_pem = to_pem("PUBLIC KEY", &to_spki(key.public_key().as_ref()));
-    let private = (private_target.as_path(), private_pem.as_bytes(), 0o600);
-    let public = (public_target.as_path(), public_pem.as_bytes(), 0o644);
-    if force {
-        replace_pair_nofollow(private, public).map_err(|err| {
-            format!(
-                "cannot replace {} and {}: {}",
-                private_key.display(),
-                public_key.display(),
-                err.kind()
-            )
-        })?;
-    } else {
-        for (path, (target, pem, mode)) in [(&private_key, private), (&public_key, public)] {
-            write_new_confined_with_mode(&dir, target, pem, Some(mode))
-                .map_err(|err| failed(path, err))?;
-        }
-    }
+    let pair = [
+        PairFile {
+            target: &private_target,
+            bytes: private_pem.as_bytes(),
+            unix_mode: 0o600,
+        },
+        PairFile {
+            target: &public_target,
+            bytes: public_pem.as_bytes(),
+            unix_mode: 0o644,
+        },
+    ];
+    write_pair_nofollow(pair, force)
+        .map_err(|(index, err)| failed([&private_key, &public_key][index], err))?;
     Ok(GeneratedKeys {
         private_key,
         public_key,
@@ -634,21 +631,6 @@ mod tests {
             assert!(before == after, "{blocked}: a key was replaced or lost");
             assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3, "a file was left");
         }
-    }
-
-    #[test]
-    fn both_files_are_staged_before_one_is_replaced() {
-        let dir = Dir::new("staged");
-        let (first, second) = (dir.0.join("first"), dir.0.join("second"));
-        fs::write(&first, "old").unwrap();
-        let long = dir.0.join("x".repeat(250));
-        // The name of the second staged file is too long.
-        assert!(replace_pair_nofollow((&first, b"new", 0o600), (&long, b"new", 0o644)).is_err());
-        assert_eq!(fs::read_to_string(&first).unwrap(), "old");
-        replace_pair_nofollow((&first, b"new", 0o600), (&second, b"new", 0o644)).unwrap();
-        assert_eq!(fs::read_to_string(&first).unwrap(), "new");
-        assert_eq!(fs::read_to_string(&second).unwrap(), "new");
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "a file was left");
     }
 
     #[test]

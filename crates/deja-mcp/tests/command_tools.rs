@@ -804,6 +804,59 @@ async fn net_describes_cassettes_without_their_contents() {
 }
 
 #[tokio::test]
+async fn net_hides_the_secret_variables_of_the_configuration() {
+    const TOKEN: &str = "Proj+tok/en=";
+    const ENCODED: &str = "Proj%2Btok%2Fen%3D";
+    let mut ws = Ws::new();
+    ws.config.env = BTreeMap::from([
+        ("API_TOKEN".to_string(), TOKEN.to_string()),
+        ("CITY".to_string(), "Springfield".to_string()),
+    ]);
+    for (name, url) in [
+        (
+            "plain",
+            format!("https://example.com/u/{TOKEN}/Springfield?{TOKEN}"),
+        ),
+        (
+            "encoded",
+            format!("https://example.com/u/{ENCODED}/Springfield?{ENCODED}"),
+        ),
+        (
+            "twice",
+            format!(
+                "https://example.com/Springfield/{}",
+                ENCODED.replace('%', "%25")
+            ),
+        ),
+        (
+            "mixed",
+            "https://example.com/Proj%2Btok/en=?Springfield".to_string(),
+        ),
+        (
+            "host",
+            "https://proj-tok-en.example.com/Springfield".to_string(),
+        ),
+    ] {
+        ws.write(&format!("net/{name}.json"), &cassette(&url));
+        let arguments = json!({"action": "inspect", "cassette": format!("net/{name}.json")});
+        let (report, is_error) = ws.call("deja_net", arguments).await;
+        assert!(!is_error, "{report}");
+        let text = report.to_string().to_lowercase();
+        // Other variables are no secrets.
+        assert!(text.contains("springfield"), "{text}");
+        for hidden in ["proj+tok", "proj%", "proj-tok"] {
+            assert!(!text.contains(hidden), "{name}: {text}");
+        }
+    }
+    let (list, _) = ws.call("deja_net", json!({"action": "list"})).await;
+    assert_eq!(list["cassettes"].as_array().unwrap().len(), 5);
+    assert!(
+        !list.to_string().to_lowercase().contains("proj-tok"),
+        "{list}"
+    );
+}
+
+#[tokio::test]
 async fn cancel_request_stops_running_and_queued_commands() {
     let ws = Ws::new();
     let is_cancelled = |answer: &Value, id: u64| {
