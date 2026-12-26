@@ -224,7 +224,7 @@ final class XcuiActions {
         case tap(x: Double, y: Double, count: Int, durationMs: Int)
         case swipe(startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int, holdDurationMs: Int)
         case type(text: String, settleKeyboard: Bool)
-        case key(key: String, mapped: String?, count: Int)
+        case key(key: String, mapped: String?, modifiers: XCUIElement.KeyModifierFlags, count: Int)
     }
 
     func handleHealth() -> HttpResponse {
@@ -759,18 +759,24 @@ final class XcuiActions {
         guard let key = json["key"] as? String, !key.isEmpty, key.utf8.count <= Self.maxKeyLength else {
             return .failure(ValidationError(message: "missing or invalid key"))
         }
-        let modifiers = (json["modifiers"] as? [String]) ?? []
-        if !modifiers.isEmpty {
-            return .failure(ValidationError(message: "keyboard modifiers are not supported on iOS Simulator"))
+        var modifiers: XCUIElement.KeyModifierFlags = []
+        for name in (json["modifiers"] as? [String]) ?? [] {
+            guard let flag = mapKeyModifier(name) else {
+                return .failure(ValidationError(message: "unsupported key modifier: \(name)"))
+            }
+            modifiers.insert(flag)
         }
         let count = max(1, min(100, intValue(json["count"]) ?? 1))
         if key.lowercased() == "home" {
-            return .success(.key(key: key, mapped: nil, count: count))
+            if !modifiers.isEmpty {
+                return .failure(ValidationError(message: "the Home button takes no key modifiers"))
+            }
+            return .success(.key(key: key, mapped: nil, modifiers: [], count: count))
         }
         guard let mapped = mapKeyboardKey(key) else {
             return .failure(ValidationError(message: "unsupported key: \(key)"))
         }
-        return .success(.key(key: key, mapped: mapped, count: count))
+        return .success(.key(key: key, mapped: mapped, modifiers: modifiers, count: count))
     }
 
     private enum ActionOutcome {
@@ -848,7 +854,7 @@ final class XcuiActions {
                 return .noKeyboardFocus
             }
 
-        case .key(let key, let mapped, let count):
+        case .key(let key, let mapped, let modifiers, let count):
             if key.lowercased() == "home" {
                 for _ in 0..<count {
                     XCUIDevice.shared.press(.home)
@@ -856,7 +862,12 @@ final class XcuiActions {
             } else if let mapped {
                 let app = XCUIApplication(bundleIdentifier: appId)
                 for _ in 0..<count {
-                    app.typeText(mapped)
+                    if modifiers.isEmpty {
+                        app.typeText(mapped)
+                    } else {
+                        // Comes from a hardware keyboard, so that the app sees a shortcut.
+                        app.typeKey(mapped, modifierFlags: modifiers)
+                    }
                 }
             }
             return .done(hadSoftwareKeyboard: nil)
@@ -1326,6 +1337,16 @@ final class XcuiActions {
                     }
                 }
             }
+        }
+    }
+
+    private func mapKeyModifier(_ name: String) -> XCUIElement.KeyModifierFlags? {
+        switch name.lowercased() {
+        case "command": return .command
+        case "control": return .control
+        case "option": return .option
+        case "shift": return .shift
+        default: return nil
         }
     }
 

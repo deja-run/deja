@@ -15,7 +15,7 @@ use deja_core::{
 };
 use deja_driver_android::validate_package_id;
 use deja_driver_ios::validate_bundle_id;
-use deja_driver_web::validate_loopback_http_url;
+use deja_driver_web::{validate_http_url, validate_loopback_http_url};
 use deja_flow::{
     FlowFrontmatter, FlowParseError, Suite, SuiteOptions, WorkspaceConfig, closure_env,
     find_unsupported_step, matching_flow_files, parse_flow, static_app_id,
@@ -31,7 +31,10 @@ use crate::commands::manifest::{
     escape_unsafe_chars, has_unsafe_control_or_bidi_char, is_unsafe_control_or_bidi_char,
     posix_single_quote,
 };
-use crate::config::{CommandCapability, LoadConfigOptions, parse_config};
+use crate::config::{
+    ALLOW_REMOTE_URL_ENV, CommandCapability, DEVICE_PROFILE_ENV, LoadConfigOptions, is_truthy_env,
+    parse_config,
+};
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
     ensure_confined_parent_dir, read_to_string_nofollow_bounded,
@@ -243,7 +246,9 @@ fn init(
     let flow_ids = rank_app_ids(found.as_ref());
     let detected = detect_platforms(&root);
     let platform = choose_platform(args, &detected, &flow_ids, &mut notes);
-    let (app_id, app_id_source) = choose_app_id(args, platform, &flow_ids, &mut notes)?;
+    let allow_remote_url = is_truthy_env(&deps.env, ALLOW_REMOTE_URL_ENV);
+    let (app_id, app_id_source) =
+        choose_app_id(args, platform, &flow_ids, allow_remote_url, &mut notes)?;
 
     let flows_dir = found
         .as_ref()
@@ -251,6 +256,7 @@ fn init(
     let config = render_config(
         platform,
         &app_id,
+        deps.env.get(DEVICE_PROFILE_ENV).map(String::as_str),
         &flows_dir,
         found.as_ref().map(|found| &found.env),
     );
@@ -787,11 +793,15 @@ fn choose_platform(
     Platform::Ios
 }
 
-fn check_app_id(platform: Platform, id: &str) -> std::result::Result<(), String> {
+fn check_app_id(
+    platform: Platform,
+    id: &str,
+    allow_remote_url: bool,
+) -> std::result::Result<(), String> {
     match platform {
         Platform::Ios => validate_bundle_id(id).map(drop).map_err(|e| e.to_string()),
         Platform::Android => validate_package_id(id).map(drop).map_err(|e| e.to_string()),
-        Platform::Web => validate_loopback_http_url(id)
+        Platform::Web => validate_http_url(id, allow_remote_url)
             .map(drop)
             .map_err(|e| e.to_string()),
     }
@@ -802,10 +812,11 @@ fn choose_app_id(
     args: &InitArgs,
     platform: Platform,
     flow_ids: &[String],
+    allow_remote_url: bool,
     notes: &mut Vec<String>,
 ) -> Result<(String, &'static str)> {
     if let Some(ref id) = args.app_id {
-        check_app_id(platform, id).map_err(|err| {
+        check_app_id(platform, id, allow_remote_url).map_err(|err| {
             InitError::new(
                 "INVALID_APP_ID",
                 format!(
@@ -818,7 +829,7 @@ fn choose_app_id(
     }
     if let Some(id) = flow_ids
         .iter()
-        .find(|id| check_app_id(platform, id).is_ok())
+        .find(|id| check_app_id(platform, id, allow_remote_url).is_ok())
     {
         if flow_ids.len() > 1 {
             notes.push(format!(
@@ -833,7 +844,7 @@ fn choose_app_id(
             "no `appId` in the flows works on {}{}",
             platform.as_str(),
             if platform == Platform::Web {
-                ": only loopback URLs, such as http://127.0.0.1:3000, are allowed"
+                ": only loopback URLs, such as http://127.0.0.1:3000, are allowed without `--allow-remote-url`"
             } else {
                 ""
             }
@@ -860,6 +871,7 @@ fn quoted(text: &str) -> String {
 fn render_config(
     platform: Platform,
     app_id: &str,
+    device_profile: Option<&str>,
     flows_dir: &str,
     env: Option<&BTreeMap<String, String>>,
 ) -> String {
@@ -873,12 +885,16 @@ fn render_config(
     if platform == Platform::Web {
         // The only device on the web, so it is the same for everybody. A simulator is not.
         fields.extend([("browser", "chromium"), ("device", "chromium")]);
+        fields.extend(device_profile.map(|profile| ("deviceProfile", profile)));
     }
     fields.extend([("manifest", MANIFEST_FILE), ("flowsDir", flows_dir)]);
     let mut lines: Vec<String> = fields
         .into_iter()
         .map(|(key, value)| format!("  {}: {}", quoted(key), quoted(value)))
         .collect();
+    if platform == Platform::Web && validate_loopback_http_url(app_id).is_err() {
+        lines.push("  \"allowRemoteUrl\": true".to_string());
+    }
     if let Some(env) = env.filter(|env| !env.is_empty()) {
         let env = serde_json::to_string_pretty(env).expect("strings serialize");
         lines.push(format!("  \"env\": {}", env.replace('\n', "\n  ")));

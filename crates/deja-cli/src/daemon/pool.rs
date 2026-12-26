@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use deja_driver_android::server_scoped_serial;
-use deja_driver_web::ScreenSize;
+use deja_driver_web::WebViewport;
 use deja_flow::PlatformDriver;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -114,15 +114,9 @@ fn compute_web_config_hash(ctx: &DriverContext, include_resolved_runtime: bool) 
     hash_str_field(&mut hasher, "device", ctx.device.trim());
     let is_headless = ctx.headless.unwrap_or(true);
     hash_str_field(&mut hasher, "headless", if is_headless { "1" } else { "0" });
-    let normalized_screen = match ctx.screen_size.as_ref() {
-        Some(val) => match ScreenSize::parse(val) {
-            Ok(sz) => format!("{}x{}", sz.width, sz.height),
-            Err(_) => format!("invalid:{val}"),
-        },
-        None => {
-            let def = ScreenSize::default();
-            format!("{}x{}", def.width, def.height)
-        }
+    let normalized_screen = match WebViewport::parse(ctx.screen_size.as_ref()) {
+        Ok(viewport) => viewport.to_value().to_string(),
+        Err(_) => format!("invalid:{:?}", ctx.screen_size),
     };
     hash_str_field(&mut hasher, "screen_size", &normalized_screen);
     hash_str_field(

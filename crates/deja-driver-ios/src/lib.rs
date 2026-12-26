@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod client;
 pub mod crash;
+pub mod devicectl;
 pub mod driver;
 pub mod embed;
 pub mod error;
@@ -28,6 +29,9 @@ pub use client::{
 pub use crash::{
     CrashSearchOptions, MAX_CRASH_REPORT_BYTES, default_crash_report_dir, find_crash_report,
     find_crash_report_with_grace,
+};
+pub use devicectl::{
+    Devicectl, PhysicalDevice, is_physical_udid, parse_devicectl_devices, physical_device_message,
 };
 pub use driver::{
     IosDriver, IosDriverConfig, format_launch_argument_value, hierarchy_node_to_ui_node,

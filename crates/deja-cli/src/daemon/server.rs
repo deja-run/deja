@@ -804,6 +804,10 @@ async fn dispatch_driver_op(
             .hierarchy(&app_id, include_system_ui, known_hash.as_deref(), &cancel)
             .await
             .map(WireDriverValue::Hierarchy),
+        DriverOp::HierarchyWithCss { app_id, css } => driver
+            .hierarchy_with_css(&app_id, &css, &cancel)
+            .await
+            .map(WireDriverValue::Hierarchy),
         DriverOp::TapPoint { app_id, point } => driver
             .tap_point(&app_id, point, &cancel)
             .await

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use deja_core::{StaleBuildPolicy, validate_forbidden_values};
 use deja_driver_android::validate_serial;
-use deja_driver_ios::validate_udid;
-use deja_driver_web::{ScreenSize, validate_loopback_http_url};
+use deja_driver_ios::{IosDriverError, validate_udid};
+use deja_driver_web::{ScreenSize, WebViewport, validate_http_url};
 use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,7 +142,10 @@ pub struct LoadedConfig {
     /// Optional headless flag (web).
     pub headless: Option<bool>,
     /// Optional screen size setting (web).
+    /// On web, also the emulated device and whether other sites are allowed: see [`WebViewport`].
     pub screen_size: Option<Value>,
+    /// Whether web flows may open sites that are not on this computer.
+    pub allow_remote_url: bool,
     /// Optional semantic lookup settings.
     pub semantic: Option<SemanticConfig>,
     /// Optional MCP settings.
@@ -213,6 +216,11 @@ pub struct LoadConfigOptions<'a> {
     pub build_override: Option<&'a Path>,
     pub env: &'a BTreeMap<String, String>,
 }
+
+/// Set by `--device-profile`.
+pub(crate) const DEVICE_PROFILE_ENV: &str = "DEJA_DEVICE_PROFILE";
+/// Set by `--allow-remote-url`.
+pub(crate) const ALLOW_REMOTE_URL_ENV: &str = "DEJA_ALLOW_REMOTE_URL";
 
 /// Load and validate `deja.config.json` according to `opts.capability` (`DEJA-47`, `DEJA-48`).
 pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigError> {
@@ -326,11 +334,27 @@ pub fn parse_config(
 
     // `appId`
     let app_id = req_non_empty_string(obj, "appId")?;
+    // Only `parse_web_viewport` reads the web settings; here they decide which sites are allowed.
+    let web_viewport = if platform == "web" {
+        parse_web_viewport(obj, opts.env)?
+    } else {
+        if opts.env.contains_key(DEVICE_PROFILE_ENV) || opts.env.contains_key(ALLOW_REMOTE_URL_ENV)
+        {
+            warnings.push(format!(
+                "a device profile and remote URLs only apply to platform \"web\", not to {platform:?}"
+            ));
+        }
+        None
+    };
+    let allow_remote_url = web_viewport
+        .as_ref()
+        .is_some_and(|viewport| viewport.allow_remote_url);
     if platform == "web"
-        && let Err(err) = validate_loopback_http_url(&app_id)
+        && let Err(err) = validate_http_url(&app_id, allow_remote_url)
     {
         return Err(ConfigError(format!(
-            "web `appId` must be a loopback http:// or https:// URL (got {app_id:?}): {err}"
+            "web `appId` must be a {}http:// or https:// URL (got {app_id:?}): {err}",
+            if allow_remote_url { "" } else { "loopback " }
         )));
     }
 
@@ -664,12 +688,10 @@ pub fn parse_config(
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err(ConfigError("`headless` must be a boolean".to_string())),
     };
-    let screen_size = obj.get("screenSize").filter(|v| !v.is_null()).cloned();
-    if platform == "web"
-        && let Some(ref sz) = screen_size
-    {
-        ScreenSize::parse(sz).map_err(|err| ConfigError(format!("invalid `screenSize`: {err}")))?;
-    }
+    let screen_size = match web_viewport {
+        Some(viewport) => Some(viewport.to_value()),
+        None => obj.get("screenSize").filter(|v| !v.is_null()).cloned(),
+    };
     let semantic = match obj.get("semantic") {
         None | Some(Value::Null) => None,
         Some(val) => Some(
@@ -761,9 +783,15 @@ pub fn parse_config(
                 && platform == "ios"
                 && let Some(ref udid) = device
             {
-                let _ = validate_udid(udid).map_err(|err| {
-                    ConfigError(format!("invalid iOS simulator UDID {udid:?}: {err}"))
-                })?;
+                match validate_udid(udid) {
+                    // The checks of `deja doctor` explain what a physical device needs.
+                    Ok(_) | Err(IosDriverError::PhysicalDevice(_)) => {}
+                    Err(err) => {
+                        return Err(ConfigError(format!(
+                            "invalid iOS simulator UDID {udid:?}: {err}"
+                        )));
+                    }
+                }
             }
             if opts.capability == CommandCapability::Doctor
                 && platform == "android"
@@ -816,9 +844,12 @@ pub fn parse_config(
             };
             if platform == "ios" {
                 let _ = validate_udid(dev).map_err(|err| {
-                    ConfigError(format!(
-                        "iOS `device` must be an explicit simulator UDID (got {dev:?}): {err}"
-                    ))
+                    ConfigError(match err {
+                        IosDriverError::PhysicalDevice(message) => message,
+                        err => format!(
+                            "iOS `device` must be an explicit simulator UDID (got {dev:?}): {err}"
+                        ),
+                    })
                 })?;
             } else if platform == "android" {
                 let _ = validate_serial(dev).map_err(|err| {
@@ -870,6 +901,7 @@ pub fn parse_config(
         stale_build,
         headless,
         screen_size,
+        allow_remote_url,
         semantic,
         mcp,
         affected_sources,
@@ -885,7 +917,43 @@ pub fn parse_config(
 }
 
 /// Returns `true` when `key` is set to `1`, `true`, or `yes` (case-insensitive).
-fn is_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
+/// The window and the emulated device of a web config: `deviceProfile` first, then what the single
+/// settings change about it. `None` if only `screenSize` or nothing is set, which then stays as it is.
+fn parse_web_viewport(
+    obj: &serde_json::Map<String, Value>,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<WebViewport>, ConfigError> {
+    let size = obj
+        .get("screenSize")
+        .filter(|value| !value.is_null())
+        .map(ScreenSize::parse)
+        .transpose()
+        .map_err(|err| ConfigError(format!("invalid `screenSize`: {err}")))?;
+    let profile = match env.get(DEVICE_PROFILE_ENV) {
+        Some(name) => Some(name.clone()),
+        None => opt_non_empty_string(obj, "deviceProfile")?,
+    };
+    let mut viewport = match profile {
+        Some(name) => WebViewport::profile(&name)
+            .map_err(|err| ConfigError(format!("invalid `deviceProfile`: {err}")))?,
+        None => WebViewport::default(),
+    };
+    if let Some(size) = size {
+        viewport.screen_size = size;
+    }
+    viewport
+        .apply(&mut obj.clone())
+        .map_err(|err| ConfigError(err.to_string()))?;
+    viewport.allow_remote_url |= is_truthy_env(env, ALLOW_REMOTE_URL_ENV);
+    let is_plain = viewport
+        == WebViewport {
+            screen_size: viewport.screen_size,
+            ..WebViewport::default()
+        };
+    Ok((!is_plain).then_some(viewport))
+}
+
+pub(crate) fn is_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
     env.get(key).is_some_and(|raw| {
         let trimmed = raw.trim();
         trimmed == "1"
@@ -1416,6 +1484,95 @@ mod tests {
         .expect_err("maestro.executable must fail closed");
         assert!(err.to_string().contains("no longer supported"));
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn web_config_emulates_devices_and_opts_in_to_remote_urls() {
+        let ws = temp_ws("web-emulation");
+        fs::create_dir_all(ws.join("public")).unwrap();
+        let cfg = ws.join("deja.config.json");
+        let load = |platform: &str, app_id: &str, extra: &str, env: &[(&str, &str)]| {
+            let device = if platform == "web" {
+                "chromium"
+            } else {
+                "emulator-5554"
+            };
+            fs::write(
+                &cfg,
+                format!(
+                    r#"{{"platform":"{platform}","appId":"{app_id}","adapter":"maestro-web/v1","browser":"chromium","device":"{device}","buildPath":"public"{extra}}}"#
+                ),
+            )
+            .unwrap();
+            let env = env
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            load_config(&LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: Some(&cfg),
+                capability: CommandCapability::Static,
+                device_override: None,
+                build_override: None,
+                env: &env,
+            })
+        };
+        let (local, remote) = ("http://127.0.0.1:4174", "https://staging.example.com");
+        let viewport = |config: &LoadedConfig| {
+            WebViewport::parse(config.screen_size.as_ref()).expect("a valid viewport")
+        };
+
+        // Without the new settings, everything stays as the user wrote it.
+        let plain = load("web", local, r#","screenSize":"1440x900""#, &[]).unwrap();
+        assert_eq!(plain.screen_size, Some(serde_json::json!("1440x900")));
+        assert!(!plain.allow_remote_url);
+        assert_eq!(load("web", local, "", &[]).unwrap().screen_size, None);
+
+        let phone = load("web", local, r#","deviceProfile":"iphone-15""#, &[]).unwrap();
+        assert_eq!(viewport(&phone), WebViewport::profile("iphone-15").unwrap());
+        // The flag wins over the profile of the config, and single settings over both.
+        let mixed = load(
+            "web",
+            local,
+            r#","deviceProfile":"iphone-15","screenSize":"400x800","deviceScaleFactor":2,"userAgent":"T""#,
+            &[(DEVICE_PROFILE_ENV, "pixel-8")],
+        )
+        .unwrap();
+        let mixed = viewport(&mixed);
+        assert_eq!(mixed.runtime_suffix(true), {
+            let mut expected = WebViewport::profile("pixel-8").unwrap();
+            expected.screen_size = ScreenSize::new(400, 800).unwrap();
+            expected.emulation.device_scale_factor = 2.0;
+            expected.emulation.user_agent = Some("T".to_string());
+            expected.runtime_suffix(true)
+        });
+        let single = load("web", local, r#","mobile":true"#, &[]).unwrap();
+        assert!(viewport(&single).emulation.has_touch);
+
+        let refused = load("web", remote, "", &[]).unwrap_err().to_string();
+        assert!(refused.contains("--allow-remote-url"), "{refused}");
+        for (extra, env) in [
+            (r#","allowRemoteUrl":true"#, &[][..]),
+            ("", &[(ALLOW_REMOTE_URL_ENV, "1")]),
+        ] {
+            let allowed = load("web", remote, extra, env).unwrap();
+            assert!(allowed.allow_remote_url);
+            assert!(viewport(&allowed).allow_remote_url);
+        }
+
+        for (extra, name) in [
+            (r#","deviceProfile":"nokia""#, "deviceProfile"),
+            (r#","mobile":"yes""#, "mobile"),
+            (r#","deviceScaleFactor":-1"#, "deviceScaleFactor"),
+            (r#","allowRemoteUrl":"yes""#, "allowRemoteUrl"),
+        ] {
+            let err = load("web", local, extra, &[]).unwrap_err().to_string();
+            assert!(err.contains(name), "{err}");
+        }
+
+        let android = load("android", "a.b", "", &[(DEVICE_PROFILE_ENV, "ipad")]).unwrap();
+        assert!(android.warnings.iter().any(|w| w.contains("only apply")));
         let _ = fs::remove_dir_all(&ws);
     }
 

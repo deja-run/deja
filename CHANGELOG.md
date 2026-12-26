@@ -31,6 +31,13 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
 - Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
 - `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
+- Selectors: `css` (Web only), `width`, `height` and `tolerance`, and `traits` such as `button`, `header`, `search-field` or `disabled`.
+- Scripts: `faker` makes test data, the same each time after `faker.seed(n)`. `multipartForm` in `http.post`, `http.put` and `http.request` uploads fields and files from the workspace.
+- Web: `--device-profile iphone-15`, `pixel-8` or `ipad` emulates a phone or tablet. In the config, `deviceProfile`, `mobile`, `deviceScaleFactor`, `hasTouch` and `userAgent` do the same.
+- Web: `--allow-remote-url` or `allowRemoteUrl: true` lets flows open sites that are not on this computer, such as a staging server. Without it, only loopback URLs work, as before. Such runs use no checkpoints, and `deja gate` only accepts them with the same setting.
+- iOS: `back` and `pressKey: Back` tap the back button or swipe from the left edge. `openLink` accepts `autoVerify: true`, confirms the system's question and waits for the app.
+- Key shortcuts can be written as `pressKey: cmd+a`. Key modifiers now work on iOS too.
+- `deja doctor` lists connected iPhones and iPads. If you target one, Déjà explains what physical devices still need, instead of calling it an invalid simulator.
 
 ### Changed
 
@@ -38,6 +45,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- Web: if the first Chromium that Déjà finds does not start, it tries the next one, and records the version of the one that runs. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
 - A goal with a line break, U+0085 or another control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
 - The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
 - Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.

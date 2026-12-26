@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{Result, WebDriverError};
 use crate::input::{ScreenSize, validate_loopback_ws_url};
@@ -134,6 +134,134 @@ pub(crate) async fn discover_working_chromium_with_cwd_and_fallbacks(
     }
     Err(WebDriverError::ChromiumNotFound(format!(
         "no working Chromium executable found ({})",
+        failures.join("; ")
+    )))
+}
+
+/// The version of the browser that a [`crate::WebDriver`] with this environment starts.
+///
+/// If browsers of different versions are installed, this starts them in order, without a window, until
+/// one runs: the version that a browser prints does not show whether it starts. Otherwise nothing is
+/// started. Pass the result to [`crate::WebDriverConfig::with_browser_version`], so that no other one
+/// runs in the end.
+pub async fn resolve_browser_version(
+    env: &BTreeMap<String, String>,
+    startup_timeout: Duration,
+    temp_dir: Option<PathBuf>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let options = BrowserLaunchOptions {
+        executable: PathBuf::new(),
+        headless: true,
+        screen_size: ScreenSize::default(),
+        startup_timeout,
+        env: env.clone(),
+        isolate_network: true,
+        trusted_spki: None,
+        temp_dir,
+    };
+    resolve_browser_version_with_fallbacks(env, OS_CHROMIUM_FALLBACKS, options, cancel).await
+}
+
+pub(crate) async fn resolve_browser_version_with_fallbacks(
+    env: &BTreeMap<String, String>,
+    os_fallbacks: &[&str],
+    options: BrowserLaunchOptions,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let (first, version) =
+        discover_working_chromium_with_cwd_and_fallbacks(env, None, os_fallbacks, cancel).await?;
+    let (candidates, _) =
+        discover_chromium_candidates_with_cwd_and_fallbacks(env, None, os_fallbacks)?;
+    for candidate in candidates.iter().filter(|candidate| **candidate != first) {
+        match probe_chromium_version(candidate, cancel).await {
+            Ok(other) if other != version => {
+                let (mut browser, version) =
+                    launch_first_working_with_fallbacks(env, os_fallbacks, None, options, cancel)
+                        .await?;
+                browser.terminate_now().await;
+                return Ok(version);
+            }
+            Err(WebDriverError::Cancelled) => return Err(WebDriverError::Cancelled),
+            _ => {}
+        }
+    }
+    Ok(version)
+}
+
+/// Starts the first installed browser that runs, in the order of [`discover_working_chromium`], and
+/// returns it with its version. One can have a version and still not start, for example where the system
+/// denies it its sandbox. With `expected_version`, browsers of other versions are left out.
+///
+/// An explicit `DEJA_CHROME` or `CHROME_PATH` is the only candidate.
+pub(crate) async fn launch_first_working(
+    env: &BTreeMap<String, String>,
+    expected_version: Option<&str>,
+    options: BrowserLaunchOptions,
+    cancel: &CancellationToken,
+) -> Result<(ManagedBrowser, String)> {
+    launch_first_working_with_fallbacks(
+        env,
+        OS_CHROMIUM_FALLBACKS,
+        expected_version,
+        options,
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn launch_first_working_with_fallbacks(
+    env: &BTreeMap<String, String>,
+    os_fallbacks: &[&str],
+    expected_version: Option<&str>,
+    mut options: BrowserLaunchOptions,
+    cancel: &CancellationToken,
+) -> Result<(ManagedBrowser, String)> {
+    let (candidates, _) =
+        discover_chromium_candidates_with_cwd_and_fallbacks(env, None, os_fallbacks)?;
+    let mut failures = Vec::new();
+    for candidate in candidates {
+        options.executable.clone_from(&candidate);
+        let launched = async {
+            let version = probe_chromium_version(&candidate, cancel).await?;
+            if expected_version.is_some_and(|expected| expected != version) {
+                return Ok(None);
+            }
+            let browser = ManagedBrowser::launch(&options, cancel).await?;
+            Ok(Some((browser, version)))
+        }
+        .await;
+        match launched {
+            Ok(None) => {
+                debug!(path = %candidate.display(), "this browser has another version than the run");
+            }
+            Ok(Some(browser)) => {
+                if !failures.is_empty() {
+                    warn!(path = %candidate.display(), "using this browser, because the first one did not start");
+                }
+                return Ok(browser);
+            }
+            Err(WebDriverError::Cancelled) => return Err(WebDriverError::Cancelled),
+            Err(err) => {
+                warn!(path = %candidate.display(), error = %err, "this browser does not start");
+                failures.push((candidate, err));
+            }
+        }
+    }
+    if let (Some(expected), true) = (expected_version, failures.is_empty()) {
+        return Err(WebDriverError::ChromiumNotFound(format!(
+            "version {expected}, which this run started with, is not installed any more"
+        )));
+    }
+    if failures.len() == 1 {
+        return Err(failures.remove(0).1);
+    }
+    let failures: Vec<String> = failures
+        .iter()
+        .map(|(candidate, err)| format!("{}: {err}", candidate.display()))
+        .collect();
+    Err(WebDriverError::ChromiumNotFound(format!(
+        "none of the installed browsers starts ({})",
         failures.join("; ")
     )))
 }
