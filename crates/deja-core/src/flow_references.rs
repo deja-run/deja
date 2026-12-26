@@ -1,4 +1,7 @@
-//! Discover every external file referenced by a Maestro YAML flow (`runFlow`, `retry`, `runScript`, `addMedia`).
+//! Discover every external file referenced by a Maestro YAML flow (`runFlow`, `retry`, `runScript`, `addMedia`,
+//! `assertScreenshot`).
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +37,7 @@ pub enum FlowReferenceCommand {
     Retry,
     RunScript,
     AddMedia,
+    AssertScreenshot,
 }
 
 /// A file reference discovered in a Maestro YAML flow.
@@ -45,7 +49,18 @@ pub struct FlowReference {
     pub path: String,
 }
 
-const UNSUPPORTED_FILE_COMMANDS: &[&str] = &["assertScreenshot"];
+/// The file a `takeScreenshot` or `assertScreenshot` path names: `.png` is appended, as in Maestro, unless
+/// the path already ends in it (in any case). Another extension is part of the name: `home.v2` is
+/// `home.v2.png`.
+#[must_use]
+pub fn screenshot_file_path(path: &str) -> Cow<'_, str> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".png") {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(format!("{path}.png"))
+    }
+}
 
 fn reference_path(kind: &str, value: Option<&YamlValue>) -> Result<String, CoreError> {
     match value {
@@ -108,10 +123,17 @@ fn visit_references(node: &YamlValue, found: &mut Vec<FlowReference>) -> Result<
         }
         YamlValue::Map(entries) => {
             for (key, value) in entries {
-                if UNSUPPORTED_FILE_COMMANDS.contains(&key.as_str()) {
-                    return Err(CoreError::FlowFileCommand(format!(
-                        "{key} reads a reference image that Déjà does not store or hash, so a stored or manifest flow cannot use it"
-                    )));
+                if key == "assertScreenshot" {
+                    let path = match value {
+                        YamlValue::Map(_) => value.get("path"),
+                        other => Some(other),
+                    };
+                    found.push(FlowReference {
+                        kind: FlowReferenceKind::Media,
+                        command: FlowReferenceCommand::AssertScreenshot,
+                        path: screenshot_file_path(&reference_path(key, path)?).into_owned(),
+                    });
+                    continue;
                 }
                 if key == "addMedia" {
                     for path in media_paths(value)? {

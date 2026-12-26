@@ -966,6 +966,33 @@ fn root_with(steps: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_prefix_that_compares_screenshots_always_runs() {
+    let login = LOGIN_PLAIN.to_string()
+        + "- repeat:\n    times: 1\n    commands:\n      - assertScreenshot:\n          path: home.png\n          optional: true\n";
+    let fx = Fixture::new(&root_with("- inputText: after\n"), &login);
+    fs::write(fx.ws.0.join("home.png"), PNG).expect("baseline");
+    let outcome = fx.run(&AppModel::new(), true).await;
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    let reason = report(&outcome).reason.clone().unwrap_or_default();
+    assert!(reason.contains("screenshots"), "{reason}");
+
+    // Also in `onFlowStart`, directly and in a file.
+    let compare = "- assertScreenshot: home.png\n";
+    let run_file = format!("{CLEAN_LAUNCH}- runFlow: login.yaml\n");
+    for (hooks, login) in [
+        (format!("{CLEAN_LAUNCH}{compare}"), LOGIN_PLAIN.to_string()),
+        (run_file, format!("{LOGIN_PLAIN}{compare}")),
+    ] {
+        let fx = Fixture::new(&root_with_hooks(&hooks, REST), &login);
+        fs::write(fx.ws.0.join("home.png"), PNG).expect("baseline");
+        let outcome = fx.run(&AppModel::new(), true).await;
+        assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+        let reason = self::reason(&outcome);
+        assert!(reason.contains("screenshots"), "{reason}");
+    }
+}
+
+#[tokio::test]
 async fn screenshots_are_written_in_order() {
     let root = root_with("- takeScreenshot: shots/home\n- takeScreenshot: again\n");
     let fx = Fixture::new(&root, LOGIN_PLAIN);

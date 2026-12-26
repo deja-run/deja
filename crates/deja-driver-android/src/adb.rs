@@ -84,7 +84,8 @@ pub fn device_lock_key(transport_serial: &str, hardware_serial: Option<&str>) ->
 /// A shell command that runs `command` only on the device with the [`device_lock_key`] `lock_key`, and fails on
 /// any other. A TCP address can belong to another phone by now, and only the device itself can check that
 /// without a gap. The other keys always name the same device.
-pub(crate) fn only_on_device(lock_key: &str, command: &str) -> String {
+#[must_use]
+pub fn only_on_device(lock_key: &str, command: &str) -> String {
     match lock_key.strip_prefix("hw-") {
         Some(hardware_serial) => format!(
             "[ \"$(getprop ro.serialno)\" = {} ] && {{ {command}; }}",

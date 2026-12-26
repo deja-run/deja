@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::{CrashSignalSource, LaunchArgumentValue};
 use deja_flow::{
-    ActAction, ActPayload, DeviceOrientation, DriverCapability, DriverError, GeoPoint, KeyPress,
-    LaunchOptions, ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiPoint,
+    ActAction, ActPayload, ColorScheme, DeviceOrientation, DriverCapability, DriverError, GeoPoint,
+    KeyPress, LaunchOptions, ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams,
+    UiPoint,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -969,6 +970,65 @@ async fn location_and_orientation_last_for_the_flow() {
         Err(DriverError::Unsupported(_))
     ));
     driver.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_color_scheme_is_on_every_page_until_it_is_reset() {
+    for disable_animations in [true, false] {
+        let handler = standard_mock_handler(
+            Arc::new(StdMutex::new(sample_dom_snapshot(false))),
+            Arc::new(StdMutex::new(None)),
+        );
+        let server = MockCdpServer::start(handler).await;
+        let config = WebDriverConfig::new().with_disable_animations(disable_animations);
+        let driver = WebDriver::with_cdp_url_for_tests(config, server.ws_url.clone());
+        let cancel = CancellationToken::new();
+        let app = "http://127.0.0.1:4174";
+        // The session of the last call, and the features it leaves set.
+        let last = || {
+            let call = server
+                .calls()
+                .into_iter()
+                .rfind(|call| call.method == "Emulation.setEmulatedMedia")
+                .expect("a call");
+            (call.session_id.unwrap(), call.params["features"].clone())
+        };
+        let features = |scheme: Option<&str>| {
+            let motion = json!({ "name": "prefers-reduced-motion", "value": "reduce" });
+            let scheme = scheme.map(|s| json!({ "name": "prefers-color-scheme", "value": s }));
+            let all = disable_animations
+                .then_some(motion)
+                .into_iter()
+                .chain(scheme);
+            Value::Array(all.collect())
+        };
+
+        driver.ensure_session(&cancel).await.unwrap();
+        let light = Some(ColorScheme::Light);
+        driver.set_color_scheme(light, &cancel).await.unwrap();
+        assert_eq!(last(), ("sess-1".to_string(), features(Some("light"))));
+        let dark = Some(ColorScheme::Dark);
+        driver.set_color_scheme(dark, &cancel).await.unwrap();
+        assert_eq!(last(), ("sess-1".to_string(), features(Some("dark"))));
+
+        // A restarted app, a cleared one and the next flow all get a new page.
+        driver.stop_app(app, &cancel).await.unwrap();
+        assert_eq!(last(), ("sess-2".to_string(), features(Some("dark"))));
+        driver.clear_state(app, &cancel).await.unwrap();
+        assert_eq!(last(), ("sess-3".to_string(), features(Some("dark"))));
+        driver
+            .launch_app(app, &LaunchOptions::default(), &cancel)
+            .await
+            .unwrap();
+        driver.ensure_session(&cancel).await.unwrap();
+        let (session, set) = last();
+        assert_ne!(session, "sess-3");
+        assert_eq!(set, features(Some("dark")));
+
+        driver.set_color_scheme(None, &cancel).await.unwrap();
+        assert_eq!(last(), (session, features(None)));
+        driver.shutdown().await.unwrap();
+    }
 }
 
 // ===========================================================================

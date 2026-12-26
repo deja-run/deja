@@ -28,6 +28,7 @@ pub enum DriverCapability {
     Location,
     Orientation,
     AirplaneMode,
+    ColorScheme,
 }
 
 impl DriverCapability {
@@ -50,6 +51,7 @@ impl DriverCapability {
             Self::Location => "location",
             Self::Orientation => "orientation",
             Self::AirplaneMode => "airplane_mode",
+            Self::ColorScheme => "color_scheme",
         }
     }
 }
