@@ -9,6 +9,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
 - [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
 - A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
+- `--https` for `deja test`, `deja run` and `deja net proxy` reads HTTPS with a local CA, so that `--record-net`, `--replay-net` and `--net-fault` work with single HTTPS requests, with the same redaction. Without it, nothing changes. Chromium trusts this CA by its key (`--ignore-certificate-errors-spki-list`) and still checks all other certificates.
+- `deja net ca init`, `path`, `info` and `trust` manage that CA. Its private key stays in `.deja/ca`, readable only by you. `--trust-ca` installs the CA on the iOS simulators of a run.
+- Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
+- Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
+- Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
 
 ### Changed
 

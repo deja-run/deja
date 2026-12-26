@@ -1456,6 +1456,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
             startup_timeout: Duration::from_secs(5),
             env: BTreeMap::new(),
             isolate_network: false,
+            trusted_spki: None,
             temp_dir: None,
         },
         &cancel,
@@ -1528,6 +1529,7 @@ async fn managed_browser_process_group_teardown_and_profile_cleanup() {
                 startup_timeout: Duration::from_secs(5),
                 env: BTreeMap::new(),
                 isolate_network: false,
+                trusted_spki: None,
                 temp_dir: None,
             },
             &cancel,
@@ -1565,6 +1567,7 @@ async fn an_exit_seen_before_the_startup_deadline_is_never_reported_as_a_timeout
         startup_timeout: Duration::from_millis(400),
         env: BTreeMap::new(),
         isolate_network: false,
+        trusted_spki: None,
         temp_dir: None,
     };
     // On a busy computer the script itself can take too long to start, which is a real timeout.
@@ -2780,6 +2783,7 @@ async fn a_configured_temp_dir_holds_the_profile_and_is_the_tmpdir_of_the_browse
             startup_timeout: Duration::from_secs(5),
             env: BTreeMap::new(),
             isolate_network: false,
+            trusted_spki: None,
             temp_dir: Some(temp_dir.clone()),
         },
         &CancellationToken::new(),
@@ -2809,7 +2813,7 @@ async fn with_a_proxy_the_browser_itself_has_no_network() {
             args_file.display()
         ),
     );
-    for isolate_network in [false, true] {
+    for (isolate_network, trusted_spki) in [(false, None), (true, None), (true, Some("c3BraQ=="))] {
         let mut browser = ManagedBrowser::launch(
             &BrowserLaunchOptions {
                 executable: fake_chrome.clone(),
@@ -2818,6 +2822,7 @@ async fn with_a_proxy_the_browser_itself_has_no_network() {
                 startup_timeout: Duration::from_secs(5),
                 env: BTreeMap::new(),
                 isolate_network,
+                trusted_spki: trusted_spki.map(ToString::to_string),
                 temp_dir: None,
             },
             &CancellationToken::new(),
@@ -2836,6 +2841,17 @@ async fn with_a_proxy_the_browser_itself_has_no_network() {
                 "{arg}"
             );
         }
+        // Never the flags that accept every certificate.
+        let certificate_flags: Vec<&str> = args
+            .lines()
+            .filter(|line| line.contains("certificate"))
+            .collect();
+        assert_eq!(
+            certificate_flags,
+            trusted_spki.map_or(vec![], |_| vec![
+                "--ignore-certificate-errors-spki-list=c3BraQ=="
+            ])
+        );
     }
 }
 
