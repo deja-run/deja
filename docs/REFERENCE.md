@@ -395,7 +395,7 @@ the device does not let the agent read it, `pasteText` still types what the flow
 
 | Command | iOS Simulator | Android | Web |
 | --- | --- | --- | --- |
-| `setLocation`, `travel` | The simulator keeps the last location after the run. | An emulator keeps the last location after the run. Other devices need Android 12 or later, and get test locations until the session ends. | For this flow only. Pages may read the location without asking. |
+| `setLocation`, `travel` | The simulator keeps the last location after the run. | An emulator keeps the last location after the run. Other devices need Android 12 or later, and get test locations until the session ends. The step fails if another app already sets one. | For this flow only. Pages may read the location without asking. |
 | `setOrientation` | The simulator stays turned after the run. The app must support the orientation. | Turns automatic rotation off until the session ends. An app that does not support the orientation stays as it is, and the step still passes. | Swaps the width and height of the page, for this flow only. |
 | `openBrowser` | Opens an `http` or `https` URL in the default browser. | Opens it in the default browser. | Opens it in the same page. Only loopback addresses work, as with `openLink`. |
 | `setAirplaneMode`, `toggleAirplaneMode` | Not supported: the step fails. | Until the session ends. Needs Android 11 or later, or root access. | Not supported: the step fails. |

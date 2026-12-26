@@ -141,7 +141,6 @@ struct LiveSession {
     instrumentation: ManagedInstrumentation,
     forward: AdbForwardGuard,
     animation_guard: Option<AnimationScaleGuard>,
-    _device_lock: DeviceLockGuard,
 }
 
 impl LiveSession {
@@ -152,7 +151,6 @@ impl LiveSession {
         if let Some(mut anim) = self.animation_guard.take() {
             anim.restore().await;
         }
-        // `_device_lock` drops last, after instrumentation, port forward, and animation restore complete.
     }
 }
 
@@ -216,8 +214,23 @@ async fn teardown_session(taken: SessionState) {
     }
 }
 
+/// Releases the device lock at the end, unless a session or a setting that still has to be put back needs
+/// it. Only used while `lifecycle` is locked.
+struct DeviceLockScope<'a> {
+    driver: &'a AndroidDriver,
+}
+
+impl Drop for DeviceLockScope<'_> {
+    fn drop(&mut self) {
+        let has_session = self.driver.lock_session().handle().is_some();
+        if !has_session && !self.driver.device_state.needs_restore() {
+            *self.driver.device_lock_slot() = None;
+        }
+    }
+}
+
 struct DeviceOwnershipLease<'a> {
-    _temp_lock: Option<DeviceLockGuard>,
+    _temp_lock: Option<DeviceLockScope<'a>>,
     _lifecycle: tokio::sync::MutexGuard<'a, ()>,
 }
 
@@ -240,7 +253,10 @@ pub struct AndroidDriver {
     installed_agent_sha: StdMutex<Option<String>>,
     resolved_lock_key: StdMutex<Option<String>>,
     device_clock_offset_ms: StdMutex<Option<i64>>,
+    /// Must only be changed and restored while `device_lock` is held.
     device_state: DeviceState,
+    /// Held during a session, and after it until `device_state` is restored. See [`DeviceLockScope`].
+    device_lock: StdMutex<Option<DeviceLockGuard>>,
     #[cfg(test)]
     device_locks_dir: Option<PathBuf>,
 }
@@ -270,6 +286,7 @@ impl AndroidDriver {
             resolved_lock_key: StdMutex::new(None),
             device_clock_offset_ms: StdMutex::new(None),
             device_state: DeviceState::default(),
+            device_lock: StdMutex::new(None),
             #[cfg(test)]
             device_locks_dir: None,
         })
@@ -351,6 +368,19 @@ impl AndroidDriver {
         let guard = acquire_device_lock(lock_key, &self.config.env)?;
         guard.record_holder(&self.scoped_serial());
         Ok(guard)
+    }
+
+    fn device_lock_slot(&self) -> StdMutexGuard<'_, Option<DeviceLockGuard>> {
+        self.device_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Takes the device lock, or keeps the one that an unfinished cleanup still holds.
+    fn hold_device_lock(&self, lock_key: &str) -> Result<DeviceLockScope<'_>> {
+        let mut slot = self.device_lock_slot();
+        if slot.is_none() {
+            *slot = Some(self.acquire_device_lock_for_key(lock_key)?);
+        }
+        Ok(DeviceLockScope { driver: self })
     }
 
     fn scoped_serial(&self) -> String {
@@ -625,8 +655,8 @@ impl AndroidDriver {
             .unwrap_or_else(|p| p.into_inner()) = Some(lock_key.clone());
 
         // 2. Exclusive per-device advisory lock (`O_NOFOLLOW`) keyed by physical identity.
-        let device_lock = self
-            .acquire_device_lock_for_key(&lock_key)
+        let _device_lock = self
+            .hold_device_lock(&lock_key)
             .map_err(|err| map_android_err("ensure_session", err))?;
 
         // 2b. Sample device-vs-host wall clock offset (best-effort) for crash logcat windowing.
@@ -766,10 +796,6 @@ impl AndroidDriver {
             client: client.clone(),
             dirty: Arc::clone(&dirty),
         };
-        self.agent_pid.store(health.pid, Ordering::SeqCst);
-        self.attach_count.fetch_add(1, Ordering::SeqCst);
-        self.reset_tree_busy();
-
         info!(
             serial = %self.serial,
             host_port = forward.host_port(),
@@ -785,19 +811,25 @@ impl AndroidDriver {
             instrumentation,
             forward,
             animation_guard,
-            _device_lock: device_lock,
         };
+
+        // 10. Set again what the flow had set before the last session broke. Other callers use a session
+        //     as soon as it is published, so it must be complete by then.
+        if let Err(err) = self.device_state.reapply(&adb, &self.serial, cancel).await {
+            self.restore_device_state().await;
+            live.shutdown().await;
+            return Err(map_android_err("restore_device_settings", err));
+        }
+
+        self.agent_pid.store(health.pid, Ordering::SeqCst);
+        self.attach_count.fetch_add(1, Ordering::SeqCst);
+        self.reset_tree_busy();
         let previous = {
             let mut guard = self.lock_session();
             std::mem::replace(&mut *guard, SessionState::Live(Box::new(live)))
         };
         teardown_session(previous).await;
 
-        if let Err(err) = self.device_state.reapply(&adb, &self.serial, cancel).await {
-            self.invalidate_session_locked(handle.client.base_url())
-                .await;
-            return Err(map_android_err("restore_device_settings", err));
-        }
         Ok(handle)
     }
 
@@ -822,6 +854,7 @@ impl AndroidDriver {
     }
 
     async fn invalidate_session_locked(&self, base_url: &str) {
+        let _device_lock = DeviceLockScope { driver: self };
         let taken = {
             let mut guard = self.lock_session();
             let matches = guard
@@ -843,9 +876,13 @@ impl AndroidDriver {
         }
     }
 
-    /// Must run before the session ends, because the session holds the lock of the device.
+    /// Whether there are settings to put back, and the device is still ours to change.
+    fn can_restore_device_state(&self) -> bool {
+        self.device_state.needs_restore() && self.device_lock_slot().is_some()
+    }
+
     async fn restore_device_state(&self) {
-        if self.device_state.needs_restore()
+        if self.can_restore_device_state()
             && let Ok(adb) = self.resolve_adb()
         {
             self.device_state.restore(&adb, &self.serial).await;
@@ -904,7 +941,7 @@ impl AndroidDriver {
                 .await
                 .map_err(|err| map_android_err(operation, err))?;
             Some(
-                self.acquire_device_lock_for_key(&lock_key)
+                self.hold_device_lock(&lock_key)
                     .map_err(|err| map_android_err(operation, err))?,
             )
         };
@@ -1222,13 +1259,13 @@ impl AndroidDriver {
 
 impl Drop for AndroidDriver {
     fn drop(&mut self) {
-        if self.device_state.needs_restore()
+        if self.can_restore_device_state()
             && let Ok(adb) = self.resolve_adb()
         {
             self.device_state.restore_blocking(&adb, &self.serial);
         }
         // Synchronously drop any live session so instrumentation `-pgid`, `adb forward --remove`,
-        // `AnimationScaleGuard` restoration, and `DeviceLockGuard` release always execute.
+        // and `AnimationScaleGuard` restoration always execute. `device_lock` is released after that.
         let mut guard = self
             .session
             .lock()
@@ -1966,6 +2003,7 @@ impl PlatformDriver for AndroidDriver {
     fn shutdown<'a>(&'a self) -> DriverFuture<'a, ()> {
         Box::pin(async move {
             let _lifecycle = self.lifecycle.lock().await;
+            let _device_lock = DeviceLockScope { driver: self };
             let taken = {
                 let mut guard = self.lock_session();
                 self.agent_pid.store(0, Ordering::SeqCst);
@@ -2555,6 +2593,8 @@ mod tests {
     use super::{AndroidDriver, AndroidDriverConfig, scrub_visible_sample};
     use crate::adb::Adb;
     use crate::client::{AgentClient, token_digest};
+    #[cfg(unix)]
+    use crate::process::acquire_device_lock_in_dir;
     use deja_core::{create_redactor, provider_key_redactor};
     use deja_flow::{
         ActAction, ActPayload, DeviceOrientation, DriverCapability, DriverError, LaunchOptions,
@@ -2753,7 +2793,7 @@ mod tests {
             let bin = dir.join("adb");
             let log = dir.join("log");
             let script = format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *\" get system \"*) echo 1 ;; esac\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *\" settings get \"*) echo 1 ;; *get-current-user) echo 0 ;; esac\n",
                 log.display()
             );
             std::fs::write(&bin, script).unwrap();
@@ -2766,6 +2806,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            *drv.device_lock_slot() = Some(acquire_device_lock_in_dir(&dir, "device").unwrap());
             drv.set_orientation(
                 "com.example.app",
                 DeviceOrientation::LandscapeLeft,
@@ -2774,8 +2815,8 @@ mod tests {
             .await
             .unwrap();
             let restored = [
-                "-s emulator-5554 shell settings put system user_rotation 1",
-                "-s emulator-5554 shell settings put system accelerometer_rotation 1",
+                "-s emulator-5554 shell settings put --user 0 system user_rotation 1",
+                "-s emulator-5554 shell settings put --user 0 system accelerometer_rotation 1",
             ];
             let calls = || std::fs::read_to_string(&log).unwrap();
             assert!(!calls().contains(restored[1]));
@@ -2795,6 +2836,229 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A driver that starts real sessions with a mock `adb` and agent. In `dir`, the file `offline` makes
+    /// `settings` fail, and `block` stops `settings put` of `user_rotation 1`.
+    #[cfg(unix)]
+    struct SessionFixture {
+        dir: std::path::PathBuf,
+        drv: Arc<AndroidDriver>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl SessionFixture {
+        async fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "deja-android-{tag}-{}-{}",
+                std::process::id(),
+                nanos.as_nanos()
+            ));
+            std::fs::create_dir_all(dir.join("locks")).unwrap();
+            let token_file = dir.join("token");
+            let (port, server) = spawn_mock_agent(move |_, path, _| {
+                let token = std::fs::read_to_string(&token_file).unwrap_or_default();
+                let body = match path.as_str() {
+                    "/health" => json!({
+                        "status": "ok",
+                        "agent": "deja-android-agent",
+                        "protocolVersion": 1,
+                        "pid": 777,
+                        "sdkInt": 35,
+                        "tokenDigest": token_digest(&token),
+                    }),
+                    _ => json!({"ok": true}),
+                };
+                (200, body.to_string())
+            })
+            .await;
+            let script = r#"#!/bin/sh
+D="$(dirname "$0")"
+echo "$*" >> "$D/log"
+case "$*" in
+  "devices -l") printf 'List of devices attached\nemulator-5554 device product:p model:m transport_id:1\n' ;;
+  *" forward tcp:0 "*) echo PORT ;;
+  *" install "*) echo Success ;;
+  *" am instrument "*)
+    printf %s "${10}" > "$D/token"
+    echo 'INSTRUMENTATION_STATUS: stream=DEJA_ANDROID_AGENT_READY {"port":7007,"pid":777}'
+    exec sleep 60 ;;
+  *" am get-current-user") echo 0 ;;
+  *" shell settings "*)
+    [ -e "$D/offline" ] && exit 1
+    case "$*" in
+      *" get "*" accelerometer_rotation") echo 1 ;;
+      *" get "*) echo 0 ;;
+      *" user_rotation 1") while [ -e "$D/block" ]; do sleep 0.02; done ;;
+    esac ;;
+esac
+"#;
+            let bin = dir.join("adb");
+            std::fs::write(&bin, script.replace("PORT", &port.to_string())).unwrap();
+            crate::test_executable::make_executable(&bin);
+            let mut config =
+                AndroidDriverConfig::new("emulator-5554").with_disable_animations(false);
+            config.deja_home = Some(dir.join("home"));
+            let mut drv = AndroidDriver::new(config).unwrap();
+            drv.device_locks_dir = Some(dir.join("locks"));
+            *drv.adb.lock().unwrap() = Some(Adb::from_path(bin, BTreeMap::new()));
+            Self {
+                dir,
+                drv: Arc::new(drv),
+                server,
+            }
+        }
+
+        async fn turn_left(&self) {
+            let cancel = CancellationToken::new();
+            self.drv
+                .set_orientation("a.b", DeviceOrientation::LandscapeLeft, &cancel)
+                .await
+                .unwrap();
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("log")).unwrap()
+        }
+
+        fn flag(&self, name: &str, on: bool) {
+            let path = self.dir.join(name);
+            if on {
+                std::fs::write(path, "").unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        fn is_locked(&self) -> bool {
+            let key = crate::adb::device_lock_key("emulator-5554", None);
+            acquire_device_lock_in_dir(&self.dir.join("locks"), &key).is_err()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SessionFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    const ROTATION_RESTORED: &str = "settings put --user 0 system accelerometer_rotation 1";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_device_stays_locked_until_its_settings_are_restored() {
+        let fixture = SessionFixture::new("cleanup").await;
+        fixture.turn_left().await;
+        assert!(fixture.is_locked());
+        fixture.flag("offline", true);
+        fixture.drv.shutdown().await.unwrap();
+        assert!(fixture.drv.is_detached());
+        assert!(fixture.drv.device_state.needs_restore());
+        assert!(fixture.is_locked(), "a retry needs the lock");
+
+        // A second shutdown finishes the cleanup and gives the device back.
+        fixture.flag("offline", false);
+        fixture.drv.shutdown().await.unwrap();
+        assert!(fixture.log().trim_end().ends_with(ROTATION_RESTORED));
+        assert!(!fixture.is_locked());
+        let log = fixture.log();
+        fixture.drv.shutdown().await.unwrap();
+        assert_eq!(fixture.log(), log, "nothing is left to restore");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_driver_finishes_the_cleanup_and_unlocks_the_device() {
+        let mut fixture = SessionFixture::new("cleanup-drop").await;
+        fixture.turn_left().await;
+        fixture.flag("offline", true);
+        fixture.drv.shutdown().await.unwrap();
+        fixture.flag("offline", false);
+        let before = fixture.log().matches(ROTATION_RESTORED).count();
+        let other = AndroidDriver::new(AndroidDriverConfig::new("emulator-5556")).unwrap();
+        drop(std::mem::replace(&mut fixture.drv, Arc::new(other)));
+        assert_eq!(fixture.log().matches(ROTATION_RESTORED).count(), before + 1);
+        assert!(!fixture.is_locked());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_are_never_restored_without_the_device_lock() {
+        let fixture = SessionFixture::new("no-lock").await;
+        fixture.turn_left().await;
+        let lock = fixture.drv.device_lock_slot().take();
+        drop(lock);
+        let log = fixture.log();
+        fixture.drv.restore_device_state().await;
+        assert_eq!(fixture.log(), log);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_session_is_published_only_after_the_settings_are_replayed() {
+        for is_aborted in [false, true] {
+            let fixture = SessionFixture::new(&format!("replay-{is_aborted}")).await;
+            fixture.turn_left().await;
+            assert_eq!(fixture.drv.attach_count(), 1);
+            fixture.drv.lock_session().handle().unwrap().mark_dirty();
+            fixture.flag("block", true);
+            let left = "settings put --user 0 system user_rotation 1";
+            let turns = || fixture.log().matches(left).count();
+            let before = turns();
+            let drv = Arc::clone(&fixture.drv);
+            let start =
+                tokio::spawn(async move { drv.ensure_session(&CancellationToken::new()).await });
+            let wait = async {
+                while turns() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), wait)
+                .await
+                .expect("the replay starts");
+            assert!(fixture.drv.lock_session().handle().is_none());
+            assert_eq!(fixture.drv.attach_count(), 1);
+            assert!(fixture.is_locked());
+
+            if is_aborted {
+                start.abort();
+                assert!(start.await.unwrap_err().is_cancelled());
+                assert!(fixture.drv.lock_session().handle().is_none());
+                assert!(fixture.is_locked(), "the settings still have to go back");
+                fixture.flag("block", false);
+            } else {
+                fixture.flag("block", false);
+                start.await.unwrap().unwrap();
+                assert!(fixture.drv.lock_session().handle().is_some());
+                assert_eq!(fixture.drv.attach_count(), 2);
+            }
+            fixture.drv.shutdown().await.unwrap();
+            assert!(fixture.log().rfind(ROTATION_RESTORED) > fixture.log().rfind(left));
+            assert!(!fixture.is_locked());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_replay_stops_the_new_session() {
+        let fixture = SessionFixture::new("replay-fails").await;
+        fixture.turn_left().await;
+        fixture.drv.lock_session().handle().unwrap().mark_dirty();
+        fixture.flag("offline", true);
+        let cancel = CancellationToken::new();
+        fixture.drv.ensure_session(&cancel).await.unwrap_err();
+        assert!(fixture.drv.is_detached());
+        assert_eq!(fixture.log().matches("forward --remove").count(), 2);
+
+        fixture.flag("offline", false);
+        fixture.drv.ensure_session(&cancel).await.unwrap();
+        fixture.drv.shutdown().await.unwrap();
+        assert!(!fixture.is_locked());
     }
 
     #[tokio::test]

@@ -46,6 +46,12 @@ if [[ -z "$SERIAL" ]]; then
   [[ "$SERIAL" != *$'\n'* ]] || fail "several emulators are connected, choose one with --serial"
   [[ -n "$SERIAL" ]] || fail "no emulator is connected"
 fi
+# Before anything is run on the device: the tests turn on airplane mode, which ends such a connection, and then
+# nothing can turn it off again. The same rule as `is_wireless_or_tcp_serial` in deja-driver-android.
+case "$SERIAL" in
+  *:* | *._adb-tls-connect._tcp | *._adb-tls-connect._tcp.* | *._adb._tcp | *._adb._tcp.*)
+    fail "$SERIAL is connected over the network, and the tests turn on airplane mode. Use USB or a local emulator" ;;
+esac
 [[ "$("$ADB" -s "$SERIAL" get-state 2>/dev/null)" == device ]] || fail "$SERIAL is not ready"
 # A fresh emulator shows its lock screen, which `deja` refuses. This only opens one without a PIN, and only when
 # the emulator has finished starting.

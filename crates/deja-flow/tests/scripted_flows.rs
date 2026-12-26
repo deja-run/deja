@@ -638,19 +638,34 @@ async fn clipboard_commands_share_the_copied_text() {
     let (_, message) = run_err(&basic, "- pasteText\n").await;
     assert!(message.contains("nothing to paste"), "{message}");
 
-    // Android reports the typed text as the label, and the accessibility label as the title.
-    let android = Device {
-        platform: "android",
-        ..Device::showing(vec![UiNode {
-            title: "Email".to_string(),
-            ..node("field", "ann@example.com", None, Some("Your email"))
-        }])
-    };
-    let steps = "- copyTextFrom: { id: field }\n- pasteText\n";
-    assert_eq!(
-        run_ok(&android, steps).await,
-        ["clipboard ann@example.com", "type ann@example.com"]
-    );
+    // Android reports the visible text as the label and the accessibility label as the title, or the
+    // accessibility label as both.
+    for (label, title, value, hint, copied) in [
+        (
+            "ann@example.com",
+            "Email",
+            None,
+            Some("Your email"),
+            "ann@example.com",
+        ),
+        ("Email", "Email", None, Some("Your email"), "Your email"),
+        ("Email", "Email", None, None, "Email"),
+        ("Email", "", None, Some("Your email"), "Email"),
+        ("Wi-Fi", "Wi-Fi", Some("On"), None, "Wi-Fi"),
+    ] {
+        let android = Device {
+            platform: "android",
+            ..Device::showing(vec![UiNode {
+                title: title.to_string(),
+                ..node("field", label, value, hint)
+            }])
+        };
+        assert_eq!(
+            run_ok(&android, "- copyTextFrom: { id: field }\n").await,
+            [format!("clipboard {copied}")],
+            "{label} {title}"
+        );
+    }
 
     let device = Device::new();
     *device.clipboard.lock().unwrap() = Some("from the device".to_string());

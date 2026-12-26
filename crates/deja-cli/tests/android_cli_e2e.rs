@@ -11,7 +11,9 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deja_driver_android::{Adb, AndroidDriver, AndroidDriverConfig, validate_serial};
+use deja_driver_android::{
+    Adb, AndroidDriver, AndroidDriverConfig, is_wireless_or_tcp_serial, validate_serial,
+};
 use deja_flow::{DeviceOrientation, GeoPoint, PlatformDriver};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -64,6 +66,16 @@ fn require_test_serial() -> String {
         "DEJA_ANDROID_TEST_SERIAL must be set to a connected Android emulator or device serial",
     );
     validate_serial(&raw).expect("DEJA_ANDROID_TEST_SERIAL must be a valid Android serial")
+}
+
+/// For tests that turn on airplane mode, which would end a network connection to the device.
+fn require_local_test_serial() -> String {
+    let serial = require_test_serial();
+    assert!(
+        !is_wireless_or_tcp_serial(&serial),
+        "{serial} is connected over the network, and this test turns on airplane mode"
+    );
+    serial
 }
 
 fn require_test_apk() -> PathBuf {
@@ -272,7 +284,7 @@ async fn device_settings(adb: &Adb, serial: &str) -> [String; 3] {
 #[allow(clippy::await_holding_lock)] // Each test has its own runtime.
 async fn live_device_commands_change_the_device_and_shutdown_restores_it() {
     let _device = lock_device();
-    let serial = require_test_serial();
+    let serial = require_local_test_serial();
     let env = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
     let adb = Adb::discover(env.clone()).expect("adb");
     let before = device_settings(&adb, &serial).await;
@@ -335,7 +347,7 @@ async fn live_flows_run_the_device_commands() {
         is_fixture_app(),
         "set DEJA_ANDROID_TEST_APP_ID={FIXTURE_APP_ID} and DEJA_ANDROID_TEST_APK to its APK"
     );
-    let serial = require_test_serial();
+    let serial = require_local_test_serial();
     let adb = Adb::discover(std::env::vars().collect()).expect("adb");
     let before = device_settings(&adb, &serial).await;
     let ws = TempDirGuard::new("device");

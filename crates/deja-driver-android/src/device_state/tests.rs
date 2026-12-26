@@ -15,15 +15,31 @@ D="$(dirname "$0")"
 echo "$*" >> "$D/log"
 shift 2
 settings() {
-  file="$D/$2.$3"
-  case "$1" in
+  verb="$1"; shift
+  user=""
+  if [ "$1" = --user ]; then [ "$2" = 0 ] || user="user$2."; shift 2; fi
+  file="$D/$user$1.$2"
+  case "$verb" in
     get) if [ -f "$file" ]; then cat "$file"; else echo null; fi ;;
-    put) echo "$4" > "$file" ;;
+    put) echo "$3" > "$file" ;;
     delete) rm -f "$file" ;;
   esac
 }
-dumpsys() { [ -f "$D/no-rotation" ] || echo "  mCurrentRotation=ROTATION_$(cat "$D/shown" 2>/dev/null || echo 0)"; }
+dumpsys() {
+  if [ "$1" = location ]; then
+    for p in gps network; do
+      if [ -f "$D/provider.$p" ]; then echo "    $p provider [mock]:"; else echo "    $p provider:"; fi
+    done
+    return
+  fi
+  [ -f "$D/no-rotation" ] || echo "  mCurrentRotation=ROTATION_$(cat "$D/shown" 2>/dev/null || echo 0)"
+}
 am() {
+  if [ "$1" = get-current-user ]; then
+    [ -f "$D/no-user" ] && { echo "Error: unknown command"; return 255; }
+    cat "$D/user" 2>/dev/null || echo 0
+    return
+  fi
   [ -f "$D/root" ] || { echo "java.lang.SecurityException: Permission Denial"; return 255; }
   echo "Broadcast completed: result=0"
 }
@@ -152,6 +168,39 @@ async fn orientation_is_set_and_the_original_rotation_comes_back() {
 }
 
 #[tokio::test]
+async fn rotation_belongs_to_the_user_on_screen() {
+    let device = Device::new("user");
+    device.write("no-rotation", "");
+    device.write("user", "10");
+    device.write("system.accelerometer_rotation", "0");
+    device.write("user10.system.accelerometer_rotation", "1");
+    let automatic = |user: &str| device.read(&format!("{user}system.accelerometer_rotation"));
+    device.turn(DeviceOrientation::LandscapeLeft).await.unwrap();
+    assert_eq!(automatic("user10.").as_deref(), Some("0"));
+    assert_eq!(
+        device.read("user10.system.user_rotation").as_deref(),
+        Some("1")
+    );
+    assert_eq!(device.read("system.user_rotation"), None);
+
+    // The settings go back to the user they came from, even if another one is on screen by then.
+    device.write("user", "11");
+    device
+        .turn(DeviceOrientation::LandscapeRight)
+        .await
+        .unwrap();
+    device.state.restore(&device.adb, EMULATOR).await;
+    assert_eq!(automatic("user10.").as_deref(), Some("1"));
+    assert_eq!(device.read("user10.system.user_rotation"), None);
+    assert_eq!(automatic("user11."), None);
+    assert_eq!(automatic("").as_deref(), Some("0"));
+
+    device.write("no-user", "");
+    device.turn(DeviceOrientation::UpsideDown).await.unwrap();
+    assert_eq!(device.read("system.user_rotation").as_deref(), Some("2"));
+}
+
+#[tokio::test]
 async fn the_step_waits_until_the_screen_has_turned_but_not_forever() {
     let device = Device::new("rotation-wait");
     device.write("shown", "90");
@@ -252,6 +301,38 @@ async fn other_devices_get_test_providers_that_are_removed_again() {
     assert_eq!(device.read("provider.gps"), None);
     assert_eq!(device.read("provider.network"), None);
     assert_eq!(device.read("mock-mode").as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn test_providers_of_other_apps_stay() {
+    for provider in ["gps", "network"] {
+        let device = Device::new("foreign");
+        let file = format!("provider.{provider}");
+        device.write(&file, "9,9");
+        let err = device.locate(PHONE, 1.0, 2.0).await.unwrap_err();
+        assert!(
+            matches!(&err, AndroidDriverError::Unsupported(reason)
+                if reason.contains(&format!("another app already sets a test location for `{provider}`"))),
+            "{err}"
+        );
+        assert!(!device.state.needs_restore(), "nothing was changed");
+        device.state.restore(&device.adb, PHONE).await;
+        assert_eq!(device.read(&file).as_deref(), Some("9,9"));
+        assert_eq!(device.read("mock-mode"), None);
+    }
+}
+
+#[tokio::test]
+async fn own_test_providers_that_could_not_be_removed_are_used_again() {
+    let device = Device::new("own");
+    device.locate(PHONE, 1.0, 2.0).await.unwrap();
+    device.write("offline", "");
+    device.state.restore(&device.adb, PHONE).await;
+    device.remove("offline");
+    device.locate(PHONE, 3.0, 4.0).await.unwrap();
+    assert_eq!(device.read("provider.gps").as_deref(), Some("3,4"));
+    device.state.restore(&device.adb, PHONE).await;
+    assert_eq!(device.read("provider.gps"), None);
 }
 
 #[tokio::test]

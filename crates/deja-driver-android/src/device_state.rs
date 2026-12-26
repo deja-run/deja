@@ -22,7 +22,7 @@ const TEST_PROVIDERS: [&str; 2] = ["gps", "network"];
 /// How to put one setting back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Undo {
-    key: &'static str,
+    key: String,
     command: String,
 }
 
@@ -61,9 +61,10 @@ impl DeviceState {
     }
 
     /// Keeps the first command for each `key`, because later ones no longer know the original value.
-    fn remember(&self, key: &'static str, command: String) {
+    fn remember(&self, key: &str, command: String) {
         let mut inner = self.lock();
         if !inner.undo.iter().any(|undo| undo.key == key) {
+            let key = key.to_string();
             inner.undo.push(Undo { key, command });
         }
     }
@@ -138,21 +139,29 @@ impl DeviceState {
         orientation: DeviceOrientation,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        // `settings` means user 0 otherwise, which is not always the user on screen.
+        let user = current_user(adb, serial, cancel).await?;
+        let user = user.as_str();
         for key in ["accelerometer_rotation", "user_rotation"] {
-            if self.is_remembered(key) {
+            let undo_key = format!("{key} of user {user}");
+            if self.is_remembered(&undo_key) {
                 continue;
             }
             let value = adb
-                .shell(serial, &["settings", "get", "system", key], cancel)
+                .shell(
+                    serial,
+                    &["settings", "get", "--user", user, "system", key],
+                    cancel,
+                )
                 .await?;
             let value = value.trim();
             let is_number = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
             let command = if is_number {
-                format!("settings put system {key} {value}")
+                format!("settings put --user {user} system {key} {value}")
             } else {
-                format!("settings delete system {key}")
+                format!("settings delete --user {user} system {key}")
             };
-            self.remember(key, command);
+            self.remember(&undo_key, command);
         }
         let rotation = match orientation {
             DeviceOrientation::Portrait => "0",
@@ -161,8 +170,12 @@ impl DeviceState {
             DeviceOrientation::LandscapeRight => "3",
         };
         for (key, value) in [("accelerometer_rotation", "0"), ("user_rotation", rotation)] {
-            adb.shell(serial, &["settings", "put", "system", key, value], cancel)
-                .await?;
+            adb.shell(
+                serial,
+                &["settings", "put", "--user", user, "system", key, value],
+                cancel,
+            )
+            .await?;
         }
         self.lock().wanted.orientation = Some(orientation);
 
@@ -299,6 +312,19 @@ impl DeviceState {
         cancel: &CancellationToken,
     ) -> Result<()> {
         const ALLOW: &str = "appops set com.android.shell android:mock_location";
+        const PROVIDERS: [(&str, &str); 2] = [
+            (TEST_PROVIDERS[0], "gps_test_provider"),
+            (TEST_PROVIDERS[1], "network_test_provider"),
+        ];
+        // Adding one replaces that of another app, and removing it later would not bring that back.
+        let location = adb.shell(serial, &["dumpsys", "location"], cancel).await?;
+        for (provider, key) in PROVIDERS {
+            if has_test_provider(&location, provider) && !self.is_remembered(key) {
+                return Err(AndroidDriverError::Unsupported(format!(
+                    "another app already sets a test location for `{provider}`. Stop it, or if an earlier run left it, remove it with `adb shell cmd location providers remove-test-provider {provider}`"
+                )));
+            }
+        }
         let mode = adb
             .shell(
                 serial,
@@ -317,10 +343,7 @@ impl DeviceState {
             adb.shell(serial, &[&format!("{ALLOW} allow")], cancel)
                 .await?;
         }
-        for (provider, key) in TEST_PROVIDERS
-            .into_iter()
-            .zip(["gps_test_provider", "network_test_provider"])
-        {
+        for (provider, key) in PROVIDERS {
             self.remember(
                 key,
                 format!("cmd location providers remove-test-provider {provider}"),
@@ -357,6 +380,25 @@ async fn run_location_command(
     Err(AndroidDriverError::Unsupported(format!(
         "the device refused a test location, which needs Android 12 or later: {reason}"
     )))
+}
+
+/// The user on screen, or 0 if the device does not say.
+async fn current_user(adb: &Adb, serial: &str, cancel: &CancellationToken) -> Result<String> {
+    let user = match adb.shell(serial, &["am", "get-current-user"], cancel).await {
+        Ok(out) => out.trim().to_string(),
+        Err(AndroidDriverError::CommandFailed { .. }) => String::new(),
+        Err(err) => return Err(err),
+    };
+    let is_number = !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit());
+    Ok(if is_number { user } else { "0".to_string() })
+}
+
+/// Whether `dumpsys location` lists `provider` as replaced by a test provider.
+fn has_test_provider(dumpsys_location: &str, provider: &str) -> bool {
+    let entry = format!("{provider} provider [mock]");
+    dumpsys_location
+        .lines()
+        .any(|line| line.trim_start().starts_with(&entry))
 }
 
 async fn airplane_mode(adb: &Adb, serial: &str, cancel: &CancellationToken) -> Result<bool> {

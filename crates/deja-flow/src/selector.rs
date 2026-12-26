@@ -494,6 +494,7 @@ impl CompiledPattern {
 /// Pre-compiled [`Selector`] with bounded anchored regexes ready for repeated polling evaluations.
 #[derive(Debug, Clone)]
 pub struct CompiledSelector {
+    is_android: bool,
     id_pattern: Option<CompiledPattern>,
     text_pattern: Option<CompiledPattern>,
     index: Option<usize>,
@@ -513,10 +514,20 @@ pub struct CompiledSelector {
 impl CompiledSelector {
     /// Compiles a [`Selector`], enforcing anchored regex size limits and nesting depth caps.
     pub fn compile(selector: &Selector) -> Result<Self, SelectorError> {
-        Self::compile_depth(selector, 0)
+        Self::compile_depth(selector, 0, false)
     }
 
-    fn compile_depth(selector: &Selector, depth: usize) -> Result<Self, SelectorError> {
+    /// Like [`Self::compile`], with the rules of `platform`: on Android, `id` also matches a resource ID
+    /// without its package.
+    pub fn compile_for(selector: &Selector, platform: &str) -> Result<Self, SelectorError> {
+        Self::compile_depth(selector, 0, platform == "android")
+    }
+
+    fn compile_depth(
+        selector: &Selector,
+        depth: usize,
+        is_android: bool,
+    ) -> Result<Self, SelectorError> {
         if depth > MAX_SELECTOR_DEPTH {
             return Err(SelectorError::NestingTooDeep(MAX_SELECTOR_DEPTH));
         }
@@ -534,39 +545,40 @@ impl CompiledSelector {
         let below = selector
             .below
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let above = selector
             .above
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let left_of = selector
             .left_of
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let right_of = selector
             .right_of
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let child_of = selector
             .child_of
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let contains_child = selector
             .contains_child
             .as_deref()
-            .map(|s| Self::compile_depth(s, depth + 1).map(Box::new))
+            .map(|s| Self::compile_depth(s, depth + 1, is_android).map(Box::new))
             .transpose()?;
         let mut contains_descendants = Vec::with_capacity(selector.contains_descendants.len());
         for desc in &selector.contains_descendants {
-            contains_descendants.push(Self::compile_depth(desc, depth + 1)?);
+            contains_descendants.push(Self::compile_depth(desc, depth + 1, is_android)?);
         }
 
         Ok(Self {
+            is_android,
             id_pattern,
             text_pattern,
             index: selector.index,
@@ -587,7 +599,8 @@ impl CompiledSelector {
     fn matches_local_attributes(&self, node: &UiNode) -> bool {
         if let Some(ref pat) = self.id_pattern
             && !pat.is_match(&node.identifier)
-            && !android_id_name(&node.identifier).is_some_and(|name| pat.is_match(name))
+            && !(self.is_android
+                && android_id_name(&node.identifier).is_some_and(|name| pat.is_match(name)))
         {
             return false;
         }
@@ -1295,7 +1308,7 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
         return Err(DriverError::Cancelled);
     }
 
-    let compiled = CompiledSelector::compile(&req.selector)
+    let compiled = CompiledSelector::compile_for(&req.selector, driver.platform())
         .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
 
     let start = Instant::now();
@@ -1576,6 +1589,32 @@ mod tests {
     use deja_core::{create_redactor, provider_key_redactor};
 
     #[test]
+    fn nested_selectors_follow_the_rules_of_the_platform() {
+        let node = |index: usize, parent_index, identifier: &str| UiNode {
+            index,
+            parent_index,
+            identifier: identifier.to_string(),
+            ..UiNode::default()
+        };
+        let nodes = [
+            node(0, None, "app:id/form"),
+            node(1, Some(0), "app:id/save"),
+        ];
+        let by_id = |id: &str| Selector {
+            id: Some(id.to_string()),
+            ..Selector::default()
+        };
+        let selector = Selector {
+            child_of: Some(Box::new(by_id("form"))),
+            ..by_id("app:id/save")
+        };
+        for (platform, expected) in [("android", true), ("ios", false), ("web", false)] {
+            let compiled = CompiledSelector::compile_for(&selector, platform).unwrap();
+            assert_eq!(compiled.match_one(&nodes).is_some(), expected, "{platform}");
+        }
+    }
+
+    #[test]
     fn an_android_id_matches_with_and_without_its_package() {
         let id = "com.example:id/save_button";
         let node = |identifier: &str| UiNode {
@@ -1596,12 +1635,21 @@ mod tests {
                 id: Some(pattern.to_string()),
                 ..Selector::default()
             };
-            let compiled = CompiledSelector::compile(&selector).unwrap();
-            assert_eq!(
-                compiled.matches_local_attributes(&node(identifier)),
-                expected,
-                "{pattern} on {identifier}"
-            );
+            let matches = |platform: &str| {
+                CompiledSelector::compile_for(&selector, platform)
+                    .unwrap()
+                    .matches_local_attributes(&node(identifier))
+            };
+            assert_eq!(matches("android"), expected, "{pattern} on {identifier}");
+            // There, `:id/` is a normal part of an id.
+            let is_whole_id = pattern == identifier;
+            for platform in ["ios", "web"] {
+                assert_eq!(
+                    matches(platform),
+                    is_whole_id,
+                    "{pattern} on {identifier} on {platform}"
+                );
+            }
         }
     }
 
