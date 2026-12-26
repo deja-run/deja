@@ -113,7 +113,7 @@ impl FailureClassifier {
     /// 2. timeout -> `FailureCategory::Timeout` (`repair_eligible: false`)
     /// 3. cancelled / unsupported / transport / parse / limit -> `FailureCategory::Runner`
     /// 4. crash signal -> `FailureCategory::AppCrash` (`repair_eligible: false`)
-    /// 5. `assertVisible` (text OR ID-only), `assertNotVisible` & `assertTrue` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
+    /// 5. `assertVisible` (text OR ID-only), `assertNotVisible`, `assertTrue` & `assertScreenshot` -> `FailureCategory::ProductAssertion` (`repair_eligible: false`)
     /// 6. `extendedWaitUntil` -> `FailureCategory::Timeout` (`repair_eligible: false`)
     /// 7. action selector miss (`tapOn`/`longPressOn`/`doubleTapOn`/`scrollUntilVisible`/`swipe`/`copyTextFrom`) -> `FailureCategory::Selector` (`repair_eligible: true`)
     /// 8. `launchApp` / `openLink` / `openBrowser` navigation/launch failure -> `FailureCategory::Navigation` (`repair_eligible: true`)
@@ -184,7 +184,7 @@ impl FailureClassifier {
         if let Some(step) = input.failed_step {
             let category = match (step.command.as_str(), step.kind) {
                 (
-                    "assertVisible" | "assertNotVisible" | "assertTrue",
+                    "assertVisible" | "assertNotVisible" | "assertTrue" | "assertScreenshot",
                     StepFailureKind::AssertionFailed | StepFailureKind::SelectorNotFound,
                 ) => FailureCategory::ProductAssertion,
                 (

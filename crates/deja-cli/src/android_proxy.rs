@@ -37,7 +37,7 @@ pub struct AdbDevice {
 }
 
 impl AdbDevice {
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<String, String> {
         let shown = format!("`adb {}`", args.join(" "));
         let mut command = Command::new(&self.adb);
         command

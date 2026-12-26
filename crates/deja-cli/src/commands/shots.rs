@@ -3,6 +3,7 @@
 //! Records no runs and no validations: how an app looks says nothing about whether a walk still works.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -12,7 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::{CoreError, FlowClosure, RunCommand, collect_flow_closure};
 use deja_driver_ios::Appearance;
-use deja_flow::{PlatformDriver, Suite, SuiteOptions, closure_env};
+use deja_flow::{
+    CancellationToken, ColorScheme, Comparison, PixelDiff, Pixels, PlatformDriver, Suite,
+    SuiteOptions, closure_env,
+};
 use deja_store::{SqliteStoreOptions, SqliteWalkStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,8 +34,8 @@ use crate::commands::exec_common::{
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::commands::test_suite::{SuiteInputs, check_suite_app};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
-use crate::contact_sheet::{PixelDiff, Pixels, SheetCard, SheetImage, embed, render};
-use crate::driver_factory::{DriverContext, SimulatorScreen};
+use crate::contact_sheet::{SheetBaseline, SheetCard, SheetImage, embed, embed_overlay, render};
+use crate::driver_factory::{DriverContext, DriverFactory, SimulatorScreen};
 use crate::exit_codes::{
     EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
     exit_code_for_outcome, exit_code_for_store_error,
@@ -47,6 +51,8 @@ const REPORT_KIND: &str = "deja-shots";
 const REPORT_SCHEMA_VERSION: u32 = 1;
 const REPORT_FILE: &str = "shots.json";
 const SHEET_FILE: &str = "contact-sheet.html";
+/// Below `--out`, next to the directories of the themes.
+const DIFF_DIR: &str = "diff";
 const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
 /// Name of the screenshot of a flow that takes none itself.
 const FINAL_SHOT: &str = "final";
@@ -78,6 +84,10 @@ struct Plan {
     fingerprint: String,
     out: PathBuf,
     baseline: Option<Baseline>,
+    /// How much a color channel may differ.
+    tolerance: u8,
+    /// Percent of the pixels that may differ from the baseline. `None` if nobody asked to judge that.
+    threshold: Option<f64>,
     /// `None` runs the flows once, with the theme the device has.
     themes: Vec<Option<Appearance>>,
 }
@@ -116,6 +126,55 @@ struct ShotImage {
     sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline: Option<PixelDiff>,
+    /// Whether that is within the threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_passed: Option<bool>,
+    /// The changed pixels in red.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<DiffImage>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffImage {
+    /// Workspace-relative.
+    path: String,
+    sha256: String,
+}
+
+/// How the screenshots compare with the baseline. All of them count, in every theme.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BaselineSummary {
+    pixel_tolerance: u8,
+    changed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threshold_pct: Option<f64>,
+    fail_on_diff: bool,
+    /// Over the threshold, of another size, or not in the baseline. `0` without a threshold.
+    failed: usize,
+}
+
+impl BaselineSummary {
+    fn new(args: &ShotsArgs, plan: &Plan, shots: &[Shot]) -> Option<Self> {
+        plan.baseline.as_ref()?;
+        let images = || shots.iter().flat_map(|shot| &shot.images);
+        let is_changed = |image: &&ShotImage| image.baseline.is_some_and(|d| !d.is_unchanged());
+        Some(Self {
+            pixel_tolerance: plan.tolerance,
+            changed: images().filter(is_changed).count(),
+            threshold_pct: plan.threshold,
+            fail_on_diff: args.fail_on_diff,
+            failed: images()
+                .filter(|image| image.baseline_passed == Some(false))
+                .count(),
+        })
+    }
+
+    /// Whether the command has to fail.
+    fn blocks(&self) -> bool {
+        self.fail_on_diff && self.failed > 0
+    }
 }
 
 /// One screen in all its themes.
@@ -215,18 +274,10 @@ async fn plan(
         .collect();
     *redaction = redaction_with(&config, deps, &known_env);
 
-    if config.platform != "ios" {
-        for (flag, used) in [
-            ("--themes", !args.themes.is_empty()),
-            ("--status-bar-clean", args.status_bar_clean),
-        ] {
-            if used {
-                return Err(usage(format!(
-                    "`{flag}` works only on iOS simulators; this config is for {}",
-                    config.platform
-                )));
-            }
-        }
+    if args.status_bar_clean && config.platform == "web" {
+        return Err(usage(
+            "`--status-bar-clean` works only on iOS simulators and Android devices; a web page has no status bar",
+        ));
     }
     let mut themes: Vec<Option<Appearance>> = Vec::new();
     for theme in &args.themes {
@@ -296,6 +347,8 @@ async fn plan(
         fingerprint,
         out,
         baseline,
+        tolerance: args.pixel_tolerance,
+        threshold: args.threshold.or(args.fail_on_diff.then_some(0.0)),
         themes,
     })
 }
@@ -627,13 +680,33 @@ impl Baseline {
         relative: &Path,
         png: &[u8],
         pixels: Option<&Pixels>,
-    ) -> PixelDiff {
-        match &self.files {
-            Some(files) => match files.get(key) {
-                Some(old) => compare_with_baseline(&self.dir, &old.file, png, pixels),
-                None => PixelDiff::Missing,
-            },
-            None => compare_with_baseline(&self.dir, relative, png, pixels),
+        tolerance: u8,
+    ) -> Compared {
+        let old = match &self.files {
+            Some(files) => files.get(key).map(|old| old.image.file.as_path()),
+            None => Some(relative),
+        };
+        match old {
+            Some(old) => compare_with_baseline(&self.dir, old, png, pixels, tolerance),
+            None => PixelDiff::Missing.into(),
+        }
+    }
+}
+
+/// A screenshot next to its baseline.
+struct Compared {
+    diff: PixelDiff,
+    overlay: Option<Pixels>,
+    /// The baseline as a file and decoded, if it looks different.
+    old: Option<(Vec<u8>, Option<Pixels>)>,
+}
+
+impl From<PixelDiff> for Compared {
+    fn from(diff: PixelDiff) -> Self {
+        Self {
+            diff,
+            overlay: None,
+            old: None,
         }
     }
 }
@@ -641,6 +714,12 @@ impl Baseline {
 /// A screenshot listed in a report.
 #[derive(Debug, Clone)]
 struct ListedShot {
+    image: ListedFile,
+    diff: Option<ListedFile>,
+}
+
+#[derive(Debug, Clone)]
+struct ListedFile {
     /// Below the directory of the report.
     file: PathBuf,
     /// Missing in older reports.
@@ -660,25 +739,31 @@ fn baseline_files(report: &Value) -> Option<BTreeMap<ShotKey, ListedShot>> {
         let (flow, name) = (shot["flow"].as_str()?, shot["name"].as_str()?);
         let count = occurrences.entry((flow, name)).or_insert(0);
         for image in shot["images"].as_array()? {
-            let file = Path::new(image["path"].as_str()?)
-                .strip_prefix(out_dir)
-                .ok()?;
-            if !file
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-            {
-                return None;
-            }
-            let key = ShotKey::new(flow, name, image["theme"].as_str()?, *count);
             let listed = ListedShot {
-                file: file.to_path_buf(),
-                sha256: image["sha256"].as_str().map(str::to_string),
+                image: listed_file(image, out_dir)?,
+                diff: match &image["diff"] {
+                    Value::Null => None,
+                    diff => Some(listed_file(diff, out_dir)?),
+                },
             };
+            let key = ShotKey::new(flow, name, image["theme"].as_str()?, *count);
             files.insert(key, listed);
         }
         *count += 1;
     }
     Some(files)
+}
+
+fn listed_file(entry: &Value, out_dir: &Path) -> Option<ListedFile> {
+    let file = Path::new(entry["path"].as_str()?)
+        .strip_prefix(out_dir)
+        .ok()?;
+    file.components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then(|| ListedFile {
+            file: file.to_path_buf(),
+            sha256: entry["sha256"].as_str().map(str::to_string),
+        })
 }
 
 /// Whether `path` is `dir` or below it. Compares the directories themselves where possible, since a
@@ -760,7 +845,7 @@ impl Drop for Staging {
     }
 }
 
-/// Puts the simulator back as it was, also when a run fails, panics or is cancelled.
+/// Puts the device back as it was, also when a run fails, panics or is cancelled.
 struct ScreenGuard {
     screen: Arc<dyn SimulatorScreen>,
     clear_status_bar: bool,
@@ -775,14 +860,13 @@ impl Drop for ScreenGuard {
             errors.extend(self.screen.clear_status_bar().err());
         }
         if let Some(prior) = self.prior_appearance {
-            errors.extend(self.screen.set_appearance(prior).err());
+            errors.extend(self.screen.restore_appearance(prior).err());
         }
         if !errors.is_empty() {
             // The error itself names the command and device, and `simctl` can quote paths.
-            warn!(?errors, "could not restore the simulator");
-            self.output.writeln_stderr(
-                "deja warning: could not restore the simulator's status bar or appearance; `xcrun simctl status_bar <udid> clear` and `xcrun simctl ui <udid> appearance light` do it by hand",
-            );
+            warn!(?errors, "could not restore the device");
+            let hint = self.screen.restore_hint();
+            self.output.writeln_stderr(&format!("deja warning: {hint}"));
         }
     }
 }
@@ -803,18 +887,20 @@ async fn on_screen<T: Send + 'static>(
         .map_err(screen_error)
 }
 
-/// `None` if neither the theme nor the status bar is to change.
+/// `None` if neither the theme nor the status bar of a device is to change. A browser has none: its theme
+/// belongs to the driver.
 async fn prepare_screen(
     args: &ShotsArgs,
     context: &DriverContext,
     deps: &CliDeps,
 ) -> Result<Option<ScreenGuard>, ShotsError> {
-    if args.themes.is_empty() && !args.status_bar_clean {
+    if context.platform == "web" || (args.themes.is_empty() && !args.status_bar_clean) {
         return Ok(None);
     }
     let screen = deps
         .driver_factory
-        .simulator_screen(context)
+        .simulator_screen(context, &deps.cancel)
+        .await
         .map_err(|err| ShotsError("SIMULATOR_ERROR", err.to_string(), err.exit_code()))?
         .ok_or_else(|| usage("this device cannot change its theme or status bar"))?;
     let mut guard = ScreenGuard {
@@ -827,7 +913,7 @@ async fn prepare_screen(
         guard.prior_appearance = on_screen(&guard.screen, |screen| screen.appearance()).await?;
         if guard.prior_appearance.is_none() {
             return Err(screen_error(
-                "this simulator has no light and dark appearance".to_string(),
+                "this device has no light and dark appearance".to_string(),
             ));
         }
     }
@@ -849,6 +935,14 @@ async fn shoot(
 ) -> Result<u8, ShotsError> {
     let root = &plan.config.workspace_root;
     let staging = Staging::create(root).map_err(|err| output_error(&err))?;
+    // A theme is set in the browser itself, so it must be one of our own: if this process is killed, a warm
+    // browser of the daemon would keep the theme for whoever gets it next.
+    let is_web_themed = plan.config.platform == "web" && !args.themes.is_empty();
+    let factory: Arc<dyn DriverFactory> = if is_web_themed {
+        Arc::clone(&deps.driver_factory).without_daemon()
+    } else {
+        Arc::clone(&deps.driver_factory)
+    };
     let mut context = build_driver_context(
         &plan.config,
         deps,
@@ -858,13 +952,11 @@ async fn shoot(
     let driver_error = |err: crate::driver_factory::DriverFactoryError| {
         ShotsError("DRIVER_ERROR", err.to_string(), err.exit_code())
     };
-    context.resolved_runtime = deps
-        .driver_factory
+    context.resolved_runtime = factory
         .resolve_runtime(&context, &deps.cancel)
         .await
         .map_err(driver_error)?;
-    let driver = deps
-        .driver_factory
+    let driver = factory
         .create(&context, &deps.cancel)
         .await
         .map_err(driver_error)?;
@@ -873,7 +965,7 @@ async fn shoot(
             .ensure_session(&deps.cancel)
             .await
             .map_err(|err| ShotsError("DRIVER_ATTACH_FAILED", err.to_string(), EXIT_FAILURE))?;
-        deps.driver_factory
+        factory
             .install_app(&context, &deps.cancel)
             .await
             .map_err(driver_error)?;
@@ -887,6 +979,14 @@ async fn shoot(
             redaction,
         )
         .await;
+        // Not with the token of the run, which can be cancelled by now.
+        if is_web_themed
+            && let Err(err) = driver
+                .set_color_scheme(None, &CancellationToken::new())
+                .await
+        {
+            warn!(error = %err, "could not reset the theme of the browser");
+        }
         // Restoring blocks; if this task is dropped instead, the guard still restores.
         let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
         captured
@@ -902,17 +1002,22 @@ async fn shoot(
         ));
     }
 
-    let passed = runs.iter().all(|run| run.passed);
     let (shots, cards) =
         save_shots(plan, &captures, args.contact_sheet).map_err(|err| output_error(&err))?;
+    let baseline = BaselineSummary::new(args, plan, &shots);
+    let passed = runs.iter().all(|run| run.passed)
+        && !baseline.as_ref().is_some_and(BaselineSummary::blocks);
     let sheet_path = plan.out.join(SHEET_FILE);
     if args.contact_sheet {
-        let subtitle = format!(
+        let mut subtitle = format!(
             "{} · {} flow(s) · {} screen(s)",
             redaction.redact_str(&plan.config.app_id),
             plan.flows.len(),
             shots.len()
         );
+        if let Some(ref baseline) = baseline {
+            let _ = write!(subtitle, " · {}", baseline_text(baseline));
+        }
         let html = render("Déjà screenshots", &subtitle, &cards);
         write_private(&sheet_path, html.as_bytes()).map_err(|err| output_error(&err))?;
     } else if let Err(err) = fs::remove_file(&sheet_path)
@@ -933,6 +1038,7 @@ async fn shoot(
             .contact_sheet
             .then(|| workspace_relative_display(root, &sheet_path)),
         "statusBarClean": args.status_bar_clean,
+        "baseline": baseline,
         "runs": runs,
         "shots": shots,
     }));
@@ -943,7 +1049,7 @@ async fn shoot(
     if json_mode {
         deps.output.writeln_stdout(&text);
     } else {
-        for line in human_lines(passed, &runs, &shots, &report) {
+        for line in human_lines(passed, &runs, &shots, baseline.as_ref(), &report) {
             deps.output.writeln_stdout(&redaction.redact_str(&line));
         }
     }
@@ -973,8 +1079,21 @@ async fn capture_all(
     let mut runs = Vec::new();
     let mut captures = Vec::new();
     for &theme in &plan.themes {
-        if let (Some(theme), Some(guard)) = (theme, guard) {
-            on_screen(&guard.screen, move |screen| screen.set_appearance(theme)).await?;
+        match (theme, guard) {
+            (Some(theme), Some(guard)) => {
+                on_screen(&guard.screen, move |screen| screen.set_appearance(theme)).await?;
+            }
+            (Some(theme), None) => {
+                let scheme = match theme {
+                    Appearance::Light => ColorScheme::Light,
+                    Appearance::Dark => ColorScheme::Dark,
+                };
+                driver
+                    .set_color_scheme(Some(scheme), &deps.cancel)
+                    .await
+                    .map_err(|err| ShotsError("DRIVER_ERROR", err.to_string(), EXIT_FAILURE))?;
+            }
+            (None, _) => {}
         }
         let theme = theme_name(theme);
         let theme_dir =
@@ -1088,6 +1207,10 @@ fn save_shots(
         .ok()
         .and_then(|bytes| baseline_files(&serde_json::from_slice(&bytes).ok()?))
         .unwrap_or_default();
+    let old: Vec<ListedFile> = old
+        .into_values()
+        .flat_map(|shot| std::iter::once(shot.image).chain(shot.diff))
+        .collect();
     let mut screens: Vec<(usize, &str, Vec<&Capture>)> = Vec::new();
     for capture in captures {
         // Names can become equal by redaction, so each theme fills the first screen without it.
@@ -1117,6 +1240,10 @@ fn save_shots(
                 .join(&plan.flows[*flow].slug)
                 .join(file_name);
             refuse_to_replace_foreign_file(root, &plan.out, &relative, &old)?;
+            if plan.baseline.is_some() {
+                let diff = Path::new(DIFF_DIR).join(&relative);
+                refuse_to_replace_foreign_file(root, &plan.out, &diff, &old)?;
+            }
         }
     }
 
@@ -1125,7 +1252,7 @@ fn save_shots(
     let marker =
         json!({ "schemaVersion": REPORT_SCHEMA_VERSION, "kind": REPORT_KIND, "passed": false });
     write_private(&report_path, marker.to_string().as_bytes())?;
-    remove_old_shots(&plan.out, old.values())?;
+    remove_old_shots(&plan.out, &old)?;
 
     let mut occurrences: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     let (mut shots, mut cards) = (Vec::new(), Vec::new());
@@ -1141,35 +1268,58 @@ fn save_shots(
             let png = read_bounded(&capture.file)?;
             let pixels = Pixels::decode(&png);
             let relative = Path::new(capture.theme).join(&flow.slug).join(&file_name);
-            create_private_dir_confined(root, &plan.out.join(capture.theme))?;
-            create_private_dir_confined(root, &plan.out.join(capture.theme).join(&flow.slug))?;
-            let path = plan.out.join(&relative);
             let key = ShotKey::new(&flow.label, name, capture.theme, occurrence);
             // The last run's screenshot is gone by now, so whatever is there is somebody else's.
-            write_new_confined_with_mode(root, &path, &png, Some(0o600))?;
-            let baseline = plan
-                .baseline
+            let path = write_shot(root, &plan.out, &relative, &png)?;
+            let compared = plan.baseline.as_ref().map(|baseline| {
+                baseline.compare(&key, &relative, &png, pixels.as_ref(), plan.tolerance)
+            });
+            let overlay = compared
                 .as_ref()
-                .map(|baseline| baseline.compare(&key, &relative, &png, pixels.as_ref()));
+                .and_then(|compared| compared.overlay.as_ref())
+                .and_then(|overlay| Some((overlay, overlay.encode()?)));
+            let diff = match &overlay {
+                Some((_, png)) => Some(DiffImage {
+                    path: write_shot(root, &plan.out, &Path::new(DIFF_DIR).join(&relative), png)?,
+                    sha256: hex::encode(Sha256::digest(png)),
+                }),
+                None => None,
+            };
+            let is_passed = |diff: PixelDiff| Some(diff.is_within(plan.threshold?));
             if with_cards {
                 sheet_images.push(SheetImage {
                     theme: capture.theme.to_string(),
                     data_uri: embed(&png, pixels.as_ref()),
-                    baseline_diff: baseline,
+                    baseline: compared.as_ref().map(|compared| SheetBaseline {
+                        diff: compared.diff,
+                        passed: is_passed(compared.diff),
+                        old_uri: compared
+                            .old
+                            .as_ref()
+                            .map(|(png, pixels)| embed(png, pixels.as_ref())),
+                        overlay_uri: overlay
+                            .as_ref()
+                            .map(|(overlay, png)| embed_overlay(png, overlay)),
+                    }),
                 });
             }
+            let baseline = compared.map(|compared| compared.diff);
             images.push(ShotImage {
                 theme: capture.theme,
-                path: workspace_relative_display(root, &path),
+                path,
                 sha256: hex::encode(Sha256::digest(&png)),
                 baseline,
+                baseline_passed: baseline.and_then(is_passed),
+                diff,
             });
             decoded.push((capture.theme, pixels));
         }
         let in_theme = |theme: Appearance| decoded.iter().find(|(name, _)| *name == theme.as_str());
         let light_vs_dark = in_theme(Appearance::Light)
             .zip(in_theme(Appearance::Dark))
-            .map(|((_, light), (_, dark))| PixelDiff::between(light.as_ref(), dark.as_ref()));
+            .map(|((_, light), (_, dark))| {
+                PixelDiff::between(light.as_ref(), dark.as_ref(), plan.tolerance)
+            });
         if with_cards {
             cards.push(SheetCard {
                 flow: flow.label.clone(),
@@ -1188,6 +1338,18 @@ fn save_shots(
     Ok((shots, cards))
 }
 
+/// Writes a new file at `relative` below `out` and returns its workspace-relative path.
+fn write_shot(root: &Path, out: &Path, relative: &Path, png: &[u8]) -> io::Result<String> {
+    let mut dir = out.to_path_buf();
+    for part in relative.parent().into_iter().flatten() {
+        dir.push(part);
+        create_private_dir_confined(root, &dir)?;
+    }
+    let path = out.join(relative);
+    write_new_confined_with_mode(root, &path, png, Some(0o600))?;
+    Ok(workspace_relative_display(root, &path))
+}
+
 /// Whether the file at `path` is still the one with the digest from the report.
 fn is_unchanged(path: &Path, sha256: Option<&str>) -> bool {
     read_bounded(path).is_ok_and(|png| Some(hex::encode(Sha256::digest(png)).as_str()) == sha256)
@@ -1198,7 +1360,7 @@ fn refuse_to_replace_foreign_file(
     root: &Path,
     out: &Path,
     relative: &Path,
-    old: &BTreeMap<ShotKey, ListedShot>,
+    old: &[ListedFile],
 ) -> io::Result<()> {
     let path = out.join(relative);
     match fs::symlink_metadata(&path) {
@@ -1207,7 +1369,7 @@ fn refuse_to_replace_foreign_file(
         Ok(_) => {}
     }
     let is_ours = old
-        .values()
+        .iter()
         .any(|listed| listed.file == relative && is_unchanged(&path, listed.sha256.as_deref()));
     if is_ours {
         return Ok(());
@@ -1224,18 +1386,19 @@ fn refuse_to_replace_foreign_file(
 /// Deletes the screenshots that the last report in `out` lists, so that none of them looks like a new one.
 /// Leaves everything else alone, also if someone edited the report, and every file that is not exactly
 /// what the report says was written.
-fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a ListedShot>) -> io::Result<()> {
+fn remove_old_shots(out: &Path, old: &[ListedFile]) -> io::Result<()> {
     let themes = [
         theme_name(None),
         theme_name(Some(Appearance::Light)),
         theme_name(Some(Appearance::Dark)),
     ];
-    for ListedShot {
+    for ListedFile {
         file: relative,
         sha256,
     } in old
     {
-        let parts: Vec<_> = relative.iter().collect();
+        let screenshot = relative.strip_prefix(DIFF_DIR).unwrap_or(relative);
+        let parts: Vec<_> = screenshot.iter().collect();
         let is_generated = parts.len() == 3
             && themes.iter().any(|theme| parts[0] == *theme)
             && relative.extension().is_some_and(|ext| ext == "png");
@@ -1252,7 +1415,7 @@ fn remove_old_shots<'a>(out: &Path, old: impl Iterator<Item = &'a ListedShot>) -
         }
         fs::remove_file(&path)?;
         // Only if nothing else is in them.
-        for dir in path.ancestors().skip(1).take(2) {
+        for dir in path.ancestors().skip(1).take(relative.iter().count() - 1) {
             if fs::remove_dir(dir).is_err() {
                 break;
             }
@@ -1266,25 +1429,58 @@ fn compare_with_baseline(
     relative: &Path,
     png: &[u8],
     pixels: Option<&Pixels>,
-) -> PixelDiff {
+    tolerance: u8,
+) -> Compared {
     let path = baseline.join(relative);
     match fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return PixelDiff::Missing,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return PixelDiff::Missing.into(),
         _ => {}
     }
     if is_symlink_or_escapes(baseline, &path).unwrap_or(true) {
-        return PixelDiff::Unreadable;
+        return PixelDiff::Unreadable.into();
     }
     let Ok(old) = read_bounded(&path) else {
-        return PixelDiff::Unreadable;
+        return PixelDiff::Unreadable.into();
     };
-    if old == png {
-        return PixelDiff::Compared { changed_pct: 0.0 };
+    // Only for a real picture: two copies of a broken file are not a passed comparison.
+    if let Some(pixels) = pixels
+        && old == png
+    {
+        let size = pixels.size();
+        return PixelDiff::Compared {
+            changed_pct: 0.0,
+            changed_pixels: 0,
+            total_pixels: u64::from(size.width) * u64::from(size.height),
+        }
+        .into();
     }
-    PixelDiff::between(pixels, Pixels::decode(&old).as_ref())
+    let old_pixels = Pixels::decode(&old);
+    let Comparison { diff, overlay } = Comparison::new(old_pixels.as_ref(), pixels, tolerance);
+    // A file that is no picture cannot be shown either.
+    let is_shown = !diff.is_unchanged() && old_pixels.is_some();
+    Compared {
+        diff,
+        overlay,
+        old: is_shown.then_some((old, old_pixels)),
+    }
 }
 
-fn human_lines(passed: bool, runs: &[FlowRun], shots: &[Shot], report: &Value) -> Vec<String> {
+/// `2 changed since the baseline, 1 failed at 0.5%`.
+fn baseline_text(baseline: &BaselineSummary) -> String {
+    let changed = format!("{} changed since the baseline", baseline.changed);
+    match baseline.threshold_pct {
+        Some(threshold) => format!("{changed}, {} failed at {threshold}%", baseline.failed),
+        None => changed,
+    }
+}
+
+fn human_lines(
+    passed: bool,
+    runs: &[FlowRun],
+    shots: &[Shot],
+    baseline: Option<&BaselineSummary>,
+    report: &Value,
+) -> Vec<String> {
     let images: usize = shots.iter().map(|shot| shot.images.len()).sum();
     let mut lines = vec![format!(
         "Déjà shots: {} ({} run(s), {images} screenshot(s))",
@@ -1310,10 +1506,19 @@ fn human_lines(passed: bool, runs: &[FlowRun], shots: &[Shot], report: &Value) -
         for image in &shot.images {
             let diff = image
                 .baseline
-                .map(|diff| format!(" (baseline: {})", diff.label()))
+                .map(|diff| match image.baseline_passed {
+                    Some(false) => format!(" (baseline: {}, failed)", diff.label()),
+                    _ => format!(" (baseline: {})", diff.label()),
+                })
                 .unwrap_or_default();
             lines.push(format!("  {}{diff}", image.path));
+            if let Some(ref diff) = image.diff {
+                lines.push(format!("    difference: {}", diff.path));
+            }
         }
+    }
+    if let Some(baseline) = baseline {
+        lines.push(format!("  {}", baseline_text(baseline)));
     }
     if let Some(path) = report["contactSheet"].as_str() {
         lines.push(format!("  contact sheet: {path}"));

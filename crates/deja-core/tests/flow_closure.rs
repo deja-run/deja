@@ -175,12 +175,19 @@ fn find_flow_references_refuses_malformed_and_unsupported_commands() {
         find_flow_references("- retry: again.yaml\n"),
         Err(CoreError::FlowFileCommand(_))
     ));
-    let screenshot_err = find_flow_references("- assertScreenshot: home.png\n").unwrap_err();
-    assert!(matches!(screenshot_err, CoreError::FlowFileCommand(_)));
-    assert!(screenshot_err.to_string().contains("reference image"));
-    assert!(
-        find_flow_references("- repeat:\n    commands:\n      - assertScreenshot: home\n").is_err()
-    );
+    for flow in [
+        "- assertScreenshot: home\n",
+        "- assertScreenshot:\n    path: home.png\n    maxDiffPercent: 1\n",
+        "- repeat:\n    commands:\n      - assertScreenshot: ' home.png '\n",
+    ] {
+        let expected = FlowReference {
+            kind: FlowReferenceKind::Media,
+            command: FlowReferenceCommand::AssertScreenshot,
+            path: "home.png".to_string(),
+        };
+        assert_eq!(find_flow_references(flow).unwrap(), [expected], "{flow}");
+    }
+    assert!(find_flow_references("- assertScreenshot:\n    label: x\n").is_err());
 }
 
 #[test]
