@@ -39,6 +39,7 @@ use crate::android_proxy::{AdbDevice, AndroidProxy};
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
 use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV};
+use crate::sim_lock::{AndroidLease, android_driver_env, lease_android_device};
 
 const MAX_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
 static BUNDLE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -235,6 +236,19 @@ pub trait ProxyGuard: Send {
     fn detach(&mut self) -> Result<(), String>;
 }
 
+/// An Android device that belongs to this run for as long as its settings are changed. The fields drop in
+/// this order, so another run only gets the device once everything is undone.
+struct LeasedAndroidProxy {
+    proxy: AndroidProxy,
+    _lease: AndroidLease,
+}
+
+impl ProxyGuard for LeasedAndroidProxy {
+    fn detach(&mut self) -> Result<(), String> {
+        self.proxy.detach()
+    }
+}
+
 /// Abstract factory for constructing concrete [`PlatformDriver`] instances.
 pub trait DriverFactory: Send + Sync {
     /// Resolve the normalized OS runtime identifier for the target device (for example `"ios-27.2"`).
@@ -289,7 +303,9 @@ pub trait DriverFactory: Send + Sync {
         Ok(None)
     }
 
-    /// Lets a device reach the network proxy of a run. `None` if there is nothing to undo later.
+    /// Lets a device reach the network proxy of a run. `None` if there is nothing to undo later. An Android
+    /// device then belongs to this process until the guard is dropped, so its drivers must not come from a
+    /// daemon.
     fn attach_proxy<'a>(
         &'a self,
         _wiring: &'a ProxyWiring,
@@ -513,19 +529,12 @@ impl DriverFactory for RealDriverFactory {
                     }
                 }
                 ("android", _) => {
-                    if wiring.system_proxy {
-                        // Another run on this device must not lose its network.
-                        crate::sim_lock::preflight_android_lock(
-                            &wiring.device,
-                            &wiring.env,
-                            cancel,
-                        )
-                        .await?;
-                    }
                     let adb = Adb::discover(wiring.env.clone()).map_err(map_android_factory_err)?;
                     adb.resolve_target_device(&wiring.device, cancel)
                         .await
                         .map_err(map_android_factory_err)?;
+                    // Two runs would overwrite each other's settings, and restore the wrong ones.
+                    let lease = lease_android_device(&wiring.device, &wiring.env, cancel).await?;
                     let device = AdbDevice {
                         adb: adb.path().to_path_buf(),
                         env: wiring.env.clone(),
@@ -533,7 +542,12 @@ impl DriverFactory for RealDriverFactory {
                     };
                     let (port, system_proxy) = (wiring.port, wiring.system_proxy);
                     let attached = tokio::task::spawn_blocking(move || {
-                        AndroidProxy::attach(device, port, system_proxy)
+                        AndroidProxy::attach(device, port, system_proxy).map(|proxy| {
+                            LeasedAndroidProxy {
+                                proxy,
+                                _lease: lease,
+                            }
+                        })
                     });
                     let proxy = attached
                         .await
@@ -719,9 +733,11 @@ impl DriverFactory for RealDriverFactory {
                         verify_android_apk_build(&ctx.build_path, &ctx.app_id)
                             .map_err(DriverFactoryError::UnsupportedOrConfig)?;
                     }
+                    // DEJA-120: as for iOS, an idle daemon gives the device up first.
+                    let env = android_driver_env(&ctx.device, &ctx.env, cancel).await?;
                     let mut cfg = AndroidDriverConfig::new(&ctx.device)
                         .with_disable_animations(ctx.disable_animations)
-                        .with_env(ctx.env.clone());
+                        .with_env(env);
                     cfg.deja_home = ctx.deja_home.clone().or_else(|| {
                         ctx.env
                             .get("DEJA_HOME")
@@ -733,8 +749,6 @@ impl DriverFactory for RealDriverFactory {
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);
                     cfg.request_timeout = cfg.request_timeout.min(timeout_cap);
                     cfg.app_launch_timeout = cfg.app_launch_timeout.min(timeout_cap);
-                    // DEJA-120: as for iOS, an idle daemon gives the device up first.
-                    crate::sim_lock::preflight_android_lock(&ctx.device, &ctx.env, cancel).await?;
                     let driver = AndroidDriver::new(cfg).map_err(map_android_factory_err)?;
                     Ok(Box::new(driver) as Box<dyn PlatformDriver>)
                 }
@@ -2298,10 +2312,11 @@ async fn probe_chromium(env: &BTreeMap<String, String>, required: bool) -> Docto
 mod android_factory_tests {
     use super::{
         DoctorCheckStatus, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
-        DriverFactoryError, RealDoctorProbes, RealDriverFactory,
+        DriverFactoryError, ProxyWiring, RealDoctorProbes, RealDriverFactory,
     };
     use deja_core::fingerprint_file;
     use deja_driver_android::embed::PREBUILT_AGENT_APK;
+    use deja_driver_android::{acquire_device_lock_in_dir, resolve_device_locks_dir};
     use deja_flow::DriverCapability;
     use std::collections::BTreeMap;
     use std::fs;
@@ -2523,6 +2538,89 @@ esac
             Err(DriverFactoryError::UnsupportedOrConfig(_))
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The device is locked for all others from before the first change to after the last one, but the
+    /// drivers of the run itself still get it.
+    #[tokio::test]
+    async fn a_wired_android_device_belongs_to_its_run_until_the_proxy_is_gone() {
+        let dir = temp_dir("lease");
+        let log = dir.join("adb.log");
+        fs::create_dir(dir.join(".android")).unwrap();
+        let env = BTreeMap::from([
+            (
+                "DEJA_ADB".to_string(),
+                write_mock_adb(&dir, &log).display().to_string(),
+            ),
+            ("HOME".to_string(), dir.display().to_string()),
+        ]);
+        let locks_dir = resolve_device_locks_dir(&env).unwrap();
+        let lock = || acquire_device_lock_in_dir(&locks_dir, "emulator-5554");
+        let wiring = ProxyWiring {
+            platform: "android".to_string(),
+            device: "emulator-5554".to_string(),
+            env: env.clone(),
+            port: 4567,
+            system_proxy: false,
+            trusted_ca: None,
+        };
+        let cancel = CancellationToken::new();
+        let factory = RealDriverFactory;
+        let attach_error = async || match factory.attach_proxy(&wiring, &cancel).await {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("the device is in use"),
+        };
+        let apk = dir.join("app-debug.apk");
+        fs::write(&apk, PREBUILT_AGENT_APK).unwrap();
+        let ctx = DriverContext {
+            platform: "android".to_string(),
+            device: "emulator-5554".to_string(),
+            app_id: "dev.deja.agent".to_string(),
+            build_path: apk,
+            installed_app: false,
+            expected_build_fingerprint: None,
+            workspace_root: dir.clone(),
+            disable_animations: true,
+            crash_report_grace_ms: 0,
+            crash_report_dir: None,
+            deja_home: None,
+            headless: None,
+            screen_size: None,
+            timeout_ms: 30_000,
+            env,
+            staged_build: None,
+            resolved_runtime: None,
+        };
+
+        let other = lock().unwrap();
+        other.record_holder("emulator-5554");
+        assert!(attach_error().await.contains("is in use by another"));
+        let logged = || fs::read_to_string(&log).unwrap();
+        assert!(!logged().contains("reverse"), "{}", logged());
+        drop(other);
+
+        let mut guard = factory.attach_proxy(&wiring, &cancel).await.unwrap();
+        assert!(lock().is_err());
+        assert!(attach_error().await.contains("is in use by another"));
+        assert_eq!(logged().matches("reverse").count(), 1);
+        for _ in 0..2 {
+            // `stop_app` takes the lock of the device, as every session does.
+            let driver = factory.create(&ctx, &cancel).await.unwrap();
+            driver.stop_app("com.example.app", &cancel).await.unwrap();
+        }
+        assert!(logged().contains("force-stop"), "{}", logged());
+        assert!(locks_dir.join("leased/.android").is_dir());
+        guard.as_mut().unwrap().detach().unwrap();
+        assert!(lock().is_err(), "detaching can still fail and be repeated");
+        drop(guard);
+        drop(lock().expect("the device is free again"));
+
+        // Now a driver has to take the real lock.
+        let driver = factory.create(&ctx, &cancel).await.unwrap();
+        let other = lock().unwrap();
+        assert!(driver.stop_app("com.example.app", &cancel).await.is_err());
+        drop(other);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2924,10 +3022,12 @@ mod tests {
         const UDID: &str = "00000000-0000-4000-8000-000000000001";
         let root = crate::net_ca::TempCaDir::new("wiring");
         let log = root.0.join("log");
+        // Also tells whether some device is locked meanwhile: the holder clears its record first.
         for (name, body) in [
             (
                 "adb",
-                "case \"$*\" in *devices*) echo 'List of devices attached'; echo 'emulator-5554 device transport_id:1' ;; esac",
+                "case \"$*\" in *devices*) echo 'List of devices attached'; echo 'emulator-5554 device transport_id:1' ;;
+                *reverse*) for lock in \"$HOME\"/.deja/locks/android/*.lock; do [ -s \"$lock\" ] && echo locked >> \"$HOME/log\"; done ;; esac; exit 0",
             ),
             ("xcrun", ""),
         ] {
@@ -2945,6 +3045,7 @@ mod tests {
             device: "emulator-5554".to_string(),
             env: BTreeMap::from([
                 ("PATH".to_string(), root.0.display().to_string()),
+                ("HOME".to_string(), root.0.display().to_string()),
                 ("DEJA_ADB".to_string(), path("adb")),
             ]),
             port: 4567,
@@ -2958,7 +3059,7 @@ mod tests {
             .unwrap();
         drop(guard.expect("the port has to be closed again"));
         let logged = fs::read_to_string(&log).unwrap();
-        let end = "adb -s emulator-5554 reverse tcp:4567 tcp:4567\nadb -s emulator-5554 reverse --remove tcp:4567\n";
+        let end = "adb -s emulator-5554 reverse --no-rebind tcp:4567 tcp:4567\nlocked\nadb -s emulator-5554 reverse --remove tcp:4567\nlocked\n";
         assert!(logged.ends_with(end), "{logged}");
 
         fs::remove_file(&log).unwrap();

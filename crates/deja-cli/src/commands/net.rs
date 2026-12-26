@@ -13,17 +13,18 @@ use sha2::{Digest, Sha256};
 use crate::CliDeps;
 use crate::cli::{
     NetArgs, NetCaArgs, NetCaCommand, NetCaTrustArgs, NetCommand, NetFlags, NetInspectArgs,
-    NetProxyArgs,
+    NetProxyArgs, Platform,
 };
 use crate::commands::exec_common::{
     emit_early_exec_error, parse_env_args, validate_explicit_output_path,
 };
 use crate::commands::manifest::posix_single_quote;
+use crate::commands::test_suite::{check_platform, resolve_devices};
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::driver_factory::{ProxyGuard, ProxyWiring, simctl_env_from_map};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
-use crate::net_ca::{CertAuthority, DEFAULT_CA_DIR};
+use crate::net_ca::{CA_CERT_FILE, CA_KEY_FILE, CertAuthority, DEFAULT_CA_DIR};
 use crate::net_proxy::{
     NetFault, NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette,
     save_cassette,
@@ -101,10 +102,6 @@ fn plan(
     for rule in &faults {
         let _ = write!(signature, "\n{rule}");
     }
-    if flags.https {
-        // Rules and cassettes then also apply to HTTPS.
-        signature.push_str("\nhttps");
-    }
     Ok(Plan {
         mode,
         faults,
@@ -150,6 +147,10 @@ pub struct NetRequest<'a> {
     pub flags: &'a NetFlags,
     pub explicit_config: Option<&'a Path>,
     pub capability: CommandCapability,
+    /// Whether the command accepts its other flags. If not, no device may be touched.
+    pub usage: Result<(), (&'static str, String)>,
+    /// `--platform`
+    pub platform: Option<Platform>,
     /// The devices given on the command line. Without any, the configured one is used.
     pub devices: Vec<&'a str>,
     /// `--shards`: only this many different devices are used.
@@ -158,7 +159,7 @@ pub struct NetRequest<'a> {
     pub env: &'a [String],
     /// `--junit`. Without it, the command writes to the config's `junit`.
     pub junit: Option<&'a Path>,
-    /// Other files that the command writes.
+    /// Other files that the command writes, and the directory of `--trace`.
     pub outputs: Vec<Option<&'a Path>>,
     pub json_mode: bool,
     pub summary: bool,
@@ -166,12 +167,12 @@ pub struct NetRequest<'a> {
 
 /// A run whose network goes through the proxy.
 pub struct ActiveNet {
-    /// `None` when it could not be started.
-    proxy: Option<NetProxy>,
-    record: Option<(PathBuf, Recording)>,
     /// What to undo on devices. This happens before the proxy stops, so that no device is left with a
     /// closed port.
     guards: Vec<Box<dyn ProxyGuard>>,
+    /// `None` when it could not be started.
+    proxy: Option<NetProxy>,
+    record: Option<(PathBuf, Recording)>,
     redaction: RedactionContext,
     deps: CliDeps,
 }
@@ -201,6 +202,18 @@ fn ca_dir_or_default(ca_dir: Option<&Path>, root: &Path, deps: &CliDeps) -> Path
     match ca_dir {
         Some(dir) => lexical_normalize(&deps.cwd.join(dir)),
         None => root.join(DEFAULT_CA_DIR),
+    }
+}
+
+/// Undoes what was done to devices, and warns about what stays.
+async fn detach(guards: Vec<Box<dyn ProxyGuard>>, redaction: &RedactionContext, deps: &CliDeps) {
+    let undone = tokio::task::spawn_blocking(move || {
+        let undo = |mut guard: Box<dyn ProxyGuard>| guard.detach().err();
+        guards.into_iter().filter_map(undo).collect::<Vec<_>>()
+    });
+    for err in undone.await.unwrap_or_default() {
+        deps.output
+            .writeln_stderr(&redaction.redact_str(&format!("deja warning: {err}")));
     }
 }
 
@@ -241,13 +254,15 @@ fn note_app_traffic(platform: &str, flags: &NetFlags, deps: &CliDeps) {
 
 /// Starts the proxy when a network flag was given. If that fails, the command still has to run: it finds
 /// the reason in [`NetSession::failure`] and reports it. `Err` is an exit code, and the error is printed.
-/// That is only for a cassette that the command itself could overwrite.
+/// That is only for a cassette or CA that the command itself could overwrite.
 pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<ActiveNet>, u8> {
     let NetRequest {
         command,
         flags,
         explicit_config,
         capability,
+        usage,
+        platform,
         devices,
         shards,
         env,
@@ -275,28 +290,43 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             EXIT_USAGE_OR_CONFIG,
         )
     };
-    // A command prepares its own outputs, which would delete a cassette with the same path.
-    let refuse_shared_path = |junit: Option<&Path>, redaction: &RedactionContext| {
+    // A command prepares its own outputs, which would delete a cassette or CA with the same path.
+    let refuse_shared_path = |junit: Option<&Path>, root: &Path, redaction: &RedactionContext| {
         let resolve = |path: &Path| {
             let path = lexical_normalize(&deps.cwd.join(path));
             resolve_with_nearest_ancestor(&path).unwrap_or(path)
         };
-        for (flag, cassette) in [
+        let written = || outputs.iter().copied().chain([junit]).flatten();
+        let cassettes = [
             ("--record-net", &flags.record_net),
             ("--replay-net", &flags.replay_net),
-        ] {
+        ];
+        for (flag, cassette) in cassettes {
             let Some(cassette) = cassette.as_deref().map(resolve) else {
                 continue;
             };
-            let mut outputs = outputs.iter().copied().chain([junit]).flatten();
-            if outputs.any(|output| resolve(output) == cassette) {
+            if written().any(|output| resolve(output) == cassette) {
                 let message = format!("`{flag}` and another output have the same path");
                 return Err(refuse(redaction, "NET_ERROR", &message));
             }
         }
+        if flags.https {
+            let dir = ca_dir_or_default(flags.ca_dir.as_deref(), root, deps);
+            // Most disks of a Mac do not tell `CA.PEM` from `ca.pem`, and the file may not exist yet.
+            let folded = |path: &Path| resolve(path).to_string_lossy().to_lowercase();
+            for name in [CA_CERT_FILE, CA_KEY_FILE] {
+                let file = folded(&dir.join(name));
+                let mut written =
+                    written().chain(cassettes.iter().filter_map(|(_, path)| path.as_deref()));
+                if written.any(|output| folded(output) == file) {
+                    let message = format!("an output has the path of the CA's `{name}`");
+                    return Err(refuse(redaction, "NET_ERROR", &message));
+                }
+            }
+        }
         Ok(())
     };
-    refuse_shared_path(junit, &early_redaction)?;
+    refuse_shared_path(junit, &deps.cwd, &early_redaction)?;
     let failed = |redaction: RedactionContext, message: &str| {
         let mut run_deps = deps.clone();
         run_deps.net = Some(Arc::new(NetSession {
@@ -314,10 +344,6 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             deps: run_deps,
         }))
     };
-    let env_overrides = match parse_env_args(env) {
-        Ok(env) => env,
-        Err(err) => return failed(early_redaction, &err),
-    };
     let config = match load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
@@ -329,6 +355,13 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         Ok(config) => config,
         Err(err) => return failed(early_redaction, &err.to_string()),
     };
+    let root = config.workspace_root.clone();
+    // From here on, the command may write its error report to these paths.
+    refuse_shared_path(junit.or(config.junit.as_deref()), &root, &early_redaction)?;
+    let env_overrides = match parse_env_args(env) {
+        Ok(env) => env,
+        Err(err) => return failed(early_redaction, &err),
+    };
     let redaction = RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
@@ -338,8 +371,21 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         config.env.iter().chain(&env_overrides),
     );
 
-    let root = config.workspace_root.clone();
-    refuse_shared_path(junit.or(config.junit.as_deref()), &redaction)?;
+    // The same checks as in the command, because it only runs after devices were changed.
+    let targets = usage
+        .map_err(|(_, message)| message)
+        .and_then(|()| check_platform(platform, &config.platform))
+        .and_then(|()| resolve_devices(&devices, shards, &config.platform))
+        .and_then(|targets| match &config.device {
+            Some(device) if targets.is_empty() => {
+                resolve_devices(&[device], None, &config.platform)
+            }
+            _ => Ok(targets),
+        });
+    let targets = match targets {
+        Ok(targets) => targets,
+        Err(err) => return failed(redaction, &err),
+    };
     let plan = plan(flags, &deps.cwd, |path| {
         let recording = check_record_path(&root, path)?;
         validate_explicit_output_path(&recording.path, "--record-net", &config, None, &[])?;
@@ -371,21 +417,11 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
     };
 
     note_app_traffic(&config.platform, flags, deps);
-    let mut targets: Vec<&str> = Vec::new();
-    for device in devices {
-        if !targets.contains(&device.trim()) {
-            targets.push(device.trim());
-        }
-    }
-    if targets.is_empty() {
-        targets.extend(config.device.as_deref());
-    }
-    targets.truncate(shards.map_or(usize::MAX, |shards| shards as usize));
     let mut guards = Vec::new();
     for device in targets {
         let wiring = ProxyWiring {
             platform: config.platform.clone(),
-            device: device.to_string(),
+            device: device.clone(),
             env: deps.env.clone(),
             port: proxy.port(),
             system_proxy: flags.auto_proxy,
@@ -403,8 +439,8 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             Err(err) => {
                 let err = format!("cannot set up the network proxy for {device}: {err}");
                 if flags.auto_proxy || flags.trust_ca {
-                    // Before the proxy ends.
-                    drop(guards);
+                    detach(guards, &redaction, deps).await;
+                    proxy.stop().await;
                     return failed(redaction, &err);
                 }
                 // The app may reach the proxy in another way, and a missing device fails the run anyway.
@@ -413,10 +449,15 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             }
         }
     }
+    let mut signature = plan.signature;
+    if let Some(ca) = &ca {
+        // Rules and cassettes then also apply to HTTPS, but only for an app that trusts this CA.
+        let _ = write!(signature, "\nhttps:{}", ca.fingerprint());
+    }
     let mut run_deps = deps.clone();
     run_deps.net = Some(Arc::new(NetSession {
         proxy_url: proxy.url(),
-        signature: plan.signature,
+        signature,
         allows_checkpoints: plan.allows_checkpoints,
         ca: ca.map(|ca| NetCa {
             spki_sha256: ca.spki_sha256(),
@@ -424,8 +465,9 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         }),
         failure: None,
     }));
-    if config.platform == "web" {
-        // The address of the proxy is a launch argument of the browser, so a warm one is of no use.
+    // The address of the proxy is a launch argument of the browser, so a warm one is of no use. An Android
+    // device now belongs to this process, so a daemon cannot use it.
+    if matches!(config.platform.as_str(), "web" | "android") {
         run_deps.driver_factory = Arc::clone(&deps.driver_factory).without_daemon();
     }
     Ok(Some(ActiveNet {
@@ -454,16 +496,7 @@ impl ActiveNet {
                 exit_code
             };
         };
-        let guards = self.guards;
-        let undone = tokio::task::spawn_blocking(move || {
-            let undo = |mut guard: Box<dyn ProxyGuard>| guard.detach().err();
-            guards.into_iter().filter_map(undo).collect::<Vec<_>>()
-        });
-        for err in undone.await.unwrap_or_default() {
-            self.deps
-                .output
-                .writeln_stderr(&self.redaction.redact_str(&format!("deja warning: {err}")));
-        }
+        detach(self.guards, &self.redaction, &self.deps).await;
         let outcome = proxy.stop().await;
         let record = self
             .record

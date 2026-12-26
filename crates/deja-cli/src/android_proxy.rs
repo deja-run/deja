@@ -24,7 +24,9 @@ const NO_PROXY: &str = "none";
 const CLEARED_PROXY: &str = ":0";
 /// Where Android keeps the proxy that is really in use. It follows [`PROXY_SETTING`] a moment later.
 const EFFECTIVE_PORT_SETTING: &str = "global_http_proxy_port";
-const EFFECTIVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A device that has just started needs some seconds.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 
 /// One device as `adb` sees it. Everything blocks, so that a destructor can use it.
 #[derive(Debug, Clone)]
@@ -104,10 +106,14 @@ impl AdbDevice {
             .map(drop)
     }
 
-    /// Whether the port of the proxy in use becomes one that `is_expected`, before too much time passes.
-    /// Without a proxy it is `0` or empty.
-    fn waits_for_port(&self, is_expected: impl Fn(&str) -> bool) -> Result<bool, String> {
-        let deadline = Instant::now() + EFFECTIVE_TIMEOUT;
+    /// Whether the port of the proxy in use becomes one that `is_expected` before the `timeout`. Without a
+    /// proxy it is `0` or empty.
+    fn waits_for_port(
+        &self,
+        timeout: Duration,
+        is_expected: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
         loop {
             let port = self.setting(EFFECTIVE_PORT_SETTING)?.unwrap_or_default();
             if is_expected(&port) {
@@ -138,10 +144,21 @@ pub struct AndroidProxy {
 }
 
 impl AndroidProxy {
-    /// Makes the proxy on `port` reachable, and with `system_proxy` also the default for all apps.
+    /// Makes the proxy on `port` reachable, and with `system_proxy` also the default for all apps. An
+    /// error leaves the device as it was.
     pub fn attach(device: AdbDevice, port: u16, system_proxy: bool) -> Result<Self, String> {
         let address = format!("tcp:{port}");
-        device.run(&["reverse", &address, &address])?;
+        // A mapping that is already there belongs to another program, and must also not be removed.
+        device
+            .run(&["reverse", "--no-rebind", &address, &address])
+            .map_err(|err| {
+                if err.contains("cannot rebind") {
+                    let serial = &device.serial;
+                    format!("port {port} on {serial} is already in use by another `adb reverse`; run the command again to get another port ({err})")
+                } else {
+                    err
+                }
+            })?;
         // From here on, an error undoes what was done.
         let mut attached = Self {
             device,
@@ -163,9 +180,18 @@ impl AndroidProxy {
             attached.changed_system_proxy = true;
             let proxy = format!("127.0.0.1:{port}");
             attached.device.put_setting(PROXY_SETTING, &proxy)?;
-            // The app would otherwise send its first requests past the proxy.
-            let port = port.to_string();
-            attached.is_effective = attached.device.waits_for_port(|now| now == port)?;
+            // The app would otherwise send its requests past the proxy, to real servers.
+            let wanted = port.to_string();
+            attached.is_effective = attached
+                .device
+                .waits_for_port(APPLY_TIMEOUT, |now| now == wanted)?;
+            if !attached.is_effective {
+                return Err(format!(
+                    "{} did not start to use the HTTP proxy setting within {} s",
+                    attached.device.serial,
+                    APPLY_TIMEOUT.as_secs()
+                ));
+            }
         }
         Ok(attached)
     }
@@ -181,7 +207,8 @@ impl AndroidProxy {
                 // Android reads the setting a moment after each change. If it had not come to this value,
                 // it would see no setting at all, and keep the proxy of this run. In doubt, the value
                 // stays, which also means that there is no proxy.
-                if self.is_effective && device.waits_for_port(|port| matches!(port, "" | "0"))? {
+                let is_cleared = |port: &str| matches!(port, "" | "0");
+                if self.is_effective && device.waits_for_port(CLEAR_TIMEOUT, is_cleared)? {
                     device.delete_setting(PROXY_SETTING)?;
                 }
             }
@@ -228,7 +255,8 @@ mod tests {
     use std::path::Path;
 
     /// An `adb` that keeps settings as files and logs its other commands. It fails to put a setting that
-    /// has a file `<name>.fail`. The proxy in use follows its setting, unless there is a file `slow`.
+    /// has a file `<name>.fail`. The proxy in use follows its setting, unless there is a file `slow`. A file
+    /// `tcp:<port>` is a mapping of another program.
     fn fake_device(root: &Path) -> AdbDevice {
         let adb = root.join("adb");
         let script = format!(
@@ -243,6 +271,9 @@ case "$*" in
     eval "value=$6"; printf %s "$value" > "$5"; echo "put $5 $value" >> log
     if [ "$5" = http_proxy ] && [ ! -f slow ]; then echo "${{value##*:}}" > global_http_proxy_port; fi ;;
   "shell settings delete global "*) /bin/rm -f "$5"; echo "delete $5" >> log ;;
+  "reverse --no-rebind "*)
+    if [ -f "$3" ]; then echo "adb: error: cannot rebind existing socket" >&2; exit 1; fi
+    echo "$*" >> log ;;
   *) echo "$*" >> log ;;
 esac
 "#,
@@ -268,7 +299,7 @@ esac
         let mut proxy = AndroidProxy::attach(device.clone(), 4567, false).unwrap();
         proxy.detach().unwrap();
         drop(proxy);
-        let expected = "reverse tcp:4567 tcp:4567\nreverse --remove tcp:4567\n";
+        let expected = "reverse --no-rebind tcp:4567 tcp:4567\nreverse --remove tcp:4567\n";
         assert_eq!(read(&root.0, "log").unwrap(), expected);
 
         // Dropping it is enough.
@@ -300,19 +331,42 @@ esac
 
     #[test]
     fn a_setting_that_android_has_not_read_yet_is_not_deleted() {
-        for slow_from_start in [true, false] {
-            let root = TempDir::new("android-slow");
+        let root = TempDir::new("android-slow");
+        let mut proxy = AndroidProxy::attach(fake_device(&root.0), 4567, true).unwrap();
+        fs::write(root.0.join("slow"), "").unwrap();
+        proxy.detach().unwrap();
+        assert_eq!(read(&root.0, PROXY_SETTING).unwrap(), CLEARED_PROXY);
+        assert_eq!(read(&root.0, BACKUP_SETTING), None);
+    }
+
+    #[test]
+    fn a_proxy_that_android_never_uses_is_an_error_and_undone() {
+        for previous in [None, Some("proxy.example.com:8080")] {
+            let root = TempDir::new("android-ignored");
             let device = fake_device(&root.0);
-            let slow = root.0.join("slow");
-            if slow_from_start {
-                fs::write(&slow, "").unwrap();
+            fs::write(root.0.join("slow"), "").unwrap();
+            if let Some(previous) = previous {
+                fs::write(root.0.join(PROXY_SETTING), previous).unwrap();
             }
-            let mut proxy = AndroidProxy::attach(device, 4567, true).unwrap();
-            fs::write(&slow, "").unwrap();
-            proxy.detach().unwrap();
-            assert_eq!(read(&root.0, PROXY_SETTING).unwrap(), CLEARED_PROXY);
+            let err = AndroidProxy::attach(device, 4567, true).unwrap_err();
+            assert!(err.contains("did not start to use"), "{err}");
+            let now = read(&root.0, PROXY_SETTING).unwrap();
+            assert_eq!(now, previous.unwrap_or(CLEARED_PROXY));
             assert_eq!(read(&root.0, BACKUP_SETTING), None);
+            let log = read(&root.0, "log").unwrap();
+            assert!(log.ends_with("reverse --remove tcp:4567\n"), "{log}");
         }
+    }
+
+    #[test]
+    fn a_port_of_another_program_is_left_alone() {
+        let root = TempDir::new("android-rebind");
+        let device = fake_device(&root.0);
+        fs::write(root.0.join("tcp:4567"), "").unwrap();
+        let err = AndroidProxy::attach(device, 4567, true).unwrap_err();
+        assert!(err.contains("already in use by another"), "{err}");
+        // Neither the mapping nor a setting was touched.
+        assert_eq!(read(&root.0, "log"), None);
     }
 
     #[test]

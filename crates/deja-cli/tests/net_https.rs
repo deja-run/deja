@@ -481,7 +481,8 @@ fn rules_for_one_server_are_checked() {
 #[tokio::test]
 #[ignore = "needs an Android device"]
 async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
-    use deja_cli::driver_factory::{DriverFactory, ProxyWiring, RealDriverFactory};
+    use deja_cli::android_proxy::{AdbDevice, AndroidProxy};
+    use deja_cli::driver_factory::{DriverContext, DriverFactory, ProxyWiring, RealDriverFactory};
     use tokio_util::sync::CancellationToken;
 
     let serial = std::env::var("DEJA_ANDROID_TEST_SERIAL").expect("DEJA_ANDROID_TEST_SERIAL");
@@ -504,8 +505,43 @@ async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
         system_proxy: true,
         trusted_ca: None,
     };
+    let apk = lab.root.join("agent.apk");
+    fs::write(&apk, deja_driver_android::embed::PREBUILT_AGENT_APK).unwrap();
+    let ctx = DriverContext {
+        platform: "android".to_string(),
+        device: serial.clone(),
+        app_id: "dev.deja.agent".to_string(),
+        build_path: apk,
+        installed_app: false,
+        expected_build_fingerprint: None,
+        workspace_root: lab.root.clone(),
+        disable_animations: false,
+        crash_report_grace_ms: 0,
+        crash_report_dir: None,
+        deja_home: None,
+        headless: None,
+        screen_size: None,
+        timeout_ms: 60_000,
+        env: wiring.env.clone(),
+        staged_build: None,
+        resolved_runtime: None,
+    };
     const SETTING: &str = "settings get global http_proxy";
     let before = shell(SETTING).await;
+
+    // A mapping of another program stays, and nothing else is changed.
+    let device = AdbDevice {
+        adb: adb.path().to_path_buf(),
+        env: wiring.env.clone(),
+        serial: serial.clone(),
+    };
+    let other = AndroidProxy::attach(device.clone(), proxy.port(), false).unwrap();
+    let taken = AndroidProxy::attach(device, proxy.port(), true).unwrap_err();
+    assert!(taken.contains("already in use by another"), "{taken}");
+    assert_eq!(shell(SETTING).await, before);
+    let connect = format!("nc -w 2 127.0.0.1 {} </dev/null && echo open", proxy.port());
+    assert_eq!(shell(&connect).await, "open");
+    drop(other);
     for previous in [None, Some("127.0.0.1:9")] {
         match previous {
             Some(previous) => shell(&format!("settings put global http_proxy {previous}")).await,
@@ -515,6 +551,13 @@ async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
         let mut guard = guard.unwrap().unwrap();
         let address = format!("127.0.0.1:{}", proxy.port());
         assert_eq!(shell(SETTING).await, address);
+        // The run has the device for itself, but its own driver works.
+        let other = RealDriverFactory.attach_proxy(&wiring, &cancel).await;
+        let busy = other.err().expect("the device is in use").to_string();
+        assert!(busy.contains("is in use by another"), "{busy}");
+        let driver = RealDriverFactory.create(&ctx, &cancel).await.unwrap();
+        driver.ensure_session(&cancel).await.unwrap();
+        drop(driver);
         // `nc` ends with its input.
         let request = format!(
             "(printf 'GET http://shop.invalid/api/v1/checkout HTTP/1.0\\r\\n\\r\\n'; sleep 1) | nc -w 5 127.0.0.1 {}",

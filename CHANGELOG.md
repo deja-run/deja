@@ -8,7 +8,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 - `--https` for `deja test`, `deja run` and `deja net proxy` reads HTTPS with a local CA, so that `--record-net`, `--replay-net` and `--net-fault` work with single HTTPS requests, with the same redaction. Without it, nothing changes. Chromium trusts this CA by its key (`--ignore-certificate-errors-spki-list`) and still checks all other certificates.
 - `deja net ca init`, `path`, `info` and `trust` manage that CA. Its private key stays in `.deja/ca`, readable only by you. `--trust-ca` installs the CA on the iOS simulators of a run.
-- Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end.
+- Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
 - Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
 

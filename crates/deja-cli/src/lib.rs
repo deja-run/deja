@@ -25,7 +25,7 @@ pub mod trace;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
@@ -111,6 +111,11 @@ impl CliDeps {
     }
 }
 
+/// The directory of `--trace=DIR`.
+fn trace_dir(trace: &Option<Option<PathBuf>>) -> Option<&Path> {
+    trace.as_ref()?.as_deref()
+}
+
 /// Dispatch a parsed [`Cli`] command using `deps` and return its exact CLI exit code.
 pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
     let _ = LINKED_WORKSPACE_CRATES;
@@ -143,6 +148,8 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 flags: &args.net,
                 explicit_config,
                 capability: CommandCapability::Execute,
+                usage: commands::run::check_flags(args),
+                platform: None,
                 devices: args
                     .device
                     .iter()
@@ -152,7 +159,7 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 shards: None,
                 env: &args.env,
                 junit: args.junit.as_deref(),
-                outputs: vec![args.report.as_deref()],
+                outputs: vec![args.report.as_deref(), trace_dir(&args.trace)],
                 json_mode: cli.json,
                 summary: args.summary,
             };
@@ -176,11 +183,17 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 capability: CommandCapability::Test {
                     installed_app: args.installed_app,
                 },
+                usage: commands::test_suite::check_flags(args),
+                platform: args.platform,
                 devices: args.devices.iter().map(String::as_str).collect(),
                 shards: args.shards,
                 env: &args.env,
                 junit: args.junit.as_deref(),
-                outputs: vec![args.report.as_deref(), args.markdown_summary.as_deref()],
+                outputs: vec![
+                    args.report.as_deref(),
+                    args.markdown_summary.as_deref(),
+                    trace_dir(&args.trace),
+                ],
                 json_mode: cli.json,
                 summary: false,
             };

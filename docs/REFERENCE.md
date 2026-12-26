@@ -1099,7 +1099,7 @@ More rules:
   prefix steps with their launch permissions, every file the prefix subflow references, the run's
   environment, and settings that change what the app shows: `disableAnimations`, `headless`, screen
   size, language and time zone (`LANG`, `LC_*`, `TZ`), `SIMCTL_CHILD_*` variables, and the network
-  cassette and fault rules. Any change replays cold. Environment values are hashed, never stored.
+  cassette, fault rules and, with `--https`, the CA. Any change replays cold. Environment values are hashed, never stored.
 - With `--record-net`, checkpoints are off, because the cassette would miss the skipped requests. With
   `--replay-net`, they are off when the cassette has different answers to the same request, because
   skipped requests would shift them.
@@ -1209,7 +1209,8 @@ The last four need one of the others.
   `connectionProxyDictionary`.
 - **Android:** for each device of the run, Déjà opens the port of the proxy with `adb reverse`, so the address is
   the same on the device, `http://127.0.0.1:<port>`, and closes it at the end. The app can use it directly: pass
-  `${DEJA_NET_PROXY}` as a launch argument. Or add `--auto-proxy`, see [below](#android-proxy-setting).
+  `${DEJA_NET_PROXY}` as a launch argument. Or add `--auto-proxy`, see [below](#android-proxy-setting). The
+  device belongs to this run until all of that is undone, so other runs on it are refused, and the daemon is not used.
 - **Scripts:** `http.*` calls in flows. Flows have the address as `${DEJA_NET_PROXY}`.
 
 At the end, stderr shows how many requests were recorded, replayed, faulted and missed, and warns when no
@@ -1286,7 +1287,8 @@ answers `502` if one is not trusted.
 They use `.deja/ca` in the current directory, or `--ca-dir <dir>`, and take `--json`. `ca-key.pem` holds the private
 key. Whoever has it can read the HTTPS traffic of every device that trusts the CA, so it is readable only by you
 (`0600`), is never written to a cassette, report or log, and Déjà refuses it if others can read it. The new
-directory has a `.gitignore` for everything in it. Do not share a CA between computers. It is valid for 10 years;
+directory has a `.gitignore` for everything in it. A run with `--https` refuses to write a report, trace or
+cassette to its files. Do not share a CA between computers. It is valid for 10 years;
 to replace it, delete the directory.
 
 Apps with certificate pinning refuse the proxy in any case. HTTP/2 becomes HTTP/1.1, so gRPC does not work.
@@ -1296,7 +1298,8 @@ WebSockets are passed on, but not recorded.
 
 `--auto-proxy` sets the global setting `http_proxy` of the device to the proxy, and puts the old value back at the
 end. Meanwhile, other apps on the device use the proxy too, and their requests can end up in a recording. Apps can
-ignore the setting. If Déjà is killed, the device stays without a working proxy: the next run with `--auto-proxy`
+ignore the setting. If Android does not start to use the proxy within 10 seconds, the run fails with exit code `2`
+before the app starts, so that nothing reaches a real server by accident. If Déjà is killed, the device stays without a working proxy: the next run with `--auto-proxy`
 restores the old value, or run `adb -s <serial> shell settings put global http_proxy :0`.
 
 #### `deja net proxy`

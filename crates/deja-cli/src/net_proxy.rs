@@ -225,7 +225,7 @@ pub struct NetOutcome {
     pub cassette: Option<NetworkCassette>,
 }
 
-/// A running proxy.
+/// A running proxy. [`NetProxy::stop`] ends it properly. Dropping it closes the port too, a moment later.
 #[derive(Debug)]
 pub struct NetProxy {
     addr: SocketAddr,
@@ -311,9 +311,9 @@ impl NetProxy {
     }
 
     /// Finishes open requests, for a short time, and returns what happened.
-    pub async fn stop(self) -> NetOutcome {
+    pub async fn stop(mut self) -> NetOutcome {
         self.stop.cancel();
-        let _ = self.accepting.await;
+        let _ = (&mut self.accepting).await;
         let mut state = self.shared.state();
         let mut recorded = std::mem::take(&mut state.recorded);
         recorded.sort_by_key(|(position, _)| *position);
@@ -326,6 +326,13 @@ impl NetProxy {
             cassette: matches!(self.shared.mode, NetMode::Record)
                 .then(|| NetworkCassette::new(now_iso8601(), entries)),
         }
+    }
+}
+
+/// A task goes on when its handle is dropped, so it has to be told.
+impl Drop for NetProxy {
+    fn drop(&mut self) {
+        self.stop.cancel();
     }
 }
 
@@ -1559,5 +1566,34 @@ mod tests {
         assert_eq!(outcome.stats.upstream_errors, 1);
         assert!(outcome.cassette.unwrap().entries.is_empty());
         stalled.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_proxy_closes_its_port() {
+        let proxy = NetProxy::start(NetProxyOptions {
+            mode: NetMode::Passthrough,
+            faults: Vec::new(),
+            port: 0,
+            redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
+            ca: None,
+            server_roots: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let port = proxy.port();
+        let shared = Arc::downgrade(&proxy.shared);
+        let mut open = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        drop(proxy);
+        let closed = async {
+            // An open connection ends too.
+            let _ = open.read(&mut [0]).await;
+            while shared.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the task has to end");
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
 }
