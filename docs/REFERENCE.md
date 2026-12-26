@@ -1137,6 +1137,7 @@ deja bench --live --live-reference docs/benchmarks/ios-maestro-vs-deja.json
   `--live-iterations` times (default 3). The result is the wall clock time of the command, as `live:<platform>:<goal>`.
 - `workload` in the JSON has a hash of the app, the flow with its subflows, and the OS or browser version with its
   screen size. With `--baseline`, a goal is only compared if it is the same, or else shown as `workload changed`.
+  A baseline whose live results are from a version with another hash is refused (exit `2`): record a new one.
 - These are normal runs: they count in `deja stats` and for `deja gate`, and a failed one is recorded as failed.
 - Without a config or remembered goals, live runs are skipped with a note. A goal that does not pass has no
   timing, and the command exits `1`.
@@ -1290,8 +1291,8 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 | `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
 | `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
 | `/api/shots` | Screenshot sets |
-| `/api/junit` | The JUnit files of the configured app and platform that can be shown, last written first, each with the run report that has its digest. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if no report does, because the file was changed later. Reports of older versions have no digest; there the time and the result have to fit. |
-| `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, isCurrent, xml }` |
+| `/api/junit` | The JUnit files of the configured app and platform that can be shown, last written first, each with the run report that has its digest. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if no report does, because the file was changed later. Reports of older versions have no digest; there the time and the result have to fit, and they only count if no digest does. A file that a run of another app or platform wrote last is not listed. |
+| `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, isCurrent, xml }`, or `404` if a run of another app or platform wrote it last |
 | `/api/artifacts/<path>` | A PNG file; the path is relative to `.deja/` |
 
 - **Text is redacted** with the current config before it is sent. **Screenshots are not.** Runs whose directory name

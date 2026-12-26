@@ -227,6 +227,15 @@ fn remembered_goals(config: &LoadedConfig) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Starts the workload of every live benchmark. The number is the version of the hash after it: raise it when
+/// [`live_workload`] hashes other things, since then no older baseline can be compared.
+const WORKLOAD_PREFIX: &str = "warm `deja run`, wall clock, workload v2:";
+
+/// Whether `bench` is a live benchmark whose workload was hashed in another way than now.
+pub(super) fn has_other_fingerprint(bench: &BenchResult) -> bool {
+    bench.name.starts_with("live:") && !bench.workload.starts_with(WORKLOAD_PREFIX)
+}
+
 /// Names what a live benchmark ran, so that equal goal names of two projects, a changed flow, or another
 /// OS version are not compared. It is a hash, since the app and flows may be private.
 fn live_workload(config: &LoadedConfig, run: &TimedGoal) -> String {
@@ -246,7 +255,7 @@ fn live_workload(config: &LoadedConfig, run: &TimedGoal) -> String {
         run.closure_sha256,
     ]);
     let digest = hex::encode(Sha256::digest(parts.to_string()));
-    format!("warm `deja run`, wall clock, workload {}", &digest[..16])
+    format!("{WORKLOAD_PREFIX}{}", &digest[..16])
 }
 
 /// The samples of a goal, and what its last run reported.

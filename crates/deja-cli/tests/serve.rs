@@ -965,6 +965,93 @@ fn a_junit_file_belongs_to_the_run_whose_digest_it_has() {
     }
 }
 
+/// Two targets can write to the same `--junit` path. The file is of the one that wrote it last.
+#[test]
+fn a_junit_file_that_another_target_wrote_last_is_not_shown() {
+    let ws = Ws::empty("junit-overwritten");
+    let (ours, theirs) = (junit_xml("ours"), junit_xml("theirs"));
+    let report = |id: &str, platform: &str, path: &str, xml: Option<&str>, seconds: u64| {
+        let mut report = junit_report(id, path, xml.unwrap_or_default());
+        report["identity"]["platform"] = json!(platform);
+        if xml.is_none() {
+            report["artifacts"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("sha256");
+        }
+        let path = format!(".deja/reports/{id}.json");
+        write_at(&ws, &path, &report.to_string(), seconds);
+    };
+    report("digest-a", "ios", "out/digest.xml", Some(&ours), 10);
+    report("digest-b", "android", "out/digest.xml", Some(&theirs), 20);
+    write_at(&ws, "out/digest.xml", &theirs, 19);
+    // Our report is newer and has no digest, so its time and result fit.
+    report("mixed-b", "android", "out/mixed.xml", Some(&theirs), 20);
+    report("mixed-a", "ios", "out/mixed.xml", None, 30);
+    write_at(&ws, "out/mixed.xml", &theirs, 19);
+    // Neither has a digest: the newest report that fits counts.
+    report("legacy-a", "ios", "out/legacy.xml", None, 10);
+    report("legacy-b", "android", "out/legacy.xml", None, 20);
+    write_at(&ws, "out/legacy.xml", &junit_xml("legacy"), 9);
+    // We wrote last.
+    report("back-b", "android", "out/back.xml", Some(&theirs), 10);
+    report("back-a", "ios", "out/back.xml", Some(&ours), 20);
+    write_at(&ws, "out/back.xml", &ours, 19);
+    // Of nobody that is known.
+    report("lost-b", "android", "out/lost.xml", Some(&theirs), 10);
+    report("lost-a", "ios", "out/lost.xml", Some(&ours), 20);
+    write_at(&ws, "out/lost.xml", &junit_xml("lost"), 18);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let found: Vec<Value> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!([r["id"], r["outcome"], r["isCurrent"]]))
+        .collect();
+    assert_eq!(
+        json!(found),
+        json!([["back-a", "passed", true], ["lost-a", "unknown", false]])
+    );
+    for id in ["digest", "mixed", "legacy"] {
+        for target in ["a", "b"] {
+            let answer = server.get(&format!("/api/junit/{id}-{target}"));
+            assert_eq!(answer.status, 404, "{id}-{target}");
+        }
+    }
+    for (id, is_current) in [("back-a", true), ("lost-a", false)] {
+        let answer = server.get(&format!("/api/junit/{id}")).json();
+        assert_eq!(answer["isCurrent"], is_current, "{id}: {answer}");
+    }
+}
+
+#[test]
+fn a_digest_counts_more_than_a_newer_report_without_one() {
+    let ws = Ws::empty("junit-legacy");
+    let xml = junit_xml("a");
+    let owner = junit_report("owner", "out/junit.xml", &xml);
+    let mut legacy = junit_report("legacy", "out/junit.xml", &xml);
+    legacy["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    write_at(&ws, "out/junit.xml", &xml, 9);
+    write_at(&ws, ".deja/reports/run-1.json", &owner.to_string(), 10);
+    write_at(&ws, ".deja/reports/run-2.json", &legacy.to_string(), 20);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let reports = list["reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "{list}");
+    assert_eq!(reports[0]["id"], "run-1", "{list}");
+    assert_eq!(reports[0]["goal"], "owner", "{list}");
+    for (id, is_current) in [("run-1", true), ("run-2", false)] {
+        let answer = server.get(&format!("/api/junit/{id}")).json();
+        assert_eq!(answer["isCurrent"], is_current, "{id}: {answer}");
+    }
+}
+
 /// The limit keeps the files that were written last, whatever order the reports are in.
 #[test]
 fn the_newest_junit_files_are_listed() {

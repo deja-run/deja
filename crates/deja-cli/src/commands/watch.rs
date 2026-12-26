@@ -108,7 +108,7 @@ impl WatchSet {
         for path in &self.extra {
             if path.is_dir() {
                 scan_dir(path, &self.outputs, &mut found, &|_| true);
-            } else if !self.outputs.contains(path) {
+            } else if !self.outputs.contains(path) && !leads_to_output(path, &self.outputs) {
                 add_file(path, &mut found);
             }
         }
@@ -892,6 +892,45 @@ mod tests {
                 fs::remove_file(root.join("src/new.ts")).unwrap();
             }
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The link is `--watch-path` itself, and there is no JUnit file before the first run.
+    #[test]
+    fn a_watched_link_to_an_output_starts_no_run() {
+        let root = std::env::temp_dir().join(format!("deja-watch-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("out")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let junit = root.join("out/junit.xml");
+        let link = root.join("last.xml");
+        std::os::unix::fs::symlink(&junit, &link).unwrap();
+        let watching = |outputs: Vec<PathBuf>| {
+            let mut watched = suite(&[], &[]);
+            watched.outputs = outputs;
+            WatchSet::new(&watched, std::slice::from_ref(&link))
+        };
+        let plain = watching(Vec::new());
+        let excluding = watching(vec![junit.clone()]);
+        assert!(!excluding.covers(&link));
+
+        let mut detector = ChangeDetector::new(excluding.scan(), Duration::ZERO);
+        for text in ["first", "second run"] {
+            fs::write(&junit, text).unwrap();
+            assert!(excluding.scan().is_empty());
+            assert_eq!(detector.poll(excluding.scan(), Instant::now()), None);
+        }
+        // The file becomes an output, and then stops being one.
+        for (before, after) in [(&plain, &excluding), (&excluding, &plain)] {
+            let mut detector = ChangeDetector::new(before.scan(), Duration::ZERO);
+            detector.rebase(after.scan(), before, after);
+            assert_eq!(detector.poll(after.scan(), Instant::now()), None);
+        }
+        // Without the output, the link is watched like any file.
+        let mut detector = ChangeDetector::new(plain.scan(), Duration::ZERO);
+        fs::write(&junit, "changed by hand").unwrap();
+        let changed = detector.poll(plain.scan(), Instant::now());
+        assert_eq!(changed, Some(BTreeSet::from([link.clone()])));
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -9766,6 +9766,28 @@ async fn bench_live_compares_a_goal_only_with_the_same_workload() {
         assert_eq!(row["name"], "live:ios:goal a");
         assert_eq!(row["status"], status, "{rep}");
     }
+
+    // Older versions hashed other things and wrote no version. Nothing would be compared with those.
+    let mut old = first.clone();
+    old["benchmarks"][5]["workload"] =
+        json!("warm `deja run`, wall clock, workload 0123456789abcdef");
+    ws.write("old.json", &old.to_string());
+    let baseline = ["--baseline", "old.json", "--min-delta-ms", "1e9"];
+    let (code, out) = run_deja(&ws, &factory, &[&live[..], &baseline].concat()).await;
+    assert_eq!(code, 2, "{out:?}");
+    assert!(out.stdout.contains("record a new baseline"), "{out:?}");
+    // Its other benchmarks can still be used, and so can a baseline without live ones.
+    let micro = ["deja", "bench", "--iterations", "1", "--json"];
+    let (code, out) = run_deja(&ws, &factory, &[&micro[..], &baseline].concat()).await;
+    assert_eq!(code, 0, "{out:?}");
+    old["benchmarks"].as_array_mut().unwrap().truncate(5);
+    ws.write("old.json", &old.to_string());
+    let (code, out) = run_deja(&ws, &factory, &[&live[..], &baseline].concat()).await;
+    assert_eq!(code, 0, "{out:?}");
+    let rep: Value = serde_json::from_str(&out.stdout).unwrap();
+    let rows = &rep["comparison"]["benchmarks"];
+    assert_eq!(rows[0]["status"], "ok", "{rep}");
+    assert_eq!(rows[5]["status"], "no-baseline", "{rep}");
 }
 
 #[tokio::test]

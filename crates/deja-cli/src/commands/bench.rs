@@ -292,7 +292,7 @@ async fn bench(
     }
     // Read before anything runs: a bad file fails at once, and `--out` may name the same file.
     let baseline = match &args.baseline {
-        Some(path) => Some(load_baseline(path, &resolve(path))?),
+        Some(path) => Some(load_baseline(path, &resolve(path), args.live)?),
         None => None,
     };
     let reference = match &args.live_reference {
@@ -466,8 +466,9 @@ fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&text).map_err(|e| error(&e))
 }
 
-/// Refuses a baseline whose numbers say nothing about this binary on this kind of computer.
-fn load_baseline(shown: &Path, path: &Path) -> Result<BenchReport, BenchError> {
+/// Refuses a baseline whose numbers say nothing about this binary on this kind of computer. With `live`, also
+/// one whose live benchmarks cannot be matched, since then no goal would be compared.
+fn load_baseline(shown: &Path, path: &Path, live: bool) -> Result<BenchReport, BenchError> {
     let baseline: BenchReport = read_json("the baseline", shown, path)?;
     if baseline.kind != BENCH_KIND || baseline.schema_version != BENCH_SCHEMA_VERSION {
         return Err(BenchError::Usage(format!(
@@ -485,6 +486,13 @@ fn load_baseline(shown: &Path, path: &Path) -> Result<BenchReport, BenchError> {
         return Err(BenchError::Usage(format!(
             "the baseline is from a {} build on {}/{}, but this is a {} build on {}/{}; record a new one",
             there[0], there[1], there[2], here[0], here[1], here[2]
+        )));
+    }
+    if live && baseline.benchmarks.iter().any(live::has_other_fingerprint) {
+        return Err(BenchError::Usage(format!(
+            "the live benchmarks of {} are from another version of Déjà and cannot be compared; record a new \
+             baseline with `deja bench --live --json <file>`",
+            shown.display()
         )));
     }
     Ok(baseline)

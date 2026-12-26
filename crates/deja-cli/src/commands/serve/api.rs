@@ -427,35 +427,39 @@ impl Api {
             && is_same(&target.browser, self.config.browser.as_deref())
     }
 
-    /// The run report `id`, if it recorded a JUnit file that can be served.
-    fn junit_report(&self, id: &str) -> Option<JunitReport> {
+    /// The JUnit file that the run report `id` recorded, also if the report is of another target.
+    fn recorded_junit(&self, id: &str) -> Option<JunitReport> {
         let relative = format!("{REPORTS}/{id}.json");
         let head: ReportHead = self.files.read_json(&relative)?;
         let target = head.identity.as_ref().map(|identity| &identity.target);
-        if !self.is_configured_target(target.unwrap_or(&head.target)) {
-            return None;
-        }
+        let is_ours = self.is_configured_target(target.unwrap_or(&head.target));
         let artifact = head
             .artifacts
             .iter()
-            .find(|artifact| artifact.kind == "junit")
-            // Then the path was redacted or changed for display, and can be the one of another file.
-            .filter(|artifact| !artifact.unavailable)
-            .filter(|artifact| is_junit_path(&artifact.path) && self.is_public(&artifact.path))?;
+            .find(|artifact| artifact.kind == "junit")?;
         Some(JunitReport {
             id: id.to_string(),
+            is_ours,
             reported: self.files.modified(&relative)?,
             path: artifact.path.clone(),
             sha256: artifact.sha256.clone(),
+            unavailable: artifact.unavailable,
             head,
         })
     }
 
-    /// The JUnit files that can be shown, last written first. Runs overwrite them, so each file is listed
-    /// once, with the run that wrote its present contents. A command that fails early replaces the file
-    /// without a run report. Then nobody knows which run the file is from, and it gets no goal and the
-    /// outcome `unknown`.
-    fn junit_reports(&self) -> Value {
+    /// Whether the JUnit file of `report` can be served.
+    fn is_servable(&self, report: &JunitReport) -> bool {
+        // The path of an unavailable file was redacted or changed for display, and can be the one of
+        // another file.
+        report.is_ours
+            && !report.unavailable
+            && is_junit_path(&report.path)
+            && self.is_public(&report.path)
+    }
+
+    /// What the newest `limit` run reports of all targets recorded, newest first.
+    fn recorded_junits(&self, limit: usize) -> Vec<JunitReport> {
         let mut reports: Vec<(SystemTime, String)> = self
             .files
             .regular_files(REPORTS)
@@ -464,38 +468,50 @@ impl Api {
                 let id = name.strip_suffix(".json")?;
                 // Copies of other reports.
                 let is_copy = matches!(id, "latest" | "batch-latest");
-                (!is_copy && self.is_public(id)).then(|| (modified, id.to_string()))
+                (!is_copy).then(|| (modified, id.to_string()))
             })
             .collect();
         reports.sort_unstable_by(|a, b| b.cmp(a));
-        // By path, the newest report of each first.
-        let mut by_path: HashMap<String, Vec<JunitReport>> = HashMap::new();
-        for (_, id) in reports.iter().take(MAX_SEARCHED_REPORTS) {
-            if let Some(report) = self.junit_report(id) {
-                let same_path = by_path.entry(report.path.clone()).or_default();
-                same_path.push(report);
+        reports
+            .iter()
+            .take(limit)
+            .filter_map(|(_, id)| self.recorded_junit(id))
+            .collect()
+    }
+
+    /// The JUnit files that can be shown, last written first. Runs overwrite them, so each file is listed
+    /// once, with the run that wrote its present contents. A file that a run of another target wrote is not
+    /// listed. A command that fails early replaces the file without a run report. Then nobody knows which
+    /// run the file is from, and it gets no goal and the outcome `unknown`.
+    fn junit_reports(&self) -> Value {
+        let recorded = self.recorded_junits(MAX_SEARCHED_REPORTS);
+        // By path, the newest report of each.
+        let mut newest: HashMap<&str, &JunitReport> = HashMap::new();
+        for report in &recorded {
+            if self.is_servable(report) && self.is_public(&report.id) {
+                newest.entry(&report.path).or_insert(report);
             }
         }
-        let mut files: Vec<(SystemTime, String, Vec<JunitReport>)> = by_path
-            .into_iter()
-            .filter_map(|(path, reports)| {
-                let modified = self.files.junit_modified(&path)?;
-                Some((modified, path, reports))
-            })
+        let mut files: Vec<(SystemTime, &JunitReport)> = newest
+            .into_values()
+            .filter_map(|report| Some((self.files.junit_modified(&report.path)?, report)))
             .collect();
-        files.sort_unstable_by(|a, b| (b.0, &a.1).cmp(&(a.0, &b.1)));
+        files.sort_unstable_by(|a, b| (b.0, &a.1.path).cmp(&(a.0, &b.1.path)));
         // Lazy: no XML is read after the last file that is shown.
         let listed: Vec<Value> = files
             .iter()
-            .filter_map(|(_, path, reports)| {
-                let junit = self.files.read_junit(path).ok()?;
-                let owner = reports.iter().find(|report| report.wrote(&junit));
-                let report = owner.or(reports.first())?;
+            .filter_map(|(_, newest)| {
+                let junit = self.files.read_junit(&newest.path).ok()?;
+                let owner = junit_owner(&recorded, &newest.path, &junit);
+                if owner.is_some_and(|owner| !owner.is_ours) {
+                    return None;
+                }
+                let owner = owner.filter(|owner| self.is_public(&owner.id));
                 let head = owner.map(|report| &report.head);
                 let modified = junit.modified.duration_since(UNIX_EPOCH);
                 Some(json!({
-                    "id": report.id,
-                    "path": path,
+                    "id": owner.unwrap_or(newest).id,
+                    "path": newest.path,
                     "isCurrent": owner.is_some(),
                     "outcome": head.map_or("unknown", |head| head.outcome.as_str()),
                     "passed": head.map(|head| head.passed),
@@ -508,19 +524,31 @@ impl Api {
         json!({ "reports": listed })
     }
 
-    /// The JUnit file of the run report `id`. A client can only name a report, never a path. The XML is
-    /// sent inside JSON, so that no browser takes it for a document.
+    /// The JUnit file of the run report `id`, unless a run of another target wrote its present contents. A
+    /// client can only name a report, never a path. The XML is sent inside JSON, so that no browser takes it
+    /// for a document.
     fn junit(&self, id: &str) -> Result<Value, ApiError> {
         if id.contains('/') {
             return Err(Refusal::Invalid.into());
         }
-        let report = self.junit_report(id).ok_or(Refusal::NotFound)?;
+        let report = self
+            .recorded_junit(id)
+            .filter(|report| self.is_servable(report))
+            .ok_or(Refusal::NotFound)?;
         let junit = self.files.read_junit(&report.path)?;
+        let is_current = report.has_digest_of(&junit) || {
+            // All of them, since `id` can be older than the reports that the list is made from.
+            let recorded = self.recorded_junits(usize::MAX);
+            let owner = junit_owner(&recorded, &report.path, &junit);
+            if owner.is_some_and(|owner| !owner.is_ours) {
+                return Err(Refusal::NotFound.into());
+            }
+            owner.is_some_and(|owner| owner.id == id)
+        };
         // With the current config, and also for text that is escaped as XML. The file can be from another
         // program, so this also checks the fields that a report of Déjà has numbers and fixed words in.
         let redaction = &self.redaction;
         let xml = redact_junit_with_redactors(&junit.xml, &redaction.redactor, &redaction.provider);
-        let is_current = report.wrote(&junit);
         Ok(json!({"id": id, "path": report.path, "isCurrent": is_current, "xml": xml}))
     }
 
@@ -612,22 +640,52 @@ struct TraceHead {
 /// A run report and the JUnit file that it recorded.
 struct JunitReport {
     id: String,
+    /// Whether it is of the configured target.
+    is_ours: bool,
     /// When the report was written.
     reported: SystemTime,
     path: String,
     sha256: Option<String>,
+    unavailable: bool,
     head: ReportHead,
 }
 
 impl JunitReport {
-    /// Whether `junit` still has the contents that this run wrote.
-    fn wrote(&self, junit: &Junit) -> bool {
-        match &self.sha256 {
-            Some(sha256) => *sha256 == junit.sha256,
-            // Older versions recorded no digest. A run writes its report after the JUnit file.
-            None => junit.modified <= self.reported && junit.passed() == self.head.passed,
-        }
+    fn has_digest_of(&self, junit: &Junit) -> bool {
+        self.sha256.as_ref() == Some(&junit.sha256)
     }
+
+    /// Whether this report of an older version, which recorded no digest, can be of the run that wrote
+    /// `junit` to `path`. A run writes its report after the JUnit file.
+    fn may_have_written(&self, path: &str, junit: &Junit) -> bool {
+        let names_target = |target: &ReportTarget| target.app_id.is_some();
+        let has_target = self.head.identity.as_ref().map_or_else(
+            || names_target(&self.head.target),
+            |identity| names_target(&identity.target),
+        );
+        self.sha256.is_none()
+            && !self.unavailable
+            && has_target
+            && self.path == path
+            && junit.modified <= self.reported
+            && junit.passed() == self.head.passed
+    }
+}
+
+/// The report of the run that wrote the present contents of the JUnit file at `path`. `reports` are of all
+/// targets, newest first. A digest is proof, so reports without one only count if no digest fits.
+fn junit_owner<'a>(
+    reports: &'a [JunitReport],
+    path: &str,
+    junit: &Junit,
+) -> Option<&'a JunitReport> {
+    let ours = |report: &&JunitReport| report.is_ours && report.path == path;
+    let with_digest = || reports.iter().filter(|report| report.has_digest_of(junit));
+    with_digest()
+        .find(ours)
+        // At any path, since the same file can have another name in the report of another target.
+        .or_else(|| with_digest().find(|report| !report.is_ours))
+        .or_else(|| reports.iter().find(|r| r.may_have_written(path, junit)))
 }
 
 /// The few fields of a run or batch report that the list of JUnit files needs.
