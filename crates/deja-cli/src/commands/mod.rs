@@ -1,6 +1,7 @@
 //! Déjà CLI subcommand implementations.
 
 pub mod audit;
+pub mod bench;
 pub mod changed_from;
 pub mod checkpoints;
 pub mod completions;

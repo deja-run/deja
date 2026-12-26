@@ -876,6 +876,56 @@ before it, within `--days`, and needs at least 3 of those. The output gets a tab
 the JSON), and the command exits `10` if a goal is over a budget. A goal with too few passed runs is shown but
 does not fail.
 
+### Benchmarks: `deja bench`
+
+`deja bench` times Déjà's own hot paths. It needs no config, device or network, works in a temporary directory that
+it deletes, and usually takes less than 5 seconds.
+
+```sh
+deja bench                                      # print a Markdown table
+deja bench --json bench.json                    # print the table, write the JSON report
+deja bench --json                               # print the JSON report
+deja bench --out bench.json --markdown bench.md
+deja bench --baseline bench.json --max-regression-pct 25
+```
+
+| Benchmark | One iteration |
+| --- | --- |
+| `fingerprint_tree_cold` | Read and hash a build of 128 files of 16 KiB. The files are in the cache of the operating system |
+| `fingerprint_tree_cached` | Get the hash of that unchanged build from the store, by comparing file stats |
+| `yaml_closure_sha256` | Parse a flow with 8 subflows, and compute its closure hash and `assertionsSha256` |
+| `store_1000_walks_lookup_upsert` | One lookup and one update in a store with 1,000 walks |
+| `selector_match_2048_nodes` | Compile 4 selectors and match them on a screen with 2,048 elements |
+
+- Each result has the number of iterations and `min`, `p50`, `p95` and `max`. `--iterations <n>` sets the number.
+  Without it, each benchmark has its own number (50 to 200) and stops early after about half a second.
+- The report also has the peak memory of the process. On Linux it is the kernel's own peak (`vmhwm`). On macOS it is
+  the highest value after a benchmark (`ps-sampled`), so a short peak can be missing.
+- `--baseline <file>` compares with an earlier JSON report. A benchmark regressed if both its median and its
+  fastest sample are slower by more than `--max-regression-pct` (default `25`) and by more than `--min-delta-ms`
+  (default `0.25`). Then the command exits `10`, after writing the reports.
+- A baseline only counts for the same build profile (release or debug), operating system and architecture. Any
+  other one is refused. Record it on the same computer while nothing else is running: a busy one can look like a
+  regression.
+
+`--live` also times real runs, on the platform and device of `deja.config.json`:
+
+```sh
+deja bench --live --goal checkout --live-iterations 5
+deja bench --live --live-reference docs/benchmarks/ios-maestro-vs-deja.json
+```
+
+- For each remembered goal of the app, or each `--goal`, it runs `deja run` once to warm up and then
+  `--live-iterations` times (default 3). The result is the wall clock time of the command, as `live:<platform>:<goal>`.
+- These are normal runs: they count in `deja stats` and for `deja gate`, and a failed one is recorded as failed.
+- Without a config or remembered goals, live runs are skipped with a note. A goal that does not pass has no
+  timing, and the command exits `1`.
+- `--live-reference <file>` shows recorded timings next to goals with the same name. They are not measured
+  again, and only compare on the same app, build and device. They never change the exit code.
+
+Exit codes: `0`; `1` if a benchmark or live goal failed; `2` for wrong flags or a file that cannot be used; `10` for a
+regression.
+
 ### Audit accessibility, layout and speed: `--audit`
 
 `deja run` and `deja test` can check the screens and timings that a run captures anyway:

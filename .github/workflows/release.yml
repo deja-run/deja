@@ -75,11 +75,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Every target is built and smoke-tested on its own architecture, without cross-compiling.
           - os: macos-latest
             artifact_target: darwin-arm64
+          - os: macos-15-intel
+            artifact_target: darwin-x64
           # Linux release baseline: Ubuntu 22.04 (glibc >= 2.35), checked by scripts/release-smoke.sh.
           - os: ubuntu-22.04
             artifact_target: linux-x64
+          - os: ubuntu-22.04-arm
+            artifact_target: linux-arm64
     env:
       VERSION: ${{ needs.resolve.outputs.version }}
     steps:
@@ -102,13 +107,22 @@ jobs:
           out="dist-bin/deja-${VERSION}-${{ matrix.artifact_target }}"
           cp target/release/deja "$out"
           chmod +x "$out"
-      - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
-        run: scripts/release-smoke.sh "dist-bin/deja-${VERSION}-${{ matrix.artifact_target }}"
       - name: Upload built binary artifact
+        # Before anything from npm runs. If the smoke test fails, the release job does not start.
         uses: actions/upload-artifact@v4
         with:
           name: deja-${{ matrix.artifact_target }}
           path: dist-bin/deja-${{ env.VERSION }}-${{ matrix.artifact_target }}
+      - name: Install Chromium for the smoke test
+        # GitHub's Arm image has no browser.
+        if: ${{ matrix.artifact_target == 'linux-arm64' }}
+        run: |
+          npx --yes playwright@1.66.1 install --with-deps chromium
+          chrome="$(find "$HOME/.cache/ms-playwright" -type f -name chrome -perm -u+x | head -n 1)"
+          [ -n "$chrome" ] || { echo "Playwright installed no Chromium" >&2; exit 1; }
+          echo "DEJA_CHROME=$chrome" >> "$GITHUB_ENV"
+      - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
+        run: scripts/release-smoke.sh "dist-bin/deja-${VERSION}-${{ matrix.artifact_target }}"
 
   release:
     name: Draft GitHub release
@@ -146,6 +160,13 @@ jobs:
           chmod +x deja-*
           sha256sum deja-* | sort -k2 > SHA256SUMS
           cat SHA256SUMS
+      - name: Render the Homebrew formula
+        # A manual run may build an older tag that has no template.
+        run: |
+          if [ -x scripts/render-homebrew-formula.sh ]; then
+            scripts/render-homebrew-formula.sh "${RELEASE_TAG#v}" dist-bin/SHA256SUMS > dist-bin/deja.rb
+            cat dist-bin/deja.rb
+          fi
       - name: Add the installer and write the release notes
         # A manual run may build an older tag that has neither script.
         run: |
@@ -165,6 +186,9 @@ jobs:
           files=(dist-bin/deja-* dist-bin/SHA256SUMS)
           if [ -f dist-bin/install.sh ]; then
             files+=(dist-bin/install.sh)
+          fi
+          if [ -f dist-bin/deja.rb ]; then
+            files+=(dist-bin/deja.rb)
           fi
           gh release create "$RELEASE_TAG" \
             --draft --verify-tag \

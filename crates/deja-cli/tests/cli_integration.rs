@@ -9596,6 +9596,127 @@ async fn stats_prefer_the_hard_link_that_has_the_write_ahead_log() {
 }
 
 #[tokio::test]
+async fn bench_writes_reports_and_compares_them() {
+    let ws = TempWs::new("bench");
+    let driver = MockDriver::new(Vec::new());
+    let base = ["deja", "bench", "--iterations", "1"];
+    let with = |extra: &[&'static str]| [&base[..], extra].concat();
+
+    // The file after `--json` gets the report, and stdout the table.
+    let args = with(&["--json", "base.json", "--markdown", "bench.md"]);
+    let (code, out) = run_with(&ws, &driver, &args).await;
+    assert_eq!(code, 0, "{out:?}");
+    assert_eq!(
+        fs::read_to_string(ws.path.join("bench.md")).unwrap(),
+        out.stdout
+    );
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&fs::read_to_string(ws.path.join(name)).unwrap()).unwrap()
+    };
+    let mut report = read("base.json");
+    assert_eq!(report["kind"], "deja-bench");
+    assert_eq!(report["benchmarks"].as_array().unwrap().len(), 5);
+    assert!(!report.to_string().contains(ws.path.to_str().unwrap()));
+
+    // No limit can be exceeded with a huge minimum delta. Without a config, live runs are skipped.
+    let args = with(&[
+        "--baseline",
+        "base.json",
+        "--min-delta-ms",
+        "1e9",
+        "--live",
+        "--json",
+    ]);
+    let (code, rep) = run_json(&ws, &driver, &args).await;
+    assert_eq!(code, 0, "{rep}");
+    assert_eq!(rep["comparison"]["regressed"], false);
+    assert_eq!(rep["live"]["status"], "skipped");
+
+    // Against a baseline of zero, everything is slower. The report is still written.
+    for bench in report["benchmarks"].as_array_mut().unwrap() {
+        bench["minMs"] = json!(0.0);
+        bench["p50Ms"] = json!(0.0);
+    }
+    ws.write("fast.json", &report.to_string());
+    let args = with(&[
+        "--baseline",
+        "fast.json",
+        "--min-delta-ms",
+        "0",
+        "--out",
+        "slow.json",
+    ]);
+    let (code, out) = run_with(&ws, &driver, &args).await;
+    assert_eq!(code, 10, "{out:?}");
+    assert!(out.stdout.contains("REGRESSED"), "{out:?}");
+    assert_eq!(read("slow.json")["comparison"]["regressed"], true);
+
+    report["profile"] = json!("other");
+    ws.write("other.json", &report.to_string());
+    for (extra, message) in [
+        (vec!["--baseline", "other.json"], "record a new one"),
+        (
+            vec!["--baseline", "missing.json"],
+            "cannot use the baseline",
+        ),
+        (vec!["report.json"], "needs `--json`"),
+        (vec!["--out", "x", "--markdown", "x"], "different files"),
+        (vec!["--max-regression-pct", "5"], "--baseline"),
+        (vec!["--goal", "checkout"], "--live"),
+    ] {
+        let (code, out) = run_with(&ws, &driver, &with(&extra)).await;
+        assert_eq!(code, 2, "{extra:?}: {out:?}");
+        assert!(out.stderr.contains(message), "{extra:?}: {out:?}");
+    }
+}
+
+#[tokio::test]
+async fn bench_live_times_remembered_goals() {
+    let ws = TempWs::new("bench-live");
+    write_evidence_ws(&ws, json!({}));
+    let driver = scripted_driver(&[
+        Launch::Passes, // remember
+        Launch::Passes, // warm-up
+        Launch::Passes,
+        Launch::Passes,
+        Launch::MissesButton, // warm-up of the second `deja bench`
+    ]);
+    let (code, rep) = run_json(&ws, &driver, REMEMBER).await;
+    assert_eq!(code, 0, "{rep}");
+    ws.write(
+        "recorded.json",
+        r#"{"environment":"lab","dejaVersion":"0.3.0","flows":[{"name":"checkout","maestroSeconds":9.5,"dejaSeconds":4.5}]}"#,
+    );
+    let live = [
+        "deja",
+        "bench",
+        "--iterations",
+        "1",
+        "--live",
+        "--live-iterations",
+        "2",
+        "--live-reference",
+        "recorded.json",
+        "--json",
+    ];
+    let (code, rep) = run_json(&ws, &driver, &live).await;
+    assert_eq!(code, 0, "{rep}");
+    let timed = &rep["benchmarks"][5];
+    assert_eq!(timed["name"], "live:ios:checkout");
+    assert_eq!(timed["iterations"], 2);
+    assert_eq!(rep["live"]["status"], "measured");
+    let row = &rep["live"]["reference"]["flows"][0];
+    assert_eq!(row["recordedMaestroSeconds"], 9.5);
+    assert_eq!(rep["live"]["reference"]["recordedDejaVersion"], "0.3.0");
+
+    let (code, rep) = run_json(&ws, &driver, &live).await;
+    assert_eq!(code, 1, "{rep}");
+    assert_eq!(rep["live"]["failures"][0]["goal"], "checkout");
+    assert_eq!(rep["live"]["failures"][0]["outcome"], "failed");
+    assert_eq!(rep["benchmarks"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
 async fn stats_aggregate_passed_flaky_and_failed_runs() {
     let ws = TempWs::new("stats");
     write_evidence_ws(&ws, json!({}));

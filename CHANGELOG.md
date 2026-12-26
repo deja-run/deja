@@ -11,6 +11,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
 - Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
+- `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
+- Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
+- `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
 
 ## [0.5.0] - 2026-12-26
 
