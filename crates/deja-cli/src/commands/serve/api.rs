@@ -1,20 +1,21 @@
 //! The JSON API of `deja serve`. Every answer goes through the project's redaction as a whole, right
 //! before it is sent.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::p95;
 use deja_core::{RunTraceDocument, UiTransitionGraph, format_fix_markdown};
 use deja_explore::{diagnose_failure, load_failure};
+use deja_flow::redact_junit_with_redactors;
 use deja_store::{
     RunEventFilter, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, StoreError, StoredRunEvent,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::files::{DejaDir, Refusal};
+use super::files::{DejaDir, Refusal, is_junit_path};
 use super::http::Response;
 use crate::commands::stats::{goal_stats, median, rate};
 use crate::config::LoadedConfig;
@@ -30,8 +31,12 @@ const MAX_PAGE: u32 = 200;
 const MAX_LISTED_FAILURES: usize = 10;
 const MAX_FLAKY_GOALS: usize = 10;
 const MAX_SHOT_SETS: usize = 50;
+const MAX_JUNIT_REPORTS: usize = 50;
+/// How many run reports, newest first, are searched for JUnit files.
+const MAX_SEARCHED_REPORTS: usize = 500;
 
 /// Relative to `.deja/`.
+const REPORTS: &str = "reports";
 const TRACES: &str = "reports/traces";
 const FAILURES: &str = "reports/failures";
 /// Where screenshot sets are, directly or one directory below. The first is the default of `deja shots`.
@@ -97,6 +102,7 @@ impl Api {
                 Err(refusal) => Err(refusal.into()),
             },
             Some(("traces", id)) => self.trace(id),
+            Some(("junit", id)) => self.junit(id),
             Some(_) => Err(unknown_route()),
             None => match route {
                 "overview" => self.overview(query),
@@ -104,6 +110,7 @@ impl Api {
                 "graph" => self.graph(),
                 "traces" => self.traces(query),
                 "shots" => Ok(self.shots()),
+                "junit" => Ok(self.junit_reports()),
                 _ => Err(unknown_route()),
             },
         };
@@ -403,6 +410,78 @@ impl Api {
         }))
     }
 
+    /// The run report `id`, if it recorded a JUnit file that can be served, with the path of that file.
+    fn junit_report(&self, id: &str) -> Option<(ReportHead, String)> {
+        let head: ReportHead = self.files.read_json(&format!("{REPORTS}/{id}.json"))?;
+        let path = head
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "junit")
+            .map(|artifact| artifact.path.clone())
+            .filter(|path| is_junit_path(path) && self.is_public(path))?;
+        Some((head, path))
+    }
+
+    /// The newest JUnit files that can be shown. Runs overwrite them, so each file is listed once, with
+    /// the last run that recorded it. A command that fails early replaces the file without a run report.
+    /// Then nobody knows which run the file is from, and it gets no goal and the outcome `unknown`.
+    fn junit_reports(&self) -> Value {
+        let mut reports: Vec<(SystemTime, String)> = self
+            .files
+            .regular_files(REPORTS)
+            .into_iter()
+            .filter_map(|(name, modified)| {
+                let id = name.strip_suffix(".json")?;
+                // Copies of other reports.
+                let is_copy = matches!(id, "latest" | "batch-latest");
+                (!is_copy && self.is_public(id)).then(|| (modified, id.to_string()))
+            })
+            .collect();
+        reports.sort_unstable_by(|a, b| b.cmp(a));
+        let mut seen = HashSet::new();
+        // Lazy: nothing is read after the last report that is shown.
+        let listed: Vec<Value> = reports
+            .iter()
+            .take(MAX_SEARCHED_REPORTS)
+            .filter_map(|(reported, id)| {
+                let (head, path) = self.junit_report(id)?;
+                if !seen.insert(path.clone()) {
+                    return None;
+                }
+                let junit = self.files.read_junit(&path).ok()?;
+                // A run writes its report after the JUnit file.
+                let is_current = junit.modified <= *reported && junit.passed() == head.passed;
+                let head = is_current.then_some(head);
+                let modified = junit.modified.duration_since(UNIX_EPOCH);
+                Some(json!({
+                    "id": id,
+                    "path": path,
+                    "isCurrent": is_current,
+                    "outcome": head.as_ref().map_or("unknown", |head| head.outcome.as_str()),
+                    "passed": head.as_ref().map(|head| head.passed),
+                    "goal": head.and_then(|head| head.identity).map(|identity| identity.goal),
+                    "modifiedUnixMs": modified.map_or(0, |time| time.as_millis() as u64),
+                }))
+            })
+            .take(MAX_JUNIT_REPORTS)
+            .collect();
+        json!({ "reports": listed })
+    }
+
+    /// The JUnit file of the run report `id`. A client can only name a report, never a path. The XML is
+    /// sent inside JSON, so that no browser takes it for a document.
+    fn junit(&self, id: &str) -> Result<Value, ApiError> {
+        if id.contains('/') {
+            return Err(Refusal::Invalid.into());
+        }
+        let (_, path) = self.junit_report(id).ok_or(Refusal::NotFound)?;
+        let xml = self.files.read_junit(&path)?.xml;
+        // With the current config, and also for text that is escaped as XML.
+        let redaction = &self.redaction;
+        let xml = redact_junit_with_redactors(&xml, &redaction.redactor, &redaction.provider);
+        Ok(json!({"id": id, "path": path, "xml": xml}))
+    }
+
     /// The results of `deja shots`, newest first.
     fn shots(&self) -> Value {
         let mut dirs = Vec::new();
@@ -486,6 +565,28 @@ struct TraceHead {
     outcome: String,
     passed: bool,
     duration_ms: u64,
+}
+
+/// The few fields of a run or batch report that the list of JUnit files needs.
+#[derive(Debug, Deserialize)]
+struct ReportHead {
+    /// Batch reports have none.
+    identity: Option<ReportIdentity>,
+    outcome: String,
+    passed: bool,
+    #[serde(default)]
+    artifacts: Vec<ReportArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportIdentity {
+    goal: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportArtifact {
+    kind: String,
+    path: String,
 }
 
 /// A run, and how long the passed run of the same goal before it took. Only set for a passed run.

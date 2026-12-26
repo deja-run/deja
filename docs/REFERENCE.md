@@ -505,7 +505,7 @@ workspaces.
 | `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
 | `repair` section | Left over from the prototype, which patched Android sources. Not used, and refused on iOS, on Web and together with `manifest`. [`deja heal`](#repair-a-flow-deja-heal) needs no configuration. |
 | Optional `crashReportGraceMs` | iOS and Android. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
-| Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
+| Optional `junit` | Path for the JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
 | Optional `semantic.provider`, `minimumSimilarity`, `minimumMargin` | Checked, but not used by any command yet. See [Semantic lookup](#semantic-lookup-not-used-yet). |
 | Web-only `adapter`, `browser`, `headless`, `screenSize` | Exact execution/cache identity and Chromium launch settings. Only loopback `appId` URLs and `browser: chromium` are accepted. |
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
@@ -1099,6 +1099,7 @@ nothing from elsewhere. It runs until Ctrl-C or `SIGTERM`.
   [`deja fix`](#explain-a-failure-deja-fix) says about the failure.
 - **Screenshots:** two sets side by side, or their difference. Sets come from `deja shots`, in `.deja/shots`,
   `.deja/reports/shots` or a directory directly below one of them. Traces can be compared too.
+- **JUnit:** the files that recent runs wrote with [`--junit`](#junit-and-summary-output-for-ci-hosts), as text.
 
 It shows the configured app and platform, and the default store, not those of `--store`. Restart it after you change the
 config.
@@ -1120,12 +1121,16 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 | `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
 | `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
 | `/api/shots` | Screenshot sets |
+| `/api/junit` | The newest JUnit files that can be shown, each with the last run report that recorded it. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if the file was changed after that report or does not match its result. |
+| `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, xml }` |
 | `/api/artifacts/<path>` | A PNG file; the path is relative to `.deja/` |
 
 - **Text is redacted** with the current config before it is sent. **Screenshots are not.** Runs whose directory name
   holds a secret are left out.
-- Files are only read below `.deja/`, never through a symbolic link, and only PNG files are sent as they are. The one
-  exception is the flow that failed, which `deja fix` quotes.
+- Files are only read below `.deja/`, never through a symbolic link, and only PNG files are sent as they are. There
+  are two exceptions. One is the flow that failed, which `deja fix` quotes. The other is a JUnit file: a request names a
+  run report, never a path, and only the exact path in that report is read. It has to be an `.xml` file inside the workspace of at most 8 MiB,
+  not behind a symbolic link, with a JUnit root element. If the file was replaced later, its new contents are shown.
 - Without a token, requests must name a loopback host, so a website cannot reach the server through its own domain.
   Every other user of the computer still can; set a token if that matters.
 - HTTP is not encrypted. For access from other computers, put a TLS proxy in front.
@@ -1503,56 +1508,50 @@ Ctrl-C or `SIGTERM`; it then writes the cassette, which must be inside the curre
 
 Both are opt-in. Without them, nothing changes. Exit codes are unchanged.
 
-**`--junit <file>`** (or config `junit`) passes `--format=JUNIT --output=<file>` to every Maestro
-run of the command. The file is Maestro's own report, with Déjà's redaction applied. If one command runs
-Maestro more than once (cold exploration plus verification, or a failed replay then a repair), each
-run overwrites the file, so it holds the last run's report. The path is added to the `RunResult`
-`artifacts` as `{ "kind": "junit" }`, workspace-relative when inside the workspace.
+**`--junit <file>`** (or config `junit`) writes a JUnit XML report. Déjà makes it from its own result, after
+the run. A run of one goal has one `<testcase>`, and a suite or a run of several goals has one for each. The path
+is added to the `artifacts` of the JSON report as `{ "kind": "junit" }`, relative to the workspace when it is
+inside. [`deja serve`](#dashboard-deja-serve) shows such files.
 
 A host must never read a missing or old file as a pass. **Hosts must treat a missing file as a
 failure.** Déjà keeps that rule easy:
 
-1. It deletes any file at that path before the command starts and creates its folder.
-2. After the run, if Maestro wrote a report and either the result passed or the report shows a
-   failure, Maestro's file is kept, with Déjà's redaction applied (below).
-   After a `--rerun-failed` rerun the file would hold only the second attempt, so Déjà writes its own
-   report with one `<testcase>` per attempt (`<goal> (attempt 1)` and `(attempt 2)`). A failed attempt
-   has `status="ERROR"` and a `<failure>` with the label, failing step and output path. A `flaky` run
-   always has at least one failed case.
-3. Otherwise Déjà writes a minimal report. This happens when Maestro never ran (cache miss
-   refused, stale build with no repairer, rejected goal, invalid memory, usage or config error
-   after the command was parsed), when Maestro could not launch or was killed before writing, and
-   when the result failed but Maestro's report shows a pass (for example a candidate that passed
-   verification but was rejected). The file has one `<testcase>` named for the goal with
-   `status="ERROR"` and a `<failure message="...">` holding the outcome, failure category and
-   errors (redacted). A passing result with no Maestro report gets a `status="SUCCESS"` case. Every
-   such file has `<property name="source" value="deja-synthesized"/>`; it is Déjà's result, not
-   Maestro evidence.
+1. It deletes any file at that path before the run starts and creates its folder. A symbolic link is refused.
+2. A pass has `status="SUCCESS"`. Anything else has `status="ERROR"` and a `<failure message="...">` with the
+   outcome, failure category, failing step and errors. That includes runs that never started a flow, such as a goal
+   that is not remembered, a stale build, or a usage or config error after the command was parsed.
+   In a report on several goals, a goal that ended with an error or was cancelled has
+   `<error type="..." message="...">` instead of `<failure>`. A goal cancelled before it started has
+   `status="SKIPPED"` and `<skipped message="..."/>`.
+3. If one goal ran several times (`--rerun-failed` or `--retries`), its report has one `<testcase>` per attempt,
+   `<goal> (attempt 1)`, `<goal> (attempt 2)` and so on. A `flaky` run always has at least one failed case. In a
+   report on several flows, the failure text lists the attempts.
+
+Every report has `<property name="source" value="deja-synthesized"/>`. Reports on several goals also have the
+properties `mode` (`batch`) and `outcome`. A report on several attempts of one goal also has `outcome`.
 
 Limits that leave no fresh file (a missing or old file still means failure):
 
 - A path from the config field is known only after the config loads. If the config is missing or
   invalid, nothing is deleted or written and an older file stays. Pass `--junit` on the command line
   when the host needs the file replaced on every failure.
-- If Déjà or Maestro is killed (SIGKILL, power loss), the old file is already deleted and no new
-  one is written.
+- If Déjà is killed (SIGKILL, power loss), the old file is already deleted and no new one is written.
 
-**Redaction.** Before the run returns, Déjà redacts the text a person can read in Maestro's file:
-attribute values, text nodes, CDATA and comments, with entities decoded first (`&amp;`, `&lt;`,
-`&quot;`, `&apos;`, numeric forms), so an escaped fixture value cannot slip through. Redacted text is
-escaped again, so the XML stays well formed. Element and attribute names and the `status`,
-`failures`, `errors`, `tests`, `skipped` and `time` attributes are never changed. Redaction knows
-the workspace and home paths and configured fixture values only: do not publish the file as a
-public CI artifact if flows contain other personal data.
+**Redaction.** Déjà redacts the text a person can read in the file: attribute values, text nodes, CDATA and
+comments, with entities decoded first (`&amp;`, `&lt;`, `&quot;`, `&apos;`, numeric forms), so an escaped
+secret cannot slip through. Redacted text is escaped again, so the XML stays well formed. Element and attribute
+names and the `status`, `failures`, `errors`, `tests`, `skipped` and `time` attributes are never changed.
+Redaction knows the workspace and home paths, configured secrets and common key shapes only: do not publish the
+file as a public CI artifact if flows contain other personal data.
 
-The `status` values match Maestro's, so a host that treats any `<testcase>` with a status other
-than `SUCCESS` as failing (as Blankaday's `maestro-main.sh` does) works with both.
+The `status` values are those of Maestro, so a host that treats any `<testcase>` with a status other
+than `SUCCESS` as failing works with both.
 
 **`--summary`** prints one line per run, last on stdout (with `--json` it goes to stderr, so stdout
 stays one JSON document):
 
 ```text
-deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=2.12.0 model_calls=0 failure=none goal=checkout
+deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=0.5.0 model_calls=0 failure=none goal=checkout
 ```
 
 Grammar (one physical line, fields in this order, single spaces between them):
@@ -1563,7 +1562,7 @@ line        = "deja-summary v=1 outcome=" outcome " cache=" cache " fingerprint=
 outcome     = 1*( %x61-7A / "-" )              ; a run outcome, or "error" when no result exists
 cache       = "hit" / "miss" / "not-checked" / "unknown"
 fingerprint = 12LOWHEX / "unknown"             ; first 12 hex characters of the build fingerprint
-engine      = 1*DIGIT "." 1*DIGIT "." 1*DIGIT / "unknown"   ; the Maestro that ran the flows
+engine      = 1*DIGIT "." 1*DIGIT "." 1*DIGIT / "unknown"   ; the Déjà version that ran the flows
 calls       = 1*DIGIT / "unknown"
 failure     = 1*( %x61-7A / "_" )              ; selector, navigation, product_assertion, runner,
                                                ; timeout, app_crash, unknown, unclassified, none, or error
@@ -1578,7 +1577,8 @@ goal        = *( ALPHA / DIGIT / "." / "_" / "~" / "-" / "%" 2HEXDIG )
 `goal` is always last. It is the redacted, normalized goal as UTF-8, with every byte outside
 `[A-Za-z0-9._~-]` percent-encoded. A goal therefore cannot contain a space, `=`, a quote, a newline,
 U+0085, U+2028 or any other control or separator character, and cannot add or change a field or a
-line. All other fields have the fixed charsets above. Parse the whole line with the grammar; the
+line. U+0085 is not whitespace when a goal is normalized, so it appears as `%C2%85`, not as `%20`. Text output for
+people shows such a goal on one line, with a space instead. All other fields have the fixed charsets above. Parse the whole line with the grammar; the
 text after `goal=` is the goal. Example:
 
 ```python
@@ -1609,6 +1609,8 @@ two spellings of one path), a manifest or flow path that is refused, or stored
 files that no longer match what the walk recorded (a subflow swapped before a new-build replay runs).
 The message names the file. Before DEJA-32 the same problems were thrown out of `run`: exit `2`, and a
 summary with `outcome=error`. The exit code is the same; the summary now carries the outcome.
+With a manifest, `run` can refuse such files before there is a result. It then prints an error and exits `2`, with
+`outcome=error` in the summary, and `deja manifest check` shows the entry as `closure-error` (exit `8`).
 A manifest that cannot be parsed still exits `2` with its own message and `outcome=error`. A stored
 file of a classic store that changed on disk is still corrupt memory (exit `4`).
 
@@ -1802,7 +1804,7 @@ another workspace, device or store. Tool names use underscores because the Claud
 | --- | --- | --- |
 | `deja_list` | none | `{ manifest?, walks: [{ goal, goalKey, appId, platform, adapter?, buildFingerprint, flowPath, lastValidation: { passed, at }, origin }] }` |
 | `deja_run` | `goal` | The schema-1 `RunResult` plus `report` (the saved report's paths). Replay only. |
-| `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) | A saved, redacted `RunResult`. |
+| `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) or `goal?` | `{ reportPath, report }` with a saved, redacted `RunResult`, or `{ store, walk, validationRuns }` for a goal |
 | `deja_remember` | `goal`, `flow` (workspace-relative `.yaml` or `.yml`) | The `RunResult`. Saved only on a full pass. |
 | `deja_graph` | `action?` (`summary`, `json`, `mermaid`, `path` or `frontier`), `from?` and `to` for `path`, `screen?` for `frontier` | The [UI graph](#ui-graph-deja-graph) of the configured app. `summary` is the cheapest way for an agent to learn how to move around the app. `frontier` lists the elements no run has used yet. No device, no model. |
 | `deja_heal` | `goal` or `flow` (workspace-relative), `candidateYaml?`, `apply?`, `maxChangedSteps?` | The heal report with the diff, plus `goal`, `flowPath` and `applied`. The rules of [`deja heal`](#repair-a-flow-deja-heal) apply; it needs a build. |
@@ -1848,9 +1850,12 @@ What the server will not do, whatever a tool call says:
 - One writer per store: a second `deja_run`, `deja_remember` or `deja_explore` while one is running is
   refused at once with `error.code` `STORE_LOCKED`. `deja_list`, `deja_inspect` and `deja_graph` never take the lock.
   Run one `deja mcp --device <id> --store <id>` per device; `--store` alone does not change the device.
-- The server never edits app source, commits or opens a PR. The MCP request's abort signal is passed to
-  the call; as in the facade, a Maestro flow that already started is not interrupted, so a cancelled
-  call can keep the device and the store lock until that flow ends (at most `maestro.timeoutMs`).
+- The server never edits app source, commits or opens a PR.
+
+**Cancellation.** Send `notifications/cancelled` with `requestId`, or `$/cancelRequest` with `id`. Déjà reads both
+while a tool runs. The call stops, also in the middle of a flow, and is answered with the JSON-RPC error `-32800`
+("Request cancelled"). A call that waits for another one is cancelled the same way. The device and the store lock are
+then free for the next call. Steps that already ran are not undone in the app. Closing stdin cancels every call and ends the server, and calls that were running get no answer.
 
 Errors that stop a tool (a locked store, a bad path, bad configuration) come back with `isError: true` and
 `{ "error": { "code", "message" } }`. A failing replay is not an error: it is a result with its failure

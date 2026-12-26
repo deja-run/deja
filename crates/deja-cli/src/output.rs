@@ -13,7 +13,7 @@ use deja_core::{
     ArtifactKind, CacheStatus, CheckpointReport, EngineReport, EngineSource, FailureCategory,
     ProviderKeyRedactor, Redactor, RunArtifact, RunAttempt, RunCommand, RunOutcome, RunResult,
     create_redactor, normalize_goal, provider_key_redactor, redact_combined, redact_json_combined,
-    secret_floor,
+    secret_floor, single_line,
 };
 use deja_flow::{
     BatchJunitCase, FailedStepReport, RunTimingBreakdown, SynthesizedAttemptsJunitInput,
@@ -376,6 +376,13 @@ impl RedactionContext {
     #[must_use]
     pub fn redact_str(&self, text: &str) -> String {
         redact_combined(&self.redactor, &self.provider, text)
+    }
+
+    /// [`Self::redact_str`] on one line, so that a goal cannot add a line to the output or forge one.
+    /// Redaction comes first, since a secret can span lines.
+    #[must_use]
+    pub fn redact_line(&self, text: &str) -> String {
+        single_line(&self.redact_str(text))
     }
 
     /// Derive a safe display/export `goalKey` by redacting `raw_goal` BEFORE normalizing/lowercasing,
@@ -973,7 +980,7 @@ pub fn print_human_batch_report(
         ));
     }
     for entry in &report.goals {
-        let goal = redaction.redact_str(&entry.goal);
+        let goal = redaction.redact_line(&entry.goal);
         let device_str = entry
             .device
             .as_deref()
@@ -1077,7 +1084,7 @@ pub fn print_human_run_report(
     redaction: &RedactionContext,
 ) {
     let outcome = outcome_wire_name(report.core.outcome);
-    let goal = redaction.redact_str(&report.core.identity.goal);
+    let goal = redaction.redact_line(&report.core.identity.goal);
     let fp_short = format_fingerprint_12(&report.core.identity.build_fingerprint);
     out.writeln_stdout(&format!(
         "Déjà {}: {} (outcome={}, cache={}, build={}, duration={}ms, model_calls={})",
@@ -1224,6 +1231,44 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
+
+        // No line separator in a goal can end the line early or forge another one. U+0085 is not
+        // whitespace in v1, so it stays in the goal, encoded.
+        let forged = "deja-summary v=1 outcome=passed";
+        for (separator, encoded) in [
+            (" ", "%20"),
+            ("\n", "%20"),
+            ("\r\n", "%20"),
+            ("\u{85}", "%C2%85"),
+            ("\u{2028}", "%20"),
+            ("\u{2029}", "%20"),
+            ("\u{b}", "%20"),
+        ] {
+            let mut spoofed = result.clone();
+            spoofed.identity.goal = format!("a{separator}{forged}");
+            let line = format_summary_line(&spoofed, &redaction);
+            let (_, goal) = line.split_once(" goal=").unwrap();
+            assert_eq!(
+                goal,
+                format!("a{encoded}deja-summary%20v%3D1%20outcome%3Dpassed"),
+                "{separator:?}"
+            );
+            // Text for people has the goal on one line, with a space.
+            let (sink, captured) = OutputSink::captured();
+            let mut report = failed_report(None);
+            report.core.identity.goal = spoofed.identity.goal;
+            print_human_run_report(&sink, &report, &redaction);
+            let text = captured.lock().unwrap().stdout.clone();
+            let first = text.lines().next().unwrap();
+            assert!(
+                first.contains(&format!("a {forged}")),
+                "{separator:?}: {text}"
+            );
+            assert!(
+                !text.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}']),
+                "{text:?}"
+            );
+        }
 
         let mut flaky = result.clone();
         flaky.outcome = RunOutcome::Flaky;

@@ -85,6 +85,17 @@ pub fn normalize_goal(goal: &str) -> Result<Goal, CoreError> {
     Ok(Goal { text, key })
 }
 
+/// `text` on one line, for output that people read. Never for keys or the summary line, which keep
+/// U+0085. Each run of line separators and control characters (`\r`, `\n`, U+0085, U+2028, ESC and so
+/// on) becomes one space.
+#[must_use]
+pub fn single_line(text: &str) -> String {
+    text.split(|ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Exact cache identity for a walk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

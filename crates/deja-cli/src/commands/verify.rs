@@ -370,8 +370,8 @@ fn print(
     out.write_stdout(markdown);
     for goal in report.goals.iter().filter(|goal| !goal.passed) {
         for error in &goal.errors {
-            let line = format!("{}: {error}", goal.goal);
-            out.writeln_stderr(&redaction.redact_str(&line));
+            let name = redaction.redact_line(&goal.goal);
+            out.writeln_stderr(&redaction.redact_str(&format!("{name}: {error}")));
         }
     }
 }

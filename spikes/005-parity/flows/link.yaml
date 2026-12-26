@@ -1,0 +1,6 @@
+appId: dev.deja.parity
+---
+- launchApp
+- assertVisible: No item
+- openLink: dejaparity://item/7
+- assertVisible: Item 7

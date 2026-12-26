@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios crates/deja-core/tests/support/executable.rs drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
+          if [ -n "$(git diff --name-only --no-renames "$base_ref" HEAD -- crates/deja-driver-ios crates/deja-cli crates/deja-flow crates/deja-store crates/deja-core crates/deja-mcp crates/deja-explore drivers/ios Cargo.lock rustfmt.toml .github/workflows/rust-checks.yml ':(glob)**/Cargo.toml')" ]; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
@@ -73,6 +73,29 @@ jobs:
         run: cargo test --locked --offline -p deja-cli --test workspace_boundaries --all-features
       - name: Validate tracked artifacts, links, leaks, and results chart
         run: cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart
+
+  web-live:
+    name: ubuntu-latest / Live Web E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+      - name: Fetch locked dependencies for all targets
+        run: cargo fetch --locked
+      # The runner image has Google Chrome, and also a bare Chromium build that Déjà would find first. Ubuntu
+      # only lets the installed Google Chrome use its sandbox; the other one exits with "No usable sandbox!".
+      # Maestro, Java, Node and Bun are kept off the PATH.
+      - name: Run live E2E and parity tests in headless Chrome
+        env:
+          DEJA_CHROME: /usr/bin/google-chrome
+        run: scripts/verify-web-live.sh
 
   macos:
     name: macos-latest / Rust workspace
