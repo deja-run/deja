@@ -304,6 +304,30 @@ pub struct RedactionContext {
     pub provider: ProviderKeyRedactor,
 }
 
+/// `forbidden_values` and the values of secret-like variables given to flows, see
+/// [`RedactionContext::with_flow_env`].
+#[must_use]
+pub fn hidden_values<'a>(
+    forbidden_values: &[String],
+    flow_env: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Vec<String> {
+    let mut hidden = forbidden_values.to_vec();
+    for (name, value) in flow_env {
+        // `${NAME}` on its own only refers to a value.
+        let is_reference = value
+            .strip_prefix("${")
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(|name| !name.contains(['$', '{', '}']));
+        if secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
+            && !is_reference
+            && !hidden.contains(value)
+        {
+            hidden.push(value.clone());
+        }
+    }
+    hidden
+}
+
 impl RedactionContext {
     /// Construct a [`RedactionContext`] from workspace root, optional home dir, configured
     /// fixture/secret values, and process environment variables.
@@ -344,20 +368,7 @@ impl RedactionContext {
         env_vars: &BTreeMap<String, String>,
         flow_env: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Self {
-        let mut hidden = forbidden_values.to_vec();
-        for (name, value) in flow_env {
-            // `${NAME}` on its own only refers to a value.
-            let is_reference = value
-                .strip_prefix("${")
-                .and_then(|rest| rest.strip_suffix('}'))
-                .is_some_and(|name| !name.contains(['$', '{', '}']));
-            if secret_floor(name).is_some_and(|floor| value.chars().count() >= floor)
-                && !is_reference
-                && !hidden.contains(value)
-            {
-                hidden.push(value.clone());
-            }
-        }
+        let hidden = hidden_values(forbidden_values, flow_env);
         Self::new(workspace_root, home_dir, &hidden, env_vars)
     }
 

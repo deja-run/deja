@@ -597,6 +597,11 @@ impl CompiledSelector {
     }
 
     fn matches_local_attributes(&self, node: &UiNode) -> bool {
+        // Replay is fail-closed: text that OCR read from pixels is never an element, neither a target or
+        // an assertion nor an anchor of a nested selector.
+        if node.observation_source.is_pixels() {
+            return false;
+        }
         if let Some(ref pat) = self.id_pattern
             && !pat.is_match(&node.identifier)
             && !(self.is_android
@@ -1445,7 +1450,8 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
 
                 if let Some(effective) = effective {
                     had_usable_observation_this_wait = true;
-                    let effective_truncated = effective.truncated;
+                    // Text from pixels stands for a tree that could not be read.
+                    let effective_truncated = effective.truncated || effective.has_pixel_nodes();
                     let hash_u64 = effective.hierarchy_hash_u64();
                     let hash_hex = if is_valid_hex_hash(&effective.hierarchy_hash) {
                         effective.hierarchy_hash.to_ascii_lowercase()
@@ -1586,6 +1592,7 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
 mod tests {
     use super::{CompiledSelector, Selector, build_visible_context};
     use crate::driver::UiNode;
+    use deja_core::ObservationSource::{Pixels, Tree};
     use deja_core::{create_redactor, provider_key_redactor};
 
     #[test]
@@ -1611,6 +1618,50 @@ mod tests {
         for (platform, expected) in [("android", true), ("ios", false), ("web", false)] {
             let compiled = CompiledSelector::compile_for(&selector, platform).unwrap();
             assert_eq!(compiled.match_one(&nodes).is_some(), expected, "{platform}");
+        }
+    }
+
+    #[test]
+    fn text_from_pixels_is_never_a_match_nor_an_anchor() {
+        let node = |index: usize, parent_index, label: &str, observation_source| UiNode {
+            index,
+            parent_index,
+            identifier: format!("id_{index}"),
+            label: label.to_string(),
+            enabled: true,
+            hittable: true,
+            is_on_screen: true,
+            observation_source,
+            ..UiNode::default()
+        };
+        let by_text = |text: &str| Selector {
+            text: Some(text.to_string()),
+            ..Selector::default()
+        };
+        let selectors = [
+            by_text("Play"),
+            Selector {
+                id: Some("id_1".to_string()),
+                ..Selector::default()
+            },
+            // Only the anchor is from pixels.
+            Selector {
+                child_of: Some(Box::new(by_text("Menu"))),
+                ..by_text("Play")
+            },
+        ];
+        for platform in ["android", "ios", "web"] {
+            for (nth, selector) in selectors.iter().enumerate() {
+                let compiled = CompiledSelector::compile_for(selector, platform).unwrap();
+                let matches = |menu, play| {
+                    let nodes = [node(0, None, "Menu", menu), node(1, Some(0), "Play", play)];
+                    compiled.match_one(&nodes).is_some()
+                };
+                assert!(matches(Tree, Tree), "{platform} {nth}");
+                assert!(!matches(Pixels, Pixels), "{platform} {nth}");
+                assert!(!matches(Tree, Pixels), "{platform} {nth}");
+                assert_eq!(matches(Pixels, Tree), nth < 2, "{platform} {nth}");
+            }
         }
     }
 

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::Pin;
 
-use deja_core::SelectorQuery;
+use deja_core::{ObservationSource, SelectorQuery};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -32,6 +32,13 @@ pub struct ElementChoice {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Left out for elements of the accessibility tree.
+    #[serde(skip_serializing_if = "is_tree")]
+    pub source: ObservationSource,
+}
+
+fn is_tree(source: &ObservationSource) -> bool {
+    !source.is_pixels()
 }
 
 pub type ChooserFuture<'a> =
@@ -193,6 +200,7 @@ mod tests {
             id: None,
             text: Some("Keep".to_string()),
             role: Some("Button".to_string()),
+            source: ObservationSource::Tree,
         }];
         assert_eq!(
             chooser.choose("tapOn", &missing, &elements).await,

@@ -68,6 +68,8 @@ pub fn candidate_elements(hierarchy: &UiHierarchy) -> Vec<CandidateElement> {
                 }),
                 enabled: node.enabled,
                 interactive: node.hittable && is_interactive(role),
+                source: node.observation_source,
+                point: None,
             }
         })
         .filter(|element| {

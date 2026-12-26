@@ -85,6 +85,7 @@ impl Ws {
             label,
             interactive: true,
             bounds_bucket: [0; 4],
+            source: Default::default(),
         };
         let node = ScreenNode {
             screen_fingerprint: "a".repeat(64),

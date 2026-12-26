@@ -340,6 +340,11 @@ fn is_control(element_type: &str) -> bool {
         || ALSO.iter().any(|kind| leaf.eq_ignore_ascii_case(kind))
 }
 
+/// [`is_control`] for a node. Pixels do not tell what can be tapped, so all text from them can.
+fn is_control_node(node: &UiNode) -> bool {
+    node.observation_source.is_pixels() || is_control(&node.element_type)
+}
+
 fn is_static_text(node: &UiNode) -> bool {
     let leaf = element_type_leaf(&node.element_type);
     ["StaticText", "Text", "TextView", "Label"]
@@ -463,8 +468,9 @@ impl<'a> Screen<'a> {
             role,
             id,
             label,
-            interactive: is_control(&node.element_type),
+            interactive: is_control_node(node),
             bounds_bucket: bucket(node, self.viewport),
+            source: node.observation_source,
         }
     }
 }
@@ -538,7 +544,7 @@ pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Observ
                 headings.push((mark, clean(name, redact)));
             }
         }
-        if (is_control(&node.element_type) || mark.is_some() || identified_text)
+        if (is_control_node(node) || mark.is_some() || identified_text)
             && elements.len() < MAX_OBSERVED_ELEMENTS
         {
             elements.push(element(node));
@@ -555,12 +561,16 @@ pub fn observe_screen(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Observ
             .nodes
             .iter()
             .copied()
-            .filter(|node| is_static_text(node) && !screen.label(node).trim().is_empty())
+            .filter(|node| is_static_text(node) || node.observation_source.is_pixels())
+            .filter(|node| !screen.label(node).trim().is_empty())
             .min_by(|a, b| a.frame.y.total_cmp(&b.frame.y))
     {
         // Without a heading, the topmost text is all that tells two screens apart.
         title = Some(clean(screen.label(first), redact));
-        if first.identifier.trim().is_empty() && elements.len() < MAX_OBSERVED_ELEMENTS {
+        if !is_control_node(first)
+            && first.identifier.trim().is_empty()
+            && elements.len() < MAX_OBSERVED_ELEMENTS
+        {
             elements.push(element(first));
         }
     }
@@ -585,9 +595,7 @@ fn target_element(
     let mut control = None;
     // `take` ends malformed trees that loop.
     for node in ancestors.take(hierarchy.nodes.len() + 1) {
-        if is_text_input(&node.element_type)
-            || (control.is_none() && is_control(&node.element_type))
-        {
+        if is_text_input(&node.element_type) || (control.is_none() && is_control_node(node)) {
             control = Some(node);
         }
     }
@@ -611,7 +619,7 @@ pub fn live_controls<'a>(
         .nodes
         .iter()
         .copied()
-        .filter(|node| is_control(&node.element_type))
+        .filter(|node| is_control_node(node))
         .map(|node| (screen.element(node, redact), node))
         .filter(|(element, node)| named.insert((element.element_key.clone(), name(node))))
         .collect();
@@ -662,7 +670,7 @@ pub fn find_element<'a>(
     let is_same = |node: &UiNode| {
         node.identifier == first.identifier && screen.label(node) == screen.label(first)
     };
-    (!is_control(&first.element_type) && found.all(is_same)).then_some(first)
+    (!is_control_node(first) && found.all(is_same)).then_some(first)
 }
 
 /// The name of `node` in `hierarchy` that a `text` selector can match, unredacted: label, title, or
@@ -693,7 +701,7 @@ pub fn find_text<'a>(
 /// what a screen shows, while the label of a button only tells where it leads.
 #[must_use]
 pub fn static_texts(hierarchy: &UiHierarchy, redact: RedactText<'_>) -> Vec<String> {
-    let in_control = subtree_node_ids(&hierarchy.nodes, |node| is_control(&node.element_type));
+    let in_control = subtree_node_ids(&hierarchy.nodes, is_control_node);
     let mut texts: Vec<String> = Vec::new();
     let screen = Screen::of(hierarchy);
     for node in screen.nodes.iter().copied() {

@@ -14,7 +14,7 @@ use deja_core::{
 };
 use deja_explore::{
     AppliedHeal, ApplyContext, CleanState, ElementChooser, FlowName, FlowOwner, HealLimits,
-    HealReport, HealRequest, HealStatus, ModelChooser, ResolvedFlow, apply_heal,
+    HealReport, HealRequest, HealStatus, ModelChooser, OcrFallback, ResolvedFlow, apply_heal,
     check_added_forbidden_values, heal_flow, keep_fixed_words, resolve_flow,
 };
 use deja_flow::{PlatformDriver, closure_env};
@@ -27,7 +27,8 @@ use crate::cli::HealArgs;
 use crate::commands::exec_common::{
     INSTALLED_APP_FINGERPRINT, build_consumer_flows, build_driver_context,
     check_closure_forbidden_values, emit_early_exec_error, flow_execution_config,
-    make_walk_identity, parse_env_args, validate_run_app_id_confinement,
+    make_walk_identity, ocr_error_code, parse_env_args, prepare_ocr_fallback,
+    validate_run_app_id_confinement,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::test_suite::plan_single_flow;
@@ -38,7 +39,7 @@ use crate::exit_codes::{
     exit_code_for_store_error,
 };
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
-use crate::output::RedactionContext;
+use crate::output::{RedactionContext, hidden_values};
 
 const MAX_CANDIDATE_BYTES: u64 = 1024 * 1024;
 
@@ -52,6 +53,8 @@ pub(crate) struct HealOnDriver<'a> {
     pub(crate) limits: HealLimits,
     pub(crate) candidate_yaml: Option<&'a str>,
     pub(crate) chooser: Option<&'a dyn ElementChooser>,
+    /// Only `deja heal` offers this.
+    pub(crate) ocr: Option<&'a OcrFallback>,
     pub(crate) cancel: &'a CancellationToken,
 }
 
@@ -130,6 +133,7 @@ pub(crate) async fn heal_on_driver(run: &HealOnDriver<'_>) -> HealReport {
             // Déjà did not install it, so its data is not Déjà's to delete.
             may_clear_state: !config.installed_app,
             chooser: run.chooser,
+            ocr: run.ocr,
         },
         run.cancel,
     )
@@ -287,6 +291,7 @@ struct Command<'a> {
     limits: HealLimits,
     candidate_yaml: Option<String>,
     chooser: Option<ModelChooser>,
+    ocr_fallback: bool,
     apply: bool,
 }
 
@@ -436,6 +441,8 @@ fn command<'a>(
             ModelChooser::from_env(&deps.env).map_err(|msg| Stopped::usage("CONFIG_ERROR", msg))?
         }
     };
+    // Nothing is looked for on a screen if the candidate is given.
+    let ocr_fallback = candidate_yaml.is_none() && (args.ocr_fallback || config.ocr_fallback);
     Ok(Command {
         deps,
         config,
@@ -447,6 +454,7 @@ fn command<'a>(
         },
         candidate_yaml,
         chooser,
+        ocr_fallback,
         apply: args.apply,
     })
 }
@@ -494,8 +502,8 @@ impl Command<'_> {
             consumer.as_ref(),
         )?;
         // From here on, texts can quote the flow, which can set variables of its own.
+        let flow_env = closure_env(&flow.closure, &config.env, &config.env_overrides);
         if matches!(self.target, Target::Goal(_)) {
-            let flow_env = closure_env(&flow.closure, &config.env, &config.env_overrides);
             self.redaction = heal_redaction(config, deps, &flow_env);
         }
         validate_run_app_id_confinement(&flow.closure, config)
@@ -504,6 +512,13 @@ impl Command<'_> {
             check_closure_forbidden_values(&flow.closure, &config.forbidden_values)
                 .map_err(|msg| Stopped::usage("FORBIDDEN_SECRET", msg))?;
         }
+
+        let all_env = config.env.iter().chain(&config.env_overrides);
+        let all_env = all_env.chain(flow_env.iter().map(|(name, value)| (name, value)));
+        let secrets = hidden_values(&config.forbidden_values, all_env);
+        let ocr = prepare_ocr_fallback(self.ocr_fallback, &secrets, deps)
+            .await
+            .map_err(|err| Stopped::usage(ocr_error_code(&err), err.to_string()))?;
 
         let build = Some(identity.build_fingerprint.clone());
         let mut context = build_driver_context(config, deps, config.verification_timeout_ms, build);
@@ -532,6 +547,7 @@ impl Command<'_> {
                 limits: self.limits,
                 candidate_yaml: self.candidate_yaml.as_deref(),
                 chooser: self.chooser.as_ref().map(|c| c as &dyn ElementChooser),
+                ocr: ocr.as_ref(),
                 cancel: &deps.cancel,
             })
             .await),

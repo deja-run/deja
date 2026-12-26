@@ -122,6 +122,9 @@ pub struct LoadedConfig {
     pub crash_report_directory: Option<PathBuf>,
     /// Whether simulator animations/Reduce Motion are disabled on attach (default `true`).
     pub disable_animations: bool,
+    /// Lets `deja explore` and `deja heal` read screenshots when the tree says nothing (default
+    /// `false`). Nothing else uses it.
+    pub ocr_fallback: bool,
     /// Static flow environment variables configured in `deja.config.json`.
     pub env: BTreeMap<String, String>,
     /// Configured deterministic fixture credentials.
@@ -560,6 +563,15 @@ pub fn parse_config(
         }
     };
 
+    // `ocrFallback` (default false)
+    let ocr_fallback = match obj.get("ocrFallback") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(ConfigError("`ocrFallback` must be a boolean".to_string()));
+        }
+    };
+
     // `env`
     let mut flow_env = BTreeMap::new();
     if let Some(env_val) = obj.get("env")
@@ -848,6 +860,7 @@ pub fn parse_config(
         action_fail_fast_min_wait_ms,
         crash_report_directory,
         disable_animations,
+        ocr_fallback,
         env: flow_env,
         fixture_credentials,
         forbidden_values,
