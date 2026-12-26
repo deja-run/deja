@@ -683,6 +683,7 @@ version = "0.5.0"
 dependencies = [
  "boa_engine",
  "deja-core",
+ "png",
  "regex",
  "serde",
  "serde_json",

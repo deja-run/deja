@@ -865,6 +865,23 @@ impl DeviceOrientation {
     }
 }
 
+/// The light or dark theme that an app is asked to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorScheme {
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 /// Dyn-compatible platform abstraction implemented by iOS, Android, Web, and mock drivers.
 pub trait PlatformDriver: Send + Sync {
     /// Canonical lowercase platform identifier (`"ios"`, `"android"`, `"web"`, `"mock"`, ...).
@@ -1110,6 +1127,16 @@ pub trait PlatformDriver: Send + Sync {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async { Err(self.unsupported(DriverCapability::AirplaneMode)) })
+    }
+
+    /// Emulates a theme in this session, also for later flows. `None` goes back to the default. Only for
+    /// browsers: on a device, the theme is a setting outside the session.
+    fn set_color_scheme<'a>(
+        &'a self,
+        _scheme: Option<ColorScheme>,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async { Err(self.unsupported(DriverCapability::ColorScheme)) })
     }
 
     /// The error for a `capability` that this driver does not have.

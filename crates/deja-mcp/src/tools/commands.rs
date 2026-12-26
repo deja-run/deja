@@ -134,7 +134,7 @@ pub(super) fn definitions() -> Vec<Value> {
                         "items": { "type": "string", "enum": THEMES },
                         "minItems": 1,
                         "maxItems": THEMES.len(),
-                        "description": "iOS only: run every flow once per theme."
+                        "description": "Run every flow once per theme."
                     },
                     "baseline": {
                         "type": "string",
@@ -144,7 +144,7 @@ pub(super) fn definitions() -> Vec<Value> {
                         "type": "number",
                         "minimum": 0,
                         "maximum": 100,
-                        "description": "With `baseline`: percent of pixels that may differ (default: 0)."
+                        "description": "With `baseline`: percent of the pixels of a screenshot that may differ (default: 0)."
                     }
                 },
                 "required": ["flows"],
@@ -612,7 +612,7 @@ fn without_nulls(mut value: Value) -> Value {
 // deja_shots
 // ---------------------------------------------------------------------------
 
-fn parse_shots(raw_args: &Value) -> Result<(McpShotsCommand, f64), String> {
+fn parse_shots(raw_args: &Value) -> Result<McpShotsCommand, String> {
     let map = parse_arguments_object(raw_args, &["flows", "themes", "baseline", "threshold"])?;
     let flows = optional_strings(map, "flows", MAX_SHOTS_FLOWS)?;
     if flows.is_empty() {
@@ -630,12 +630,12 @@ fn parse_shots(raw_args: &Value) -> Result<(McpShotsCommand, f64), String> {
     if threshold.is_some() && baseline.is_none() {
         return Err("`threshold` needs `baseline`".to_string());
     }
-    let command = McpShotsCommand {
+    Ok(McpShotsCommand {
         flows,
         themes,
         baseline,
-    };
-    Ok((command, threshold.unwrap_or(0.0)))
+        threshold,
+    })
 }
 
 pub(super) async fn handle_shots(
@@ -643,11 +643,10 @@ pub(super) async fn handle_shots(
     raw_args: &Value,
     cancel: &CancellationToken,
 ) -> ToolDispatchResult {
-    let (mut args, threshold) = match parse_shots(raw_args) {
+    let mut args = match parse_shots(raw_args) {
         Ok(args) => args,
         Err(message) => return respond(&ctx.redaction, Err(invalid(message))),
     };
-    let has_baseline = args.baseline.is_some();
     let overrides = BTreeMap::new();
     let mut checker = FlowChecker::new(&ctx.config, &overrides);
     let result = run_on_device(ctx, cancel, &mut checker, |checker| {
@@ -660,7 +659,7 @@ pub(super) async fn handle_shots(
         Ok(McpCommand::Shots(args))
     })
     .await
-    .map(|report| report.map(|report| shots_summary(&report, has_baseline.then_some(threshold))));
+    .map(|report| report.map(|report| shots_summary(&report.report)));
     respond(&checker.redaction, result)
 }
 
@@ -681,24 +680,20 @@ fn baseline_dir(root: &Path, relative: &str) -> Result<String, Stopped> {
     Ok(segments.join("/"))
 }
 
-/// The report of `deja shots`. `threshold` is set if there was a baseline.
-fn shots_summary(result: &McpCommandReport, threshold: Option<f64>) -> Value {
-    let report = &result.report;
+/// The report of `deja shots`, which has judged every screenshot if there was a baseline.
+fn shots_summary(report: &Value) -> Value {
+    let baseline = &report["baseline"];
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut shots = Vec::new();
     for shot in list(&report["shots"]) {
         for image in list(&shot["images"]) {
-            let baseline = &image["baseline"];
-            let changed = baseline["changedPct"].as_f64();
-            let status = match (threshold, baseline["status"].as_str()) {
-                (None, _) => "captured",
-                (Some(limit), Some("compared")) if changed.is_some_and(|pct| pct <= limit) => {
-                    "matched"
-                }
-                (Some(_), Some("compared")) => "changed",
-                (Some(_), Some("size-differs")) => "size-differs",
-                (Some(_), Some("missing")) => "new",
-                (Some(_), _) => "unreadable-baseline",
+            let status = match image["baseline"]["status"].as_str() {
+                None => "captured",
+                Some("compared") if image["baselinePassed"] == true => "matched",
+                Some("compared") => "changed",
+                Some("size-differs") => "size-differs",
+                Some("missing") => "new",
+                Some(_) => "unreadable-baseline",
             };
             *counts.entry(status).or_default() += 1;
             shots.push(without_nulls(json!({
@@ -706,24 +701,22 @@ fn shots_summary(result: &McpCommandReport, threshold: Option<f64>) -> Value {
                 "name": shot["name"],
                 "theme": image["theme"],
                 "status": status,
-                "diffPct": changed,
+                "diffPct": image["baseline"]["changedPct"],
                 "path": image["path"],
+                "diffPath": image["diff"]["path"],
             })));
         }
     }
-    let differs = ["changed", "size-differs", "unreadable-baseline"]
-        .iter()
-        .any(|status| counts.contains_key(status));
-    let flows_passed = report["passed"] == true;
+    let runs = list(&report["runs"]);
     without_nulls(json!({
-        "passed": flows_passed && !differs,
-        "flowsPassed": flows_passed,
-        "matchesBaseline": threshold.map(|_| !differs),
-        "thresholdPct": threshold,
+        "passed": report["passed"],
+        "flowsPassed": runs.iter().all(|run| run["passed"] == true),
+        "matchesBaseline": baseline["failed"].as_u64().map(|failed| failed == 0),
+        "thresholdPct": baseline["thresholdPct"],
         "outDir": report["outDir"],
         "contactSheet": report["contactSheet"],
         "counts": counts,
-        "runs": report["runs"],
+        "runs": runs,
         "shots": shots,
     }))
 }

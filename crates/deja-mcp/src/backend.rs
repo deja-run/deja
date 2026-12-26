@@ -99,13 +99,16 @@ pub struct McpTestCommand {
 }
 
 /// `deja shots`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct McpShotsCommand {
     /// Flow files and suite directories.
     pub flows: Vec<String>,
     /// `light` and `dark`.
     pub themes: Vec<String>,
+    /// An earlier run. A screenshot that differs from it, or is not in it, fails the command.
     pub baseline: Option<String>,
+    /// With `baseline`: percent of the pixels that may differ. `None` is 0.
+    pub threshold: Option<f64>,
 }
 
 /// `deja stats`.

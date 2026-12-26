@@ -531,21 +531,30 @@ async fn secrets_of_the_request_and_the_flows_are_hidden() {
 async fn shots_report_every_image_against_the_threshold() {
     let ws = Ws::new();
     ws.write("baseline/shots.json", "{}");
-    let image = |status: Value| json!({"theme": "light", "path": "a.png", "sha256": "0", "baseline": status});
-    let report = json!({
-        "passed": true, "outDir": ".deja/shots", "contactSheet": ".deja/shots/contact-sheet.html",
+    let compared = |pct: f64, passed: bool| {
+        json!({
+            "theme": "light", "path": "a.png", "sha256": "0", "baselinePassed": passed,
+            "baseline": {"status": "compared", "changedPct": pct},
+            "diff": {"path": "diff/a.png", "sha256": "0"},
+        })
+    };
+    let mut report = json!({
+        "passed": false, "outDir": ".deja/shots", "contactSheet": ".deja/shots/contact-sheet.html",
+        "baseline": {"pixelTolerance": 2, "changed": 3, "thresholdPct": 1.0, "failOnDiff": true, "failed": 2},
         "runs": [{"flow": "flows/save.yaml", "theme": "light", "passed": true, "durationMs": 5}],
         "shots": [{"flow": "flows/save.yaml", "name": "home", "images": [
-            image(json!({"status": "compared", "changedPct": 0.0})),
-            image(json!({"status": "compared", "changedPct": 1.5})),
-            image(json!({"status": "missing"})),
+            compared(0.5, true),
+            compared(1.5, false),
+            {"theme": "light", "path": "b.png", "sha256": "0", "baselinePassed": false,
+             "baseline": {"status": "missing"}},
         ]}],
     });
-    ws.runner.answers(0, report);
+    ws.runner.answers(1, report.clone());
     let arguments = json!({
         "flows": ["flows/save.yaml"], "themes": ["light", "dark"], "baseline": "baseline",
+        "threshold": 1,
     });
-    let (answer, is_error) = ws.call("deja_shots", arguments.clone()).await;
+    let (answer, is_error) = ws.call("deja_shots", arguments).await;
     assert!(!is_error, "{answer}");
     assert_eq!(
         ws.runner.take(),
@@ -553,26 +562,28 @@ async fn shots_report_every_image_against_the_threshold() {
             flows: vec!["flows/save.yaml".to_string()],
             themes: vec!["light".to_string(), "dark".to_string()],
             baseline: Some("baseline".to_string()),
+            threshold: Some(1.0),
         })]
     );
     assert_eq!(answer["passed"], false);
     assert_eq!(answer["flowsPassed"], true);
     assert_eq!(answer["matchesBaseline"], false);
+    assert_eq!(answer["thresholdPct"], 1.0);
     assert_eq!(
         answer["counts"],
         json!({"matched": 1, "changed": 1, "new": 1})
     );
     assert_eq!(answer["shots"][1]["status"], "changed");
     assert_eq!(answer["shots"][1]["diffPct"], 1.5);
+    assert_eq!(answer["shots"][1]["diffPath"], "diff/a.png");
     assert_eq!(answer["contactSheet"], ".deja/shots/contact-sheet.html");
 
-    let mut tolerant = arguments;
-    tolerant["threshold"] = json!(1.5);
-    let (answer, _) = ws.call("deja_shots", tolerant).await;
-    assert_eq!(answer["passed"], true, "{answer}");
-    assert_eq!(answer["counts"], json!({"matched": 2, "new": 1}));
+    report["passed"] = json!(true);
+    report["baseline"] = Value::Null;
+    report["shots"][0]["images"] = json!([{"theme": "default", "path": "a.png", "sha256": "0"}]);
+    ws.runner.answers(0, report);
     let (answer, _) = ws.call("deja_shots", json!({"flows": ["flows"]})).await;
-    assert_eq!(answer["counts"], json!({"captured": 3}));
+    assert_eq!(answer["counts"], json!({"captured": 1}));
     assert_eq!(answer.get("matchesBaseline"), None);
     ws.runner.take();
 

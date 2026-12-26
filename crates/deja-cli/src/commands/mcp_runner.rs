@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
+use deja_flow::DEFAULT_PIXEL_TOLERANCE;
 use deja_mcp::{
     McpBoxFuture, McpCommand, McpCommandError, McpCommandReport, McpCommandRunner, McpGateCommand,
     McpShotsCommand, McpStatsCommand, McpTestCommand,
@@ -123,6 +124,9 @@ impl CliCommandRunner {
             status_bar_clean: false,
             contact_sheet: true,
             baseline: command.baseline.as_ref().map(absolute),
+            threshold: command.threshold,
+            fail_on_diff: command.baseline.is_some(),
+            pixel_tolerance: DEFAULT_PIXEL_TOLERANCE,
             device: self.device.clone(),
             env: Vec::new(),
         };
