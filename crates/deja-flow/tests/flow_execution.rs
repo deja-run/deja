@@ -14,8 +14,8 @@ use deja_flow::{
     BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
     DEFAULT_HOLD_SCROLL_MS, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
     DriverFuture, EnvStack, FailedStepContext, FailureClassifier, FlowExecutionConfig,
-    FlowExecutor, FlowParseError, KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES,
-    ObservationSource, OpenLinkOptions, PlatformDriver, PointSpec, Selector, SelectorError,
+    FlowExecutor, FlowParseError, FlowStep, KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES,
+    ObservationSource, OpenLinkOptions, Pixels, PlatformDriver, PointSpec, Selector, SelectorError,
     StepFailureKind, SwipeParams, SynthesizedAttemptsJunitInput, SynthesizedJunitInput,
     UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext, WaitSelectorOutcome,
     WaitSelectorRequest, build_visible_context, count_assertions_in_closure,
@@ -161,6 +161,8 @@ struct MockState {
     tap_calls: usize,
     /// Optional scripted outcomes returned by overridden `act_and_observe`.
     scripted_act_outcomes: VecDeque<ActOutcome>,
+    /// What the screen looks like, instead of a few bytes that are no picture.
+    screenshot: Option<Vec<u8>>,
 }
 
 struct MockDriver {
@@ -603,12 +605,10 @@ impl PlatformDriver for MockDriver {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .events
-                .push(DriverEvent::TakeScreenshot);
-            Ok(vec![0x89, b'P', b'N', b'G'])
+            let mut state = self.state.lock().unwrap();
+            state.events.push(DriverEvent::TakeScreenshot);
+            let png = state.screenshot.clone();
+            Ok(png.unwrap_or_else(|| vec![0x89, b'P', b'N', b'G']))
         })
     }
 
@@ -1960,7 +1960,6 @@ env:
 async fn unsupported_capabilities_and_commands_fail_closed() {
     // 1. Parser fail-closed checks.
     let unsupported_flows = [
-        ("assertScreenshot", "- assertScreenshot: golden.png\n"),
         ("assertNoDefectsWithAi", "- assertNoDefectsWithAi: {}\n"),
         ("assertWithAI", "- assertWithAI: looks right\n"),
         ("startRecording", "- startRecording: out.mp4\n"),
@@ -6542,4 +6541,290 @@ fn controls_with_the_same_key_get_handles_of_their_own() {
     let screen = deja_flow::observe_screen(&rows, &redact);
     assert_eq!(screen.elements[1].element_key, "text=order #");
     assert_eq!(screen.elements[2].element_key, "text=order #");
+}
+
+/// A white 10x10 PNG whose first `changed` pixels are black.
+fn picture(changed: usize) -> Vec<u8> {
+    let mut rgba = [0, 0, 0, 255].repeat(changed);
+    rgba.extend([255; 4].repeat(100 - changed));
+    Pixels::from_rgba(10, 10, rgba).unwrap().encode().unwrap()
+}
+
+#[test]
+fn assert_screenshot_is_parsed_in_both_forms() {
+    let parse = |step: &str| parse_flow(&format!("appId: a.b\n---\n- assertScreenshot{step}\n"));
+    for (step, path, optional) in [
+        (": home.png", "home.png", false),
+        (": shots/home.v2", "shots/home.v2.png", false),
+        (":\n    path: ' home '", "home.png", false),
+        (
+            ":\n    path: home\n    thresholdPercentage: 98.5\n    optional: true",
+            "home.png",
+            true,
+        ),
+        (
+            ":\n    path: home\n    maxDiffPercent: ${LIMIT}\n    label: Home",
+            "home.png",
+            false,
+        ),
+    ] {
+        let flow = parse(step).unwrap_or_else(|err| panic!("{step}: {err}"));
+        let [FlowStep::AssertScreenshot(parsed)] = &flow.steps[..] else {
+            panic!("{:?}", flow.steps);
+        };
+        assert_eq!(parsed.path, path);
+        assert_eq!(parsed.options.optional, optional, "{step}");
+    }
+    for (step, reason) in [
+        ("", "assertScreenshot"),
+        (": ''", "must not be empty"),
+        (":\n    label: x", "missing required `path`"),
+        (":\n    path: a\n    maxDiffPercent: 101", "from 0 to 100"),
+        (":\n    path: a\n    maxDiffPercent: NaN", "from 0 to 100"),
+        (
+            ":\n    path: a\n    thresholdPercentage: -1",
+            "from 0 to 100",
+        ),
+        (
+            ":\n    path: a\n    thresholdPercentage: 90\n    maxDiffPercent: 10",
+            "not both",
+        ),
+        (":\n    path: a\n    cropOn: Save", "cropOn"),
+    ] {
+        let err = parse(step).unwrap_err().to_string();
+        assert!(err.contains(reason), "{step}: {err}");
+    }
+    for command in [
+        "assertWithAI",
+        "assertNoDefectsWithAi",
+        "startRecording",
+        "stopRecording",
+    ] {
+        let flow = format!("appId: a.b\n---\n- {command}: x\n");
+        assert!(matches!(
+            parse_flow(&flow),
+            Err(FlowParseError::UnsupportedCommand { .. })
+        ));
+    }
+}
+
+/// Runs `steps` in `flows/main.yaml` while the screen has `changed` black pixels.
+async fn assert_screen(
+    ws: &TempDir,
+    steps: &str,
+    screenshot: Vec<u8>,
+    with_closure: bool,
+) -> deja_flow::FlowExecutionOutcome {
+    let main = ws.path().join("flows/main.yaml");
+    fs::create_dir_all(main.parent().unwrap()).unwrap();
+    fs::write(&main, format!("appId: dev.deja.checkout\n---\n{steps}")).unwrap();
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![]));
+    driver.state.lock().unwrap().screenshot = Some(screenshot);
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    if with_closure {
+        let closure = collect_flow_closure(ws.path(), &main).unwrap();
+        config = config.with_closure_snapshot(&closure);
+        // The baseline comes from the closure that was hashed, not from the disk.
+        let _ = fs::remove_file(ws.path().join("flows/home.png"));
+    }
+    config.env = BTreeMap::from([("LIMIT".to_string(), "10".to_string())]);
+    FlowExecutor::new(config)
+        .execute_file(&driver, &main, &CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn assert_screenshot_compares_the_screen_with_its_baseline() {
+    let ws = TempDir::new("assert-screenshot");
+    let write_baseline = || {
+        fs::create_dir_all(ws.path().join("flows")).unwrap();
+        fs::write(ws.path().join("flows/home.png"), picture(0)).unwrap();
+    };
+    for with_closure in [false, true] {
+        for (options, changed, passes) in [
+            ("", 0, true),
+            // Like Maestro, 95% have to match.
+            ("", 5, true),
+            ("", 6, false),
+            ("\n    thresholdPercentage: 90", 10, true),
+            ("\n    thresholdPercentage: 90", 11, false),
+            // `7.0 / 100.0 * 100.0` is a bit more than 7.
+            ("\n    thresholdPercentage: 93", 7, true),
+            ("\n    thresholdPercentage: 93.1", 7, false),
+            ("\n    maxDiffPercent: 7", 7, true),
+            ("\n    maxDiffPercent: 0", 1, false),
+            ("\n    maxDiffPercent: ${LIMIT}", 10, true),
+            ("\n    maxDiffPercent: ${LIMIT}", 11, false),
+            ("\n    maxDiffPercent: 0\n    optional: true", 50, true),
+        ] {
+            write_baseline();
+            let steps = format!("- assertScreenshot:\n    path: home{options}\n");
+            let out = assert_screen(&ws, &steps, picture(changed), with_closure).await;
+            assert_eq!(out.passed, passes, "{steps}: {:?}", out.failed_step);
+            assert_eq!(out.assertions_executed, 1);
+            if passes {
+                assert!(out.visual_mismatch.is_none());
+                continue;
+            }
+            let failure = out.failure.unwrap();
+            assert_eq!(failure.category, FailureCategory::ProductAssertion);
+            assert!(!failure.repair_eligible);
+            let step = out.failed_step.unwrap();
+            assert_eq!(step.kind, StepFailureKind::AssertionFailed);
+            let count = format!("({changed} of 100 pixels)");
+            assert!(step.message.contains(&count), "{}", step.message);
+            let mismatch = out.visual_mismatch.unwrap();
+            assert_eq!(mismatch.current, picture(changed));
+            let diff = Pixels::decode(&mismatch.diff.unwrap()).unwrap();
+            let (pixels, _) = diff.rgba().as_chunks::<4>();
+            let red = pixels.iter().filter(|p| **p == [255, 0, 0, 255]).count();
+            assert_eq!(red, changed);
+        }
+    }
+
+    // Another size fails whatever the threshold is.
+    write_baseline();
+    let wide = Pixels::from_rgba(20, 5, vec![255; 400]).unwrap();
+    let steps = "- assertScreenshot:\n    path: home\n    maxDiffPercent: 100\n";
+    let out = assert_screen(&ws, steps, wide.encode().unwrap(), true).await;
+    let step = out.failed_step.unwrap();
+    assert!(step.message.contains("20x5") && step.message.contains("10x10"));
+    assert_eq!(
+        out.failure.unwrap().category,
+        FailureCategory::ProductAssertion
+    );
+    assert!(out.visual_mismatch.unwrap().diff.is_none());
+}
+
+#[tokio::test]
+async fn pictures_of_an_ignored_mismatch_are_not_kept_for_a_later_failure() {
+    let ws = TempDir::new("assert-screenshot-optional");
+    fs::create_dir_all(ws.path().join("flows")).unwrap();
+    fs::write(ws.path().join("flows/home.png"), picture(0)).unwrap();
+    let steps = "- assertScreenshot:\n    path: home\n    optional: true\n- assertVisible:\n    text: Nowhere\n    timeout: 20\n";
+    let out = assert_screen(&ws, steps, picture(50), true).await;
+    assert_eq!(out.failed_step.unwrap().command, "assertVisible");
+    assert!(out.visual_mismatch.is_none());
+}
+
+#[tokio::test]
+async fn a_threshold_with_decimals_includes_its_limit() {
+    let ws = TempDir::new("assert-screenshot-decimals");
+    fs::create_dir_all(ws.path().join("flows")).unwrap();
+    // 1,000 pixels, the first ones black.
+    let screen = |changed: usize| {
+        let mut rgba = vec![255; 4_000];
+        rgba[..changed * 4].copy_from_slice(&[0, 0, 0, 255].repeat(changed));
+        let pixels = Pixels::from_rgba(100, 10, rgba).unwrap();
+        pixels.encode().unwrap()
+    };
+    fs::write(ws.path().join("flows/home.png"), screen(0)).unwrap();
+    for option in ["thresholdPercentage: 99.9", "maxDiffPercent: 0.1"] {
+        let steps = format!("- assertScreenshot:\n    path: home\n    {option}\n");
+        let out = assert_screen(&ws, &steps, screen(1), false).await;
+        assert!(out.passed, "{option}: {:?}", out.failed_step);
+        let out = assert_screen(&ws, &steps, screen(2), false).await;
+        let message = out.failed_step.unwrap().message;
+        assert!(message.ends_with("more than the allowed 0.1%"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn hooks_do_not_replace_the_pictures_of_the_failure() {
+    let ws = TempDir::new("assert-screenshot-hooks");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    fs::write(root.join("home.png"), picture(0)).unwrap();
+    fs::write(root.join("other.png"), picture(90)).unwrap();
+    let main = root.join("main.yaml");
+    // The screen has 50 changed pixels: 50 differ from `home`, and 40 from `other`.
+    let failing = "- assertScreenshot: home\n";
+    let passing = "- assertScreenshot:\n    path: home\n    maxDiffPercent: 50\n";
+    let hook = |percent: u32| {
+        format!(
+            "onFlowComplete:\n  - assertScreenshot:\n      path: other\n      maxDiffPercent: {percent}\n"
+        )
+    };
+    for is_workspace_hook in [false, true] {
+        for (steps, hook_limit, red) in [
+            (failing, 0, Some(50)),
+            (failing, 100, Some(50)),
+            (passing, 0, Some(40)),
+            (passing, 100, None),
+        ] {
+            let hook = hook(hook_limit);
+            let (suite_hook, flow_hook) = if is_workspace_hook {
+                (hook.as_str(), "")
+            } else {
+                ("", hook.as_str())
+            };
+            fs::write(
+                root.join("config.yaml"),
+                format!("{suite_hook}flows: ['*']\n"),
+            )
+            .unwrap();
+            let flow = format!("appId: dev.deja.checkout\n{flow_hook}---\n{steps}");
+            fs::write(&main, flow).unwrap();
+            let suite = deja_flow::Suite::plan(
+                &deja_flow::SuiteOptions {
+                    workspace_root: &root,
+                    path: &root,
+                    config_file: None,
+                },
+                &deja_flow::TagFilter::default(),
+            )
+            .unwrap();
+            let mut config = FlowExecutionConfig::new(root.clone());
+            assert_eq!(suite.hooks.is_some(), is_workspace_hook);
+            if let Some(hooks) = suite.hooks {
+                config = config.with_workspace_hooks(std::sync::Arc::new(hooks));
+            }
+            let driver = MockDriver::full();
+            driver.set_screen(hierarchy_of(vec![]));
+            driver.state.lock().unwrap().screenshot = Some(picture(50));
+            let out = FlowExecutor::new(config)
+                .execute_file(&driver, &main, &CancellationToken::new())
+                .await;
+            let shown = out.visual_mismatch.map(|mismatch| {
+                assert_eq!(mismatch.current, picture(50));
+                let diff = Pixels::decode(&mismatch.diff.unwrap()).unwrap();
+                let (pixels, _) = diff.rgba().as_chunks::<4>();
+                pixels.iter().filter(|p| **p == [255, 0, 0, 255]).count()
+            });
+            assert_eq!(shown, red, "{steps} {suite_hook} {flow_hook}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn assert_screenshot_reads_only_pictures_in_the_workspace() {
+    let ws = TempDir::new("assert-screenshot-paths");
+    let outside = TempDir::new("assert-screenshot-outside");
+    fs::write(outside.path().join("home.png"), picture(0)).unwrap();
+    fs::create_dir_all(ws.path().join("flows")).unwrap();
+    fs::write(ws.path().join("flows/text.png"), "no picture").unwrap();
+    let name = outside.path().file_name().unwrap().to_str().unwrap();
+    let above = format!("../../{name}/home.png");
+    let absolute = outside.path().join("home.png").display().to_string();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&absolute, ws.path().join("flows/link.png")).unwrap();
+    for path in [
+        &above,
+        &absolute,
+        "missing.png",
+        "text.png",
+        #[cfg(unix)]
+        "link.png",
+    ] {
+        // `optional` does not hide that the flow is wrong.
+        let steps = format!("- assertScreenshot:\n    path: {path}\n    optional: true\n");
+        let out = assert_screen(&ws, &steps, picture(0), false).await;
+        let step = out.failed_step.expect(path);
+        assert_eq!(step.kind, StepFailureKind::ParseOrConfinement, "{path}");
+        assert_eq!(out.failure.unwrap().category, FailureCategory::Runner);
+        if path != "text.png" {
+            let main = ws.path().join("flows/main.yaml");
+            assert!(collect_flow_closure(ws.path(), &main).is_err(), "{path}");
+        }
+    }
 }

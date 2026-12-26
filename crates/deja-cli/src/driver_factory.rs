@@ -19,7 +19,8 @@ use deja_core::{fingerprint_file_cancellable, fingerprint_tree_cancellable};
 use deja_driver_android::{
     Adb, AgentApkReadiness, AndroidDriver, AndroidDriverConfig, AndroidDriverError,
     MIN_ANDROID_API_LEVEL, android_runtime_api_level, discover_adb,
-    extract_apk_package_id_from_path, inspect_agent_apk_readiness, verify_and_hash_apk,
+    extract_apk_package_id_from_path, inspect_agent_apk_readiness, resolve_device_lock_key,
+    verify_and_hash_apk,
 };
 use deja_driver_ios::cache::{detect_toolchain, resolve_deja_home};
 use deja_driver_ios::{
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::android_proxy::{AdbDevice, AndroidProxy};
+use crate::android_screen::AndroidScreen;
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
 use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV};
@@ -189,13 +191,23 @@ pub struct DriverContext {
     pub resolved_runtime: Option<String>,
 }
 
-/// Changes how a simulator looks for `deja shots`. Blocking, so that a destructor can undo it.
+/// Changes how a simulator or an Android device looks for `deja shots`. Blocking, so that a destructor can undo it.
 pub trait SimulatorScreen: Send + Sync {
     fn override_status_bar(&self) -> Result<(), String>;
     fn clear_status_bar(&self) -> Result<(), String>;
-    /// `None` if the simulator has no light and dark appearance.
+    /// `None` if the device has no light and dark appearance.
     fn appearance(&self) -> Result<Option<Appearance>, String>;
     fn set_appearance(&self, appearance: Appearance) -> Result<(), String>;
+
+    /// Goes back to `prior`, which [`Self::appearance`] returned before the first change.
+    fn restore_appearance(&self, prior: Appearance) -> Result<(), String> {
+        self.set_appearance(prior)
+    }
+
+    /// What to tell the user if restoring failed.
+    fn restore_hint(&self) -> String {
+        "could not restore the simulator's status bar or appearance; `xcrun simctl status_bar <udid> clear` and `xcrun simctl ui <udid> appearance light` do it by hand".to_string()
+    }
 }
 
 impl SimulatorScreen for ScreenSetup {
@@ -296,11 +308,12 @@ pub trait DriverFactory: Send + Sync {
     }
 
     /// Controls the status bar and appearance of the target device. `None` where that is unsupported.
-    fn simulator_screen(
-        &self,
-        _ctx: &DriverContext,
-    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
-        Ok(None)
+    fn simulator_screen<'a>(
+        &'a self,
+        _ctx: &'a DriverContext,
+        _cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Lets a device reach the network proxy of a run. `None` if there is nothing to undo later. An Android
@@ -496,16 +509,34 @@ fn web_driver_config(ctx: &DriverContext, viewport: WebViewport) -> WebDriverCon
 }
 
 impl DriverFactory for RealDriverFactory {
-    fn simulator_screen(
-        &self,
-        ctx: &DriverContext,
-    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
-        if ctx.platform != "ios" {
-            return Ok(None);
-        }
-        let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
-            .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
-        Ok(Some(Arc::new(screen)))
+    fn simulator_screen<'a>(
+        &'a self,
+        ctx: &'a DriverContext,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError>> {
+        Box::pin(async move {
+            match ctx.platform.as_str() {
+                "ios" => {
+                    let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
+                        .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
+                    Ok(Some(Arc::new(screen) as Arc<dyn SimulatorScreen>))
+                }
+                "android" => {
+                    let adb = Adb::discover(ctx.env.clone()).map_err(map_android_factory_err)?;
+                    let lock_key = resolve_device_lock_key(&ctx.device, &ctx.env, cancel)
+                        .await
+                        .map_err(map_android_factory_err)?;
+                    let device = AdbDevice {
+                        adb: adb.path().to_path_buf(),
+                        env: ctx.env.clone(),
+                        serial: ctx.device.clone(),
+                    };
+                    let screen = AndroidScreen::new(device, lock_key);
+                    Ok(Some(Arc::new(screen) as Arc<dyn SimulatorScreen>))
+                }
+                _ => Ok(None),
+            }
+        })
     }
 
     fn attach_proxy<'a>(

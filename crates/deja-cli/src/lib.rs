@@ -1,6 +1,7 @@
 //! Internal library exports and testable CLI entrypoint for `deja-cli`.
 
 pub mod android_proxy;
+pub mod android_screen;
 pub mod cli;
 pub mod commands;
 pub mod config;

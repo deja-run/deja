@@ -29,6 +29,7 @@ pub enum DriverCapability {
     Orientation,
     AirplaneMode,
     CssSelectors,
+    ColorScheme,
 }
 
 impl DriverCapability {
@@ -52,6 +53,7 @@ impl DriverCapability {
             Self::Orientation => "orientation",
             Self::AirplaneMode => "airplane_mode",
             Self::CssSelectors => "css_selectors",
+            Self::ColorScheme => "color_scheme",
         }
     }
 }

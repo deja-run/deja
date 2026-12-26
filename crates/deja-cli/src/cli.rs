@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use deja_core::audit::{AuditCategories, DEFAULT_BUDGET_PCT, DEFAULT_SLOW_STEP_MS};
+use deja_flow::DEFAULT_PIXEL_TOLERANCE;
 
 /// What `deja --help` prints. A test makes sure that the command map has every visible command.
 const HELP_TEMPLATE: &str = "\
@@ -412,12 +413,12 @@ pub struct ShotsArgs {
     #[arg(long, value_name = "DIR", default_value = ".deja/shots")]
     pub out: PathBuf,
 
-    /// iOS: run every flow once per theme.
+    /// Run every flow once per theme.
     #[arg(long, value_enum, value_delimiter = ',', value_name = "THEMES")]
     pub themes: Vec<Theme>,
 
-    /// iOS: show 9:41, a full battery and full signal while capturing.
-    #[arg(long)]
+    /// iOS and Android: show 9:41, a full battery and full signal while capturing.
+    #[arg(long, visible_alias = "clean-status-bar")]
     pub status_bar_clean: bool,
 
     /// Write `contact-sheet.html` with all screenshots (`--contact-sheet=false` to skip it).
@@ -428,6 +429,18 @@ pub struct ShotsArgs {
     #[arg(long, value_name = "DIR")]
     pub baseline: Option<PathBuf>,
 
+    /// Percent of the pixels of a screenshot that may differ from the baseline (default 0).
+    #[arg(long, value_name = "PCT", requires = "baseline", value_parser = parse_share)]
+    pub threshold: Option<f64>,
+
+    /// Exit 1 if a screenshot differs by more than `--threshold`, has another size, or is not in the baseline.
+    #[arg(long, requires = "baseline")]
+    pub fail_on_diff: bool,
+
+    /// How much a color channel of a pixel may differ (0-255) before the pixel counts as changed.
+    #[arg(long, value_name = "N", requires = "baseline", default_value_t = DEFAULT_PIXEL_TOLERANCE)]
+    pub pixel_tolerance: u8,
+
     /// Override target device / simulator UDID (`--device` > `DEJA_DEVICE` > `config.device`).
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
@@ -437,7 +450,7 @@ pub struct ShotsArgs {
     pub env: Vec<String>,
 }
 
-/// Appearance of an iOS simulator.
+/// Appearance of a device or browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Theme {
     Light,
@@ -473,6 +486,13 @@ impl Default for AuditArgs {
             budget_pct: DEFAULT_BUDGET_PCT,
         }
     }
+}
+
+fn parse_share(raw: &str) -> Result<f64, String> {
+    parse_percent(raw)
+        .ok()
+        .filter(|pct| *pct <= 100.0)
+        .ok_or_else(|| "must be a number of percent, from 0 to 100".to_string())
 }
 
 fn parse_percent(raw: &str) -> Result<f64, String> {
