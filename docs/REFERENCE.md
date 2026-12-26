@@ -1147,7 +1147,8 @@ More rules:
   cassette, fault rules and, with `--https`, the CA. Any change replays cold. Environment values are hashed, never stored.
 - With `--record-net`, checkpoints are off, because the cassette would miss the skipped requests. With
   `--replay-net`, they are off when the cassette has different answers to the same request, because
-  skipped requests would shift them.
+  skipped requests would shift them. On Web, they are always off with `--replay-net`: a restore loads the saved
+  page by its URL, and the cassette may not have it.
 - `takeScreenshot` works as in a cold run.
 - On iOS, snapshots never include the keychain. Every relaunch on saved state (when creating and when
   restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
@@ -1158,7 +1159,12 @@ More rules:
   replay never starts with a part of the saved data. `pm clear` also deletes the Keystore keys of the app, so
   an app that encrypts its session with them (such as with `EncryptedSharedPreferences`) lands on a different
   screen and is never checkpointed.
+  Saving and restoring only work while the first Android user is active. For any other user, the run goes on
+  without checkpoints, and the data of the first one stays as it is.
 - On Web, every restore uses a new browser context. Saved cookies that have expired by then cause a cold replay.
+  The history of the tab starts with the restored page, so a flow that can run `back` or `pressKey: Back` after
+  its prefix, also in a subflow or in `onFlowComplete`, always runs cold. A button of the app that goes back in
+  the history is not noticed.
 - `--verify`, `deja verify`, `deja heal` and `deja remember` always replay cold.
 - A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
   checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change
@@ -1174,7 +1180,7 @@ More rules:
   type, state, index among siblings of the same type, and position in steps of 8 points.
 
 A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
-app more than once, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
+app more than once, launches, stops or clears another app, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
 device command, since a hit could not reproduce those.
 
 Not covered yet: `deja mcp`, `onFlowStart` of the workspace, `onFlowStart` steps that do not start with a clean
@@ -1223,7 +1229,8 @@ deja checkpoints prune --all               # remove everything
 ```
 
 The platform is `ios`, `android` or `web`. `prune` also prints a line for each checkpoint that it removes. All of
-them take `--json`, with a `platform` for each entry. They only touch entries that Déjà made in that directory and never follow
+them take `--json`, with a `platform` for each entry. For Web, the app is only the origin of its URL
+(`http://127.0.0.1:4174`), since the rest can have a token. They only touch entries that Déjà made in that directory and never follow
 symbolic links. A run that loses its checkpoint to `prune --all` replays the flow in full.
 
 ### Network record, replay and faults

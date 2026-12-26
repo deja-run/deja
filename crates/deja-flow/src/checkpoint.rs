@@ -853,6 +853,7 @@ pub(crate) struct Manifest {
     /// Absent in entries from when only iOS had checkpoints.
     #[serde(default = "legacy_platform")]
     pub platform: String,
+    /// Only for display; see [`display_app_id`].
     pub app_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_hash: Option<String>,
@@ -872,6 +873,18 @@ pub(crate) enum ManifestStatus {
 
 fn legacy_platform() -> String {
     "ios".to_string()
+}
+
+/// `app_id` without anything that can be a secret. The app of a Web flow is a URL, whose user info, path,
+/// query and fragment can have a token, so only its scheme and host are left. Other ids have none of these.
+pub(crate) fn display_app_id(app_id: &str) -> String {
+    let (scheme, rest) = match app_id.find("://") {
+        Some(at) => app_id.split_at(at + 3),
+        None => ("", app_id),
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    format!("{scheme}{host}")
 }
 
 const MANIFEST_VERSION: u32 = 1;
@@ -1002,7 +1015,7 @@ impl CheckpointStore {
             version: MANIFEST_VERSION,
             status: ManifestStatus::Unverifiable,
             platform: platform.to_string(),
-            app_id: app_id.to_string(),
+            app_id: display_app_id(app_id),
             screen_hash: None,
             reason: Some(reason.to_string()),
             created_at_ms: now_ms(),
@@ -1180,7 +1193,8 @@ fn describe_entry(
             .map_or_else(|| epoch_ms(modified), |m| m.created_at_ms),
         last_used_at_ms: epoch_ms(last_used),
         platform: manifest.as_ref().map(|m| m.platform.clone()),
-        app_id: manifest.map(|m| m.app_id),
+        // Older entries have the whole URL.
+        app_id: manifest.map(|m| display_app_id(&m.app_id)),
         key,
         status,
     }
@@ -1340,7 +1354,7 @@ pub(crate) fn ready_manifest(platform: &str, app_id: &str, screen_hash: &str) ->
         version: MANIFEST_VERSION,
         status: ManifestStatus::Ready,
         platform: platform.to_string(),
-        app_id: app_id.to_string(),
+        app_id: display_app_id(app_id),
         screen_hash: Some(screen_hash.to_string()),
         reason: None,
         created_at_ms: now_ms(),

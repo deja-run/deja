@@ -137,6 +137,36 @@ fn inspect_blocking(path: &Path) -> Result<(u64, String)> {
     Ok((bytes, hex::encode(digest.finalize())))
 }
 
+const OTHER_USER: &str = "another Android user than the first one is active";
+/// No command here exits with this status by itself.
+const OTHER_USER_EXIT: i32 = 86;
+
+/// A shell command that runs `command` only while the first user is active, and otherwise exits with
+/// [`OTHER_USER_EXIT`]. `run-as` and `pm clear` are always about the app of the first user, but a flow
+/// works with that of the active one.
+fn as_first_user(command: &str) -> String {
+    // Without `/dev/null`, `am` could read from an archive that is meant for `command`.
+    format!(
+        "[ \"$(am get-current-user </dev/null)\" = 0 ] || {{ echo {} >&2; exit {OTHER_USER_EXIT}; }}\n{command}",
+        shell_quote(OTHER_USER)
+    )
+}
+
+fn refused_for_other_user(err: AndroidDriverError) -> AndroidDriverError {
+    match err {
+        AndroidDriverError::CommandFailed {
+            status: Some(OTHER_USER_EXIT),
+            ..
+        } => AndroidDriverError::Unsupported(OTHER_USER.to_string()),
+        other => other,
+    }
+}
+
+/// Stopped apps do not get broadcasts, so nothing starts the app while its data comes back.
+fn clear_command(pkg: &str) -> String {
+    format!("pm clear {pkg} && am force-stop {pkg}")
+}
+
 /// The locked device. Every command checks that it runs there.
 pub(crate) struct AppStateDevice<'a> {
     adb: &'a Adb,
@@ -158,12 +188,23 @@ impl<'a> AppStateDevice<'a> {
         self.adb.shell(self.serial, &[&command], cancel).await
     }
 
-    /// Identity of the device and its system for checkpoints. Wiping an emulator gives it a new
+    /// [`Self::shell`] that does nothing but fail as unsupported if [`as_first_user`] refuses `command`.
+    async fn shell_as_first_user(
+        &self,
+        command: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let result = self.shell(&as_first_user(command), cancel).await;
+        result.map_err(refused_for_other_user)
+    }
+
+    /// Identity of the device and its system for checkpoints. Fails as unsupported while another user than
+    /// the first one is active, so that nothing is looked up for them. Wiping an emulator gives it a new
     /// `android_id`.
     pub(crate) async fn scope(&self, cancel: &CancellationToken) -> Result<String> {
         let command = "getprop ro.build.fingerprint; getprop ro.boot.qemu.avd_name; \
                        settings get --user 0 secure android_id";
-        let answer = self.shell(command, cancel).await?;
+        let answer = self.shell_as_first_user(command, cancel).await?;
         let lines: Vec<&str> = answer.lines().map(str::trim).collect();
         if lines
             .first()
@@ -190,8 +231,7 @@ impl<'a> AppStateDevice<'a> {
         };
         // Everything that `find` prints is a reason to refuse, also its errors.
         let command = format!(
-            r#"[ "$(am get-current-user)" = 0 ] || {{ echo "refused: another user than the first one is active"; exit 0; }}
-e=$(run-as {pkg} true 2>&1) || {{ echo "refused: run-as cannot read the data of the app, which must be a debuggable build ($e)"; exit 0; }}
+            r#"e=$(run-as {pkg} true 2>&1) || {{ echo "refused: run-as cannot read the data of the app, which must be a debuggable build ($e)"; exit 0; }}
 for d in /sdcard/Android/data/{pkg} /sdcard/Android/media/{pkg}; do
   [ -d "$d" ] || continue
   [ -z "$(find "$d" -type f ! -path "$d/cache/*" 2>&1 | head -n 1)" ] || {{ echo "refused: the app has files in shared storage"; exit 0; }}
@@ -201,7 +241,7 @@ echo ready"#,
             skipped("."),
             skipped(&de),
         );
-        let answer = self.shell(&command, cancel).await?;
+        let answer = self.shell_as_first_user(&command, cancel).await?;
         match answer.trim() {
             "ready" => Ok(()),
             refused => Err(match refused.strip_prefix("refused: ") {
@@ -233,7 +273,8 @@ echo ready"#,
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dest).map_err(io_err("save the app data"))?;
-        self.shell(&format!("am force-stop {pkg}"), cancel).await?;
+        self.shell_as_first_user(&format!("am force-stop {pkg}"), cancel)
+            .await?;
         let mut archives = Vec::new();
         for area in Area::ALL {
             let path = dest.join(area.file());
@@ -279,11 +320,22 @@ done
         create_private(&dest.join(STATE_FILE))?
             .write_all(&text)
             .map_err(io_err("save the app data"))?;
-        self.restore(&pkg, dest, cancel).await
+        self.restore(&pkg, dest, cancel)
+            .await
+            .map_err(|err| match err {
+                // Unsupported would mean that the app still runs.
+                AndroidDriverError::Unsupported(reason) => AndroidDriverError::CommandFailed {
+                    program: "adb".to_string(),
+                    args: "restore the app data".to_string(),
+                    status: None,
+                    stderr: reason,
+                },
+                other => other,
+            })
     }
 
     /// Replaces the data of `pkg` with that in `src`, and leaves the app stopped. Nothing changes if `src`
-    /// is damaged. If anything fails later, the app is empty, and never has a part of the data.
+    /// is damaged or another user than the first one is active. If anything fails later, the app is empty, and never has a part of the data.
     pub(crate) async fn restore(
         &self,
         pkg: &str,
@@ -298,23 +350,33 @@ done
                 .map_err(io_err("read the saved app data"))?;
             files.push((archive.area, file));
         }
-        self.shell(&format!("run-as {pkg} true"), cancel).await?;
+        self.shell_as_first_user(&format!("run-as {pkg} true"), cancel)
+            .await?;
 
-        let result = self.replace_data(&pkg, files, cancel).await;
+        // `pm clear` checks the user in the same command, because the user can switch at any time.
+        let clear = as_first_user(&clear_command(&pkg));
+        let result = match self.clear(&clear, cancel).await {
+            // Nothing was deleted, so the data of the first user stays as it is.
+            Err(err @ AndroidDriverError::Unsupported(_)) => return Err(err),
+            Err(err) => Err(err),
+            Ok(()) => self.extract(&pkg, files, cancel).await,
+        };
         if result.is_err() {
-            // The run may be cancelled, but this must still happen. `adb` has a time limit.
-            let _ = self.clear(&pkg, &CancellationToken::new()).await;
+            // The run may be cancelled, but this must still happen. `adb` has a time limit. It is also
+            // right for another active user: both commands are about the first one.
+            let _ = self
+                .clear(&clear_command(&pkg), &CancellationToken::new())
+                .await;
         }
         result
     }
 
-    async fn replace_data(
+    async fn extract(
         &self,
         pkg: &str,
         files: Vec<(Area, File)>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.clear(pkg, cancel).await?;
         for (area, file) in files {
             let script = format!("cd {} && exec tar -xf -", area.dir(pkg));
             self.adb
@@ -333,19 +395,19 @@ done
 
     fn run_as(&self, pkg: &str, script: &str) -> String {
         let command = format!("run-as {pkg} sh -c {}", shell_quote(script));
-        only_on_device(self.lock_key, &command)
+        only_on_device(self.lock_key, &as_first_user(&command))
     }
 
-    async fn clear(&self, pkg: &str, cancel: &CancellationToken) -> Result<()> {
-        // Stopped apps do not get broadcasts, so nothing starts the app while its data comes back.
-        let command = format!("pm clear {pkg} && am force-stop {pkg}");
-        let answer = self.shell(&command, cancel).await?;
+    /// Runs `command`, which contains a [`clear_command`].
+    async fn clear(&self, command: &str, cancel: &CancellationToken) -> Result<()> {
+        let result = self.shell(command, cancel).await;
+        let answer = result.map_err(refused_for_other_user)?;
         if answer.lines().any(|line| line.trim() == "Success") {
             return Ok(());
         }
         Err(AndroidDriverError::CommandFailed {
             program: "adb".to_string(),
-            args: format!("shell pm clear {pkg}"),
+            args: "shell pm clear".to_string(),
             status: Some(0),
             stderr: answer.trim().to_string(),
         })
@@ -391,7 +453,7 @@ mod tests {
 
     /// A phone whose commands run on this computer: `ce` and `de` have the data of the app. These files
     /// change what it does: `not-debuggable`, `fail-extract` (stops half-way), `fail-clear`,
-    /// `truncate` (loses the end of an archive), and `hang-extract`.
+    /// `switch-after-stop` (the user changes when an app is stopped), `truncate` (loses the end of an archive), and `hang-extract`.
     struct Phone {
         dir: PathBuf,
         adb: Adb,
@@ -428,8 +490,10 @@ rm -rf "$D/ce" "$D/de"; mkdir -p "$D/ce/cache" "$D/ce/code_cache" "$D/de/cache";
                 ),
                 (
                     "am",
-                    r#"[ "$1" = get-current-user ] && { echo 0; exit 0; }
-echo "am $*" >> "$D/log""#,
+                    r#"[ "$1" = get-current-user ] && { cat; cat "$D/user"; exit 0; }
+echo "am $*" >> "$D/log"
+[ -e "$D/switch-after-stop" ] && echo 10 > "$D/user"
+exit 0"#,
                 ),
                 (
                     "getprop",
@@ -465,6 +529,7 @@ exec /usr/bin/tar "$@""#,
             }
             fs::write(dir.join("hardware"), "PHONE1").unwrap();
             fs::write(dir.join("log"), "").unwrap();
+            fs::write(dir.join("user"), "0").unwrap();
             let adb = Adb::from_path(dir.join("bin/adb"), BTreeMap::new())
                 .with_timeouts(Duration::from_secs(20), Duration::from_secs(20));
             let phone = Self { dir, adb };
@@ -656,6 +721,73 @@ exec /usr/bin/tar "$@""#,
         assert!(phone.log().is_empty());
 
         phone.save().await;
+    }
+
+    /// `run-as` and `pm clear` would work with the app of the first user, which is not the one on the screen.
+    #[tokio::test]
+    async fn another_active_user_gets_no_lookup_and_the_first_one_keeps_their_data() {
+        let phone = Phone::new("user");
+        let driver = AndroidDriver::for_app_state_tests(
+            AndroidDriverConfig::new("emulator-5554"),
+            phone.adb.clone(),
+            phone.dir.join("locks"),
+        );
+        let cancel = CancellationToken::new();
+        let saved = phone.saved();
+        driver
+            .snapshot_app_state(PKG, &saved, &cancel)
+            .await
+            .unwrap();
+        phone.write("ce/files/new", "of a later run");
+        let (data, log) = (phone.data(), phone.log());
+
+        phone.write("user", "10");
+        let unused = phone.dir.join("unused");
+        for result in [
+            driver.checkpoint_scope(&cancel).await.map(|_| ()),
+            driver.restore_app_state(PKG, &saved, &cancel).await,
+            driver.snapshot_app_state(PKG, &unused, &cancel).await,
+        ] {
+            match result {
+                Err(DriverError::Unsupported(err)) => {
+                    assert_eq!(err.capability, DriverCapability::StateCheckpoints);
+                    assert_eq!(err.reason, OTHER_USER);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(phone.data(), data);
+        assert_eq!(phone.log(), log);
+        assert!(!unused.exists());
+
+        // The user can also switch between the check of a restore and `pm clear`.
+        let device = phone.device();
+        let clear = as_first_user(&clear_command(PKG));
+        let err = device.clear(&clear, &cancel).await.unwrap_err();
+        assert!(matches!(err, AndroidDriverError::Unsupported(_)), "{err}");
+        assert_eq!(phone.data(), data);
+
+        // After `pm clear`, the first user gets all of the data or none.
+        phone.write("user", "0");
+        phone.flag("switch-after-stop", true);
+        phone.restore().await.unwrap_err();
+        assert!(phone.data().is_empty());
+
+        // A snapshot has stopped the app by then, so the run must not go on.
+        phone.write("user", "0");
+        phone.sign_in();
+        let data = phone.data();
+        let err = driver.snapshot_app_state(PKG, &unused, &cancel).await;
+        assert!(matches!(err, Err(DriverError::Transport { .. })), "{err:?}");
+        assert_eq!(phone.data(), data);
+
+        phone.write("user", "0");
+        phone.flag("switch-after-stop", false);
+        driver
+            .restore_app_state(PKG, &saved, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(phone.data().len(), signed_in_files().len());
     }
 
     #[tokio::test]

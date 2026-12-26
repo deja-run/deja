@@ -786,6 +786,27 @@ fn checkpoints_can_be_listed_and_pruned() {
     );
     assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
 
+    // The URL of a Web app can have a token. Manifests that have all of it are never shown like that.
+    let secret_url = "http://ada:s3cr3t@127.0.0.1:4174/s3cr3t?token=s3cr3t#s3cr3t";
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["prune", "--all"],
+        &["prune", "--all", "--json"],
+    ] {
+        publish("a", 0);
+        let manifest = store.join("a".repeat(64)).join("manifest.json");
+        let edited = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, edited.replace("com.example.shop", secret_url)).unwrap();
+        let shown = text(args);
+        assert!(shown.contains("http://127.0.0.1:4174"), "{shown}");
+        assert!(
+            !shown.contains("s3cr3t") && !shown.contains("ada"),
+            "{shown}"
+        );
+        text(&["prune", "--all"]);
+    }
+
     let bad = deja(&dir.0)
         .args(["checkpoints", "prune"])
         .env("DEJA_CHECKPOINTS_TTL_DAYS", "soon")

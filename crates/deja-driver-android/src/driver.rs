@@ -1638,7 +1638,7 @@ impl PlatformDriver for AndroidDriver {
                 .scope(cancel)
                 .await
                 .map(Some)
-                .map_err(|err| map_android_err(OP, err))
+                .map_err(|err| map_setting_err(OP, DriverCapability::StateCheckpoints, err))
         })
     }
 
@@ -1670,7 +1670,7 @@ impl PlatformDriver for AndroidDriver {
             AppStateDevice::new(&adb, &self.serial, &lock_key)
                 .restore(app_id, src, cancel)
                 .await
-                .map_err(|err| map_android_err(OP, err))
+                .map_err(|err| map_setting_err(OP, DriverCapability::StateCheckpoints, err))
         })
     }
 

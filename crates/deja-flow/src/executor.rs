@@ -298,6 +298,19 @@ impl EnvStack {
     }
 }
 
+/// The variables of an `env` block with the values that they get in the scope around it.
+fn interpolate_frame(
+    env: &BTreeMap<String, String>,
+    state: &RuntimeState,
+) -> Result<BTreeMap<String, String>, String> {
+    env.iter()
+        .map(|(name, value)| match state.env.interpolate(value) {
+            Ok(value) => Ok((name.clone(), value)),
+            Err(err) => Err(err.to_string()),
+        })
+        .collect()
+}
+
 /// All variables of `frames`, where later ones shadow earlier ones.
 fn visible<'a>(
     frames: impl Iterator<Item = &'a Arc<EnvFrame>>,
@@ -1994,6 +2007,143 @@ impl FlowExecutor {
         parse_flow(&String::from_utf8_lossy(&bytes)).ok()
     }
 
+    /// Fails if one of the prefix steps `steps` launches, stops or clears another app than `target`. A hit
+    /// would skip that, and the checkpoint has nothing of the other app. Follows the targets and variables
+    /// like a run does, so the caller has to restore `state.app_id`.
+    fn check_prefix_apps(
+        &self,
+        steps: &[FlowStep],
+        flow_dir: &Path,
+        target: &str,
+        depth: usize,
+        state: &mut RuntimeState,
+    ) -> Result<(), String> {
+        const OTHER_APP: &str = "the prefix launches, stops or clears another app";
+        for step in steps {
+            let (body, env) = match step {
+                FlowStep::LaunchApp(LaunchAppStep { app_id, .. })
+                | FlowStep::StopApp(AppTargetStep { app_id })
+                | FlowStep::KillApp(AppTargetStep { app_id })
+                | FlowStep::ClearState(AppTargetStep { app_id }) => {
+                    let app_id = match app_id {
+                        Some(raw) => state.env.interpolate(raw).ok(),
+                        None => state.app_id.clone(),
+                    };
+                    if app_id.as_deref() != Some(target) {
+                        return Err(OTHER_APP.to_string());
+                    }
+                    if matches!(step, FlowStep::LaunchApp(_)) {
+                        state.app_id = app_id;
+                    }
+                    continue;
+                }
+                FlowStep::Repeat(step) => {
+                    self.check_prefix_apps(&step.commands, flow_dir, target, depth, state)?;
+                    continue;
+                }
+                FlowStep::RunFlow(step) => (&step.target, &step.env),
+                FlowStep::Retry(step) => (&step.target, &step.env),
+                _ => continue,
+            };
+            let frame = interpolate_frame(env, state)?;
+            state.env.push(frame);
+            let result = match body {
+                RunFlowTarget::Commands(commands) => {
+                    self.check_prefix_apps(commands, flow_dir, target, depth, state)
+                }
+                RunFlowTarget::File(path) => {
+                    self.check_prefix_file_apps(path, flow_dir, target, depth + 1, state)
+                }
+            };
+            state.env.pop();
+            result?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_prefix_apps`] for the file at `path`, which has a scope of its own.
+    fn check_prefix_file_apps(
+        &self,
+        path: &str,
+        flow_dir: &Path,
+        target: &str,
+        depth: usize,
+        state: &mut RuntimeState,
+    ) -> Result<(), String> {
+        if depth > MAX_FLOW_DEPTH {
+            return Err("the prefix runs flows that are nested too deeply".to_string());
+        }
+        let (flow, _, file) = self.load_checkpoint_subflow(path, flow_dir, state)?;
+        let dir = file.parent().unwrap_or(flow_dir);
+        let frame = interpolate_frame(&flow.header.env, state)?;
+        state.env.push(frame);
+        let parent_app_id = state.app_id.clone();
+        let mut result = Ok(());
+        if let Some(raw) = header_target(&flow.header) {
+            match state.env.interpolate(raw) {
+                Ok(app_id) => state.app_id = Some(app_id),
+                Err(err) => result = Err(err.to_string()),
+            }
+        }
+        let header = &flow.header;
+        for steps in [&header.on_flow_start, &flow.steps, &header.on_flow_complete] {
+            result = result.and_then(|()| self.check_prefix_apps(steps, dir, target, depth, state));
+        }
+        state.app_id = parent_app_id;
+        state.env.pop();
+        result
+    }
+
+    /// Why `steps`, which run on the restored page of a Web app, may need the browser history of the
+    /// prefix. `None` if none of them can go back. `seen` has the files that were already looked at.
+    fn needs_history(
+        &self,
+        steps: &[FlowStep],
+        flow_dir: &Path,
+        seen: &mut BTreeSet<String>,
+        state: &RuntimeState,
+    ) -> Option<&'static str> {
+        const GOES_BACK: &str = "a step after the prefix can go back in the browser history, which checkpoints do not save";
+        const UNKNOWN: &str = "a flow that runs after the prefix cannot be read, so it is not known whether it goes back in the browser history";
+        let never_on_web = |when: &Option<Condition>| {
+            let platform = when.as_ref().and_then(|when| when.platform.as_deref());
+            platform.is_some_and(|platform| !platform.eq_ignore_ascii_case("web"))
+        };
+        steps.iter().find_map(|step| {
+            let target = match step {
+                FlowStep::Back => return Some(GOES_BACK),
+                // A variable can have any value here.
+                FlowStep::PressKey(step) => {
+                    let is_back = step.key.trim().eq_ignore_ascii_case("back");
+                    return (is_back || step.key.contains("${")).then_some(GOES_BACK);
+                }
+                FlowStep::Repeat(step) => {
+                    return self.needs_history(&step.commands, flow_dir, seen, state);
+                }
+                FlowStep::RunFlow(step) if !never_on_web(&step.when) => &step.target,
+                FlowStep::Retry(step) => &step.target,
+                _ => return None,
+            };
+            let path = match target {
+                RunFlowTarget::Commands(commands) => {
+                    return self.needs_history(commands, flow_dir, seen, state);
+                }
+                RunFlowTarget::File(path) => path,
+            };
+            let Ok((flow, key, file)) = self.load_checkpoint_subflow(path, flow_dir, state) else {
+                return Some(UNKNOWN);
+            };
+            if !seen.insert(key) {
+                return None;
+            }
+            let dir = file.parent().unwrap_or(flow_dir);
+            let header = &flow.header;
+            [&header.on_flow_start, &flow.steps, &header.on_flow_complete]
+                .into_iter()
+                .find_map(|steps| self.needs_history(steps, dir, seen, state))
+        })
+    }
+
     /// Plans checkpoint use for the root flow. Returns the steps to run instead of `onFlowStart` and the
     /// main steps on a restored hit, or when a checkpoint has to be created after a prefix with
     /// `onFlowStart` steps. Otherwise `None`, possibly scheduling checkpoint creation after the prefix.
@@ -2047,6 +2197,27 @@ impl FlowExecutor {
             }
         };
 
+        // A hit starts on the last page of the prefix, with nothing before it in the history.
+        if platform == "web" {
+            let mut seen = BTreeSet::new();
+            let rest = [
+                &flow.steps[shape.main.len()..],
+                flow.header.on_flow_complete.as_slice(),
+            ];
+            let mut reason = rest
+                .into_iter()
+                .find_map(|steps| self.needs_history(steps, flow_dir, &mut seen, state));
+            if let Some(hooks) = self.config.workspace_hooks.as_deref() {
+                let dir = hooks.source.parent().unwrap_or(&hooks.source);
+                let steps = &hooks.flow.header.on_flow_complete;
+                reason = reason.or_else(|| self.needs_history(steps, dir, &mut seen, state));
+            }
+            if let Some(reason) = reason {
+                ineligible(state, reason.to_string());
+                return None;
+            }
+        }
+
         let scope = match driver.checkpoint_scope(cancel).await {
             Ok(Some(scope)) => scope,
             Ok(None) => {
@@ -2061,10 +2232,17 @@ impl FlowExecutor {
                 return None;
             }
             Err(err) => {
-                state.checkpoint_info.set(
-                    CheckpointStatus::Unsupported,
-                    Some(self.scrub(&format!("cannot identify the device: {err}"))),
-                );
+                let reason = match err {
+                    DriverError::Unsupported(err)
+                        if err.capability == DriverCapability::StateCheckpoints =>
+                    {
+                        err.reason
+                    }
+                    err => format!("cannot identify the device: {err}"),
+                };
+                state
+                    .checkpoint_info
+                    .set(CheckpointStatus::Unsupported, Some(self.scrub(&reason)));
                 return None;
             }
         };
@@ -2181,6 +2359,18 @@ impl FlowExecutor {
             );
             return None;
         };
+
+        let root_app_id = state.app_id.clone();
+        let mut checked = Ok(());
+        for steps in [shape.hooks, shape.main] {
+            checked =
+                checked.and_then(|()| self.check_prefix_apps(steps, flow_dir, &app_id, 0, state));
+        }
+        state.app_id = root_app_id;
+        if let Err(reason) = checked {
+            ineligible(state, self.scrub(&reason));
+            return None;
+        }
 
         let env = state.env.merged();
         let mut execution = settings.execution.clone();
