@@ -659,21 +659,27 @@ impl DriverFactory for RealDriverFactory {
                             ctx.device
                         )));
                     }
-                    let suffix = web_viewport(ctx)?.runtime_suffix(ctx.headless.unwrap_or(true));
+                    let headless = ctx.headless.unwrap_or(true);
+                    let suffix = web_viewport(ctx)?.runtime_suffix(headless);
                     let startup_timeout = WebDriverConfig::new()
                         .startup_timeout
                         .min(Duration::from_millis(ctx.timeout_ms.max(1_000)));
                     let temp_dir = ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from);
-                    let version =
-                        resolve_browser_version(&ctx.env, startup_timeout, temp_dir, cancel)
-                            .await
-                            .map_err(|err| match err {
-                                WebDriverError::Cancelled => DriverFactoryError::Cancelled,
-                                WebDriverError::InvalidChromiumPath { .. } => {
-                                    DriverFactoryError::UnsupportedOrConfig(err.to_string())
-                                }
-                                other => DriverFactoryError::Runtime(other.to_string()),
-                            })?;
+                    let version = resolve_browser_version(
+                        &ctx.env,
+                        headless,
+                        startup_timeout,
+                        temp_dir,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        WebDriverError::Cancelled => DriverFactoryError::Cancelled,
+                        WebDriverError::InvalidChromiumPath { .. } => {
+                            DriverFactoryError::UnsupportedOrConfig(err.to_string())
+                        }
+                        other => DriverFactoryError::Runtime(other.to_string()),
+                    })?;
                     Ok(Some(format!("chromium-{version}{suffix}")))
                 }
                 other => Err(DriverFactoryError::UnsupportedOrConfig(format!(

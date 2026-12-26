@@ -31,7 +31,9 @@ const MASK: &str = "[REDACTED]";
 const MIN_CONFIDENCE: f64 = 0.3;
 const MAX_LINES: usize = 200;
 /// Shorter secrets would hide half the screen when compared loosely. Exact redaction still finds them.
-const MIN_FOLDED_SECRET: usize = 4;
+const MIN_FOLDED_SECRET: usize = 3;
+/// Shorter ones must be whole words, together: parts of other words often make one.
+const MIN_SECRET_INSIDE_WORDS: usize = 4;
 /// How far the shapes of the screenshot and the screen may differ.
 const MAX_ASPECT_ERROR: f64 = 0.03;
 
@@ -381,10 +383,26 @@ fn lines_with_secrets(texts: &[&str], secrets: &BTreeMap<String, usize>) -> Vec<
         .enumerate()
         .flat_map(|(line, text)| text.chars().filter_map(fold).map(move |ch| (ch, line)))
         .unzip();
+    // Where a word starts in it, and where the text ends.
+    let mut word_starts: Vec<bool> = Vec::with_capacity(folded.len() + 1);
+    for text in texts {
+        let mut is_start = true;
+        for ch in text.chars().map(fold) {
+            if ch.is_some() {
+                word_starts.push(is_start);
+            }
+            is_start = ch.is_none();
+        }
+    }
+    word_starts.push(true);
     let mut hides_secret = vec![false; texts.len()];
     for (secret, max_errors) in secrets {
         let secret: Vec<char> = secret.chars().collect();
         for part in near_matches(&folded, &secret, *max_errors) {
+            let is_whole = word_starts[part.start] && word_starts[part.end];
+            if secret.len() < MIN_SECRET_INSIDE_WORDS && !is_whole {
+                continue;
+            }
             for line in &line_of[part] {
                 hides_secret[*line] = true;
             }
@@ -641,6 +659,18 @@ mod tests {
     }
 
     #[test]
+    fn a_short_secret_that_is_spaced_out_or_split_stays_hidden() {
+        for texts in [["k7", "q"], ["code: k", "7q"], ["K 7", "Q"]] {
+            assert_eq!(
+                shown("k7q", &["Save", texts[0], texts[1], "Next"]),
+                ["Save", MASK, MASK, "Next"],
+                "{texts:?}"
+            );
+        }
+        assert_eq!(shown("k7q", &["Save", "k 7 q"]), ["Save", MASK]);
+    }
+
+    #[test]
     fn other_words_are_not_mistaken_for_a_secret() {
         let words = [
             "Settings",
@@ -656,6 +686,9 @@ mod tests {
             shown("correct-horse-9", &["Correct", "Answer 9"]),
             ["Correct", "Answer 9"]
         );
+        // Short ones are often in other words, or between them.
+        let words = ["Magic attic", "Category", "Cut", "Arc", "At"];
+        assert_eq!(shown("cat", &words), words);
         // Too short for a second guess.
         assert_eq!(shown("tiger", &["Timer", "tiger"]), ["Timer", MASK]);
         // Exact, so the lines around it are not part of it.

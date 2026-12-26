@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deja_core::LaunchArgumentValue;
@@ -941,6 +942,10 @@ pub fn map_android_permission_action(raw: &str) -> Result<&'static str> {
     }
 }
 
+fn transport_target(transport_id: &str) -> [String; 2] {
+    ["-t".to_string(), transport_id.to_string()]
+}
+
 /// Wrapper around an explicit `adb` executable path and isolated environment map.
 #[derive(Debug, Clone)]
 pub struct Adb {
@@ -948,6 +953,15 @@ pub struct Adb {
     env: BTreeMap<String, String>,
     command_timeout: Duration,
     transfer_timeout: Duration,
+    /// Shared by all clones, see [`Self::pin_transport`].
+    pin: Arc<StdMutex<Option<PinnedTransport>>>,
+}
+
+/// The connection to a wireless device that was checked to be the right one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedTransport {
+    serial: String,
+    transport_id: String,
 }
 
 impl Adb {
@@ -959,6 +973,7 @@ impl Adb {
             env,
             command_timeout: DEFAULT_ADB_COMMAND_TIMEOUT,
             transfer_timeout: DEFAULT_ADB_TRANSFER_TIMEOUT,
+            pin: Arc::default(),
         })
     }
 
@@ -969,6 +984,7 @@ impl Adb {
             env,
             command_timeout: DEFAULT_ADB_COMMAND_TIMEOUT,
             transfer_timeout: DEFAULT_ADB_TRANSFER_TIMEOUT,
+            pin: Arc::default(),
         }
     }
 
@@ -977,6 +993,37 @@ impl Adb {
         self.command_timeout = command_timeout.max(Duration::from_millis(1));
         self.transfer_timeout = transfer_timeout.max(Duration::from_millis(1));
         self
+    }
+
+    /// From now on, commands for the wireless `serial` only use the connection with this id from
+    /// `adb devices -l`. Once it is gone, they fail, even if another device has the same address by then.
+    /// Other serials always name the same device, so they need no pin. `None` is for an `adb` that is too old
+    /// to have such ids.
+    pub(crate) fn pin_transport(&self, serial: &str, transport_id: Option<String>) {
+        let pin = transport_id.map(|transport_id| PinnedTransport {
+            serial: serial.trim().to_string(),
+            transport_id,
+        });
+        *self.pin.lock().unwrap_or_else(|p| p.into_inner()) =
+            pin.filter(|_| is_wireless_or_tcp_serial(serial));
+    }
+
+    /// This `adb` for commands that check the device themselves, such as those of [`only_on_device`]. They
+    /// may use a new connection to it.
+    pub(crate) fn unpinned(&self) -> Self {
+        Self {
+            pin: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The options that select the device `serial`.
+    pub(crate) fn target(&self, serial: &str) -> [String; 2] {
+        let pin = self.pin.lock().unwrap_or_else(|p| p.into_inner());
+        match pin.as_ref().filter(|pin| pin.serial == serial) {
+            Some(pin) => transport_target(&pin.transport_id),
+            None => ["-s".to_string(), serial.to_string()],
+        }
     }
 
     #[must_use]
@@ -1119,11 +1166,17 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<String> {
         let canonical = validate_serial(serial)?;
-        let mut args: Vec<&str> = Vec::with_capacity(3 + shell_args.len());
-        args.push("-s");
-        args.push(&canonical);
-        args.push("shell");
-        args.extend_from_slice(shell_args);
+        self.shell_on(&self.target(&canonical), shell_args, cancel)
+            .await
+    }
+
+    async fn shell_on(
+        &self,
+        [option, device]: &[String; 2],
+        shell_args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let args = [&[option.as_str(), device, "shell"], shell_args].concat();
         let out = self.run_ok(&args, cancel).await?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -1140,7 +1193,8 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let canonical = validate_serial(serial)?;
-        let args = ["-s", &canonical, "shell", command];
+        let [option, device] = &self.target(&canonical);
+        let args = [option, device, "shell", command];
         let failed = |status, stderr| AndroidDriverError::CommandFailed {
             program: "adb".to_string(),
             args: what.to_string(),
@@ -1172,7 +1226,7 @@ impl Adb {
     /// [`Self::shell`] for `Drop`: whether `command` succeeded, or `None` if it did not finish in time.
     pub(crate) fn shell_blocking(&self, serial: &str, command: &str) -> Option<bool> {
         let mut cmd = std::process::Command::new(&self.path);
-        cmd.args(["-s", serial, "shell", command]);
+        cmd.args(self.target(serial)).args(["shell", command]);
         apply_adb_env_std(&mut cmd, &self.env);
         run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT).map(|status| status.success())
     }
@@ -1186,7 +1240,8 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let canonical = validate_serial(serial)?;
-        let mut args = vec!["-s", &canonical, "emu"];
+        let [option, device] = &self.target(&canonical);
+        let mut args = vec![option.as_str(), device, "emu"];
         args.extend_from_slice(console_args);
         let out = self.run_ok(&args, cancel).await?;
         let answer = String::from_utf8_lossy(&out.stdout);
@@ -1260,8 +1315,16 @@ impl Adb {
         // `ro.serialno` to confirm device responsiveness and record the verified physical
         // hardware serial for unified device locking without falsely rejecting wireless transports.
         if !canonical.starts_with("emulator-") {
-            let actual_serialno = self.getprop(&canonical, "ro.serialno", cancel).await?;
             let is_network_transport = is_wireless_or_tcp_serial(&canonical);
+            // On the connection that is listed, since the address can belong to another device a moment later.
+            let target = match &found.transport_id {
+                Some(id) if is_network_transport => transport_target(id),
+                _ => ["-s".to_string(), canonical.clone()],
+            };
+            let answer = self
+                .shell_on(&target, &["getprop", "ro.serialno"], cancel)
+                .await?;
+            let actual_serialno = answer.trim().to_string();
             if actual_serialno.is_empty() || (!is_network_transport && actual_serialno != canonical)
             {
                 return Err(AndroidDriverError::DeviceIdentityMismatch {
@@ -1378,8 +1441,9 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let pkg = validate_package_id(pkg)?;
+        let [option, device] = &self.target(serial);
         let out = self
-            .run_raw(&["-s", serial, "shell", "pm", "path", &pkg], cancel)
+            .run_raw(&[option, device, "shell", "pm", "path", &pkg], cancel)
             .await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         Ok(stdout.lines().any(|l| l.trim().starts_with("package:")))
@@ -1396,8 +1460,9 @@ impl Adb {
         let apk_str = apk_path.to_str().ok_or_else(|| {
             AndroidDriverError::InvalidPath(format!("non-UTF-8 APK path: {}", apk_path.display()))
         })?;
+        let [option, device] = &self.target(&canonical);
         let out = self
-            .run_ok_transfer(&["-s", &canonical, "install", "-r", "-g", apk_str], cancel)
+            .run_ok_transfer(&[option, device, "install", "-r", "-g", apk_str], cancel)
             .await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1422,8 +1487,9 @@ impl Adb {
     ) -> Result<()> {
         let canonical = validate_serial(serial)?;
         let pkg = validate_package_id(pkg)?;
+        let [option, device] = &self.target(&canonical);
         let out = self
-            .run_ok_transfer(&["-s", &canonical, "uninstall", &pkg], cancel)
+            .run_ok_transfer(&[option, device, "uninstall", &pkg], cancel)
             .await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1848,8 +1914,9 @@ impl Adb {
             let local_str = path.to_str().ok_or_else(|| {
                 AndroidDriverError::InvalidPath(format!("non-UTF-8 media path: {}", path.display()))
             })?;
+            let [option, device] = &self.target(&canonical);
             let _ = self
-                .run_ok_transfer(&["-s", &canonical, "push", local_str, &remote], cancel)
+                .run_ok_transfer(&[option, device, "push", local_str, &remote], cancel)
                 .await?;
             let broadcast = format!(
                 "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {}",
@@ -1862,8 +1929,9 @@ impl Adb {
 
     pub async fn screencap(&self, serial: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
         let canonical = validate_serial(serial)?;
+        let [option, device] = &self.target(&canonical);
         let out = self
-            .run_ok(&["-s", &canonical, "exec-out", "screencap", "-p"], cancel)
+            .run_ok(&[option, device, "exec-out", "screencap", "-p"], cancel)
             .await?;
         if out.stdout.len() < PNG_MAGIC.len() || &out.stdout[..PNG_MAGIC.len()] != PNG_MAGIC {
             return Err(AndroidDriverError::InvalidScreenshot(format!(
@@ -1880,11 +1948,10 @@ impl Adb {
         cancel: &CancellationToken,
     ) -> Result<String> {
         let canonical = validate_serial(serial)?;
+        let [option, device] = &self.target(&canonical);
         let out = self
             .run_ok(
-                &[
-                    "-s", &canonical, "logcat", "-d", "-b", "crash", "-v", "epoch",
-                ],
+                &[option, device, "logcat", "-d", "-b", "crash", "-v", "epoch"],
                 cancel,
             )
             .await?;
@@ -1919,12 +1986,13 @@ fn is_browser_component(component: &str, app_id: Option<&str>) -> bool {
     })
 }
 
-/// RAII guard that manages `adb -s <serial> forward tcp:0 tcp:<device_port>` and removes the
+/// RAII guard that manages `adb forward tcp:0 tcp:<device_port>` for one device and removes the
 /// forward rule cleanly on both async `remove()` and synchronous `Drop`.
 #[derive(Debug)]
 pub struct AdbForwardGuard {
     adb_path: PathBuf,
-    serial: String,
+    /// [`Adb::target`] when the rule was made.
+    target: [String; 2],
     host_port: u16,
     device_port: u16,
     env: BTreeMap<String, String>,
@@ -1940,11 +2008,10 @@ impl AdbForwardGuard {
     ) -> Result<Self> {
         let canonical = validate_serial(serial)?;
         let device_spec = format!("tcp:{device_port}");
+        let target = adb.target(&canonical);
+        let [option, device] = &target;
         let out = adb
-            .run_ok(
-                &["-s", &canonical, "forward", "tcp:0", &device_spec],
-                cancel,
-            )
+            .run_ok(&[option, device, "forward", "tcp:0", &device_spec], cancel)
             .await?;
         let raw_port = String::from_utf8_lossy(&out.stdout);
         let host_port: u16 = raw_port
@@ -1960,7 +2027,7 @@ impl AdbForwardGuard {
             })?;
         Ok(Self {
             adb_path: adb.path().to_path_buf(),
-            serial: canonical,
+            target,
             host_port,
             device_port,
             env: adb.env().clone(),
@@ -1985,7 +2052,8 @@ impl AdbForwardGuard {
         self.removed = true;
         let host_spec = format!("tcp:{}", self.host_port);
         let mut cmd = Command::new(&self.adb_path);
-        cmd.args(["-s", &self.serial, "forward", "--remove", &host_spec])
+        cmd.args(&self.target)
+            .args(["forward", "--remove", &host_spec])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2005,7 +2073,8 @@ impl Drop for AdbForwardGuard {
         self.removed = true;
         let host_spec = format!("tcp:{}", self.host_port);
         let mut cmd = std::process::Command::new(&self.adb_path);
-        cmd.args(["-s", &self.serial, "forward", "--remove", &host_spec]);
+        cmd.args(&self.target)
+            .args(["forward", "--remove", &host_spec]);
         apply_adb_env_std(&mut cmd, &self.env);
         let _ = run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT);
     }
@@ -2017,7 +2086,8 @@ impl Drop for AdbForwardGuard {
 /// value -> `settings put global`) on both async `restore()` and synchronous `Drop` (`DEJA-85`).
 ///
 /// Each setting remains pending until its restoration command succeeds, so partial failure or
-/// cancellation during async `restore()` leaves only the un-restored settings for `Drop`.
+/// cancellation during async `restore()` leaves only the un-restored settings for `Drop`. What `Drop` cannot
+/// restore either waits in [`UNRESTORED_SCALES`] for the next session on the same phone.
 #[derive(Debug)]
 pub struct AnimationScaleGuard {
     adb_path: PathBuf,
@@ -2026,10 +2096,54 @@ pub struct AnimationScaleGuard {
     /// [`device_lock_key`] of the only device that this may change.
     lock_key: String,
     originals: Vec<(&'static str, Option<String>)>,
-    pending: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
+    pending: std::sync::Mutex<Scales>,
+}
+
+/// Animation scales by key. `None` is one that was not set.
+type Scales = Vec<(&'static str, Option<String>)>;
+
+/// The original scales of phones that were gone before they could be restored, by [`device_lock_key`]. Only
+/// keys with a hardware serial: the others can name another device later.
+static UNRESTORED_SCALES: StdMutex<BTreeMap<String, Scales>> = StdMutex::new(BTreeMap::new());
+
+fn unrestored_scales() -> StdMutexGuard<'static, BTreeMap<String, Scales>> {
+    UNRESTORED_SCALES.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl AnimationScaleGuard {
+    /// Restores what a session before could not, because the phone was gone. Otherwise the zeros of that
+    /// session would count as the original values.
+    async fn finish_last_restore(adb: &Adb, serial: &str, lock_key: &str) -> Result<()> {
+        let Some(scales) = unrestored_scales().remove(lock_key) else {
+            return Ok(());
+        };
+        // If this does not get to the end, `Drop` keeps the rest for the next time.
+        let mut guard = Self {
+            adb_path: adb.path().to_path_buf(),
+            serial: serial.to_string(),
+            env: adb.env().clone(),
+            lock_key: lock_key.to_string(),
+            originals: scales.clone(),
+            pending: std::sync::Mutex::new(scales),
+        };
+        guard.restore().await;
+        let is_restored = guard
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        if is_restored {
+            return Ok(());
+        }
+        Err(AndroidDriverError::CommandFailed {
+            program: "adb".to_string(),
+            args: "shell settings put global".to_string(),
+            status: None,
+            stderr: "could not restore the animation scales that an earlier session changed"
+                .to_string(),
+        })
+    }
+
     /// `lock_key` is the [`device_lock_key`] of `serial`. If another phone has that address by now, it is
     /// not changed, neither here nor when the values are restored.
     pub async fn disable_animations(
@@ -2039,6 +2153,7 @@ impl AnimationScaleGuard {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let canonical = validate_serial(serial)?;
+        Self::finish_last_restore(adb, &canonical, lock_key).await?;
         let mut originals = Vec::with_capacity(ANIMATION_SCALE_KEYS.len());
 
         for key in ANIMATION_SCALE_KEYS {
@@ -2163,6 +2278,17 @@ impl Drop for AnimationScaleGuard {
                     .retain(|(k, _)| *k != key);
             }
         }
+        let rest = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        if !rest.is_empty() && self.lock_key.starts_with("hw-") {
+            let mut unrestored = unrestored_scales();
+            let known = unrestored.entry(self.lock_key.clone()).or_default();
+            for (key, original) in rest {
+                // The first value is the one of the user.
+                if !known.iter().any(|(k, _)| *k == key) {
+                    known.push((key, original));
+                }
+            }
+        }
     }
 }
 
@@ -2219,7 +2345,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The phone is replaced after the setup, or during it, once the first scale has changed.
+    /// The phone is replaced after the setup, or during it, once the first scale has changed. In the second
+    /// case, its scale is restored once it is back.
     #[cfg(unix)]
     #[tokio::test]
     async fn animation_scales_only_change_on_the_phone_they_came_from() {
@@ -2247,10 +2374,38 @@ eval "$*"
             let guard =
                 AnimationScaleGuard::disable_animations(&adb, "10.0.0.5:5555", "hw-A", &cancel)
                     .await;
+            let swap = dir.join("swap");
             let log = || fs::read_to_string(dir.join("log")).unwrap();
             if during_setup {
                 assert!(guard.is_err());
                 assert_eq!(log(), "A put global window_animation_scale 0\n");
+                fs::remove_file(swap).unwrap();
+
+                // The other phone gets nothing of it.
+                let attach = async |hardware: &str| {
+                    let key = format!("hw-{hardware}");
+                    fs::write(dir.join("log"), "").unwrap();
+                    AnimationScaleGuard::disable_animations(&adb, "10.0.0.6:5555", &key, &cancel)
+                        .await
+                };
+                drop(attach("B").await.unwrap());
+                assert!(!log().contains("A "), "{}", log());
+
+                // It is away again before the restore.
+                attach("A").await.unwrap_err();
+                assert_eq!(log(), "");
+                fs::write(dir.join("hardware"), "A").unwrap();
+                let guard = attach("A").await.unwrap();
+                assert!(
+                    log().starts_with(
+                        "A put global window_animation_scale 0.5\nA put global transition_animation_scale 0.5\nA put global window_animation_scale 0\n"
+                    ),
+                    "{}",
+                    log()
+                );
+                drop(guard);
+                drop(attach("A").await.unwrap());
+                assert_eq!(log().matches(" 0.5").count(), 3, "only its own: {}", log());
             } else {
                 let mut guard = guard.unwrap();
                 fs::write(dir.join("hardware"), "B").unwrap();
@@ -2671,6 +2826,68 @@ WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_wireless_connection_is_never_replaced_by_another_one_of_the_same_address() {
+        let dir = temp_dir("pin");
+        let bin = dir.join("adb");
+        // Connection 7 is gone, and 8 has the same address.
+        let script = r#"#!/bin/sh
+case "$1 $2" in
+  "devices -l") echo "10.0.0.5:5555 device transport_id:$(cat "$(dirname "$0")/id")" ;;
+  "-t 8") echo "phone 8: $4" ;;
+  "-s "*) echo "$2: $4" ;;
+  *) echo "error: no device with transport id '$2'" >&2; exit 1 ;;
+esac
+"#;
+        write_exec(&bin, script);
+        fs::write(dir.join("id"), "8").unwrap();
+        let adb = Adb::from_path(bin, BTreeMap::new());
+        let cancel = CancellationToken::new();
+        let wireless = "10.0.0.5:5555";
+        let clone = adb.clone();
+        let run = async |adb: &Adb, serial| {
+            let out = adb.shell(serial, &["id"], &cancel).await;
+            out.map(|out| out.trim().to_string()).ok()
+        };
+        assert_eq!(
+            run(&clone, wireless).await.as_deref(),
+            Some("10.0.0.5:5555: id")
+        );
+        adb.pin_transport(wireless, Some("7".to_string()));
+        assert_eq!(run(&clone, wireless).await, None);
+        assert_eq!(clone.shell_blocking(wireless, "id"), Some(false));
+        let forward = AdbForwardGuard::create(&clone, wireless, 7007, &cancel).await;
+        assert!(forward.is_err());
+        assert!(
+            clone
+                .force_stop(wireless, "com.example.app", &cancel)
+                .await
+                .is_err()
+        );
+        assert!(clone.screencap(wireless, &cancel).await.is_err());
+        // Others, and commands that check the device themselves, are free.
+        assert_eq!(run(&clone, "USB1").await.as_deref(), Some("USB1: id"));
+        assert_eq!(
+            run(&clone.unpinned(), wireless).await.as_deref(),
+            Some("10.0.0.5:5555: id")
+        );
+
+        // The identity is read on the listed connection, whatever the pin is.
+        let found = adb.resolve_target_device(wireless, &cancel).await.unwrap();
+        assert_eq!(found.transport_id.as_deref(), Some("8"));
+        assert_eq!(found.hardware_serial.as_deref(), Some("phone 8: getprop"));
+        adb.pin_transport(wireless, found.transport_id);
+        assert_eq!(run(&clone, wireless).await.as_deref(), Some("phone 8: id"));
+
+        // USB and emulator serials name one device.
+        for serial in ["USB1", "emulator-5554"] {
+            adb.pin_transport(serial, Some("7".to_string()));
+            assert_eq!(adb.target(serial), ["-s", serial]);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn mock_adb_pins_serialno_enforces_keyguard_and_restores_scales_and_forwards() {
         let dir = temp_dir("mock-adb");
@@ -2862,10 +3079,10 @@ case "$*" in
     echo "adb-EMPTY._adb-tls-connect._tcp.            device product:p model:Pixel9 transport_id:8"
     echo "HUNG1                                       device product:p model:Pixel9 transport_id:9"
     ;;
-  "-s adb-R5CT123456-aBcDeF._adb-tls-connect._tcp shell getprop ro.serialno")
+  "-t 7 shell getprop ro.serialno")
     echo "R5CT123456"
     ;;
-  "-s adb-EMPTY._adb-tls-connect._tcp. shell getprop ro.serialno")
+  "-t 8 shell getprop ro.serialno")
     echo ""
     ;;
   "-s HUNG1 shell getprop ro.serialno")

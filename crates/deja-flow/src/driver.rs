@@ -1,7 +1,7 @@
 //! Platform-neutral [`PlatformDriver`] trait, UI hierarchy model, compound act/wait contracts,
 //! and typed [`DriverError`] definitions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -404,6 +404,44 @@ impl UiHierarchy {
             return parsed;
         }
         hash_hierarchy_nodes(self.as_hashable())
+    }
+
+    /// [`Self::hierarchy_hash_u64`] without the [`UiNode::css_only`] nodes, as if they had never been listed.
+    /// Only this can be compared between a capture for a CSS selector and one without.
+    #[must_use]
+    pub fn hash_without_css_only(&self) -> u64 {
+        if !self.nodes.iter().any(|node| node.css_only) {
+            return self.hierarchy_hash_u64();
+        }
+        let by_index: HashMap<usize, &UiNode> =
+            self.nodes.iter().map(|node| (node.index, node)).collect();
+        hash_hierarchy_nodes(self.nodes.iter().filter(|node| !node.css_only).map(|node| {
+            let mut parent = node.parent_index;
+            let mut skipped = 0;
+            // `skipped` ends malformed trees that loop.
+            while let Some(listed) = parent.and_then(|index| by_index.get(&index))
+                && listed.css_only
+                && skipped < self.nodes.len()
+            {
+                parent = listed.parent_index;
+                skipped += 1;
+            }
+            // One that is still a parent further up counts for the depth, too.
+            let mut above = parent.and_then(|index| by_index.get(&index));
+            let mut steps = 0;
+            while let Some(listed) = above
+                && steps < self.nodes.len()
+            {
+                skipped += usize::from(listed.css_only);
+                above = listed.parent_index.and_then(|index| by_index.get(&index));
+                steps += 1;
+            }
+            HashableNode {
+                parent_index: parent,
+                depth: node.depth.saturating_sub(skipped),
+                ..node.as_hashable()
+            }
+        }))
     }
 
     /// Returns a 16-character lowercase hexadecimal representation of [`Self::hierarchy_hash_u64`].
@@ -1385,6 +1423,42 @@ mod tests {
         ] {
             assert_eq!(err.is_unreadable_tree(), expected, "{err:?}");
         }
+    }
+
+    #[test]
+    fn a_hash_can_leave_out_what_only_css_found() {
+        let node = |index, parent_index, depth, label: &str, css_only| UiNode {
+            index,
+            parent_index,
+            depth,
+            label: label.to_string(),
+            css_only,
+            ..UiNode::default()
+        };
+        let tree = |nodes| UiHierarchy {
+            nodes,
+            ..UiHierarchy::default()
+        };
+        let plain = tree(vec![
+            node(0, None, 0, "Page", false),
+            node(3, Some(0), 1, "Card", false),
+            node(4, Some(3), 2, "Save", false),
+        ]);
+        let with_css = tree(vec![
+            node(0, None, 0, "Page", false),
+            node(1, Some(0), 1, "", true),
+            node(2, Some(1), 2, "", true),
+            node(3, Some(2), 3, "Card", false),
+            node(4, Some(3), 4, "Save", false),
+        ]);
+        assert_ne!(with_css.hierarchy_hash_u64(), plain.hierarchy_hash_u64());
+        assert_eq!(with_css.hash_without_css_only(), plain.hierarchy_hash_u64());
+        let mut changed = with_css.clone();
+        changed.nodes[4].label = "Saved".to_string();
+        assert_ne!(
+            changed.hash_without_css_only(),
+            with_css.hash_without_css_only()
+        );
     }
 
     #[test]

@@ -45,7 +45,7 @@ use crate::fs_safe::{
 use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV, NET_PROXY_URL_ENV};
 use crate::output::{
     CliRunReport, RedactionContext, emit_summary, failure_category_wire, format_cli_summary_line,
-    format_error_summary_line, native_engine_report, print_human_run_report,
+    format_error_summary_line, hidden_values, native_engine_report, print_human_run_report,
     workspace_relative_display, write_early_error_junit, write_report_junit,
 };
 use crate::script_http::ReqwestScriptHttpClient;
@@ -56,7 +56,8 @@ static PREALLOC_REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// The OCR fallback that the flag or the config asks for, ready to use, or `None` without either.
 ///
 /// Call this before the device is touched, so that a system without Vision or a missing toolchain
-/// stops the command early. `secrets` stay hidden also where OCR misreads them.
+/// stops the command early. `secrets` and those of the process environment stay hidden also where OCR
+/// misreads them.
 pub(crate) async fn prepare_ocr_fallback(
     requested: bool,
     secrets: &[String],
@@ -74,7 +75,13 @@ pub(crate) async fn prepare_ocr_fallback(
         .map_err(|err| OcrError::Failed(err.to_string()))?;
     let vision = VisionOcr::new(&home)?;
     vision.prepare(&deps.cancel).await?;
+    let secrets = ocr_secrets(secrets, &deps.env);
     Ok(Some(OcrFallback::new(Arc::new(vision), secrets)))
+}
+
+/// `secrets` and what the normal redaction hides of the process environment.
+fn ocr_secrets(secrets: &[String], process_env: &BTreeMap<String, String>) -> Vec<String> {
+    hidden_values(secrets, process_env)
 }
 
 /// The error code of a command that cannot offer the fallback.
@@ -1582,6 +1589,20 @@ mod tests {
             assert!(err.contains("`-e` value 2"), "{err}");
             assert!(!err.contains("hunter2"), "{err}");
         }
+    }
+
+    #[test]
+    fn ocr_hides_the_secrets_of_the_process_environment_too() {
+        let env = [
+            ("SHOP_PASSWORD", "k7qx"),
+            ("API_TOKEN", "short"),
+            ("HOME", "/somewhere"),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(
+            ocr_secrets(&["pin".to_string()], &BTreeMap::from(env)),
+            ["pin", "k7qx"]
+        );
     }
 
     #[test]

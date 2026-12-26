@@ -1221,6 +1221,34 @@ async fn heals_the_first_step_of_an_ios_flow_on_a_screen_with_an_unreadable_tree
     assert_eq!(slow.count("screenshot"), 0);
 }
 
+/// The second screen can only fail after the first step is repaired.
+#[tokio::test]
+async fn heals_two_steps_on_screens_with_an_unreadable_tree() {
+    let flow = "appId: com.example.notes\n---\n- launchApp\n- tapOn: \"Save\"\n- tapOn: \"Save it\"\n- assertVisible: Saved\n";
+    let ws = Workspace::with_flow("two-unreadable", flow);
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    for hangs in [false, true] {
+        let row = || vec![("save", "Save note")];
+        let mut app = App::new(
+            vec![row(), row(), vec![("done", "Saved")]],
+            vec![(0, "Save note", 1), (1, "Save note", 2)],
+        );
+        app.canvas = Some((0, Vec::new()));
+        app.second_canvas = Some(1);
+        app.canvas_hangs = hangs;
+        app.canvas_error = Some(|| timed_out("hierarchy"));
+        app.launch_viewport = Some(UiSize::new(390.0, 844.0));
+        let options = Options {
+            ocr: Some(&ocr),
+            ..Options::default()
+        };
+        let report = heal(&ws, &app, options).await;
+        assert_eq!(report.status, HealStatus::Healed, "{hangs}: {report:?}");
+        let diff = &report.diff.as_ref().unwrap().contents;
+        assert_eq!(diff.matches("point: \"120,122\"").count(), 2, "{diff}");
+    }
+}
+
 #[tokio::test]
 async fn heals_a_canvas_with_an_unnamed_control() {
     let ws = Workspace::with_flow("unnamed-control", FLOW);

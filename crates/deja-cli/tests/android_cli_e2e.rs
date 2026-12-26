@@ -261,17 +261,30 @@ fn is_fixture_app() -> bool {
     std::env::var("DEJA_ANDROID_TEST_APP_ID").as_deref() == Ok(FIXTURE_APP_ID)
 }
 
-/// Rotation, automatic rotation and airplane mode.
+/// Rotation, automatic rotation and airplane mode. Every user has a rotation of their own, and the driver sets
+/// that of the active one.
 async fn device_settings(adb: &Adb, serial: &str) -> [String; 3] {
     let cancel = CancellationToken::new();
+    let user = adb
+        .shell(serial, &["am", "get-current-user"], &cancel)
+        .await
+        .expect("read the active user");
+    let user = Some(user.trim())
+        .filter(|user| user.parse::<u32>().is_ok())
+        .unwrap_or("0");
     let mut values = [const { String::new() }; 3];
     for (value, (namespace, key)) in values.iter_mut().zip([
         ("system", "user_rotation"),
         ("system", "accelerometer_rotation"),
         ("global", "airplane_mode_on"),
     ]) {
+        let mut command = vec!["settings", "get"];
+        if namespace == "system" {
+            command.extend(["--user", user]);
+        }
+        command.extend([namespace, key]);
         let out = adb
-            .shell(serial, &["settings", "get", namespace, key], &cancel)
+            .shell(serial, &command, &cancel)
             .await
             .expect("read a device setting");
         *value = out.trim().to_string();

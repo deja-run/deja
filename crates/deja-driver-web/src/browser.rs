@@ -140,19 +140,20 @@ pub(crate) async fn discover_working_chromium_with_cwd_and_fallbacks(
 
 /// The version of the browser that a [`crate::WebDriver`] with this environment starts.
 ///
-/// If browsers of different versions are installed, this starts them in order, without a window, until
-/// one runs: the version that a browser prints does not show whether it starts. Otherwise nothing is
-/// started. Pass the result to [`crate::WebDriverConfig::with_browser_version`], so that no other one
+/// If browsers of different versions are installed, this starts them in order until one runs: the version
+/// that a browser prints does not show whether it starts. `headless` must be the one of the run, since some
+/// only start with or without a window. Otherwise nothing is started. Pass the result to [`crate::WebDriverConfig::with_browser_version`], so that no other one
 /// runs in the end.
 pub async fn resolve_browser_version(
     env: &BTreeMap<String, String>,
+    headless: bool,
     startup_timeout: Duration,
     temp_dir: Option<PathBuf>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let options = BrowserLaunchOptions {
         executable: PathBuf::new(),
-        headless: true,
+        headless,
         screen_size: ScreenSize::default(),
         startup_timeout,
         env: env.clone(),

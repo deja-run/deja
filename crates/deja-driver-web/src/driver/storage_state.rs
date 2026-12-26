@@ -208,10 +208,17 @@ fn unsupported(reason: impl Into<String>) -> DriverError {
     })
 }
 
-/// Whether a cookie belongs to a server on this computer. The domain can start with a dot.
+/// Whether a cookie belongs to a server on this computer. The domain can start with a dot. A partitioned
+/// cookie was set inside of a page of its top-level site, which has to be from this computer too.
 fn is_local_cookie(cookie: &Cookie) -> bool {
     let host = cookie.domain.strip_prefix('.').unwrap_or(&cookie.domain);
-    ["127.0.0.1", "localhost", "[::1]", "::1"].contains(&host)
+    let is_local_partition = cookie.partition_key.as_ref().is_none_or(|key| {
+        // Older browsers only name the site.
+        let site = key.get("topLevelSite").unwrap_or(key);
+        site.as_str()
+            .is_some_and(|site| validate_loopback_http_url(site).is_ok())
+    });
+    is_local_partition && ["127.0.0.1", "localhost", "[::1]", "::1"].contains(&host)
 }
 
 impl StorageState {

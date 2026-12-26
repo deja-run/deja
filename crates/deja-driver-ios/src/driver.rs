@@ -18,7 +18,8 @@ use deja_flow::{
     DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
     ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, TreeAccess, TreeBusyBreaker,
     TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext,
-    WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target, wait_local,
+    WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target,
+    recheck_last_capture, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -1138,7 +1139,10 @@ impl IosDriver {
     }
 
     /// Refuses at once while the tree-busy breaker is open.
-    fn admit_tree_capture(&self, operation: &str) -> std::result::Result<TreeAccess, DriverError> {
+    fn admit_tree_capture(
+        &self,
+        operation: &str,
+    ) -> std::result::Result<TreeAccess<'_>, DriverError> {
         self.tree_busy.admit().map_err(|open| {
             open.into_error(operation, "waiting for the screen to become readable again")
         })
@@ -1317,10 +1321,16 @@ impl IosDriver {
         cancel: &CancellationToken,
     ) -> std::result::Result<(), DriverError> {
         let deadline = tokio::time::Instant::now() + LINK_VERIFY_TIMEOUT;
+        // Also the end of each request, since a single one can take longer than all of this may.
+        let deadline = Some(deadline);
+        let is_over = || deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
         // The question can appear a moment after the app was still in front.
         let mut in_front = 0;
-        while tokio::time::Instant::now() < deadline {
-            let screen = match self.hierarchy(app_id, true, None, cancel).await {
+        while !is_over() {
+            let screen = match self
+                .read_hierarchy(app_id, true, None, deadline, cancel)
+                .await
+            {
                 Ok(screen) => screen,
                 Err(DriverError::Cancelled) => return Err(DriverError::Cancelled),
                 Err(err) => {
@@ -1329,7 +1339,14 @@ impl IosDriver {
                 }
             };
             if let Some(point) = find_open_in_app_button(&screen.nodes) {
-                self.tap_point(SPRINGBOARD_BUNDLE_ID, point, cancel).await?;
+                let tapped = self
+                    .tap_before(SPRINGBOARD_BUNDLE_ID, point, deadline, cancel)
+                    .await;
+                match tapped {
+                    Err(DriverError::Cancelled) => return Err(DriverError::Cancelled),
+                    Err(_) if is_over() => break,
+                    tapped => tapped?,
+                }
                 in_front = 0;
             } else if screen.state == "running_foreground" {
                 in_front += 1;
@@ -1346,6 +1363,74 @@ impl IosDriver {
             }
         }
         warn!("the link opened in another app; check the associated domains of the app under test");
+        Ok(())
+    }
+
+    /// [`PlatformDriver::hierarchy`] whose request ends at `deadline` at the latest.
+    async fn read_hierarchy(
+        &self,
+        app_id: &str,
+        include_system_ui: bool,
+        known_hash: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<UiHierarchy, DriverError> {
+        let access = self.admit_tree_capture("hierarchy")?;
+        let probe_limit =
+            matches!(access, TreeAccess::Probe(_)).then(|| self.tree_busy.config().probe_timeout);
+        let handle = self.get_handle_or_start(cancel).await?;
+        let time_limit = [probe_limit, time_left(deadline)]
+            .into_iter()
+            .flatten()
+            .min();
+        let resp = self
+            .call_agent_with_timeout(
+                &handle,
+                "hierarchy",
+                handle
+                    .client
+                    .hierarchy_with_known_hash(app_id, include_system_ui, known_hash),
+                time_limit,
+                cancel,
+            )
+            .await?;
+        self.remember_viewport(&resp);
+        Ok(hierarchy_response_to_ui(&resp))
+    }
+
+    /// [`PlatformDriver::tap_point`] whose request ends at `deadline` at the latest.
+    async fn tap_before(
+        &self,
+        app_id: &str,
+        point: UiPoint,
+        deadline: Option<tokio::time::Instant>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), DriverError> {
+        validate_point(point)?;
+        let handle = self.get_handle_or_start(cancel).await?;
+        let req = TapRequest {
+            app_id: app_id.to_string(),
+            x: point.x,
+            y: point.y,
+            count: Some(1),
+            duration_ms: None,
+        };
+        let resp = self
+            .call_agent_with_timeout(
+                &handle,
+                "tap_point",
+                handle.client.tap(&req),
+                time_left(deadline),
+                cancel,
+            )
+            .await?;
+        if !resp.ok {
+            return Err(DriverError::Transport {
+                operation: "tap_point".to_string(),
+                detail: "agent returned ok=false".to_string(),
+                transient: false,
+            });
+        }
         Ok(())
     }
 
@@ -1442,13 +1527,22 @@ impl IosDriver {
         cancel: &CancellationToken,
     ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
         let started = Instant::now();
-        let probe = match self.admit_tree_capture("wait_for_selector")? {
+        let guard = match self.admit_tree_capture("wait_for_selector")? {
             TreeAccess::Normal => return self.server_wait_once(req, None, cancel).await,
-            TreeAccess::Probe => self.tree_busy.config().probe_timeout,
+            TreeAccess::Probe(guard) => guard,
         };
+        let probe = self.tree_busy.config().probe_timeout;
         let mut first = req.clone();
         first.timeout = req.timeout.min(probe_wait(probe));
+        first.return_hierarchy = true;
         let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
+        drop(guard);
+        // The capture can end after the time of this wait. It may show the element already, and another one of
+        // such a screen is slow.
+        recheck_last_capture(&first, self.platform(), &mut outcome);
+        if !req.return_hierarchy {
+            outcome.hierarchy = None;
+        }
         let remaining = req.timeout.saturating_sub(started.elapsed());
         if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
             return Ok(outcome);
@@ -1456,6 +1550,7 @@ impl IosDriver {
         // The tree is readable again, so the element gets the rest of its time.
         let polls = outcome.polls;
         first.timeout = remaining;
+        first.return_hierarchy = req.return_hierarchy;
         outcome = self.server_wait_once(&first, None, cancel).await?;
         outcome.polls = outcome.polls.saturating_add(polls);
         outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2249,26 +2344,7 @@ impl PlatformDriver for IosDriver {
         known_hash: Option<&'a str>,
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
-        Box::pin(async move {
-            let time_limit = match self.admit_tree_capture("hierarchy")? {
-                TreeAccess::Normal => None,
-                TreeAccess::Probe => Some(self.tree_busy.config().probe_timeout),
-            };
-            let handle = self.get_handle_or_start(cancel).await?;
-            let resp = self
-                .call_agent_with_timeout(
-                    &handle,
-                    "hierarchy",
-                    handle
-                        .client
-                        .hierarchy_with_known_hash(app_id, include_system_ui, known_hash),
-                    time_limit,
-                    cancel,
-                )
-                .await?;
-            self.remember_viewport(&resp);
-            Ok(hierarchy_response_to_ui(&resp))
-        })
+        Box::pin(self.read_hierarchy(app_id, include_system_ui, known_hash, None, cancel))
     }
 
     fn last_viewport<'a>(
@@ -2285,28 +2361,7 @@ impl PlatformDriver for IosDriver {
         point: UiPoint,
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        Box::pin(async move {
-            validate_point(point)?;
-            let handle = self.get_handle_or_start(cancel).await?;
-            let req = TapRequest {
-                app_id: app_id.to_string(),
-                x: point.x,
-                y: point.y,
-                count: Some(1),
-                duration_ms: None,
-            };
-            let resp = self
-                .call_agent(&handle, "tap_point", handle.client.tap(&req), cancel)
-                .await?;
-            if !resp.ok {
-                return Err(DriverError::Transport {
-                    operation: "tap_point".to_string(),
-                    detail: "agent returned ok=false".to_string(),
-                    transient: false,
-                });
-            }
-            Ok(())
-        })
+        Box::pin(self.tap_before(app_id, point, None, cancel))
     }
 
     fn long_press_point<'a>(
@@ -2878,11 +2933,13 @@ impl PlatformDriver for IosDriver {
             };
 
             let handle = self.get_handle_or_start(cancel).await?;
+            // The action itself needs no tree, so it must not wait for one that nobody could read so far.
+            let skips_tree = req.return_hierarchy && !self.tree_busy.is_closed();
             let wire_req = ActRequest {
                 app_id: req.app_id.clone(),
                 kind: act_kind,
                 post_action_delay_ms: req.post_action_delay_ms,
-                return_hierarchy: Some(req.return_hierarchy),
+                return_hierarchy: Some(req.return_hierarchy && !skips_tree),
                 include_system_ui: Some(req.include_system_ui),
                 known_hash: req.known_hash.clone(),
             };
@@ -2894,8 +2951,19 @@ impl PlatformDriver for IosDriver {
                     cancel,
                 )
                 .await?;
+            let mut hierarchy_error = resp.hierarchy_error;
             if resp.hierarchy.is_some() {
                 self.tree_busy.reset();
+            } else if hierarchy_error.is_some() {
+                // Only counted: the action is done. An error here would call it failed, and could repeat it.
+                let _ = self.record_tree_busy(
+                    TreeBusyKind::Refused,
+                    "act_and_observe",
+                    "no post-action hierarchy",
+                );
+            }
+            if skips_tree {
+                hierarchy_error.get_or_insert_with(|| SKIPPED_TREE.to_string());
             }
             Ok(ActOutcome {
                 action_ok: resp.ok,
@@ -2905,7 +2973,7 @@ impl PlatformDriver for IosDriver {
                     started.elapsed().as_millis() as u64
                 },
                 hierarchy: resp.hierarchy.as_ref().map(hierarchy_response_to_ui),
-                hierarchy_error: resp.hierarchy_error,
+                hierarchy_error,
             })
         })
     }
@@ -3308,6 +3376,14 @@ fn is_app_alive_state(state: &str) -> bool {
 fn is_tree_capture(operation: &str) -> bool {
     matches!(operation, "hierarchy" | "wait_for_selector")
 }
+
+fn time_left(deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+    deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now()))
+}
+
+/// Why an action has no hierarchy while the tree-busy breaker is not closed.
+const SKIPPED_TREE: &str =
+    "not read after the action, because the last captures of the accessibility tree failed";
 
 /// How long the agent may wait when it has to answer within `limit`. The rest is for the answer: a healthy
 /// screen without the element must not look like a busy one.
@@ -6261,6 +6337,127 @@ exit 0
         }
         is_busy.store(true, Ordering::SeqCst);
         assert!(matches!(look().await, Err(DriverError::Transport { .. })));
+    }
+
+    /// A driver whose breaker is open and lets a probe through at once if `cooldown` is zero.
+    fn driver_with_open_breaker(mock: &MockAgent, cooldown: Duration) -> IosDriver {
+        let mut cfg = IosDriverConfig::new(TEST_UDID);
+        cfg.tree_busy.threshold = 1;
+        cfg.tree_busy.cooldown = cooldown;
+        cfg.tree_busy.probe_timeout = Duration::from_millis(600);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, mock.client()).expect("driver");
+        let open = driver.tree_busy.record_busy(super::TreeBusyKind::Refused);
+        assert!(open.is_some());
+        driver
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_of_a_late_probe_is_evaluated_before_another_wait() {
+        let mock = MockAgent::start(Arc::new(|req| {
+            if req.target != "/waitForSelector" {
+                return (200, r#"{"ok":true}"#.to_string());
+            }
+            let answer = json!({
+                "matched": false, "elapsedMs": 400, "polls": 1, "visibleSample": [],
+                "hierarchyHash": "28940cf4aa2f4599",
+                "hierarchy": {
+                    "appId": "dev.deja.game", "state": "running_foreground", "stateCode": 4,
+                    "truncated": false, "unchanged": false, "nodeCount": 1,
+                    "hierarchyHash": "28940cf4aa2f4599", "nodes": [{
+                        "index": 0, "depth": 0, "source": "app", "elementType": "staticText",
+                        "identifier": "", "label": "Play", "title": "", "enabled": true,
+                        "selected": false, "hasFocus": false, "hittable": true, "isOnScreen": true,
+                        "frame": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+                    }],
+                },
+            });
+            (200, answer.to_string())
+        }))
+        .await;
+        let mut req = WaitSelectorRequest::visible(
+            "dev.deja.game",
+            Selector::by_text("Play"),
+            Duration::from_secs(10),
+        );
+        req.return_hierarchy = false;
+        let driver = driver_with_open_breaker(&mock, Duration::ZERO);
+        let cancel = CancellationToken::new();
+        let outcome = driver.wait_for_selector(&req, &cancel).await.unwrap();
+        assert!(outcome.matched);
+        assert_eq!(outcome.matched_node.unwrap().label, "Play");
+        assert_eq!(outcome.hierarchy, None, "nobody asked for it");
+        let recorded = mock.recorded();
+        let waits = recorded.iter().filter(|r| r.target == "/waitForSelector");
+        assert_eq!(waits.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_action_does_not_wait_for_the_tree_while_the_breaker_is_open() {
+        let mock = MockAgent::start(Arc::new(|req| {
+            let body = req.body.clone().unwrap_or_default();
+            if body["returnHierarchy"] == true {
+                let answer = json!({"ok": true, "elapsedMs": 5, "hierarchyError": "never idle"});
+                return (200, answer.to_string());
+            }
+            (200, r#"{"ok":true,"elapsedMs":5}"#.to_string())
+        }))
+        .await;
+        let cancel = CancellationToken::new();
+        let tap = ActPayload {
+            app_id: "dev.deja.game".to_string(),
+            action: ActAction::Tap { x: 10.0, y: 10.0 },
+            post_action_delay_ms: None,
+            return_hierarchy: true,
+            include_system_ui: false,
+            known_hash: None,
+        };
+        let driver = driver_with_open_breaker(&mock, Duration::from_secs(60));
+        let outcome = driver.act_and_observe(&tap, &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy.is_none());
+        assert_eq!(
+            outcome.hierarchy_error.as_deref(),
+            Some(super::SKIPPED_TREE)
+        );
+
+        // On a closed breaker the runner tries, and its failure counts.
+        driver.tree_busy.reset();
+        let outcome = driver.act_and_observe(&tap, &cancel).await.unwrap();
+        assert!(outcome.action_ok);
+        assert_eq!(outcome.hierarchy_error.as_deref(), Some("never idle"));
+        assert!(!driver.tree_busy.is_closed());
+    }
+
+    #[tokio::test]
+    async fn one_slow_request_does_not_exceed_the_time_to_check_an_opened_link() {
+        let mock = MockAgent::start_async(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                (200, "{}".to_string())
+            })
+        }))
+        .await;
+        let client = mock.client_with_timeout(Duration::from_secs(20));
+        let cfg = IosDriverConfig::new(TEST_UDID);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, client).expect("driver");
+        let cancel = CancellationToken::new();
+        let started = std::time::Instant::now();
+        driver
+            .confirm_opened_link("dev.deja.example", &cancel)
+            .await
+            .expect("the check is no assertion");
+        assert!(started.elapsed() < super::LINK_VERIFY_TIMEOUT + Duration::from_secs(3));
+
+        let point = UiPoint::new(10.0, 10.0);
+        let client = mock.client_with_timeout(Duration::from_secs(20));
+        let cfg = IosDriverConfig::new(TEST_UDID);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, client).expect("driver");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let tapped = driver
+            .tap_before("dev.deja.example", point, Some(deadline), &cancel)
+            .await;
+        assert!(tapped.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

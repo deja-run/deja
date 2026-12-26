@@ -60,8 +60,8 @@ pub use executor::{
     MAX_REPEAT_ITERATIONS, MAX_RETRIES, VisualMismatch,
 };
 pub use js::{
-    DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptFormField, ScriptFormValue,
-    ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse,
+    DEFAULT_SCRIPT_TIMEOUT, MAX_HTTP_REQUEST_BODY_BYTES, NoScriptHttp, RuntimeSecrets,
+    ScriptFormField, ScriptFormValue, ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse,
 };
 pub use junit::{
     BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus, SynthesizedAttemptsJunitInput,
@@ -92,7 +92,7 @@ pub use platform_support::{UnsupportedStep, find_unsupported_step};
 pub use selector::{
     CompiledSelector, MAX_SELECTOR_DEPTH, MAX_SELECTOR_PATTERN_BYTES, PointCoord, PointSpec,
     REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, Selector, SelectorError, build_visible_context,
-    build_visible_context_for_target, literal_pattern, wait_local,
+    build_visible_context_for_target, literal_pattern, recheck_last_capture, wait_local,
 };
 pub use timing::{LatencyStats, RunTimingBreakdown, StepTiming};
 /// Every [`PlatformDriver`] call takes one, so dependents need no `tokio-util` of their own.
@@ -101,7 +101,9 @@ pub use trace::{
     CAPTURE_TIMEOUT, MAX_TRACE_NODES_PER_STEP, StepTrace, StepTraceSink, capture,
     summarize_hierarchy,
 };
-pub use tree_busy::{TreeAccess, TreeBusyBreaker, TreeBusyConfig, TreeBusyKind, TreeBusyOpen};
+pub use tree_busy::{
+    TreeAccess, TreeBusyBreaker, TreeBusyConfig, TreeBusyKind, TreeBusyOpen, TreeProbe,
+};
 pub use visual_diff::{Comparison, DEFAULT_PIXEL_TOLERANCE, PixelDiff, PixelSize, Pixels};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,

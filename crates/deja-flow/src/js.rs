@@ -46,8 +46,9 @@ pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_WAIT_LIMIT: Duration = Duration::from_secs(120);
 /// Requests one script may send.
 const MAX_HTTP_REQUESTS: usize = 100;
-/// All files of one `multipartForm` together.
-const MAX_FORM_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Largest body of an HTTP request, which the network proxy of a run can still record and replay. The files of
+/// a `multipartForm` must fit in together with the rest of the form.
+pub const MAX_HTTP_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// How long after its time limit a script that does not stop is abandoned.
 const ABANDON_GRACE: Duration = Duration::from_secs(1);
 
@@ -983,7 +984,7 @@ impl ScriptFiles {
     fn read_form(&self, json: &str) -> Result<Vec<ScriptFormField>, String> {
         let fields: Vec<RawFormField> = serde_json::from_str(json)
             .map_err(|_| "multipartForm has a text that is not valid Unicode".to_string())?;
-        let mut left = MAX_FORM_FILE_BYTES;
+        let mut left = MAX_HTTP_REQUEST_BODY_BYTES as u64;
         let mut form = Vec::with_capacity(fields.len());
         for field in fields {
             let value = match field.file_path {
@@ -1687,6 +1688,16 @@ mod tests {
             assert!(message.contains(path), "{message}");
             assert!(!message.contains(&*root.to_string_lossy()), "{message}");
         }
+        // One byte too many for both files together.
+        let big = std::fs::File::create(root.join("ws/big.bin")).unwrap();
+        big.set_len(MAX_HTTP_REQUEST_BODY_BYTES as u64 - 3).unwrap();
+        let too_large = js
+            .failure(
+                "http.post('https://example.com', {multipartForm: {a: {filePath: '../big.bin'}, \
+                 b: {filePath: '../logo.png'}}})",
+            )
+            .await;
+        assert!(too_large.contains("logo.png"), "{too_large}");
         assert!(http.requests.lock().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1737,6 +1748,27 @@ mod tests {
             let pattern = regex::Regex::new(pattern).unwrap();
             assert!(pattern.is_match(&value), "{source}: {value}");
         }
+
+        // Rounding must not leave the range, also if no number with so few digits is in it.
+        for (min, max, digits) in [
+            (0.05, 0.14, 1),
+            (1.24, 1.36, 1),
+            (-0.14, -0.05, 1),
+            (0.46, 0.54, 0),
+            (0.6, 1.4, 0),
+            (0.001, 0.004, 2),
+        ] {
+            let value = js
+                .text(&format!(
+                    "let out = 0; for (let i = 0; i < 200; i++) {{ \
+                     const x = faker.number.float({{min: {min}, max: {max}, fractionDigits: {digits}}}); \
+                     if (x < {min} || x > {max}) out++; }} out"
+                ))
+                .await;
+            assert_eq!(value, "0", "{min} to {max} with {digits} digits");
+        }
+        let rounded = "faker.number.float({min: 0.96, max: 1.04, fractionDigits: 1})";
+        assert_eq!(js.text(rounded).await, "1");
 
         // Every use goes on where the last one stopped, also in another script.
         let uuid = "faker.string.uuid()";

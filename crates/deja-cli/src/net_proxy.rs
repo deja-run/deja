@@ -52,7 +52,7 @@ pub const NET_CA_SPKI_ENV: &str = "DEJA_NET_CA_SPKI";
 pub const DIAGNOSTIC_HEADER: &str = "X-Deja-Net";
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
-const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = deja_flow::MAX_HTTP_REQUEST_BODY_BYTES;
 /// All response bodies of one recording together.
 const MAX_RECORDED_BYTES: usize = 64 * 1024 * 1024;
 /// Base64 of [`MAX_RECORDED_BYTES`], with room for the headers.

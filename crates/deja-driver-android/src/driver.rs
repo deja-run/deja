@@ -21,7 +21,7 @@ use deja_flow::{
     ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, TreeAccess, TreeBusyBreaker,
     TreeBusyConfig, TreeBusyKind, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
     UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
-    build_visible_context, wait_local,
+    build_visible_context, recheck_last_capture, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -426,12 +426,18 @@ impl AndroidDriver {
             .clone()
     }
 
-    async fn resolve_lock_key(&self, adb: &Adb, cancel: &CancellationToken) -> Result<String> {
+    /// The key of the device that has the serial now, and the id of its connection for
+    /// [`Adb::pin_transport`].
+    async fn resolve_lock_key(
+        &self,
+        adb: &Adb,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<String>)> {
         // Another phone can get the same address.
         if !is_wireless_or_tcp_serial(&self.serial)
             && let Some(key) = self.cached_lock_key()
         {
-            return Ok(key);
+            return Ok((key, None));
         }
         if self.serial.starts_with("emulator-") {
             let key = device_lock_key(&self.scoped_serial(), None);
@@ -439,7 +445,7 @@ impl AndroidDriver {
                 .resolved_lock_key
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(key.clone());
-            return Ok(key);
+            return Ok((key, None));
         }
         let dev = adb.resolve_target_device(&self.serial, cancel).await?;
         let key = device_lock_key(&self.serial, dev.hardware_serial.as_deref());
@@ -447,7 +453,7 @@ impl AndroidDriver {
             .resolved_lock_key
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(key.clone());
-        Ok(key)
+        Ok((key, dev.transport_id))
     }
 
     async fn sample_device_clock_offset_ms(
@@ -584,7 +590,10 @@ impl AndroidDriver {
     }
 
     /// Refuses at once while the tree-busy breaker is open.
-    fn admit_tree_capture(&self, operation: &str) -> std::result::Result<TreeAccess, DriverError> {
+    fn admit_tree_capture(
+        &self,
+        operation: &str,
+    ) -> std::result::Result<TreeAccess<'_>, DriverError> {
         self.tree_busy.admit().map_err(|open| {
             open.into_error(operation, "waiting for the screen to become readable again")
         })
@@ -691,6 +700,7 @@ impl AndroidDriver {
         let _device_lock = self
             .hold_device_lock(&lock_key)
             .map_err(|err| map_android_err("ensure_session", err))?;
+        adb.pin_transport(&self.serial, resolved_device.transport_id);
 
         // 2b. Sample device-vs-host wall clock offset (best-effort) for crash logcat windowing.
         let _ = self.sample_device_clock_offset_ms(&adb, cancel).await;
@@ -778,11 +788,10 @@ impl AndroidDriver {
         // 8. Spawn instrumentation with per-session high-entropy token.
         let token = generate_agent_token().map_err(|err| map_android_err("generate_token", err))?;
         let mut instrumentation = match ManagedInstrumentation::spawn(
-            adb.path().to_path_buf(),
-            self.serial.clone(),
+            &adb,
+            &self.serial,
             &token,
             self.config.device_port,
-            self.config.env.clone(),
         ) {
             Ok(inst) => inst,
             Err(err) => {
@@ -944,15 +953,20 @@ impl AndroidDriver {
     }
 
     /// Fails if another phone has the address of the session by now, which the session may not have noticed yet.
+    /// Otherwise all commands stay on the connection that was checked.
     async fn verify_locked_device(&self, cancel: &CancellationToken) -> Result<()> {
         if !is_wireless_or_tcp_serial(&self.serial) {
             return Ok(());
         }
-        let key = self.resolve_lock_key(&self.resolve_adb()?, cancel).await?;
-        match self.device_lock_slot().as_ref() {
-            Some(lock) if lock.serial() != key => Err(self.device_replaced(lock.serial(), &key)),
-            _ => Ok(()),
+        let adb = self.resolve_adb()?;
+        let (key, transport_id) = self.resolve_lock_key(&adb, cancel).await?;
+        if let Some(lock) = self.device_lock_slot().as_ref()
+            && lock.serial() != key
+        {
+            return Err(self.device_replaced(lock.serial(), &key));
         }
+        adb.pin_transport(&self.serial, transport_id);
+        Ok(())
     }
 
     /// The right to change the device with `adb`, which is checked to be the locked one.
@@ -991,14 +1005,15 @@ impl AndroidDriver {
             let adb = self
                 .resolve_adb()
                 .map_err(|err| map_android_err(operation, err))?;
-            let lock_key = self
+            let (lock_key, transport_id) = self
                 .resolve_lock_key(&adb, cancel)
                 .await
                 .map_err(|err| map_android_err(operation, err))?;
-            Some(
-                self.hold_device_lock(&lock_key)
-                    .map_err(|err| map_android_err(operation, err))?,
-            )
+            let lock = self
+                .hold_device_lock(&lock_key)
+                .map_err(|err| map_android_err(operation, err))?;
+            adb.pin_transport(&self.serial, transport_id);
+            Some(lock)
         };
         Ok(DeviceOwnershipLease {
             _temp_lock: temp_lock,
@@ -1171,13 +1186,22 @@ impl AndroidDriver {
         cancel: &CancellationToken,
     ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
         let started = Instant::now();
-        let probe = match self.admit_tree_capture("wait_for_selector")? {
+        let guard = match self.admit_tree_capture("wait_for_selector")? {
             TreeAccess::Normal => return self.server_wait_once(req, None, cancel).await,
-            TreeAccess::Probe => self.tree_busy.config().probe_timeout,
+            TreeAccess::Probe(guard) => guard,
         };
+        let probe = self.tree_busy.config().probe_timeout;
         let mut first = req.clone();
         first.timeout = req.timeout.min(probe_wait(probe));
+        first.return_hierarchy = true;
         let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
+        drop(guard);
+        // The capture can end after the time of this wait. It may show the element already, and another one of
+        // such a screen is slow.
+        recheck_last_capture(&first, self.platform(), &mut outcome);
+        if !req.return_hierarchy {
+            outcome.hierarchy = None;
+        }
         let remaining = req.timeout.saturating_sub(started.elapsed());
         if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
             return Ok(outcome);
@@ -1185,6 +1209,7 @@ impl AndroidDriver {
         // The tree is readable again, so the element gets the rest of its time.
         let polls = outcome.polls;
         first.timeout = remaining;
+        first.return_hierarchy = req.return_hierarchy;
         outcome = self.server_wait_once(&first, None, cancel).await?;
         outcome.polls = outcome.polls.saturating_add(polls);
         outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1883,10 +1908,9 @@ impl PlatformDriver for AndroidDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
-            let time_limit = match self.admit_tree_capture("hierarchy")? {
-                TreeAccess::Normal => None,
-                TreeAccess::Probe => Some(self.tree_busy.config().probe_timeout),
-            };
+            let access = self.admit_tree_capture("hierarchy")?;
+            let time_limit = matches!(access, TreeAccess::Probe(_))
+                .then(|| self.tree_busy.config().probe_timeout);
             let handle = self.get_handle_or_start(cancel).await?;
             let req = HierarchyRequest {
                 app_id: (!app_id.is_empty()).then(|| app_id.to_string()),
@@ -2382,11 +2406,13 @@ impl PlatformDriver for AndroidDriver {
             let handle = self.get_handle_or_start(cancel).await?;
             self.ensure_awake_before_input("act_and_observe", cancel)
                 .await?;
+            // The action itself needs no tree, so it must not wait for one that nobody could read so far.
+            let skips_tree = req.return_hierarchy && !self.tree_busy.is_closed();
             let wire_req = ActRequest {
                 app_id: req.app_id.clone(),
                 kind: act_kind,
                 post_action_delay_ms: req.post_action_delay_ms,
-                return_hierarchy: Some(req.return_hierarchy),
+                return_hierarchy: Some(req.return_hierarchy && !skips_tree),
                 include_system_ui: Some(req.include_system_ui),
                 known_hash: req.known_hash.clone(),
                 max_depth: None,
@@ -2426,8 +2452,22 @@ impl PlatformDriver for AndroidDriver {
                         }
                     }
                 }
-                None => None,
+                None => {
+                    if hierarchy_error.is_some() {
+                        // Only counted: the action is done, as above.
+                        let _ = self.record_tree_busy(
+                            &handle,
+                            TreeBusyKind::Refused,
+                            "act_and_observe",
+                            "no post-action hierarchy",
+                        );
+                    }
+                    None
+                }
             };
+            if skips_tree {
+                hierarchy_error.get_or_insert_with(|| SKIPPED_TREE.to_string());
+            }
 
             Ok(ActOutcome {
                 action_ok: resp.ok,
@@ -2689,6 +2729,10 @@ fn is_input(operation: &str) -> bool {
     const READS_ONLY: &[&str] = &["launch_app", "check_app", "get_clipboard", "set_clipboard"];
     !is_tree_capture(operation) && !READS_ONLY.iter().any(|name| operation.starts_with(name))
 }
+
+/// Why an action has no hierarchy while the tree-busy breaker is not closed.
+const SKIPPED_TREE: &str =
+    "not read after the action, because the last captures of the accessibility tree failed";
 
 /// How long the agent may wait when it has to answer within `limit`. The rest is for the answer: a healthy
 /// screen without the element must not look like a busy one.
@@ -3418,6 +3462,27 @@ esac
         fixture.connect("PHONE-A");
         let _ = drv.clear_state(app, &cancel).await;
         assert!(fixture.log().contains("pm clear"), "{}", fixture.log());
+        // Everything that is not a cleanup stays on the connection that was checked.
+        for line in fixture.log().lines().filter(|line| *line != "devices -l") {
+            assert!(line.starts_with("-t 1 "), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_are_restored_over_a_new_connection_to_the_same_phone() {
+        let fixture = SessionFixture::with_serial("reconnected", TCP_SERIAL).await;
+        fixture.connect("PHONE-A");
+        fixture.turn_left().await;
+        fixture.drv.shutdown().await.unwrap();
+        let log = fixture.log();
+        let restored = log.lines().find(|line| line.contains(ROTATION_RESTORED));
+        let restored = restored.expect("the restore");
+        assert!(
+            restored.starts_with(&format!("-s {TCP_SERIAL} ")),
+            "{restored}"
+        );
+        assert!(restored.contains("ro.serialno"), "{restored}");
     }
 
     #[tokio::test]
@@ -3821,6 +3886,111 @@ esac
             .unwrap_err();
         assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+        server.abort();
+    }
+
+    /// A driver whose breaker is open and lets a probe through at once if `cooldown` is zero.
+    fn driver_with_open_breaker(port: u16, cooldown: Duration) -> AndroidDriver {
+        let mut cfg = AndroidDriverConfig::new("emulator-5554");
+        cfg.tree_busy.threshold = 1;
+        cfg.tree_busy.cooldown = cooldown;
+        cfg.tree_busy.probe_timeout = Duration::from_millis(600);
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+        let open = drv.tree_busy.record_busy(super::TreeBusyKind::Refused);
+        assert!(open.is_some());
+        drv
+    }
+
+    fn play_screen() -> Value {
+        json!({
+            "appId": "com.example.app", "state": "running_foreground", "truncated": false,
+            "viewport": {"width": 100.0, "height": 200.0},
+            "hierarchyHash": "28940cf4aa2f4599", "unchanged": false, "nodes": [{
+                "index": 0, "depth": 0, "source": "app", "elementType": "android.widget.TextView",
+                "identifier": "", "label": "Play", "title": "", "enabled": true, "selected": false,
+                "hasFocus": false, "hittable": true, "isOnScreen": true,
+                "frame": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_of_a_late_probe_is_evaluated_before_another_wait() {
+        let waits = Arc::new(AtomicUsize::new(0));
+        let waits_in = Arc::clone(&waits);
+        let (port, server) = spawn_mock_agent(move |_method, path, body| {
+            if path != "/waitForSelector" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            waits_in.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["returnHierarchy"], true);
+            let answer = json!({
+                "matched": false, "elapsedMs": 400, "polls": 1, "visibleSample": [],
+                "hierarchyHash": "28940cf4aa2f4599", "hierarchy": play_screen(),
+            });
+            (200, answer.to_string())
+        })
+        .await;
+        let mut req = WaitSelectorRequest::visible(
+            "com.example.app",
+            Selector::by_text("Play"),
+            Duration::from_secs(10),
+        );
+        req.return_hierarchy = false;
+        let drv = driver_with_open_breaker(port, Duration::ZERO);
+        let cancel = CancellationToken::new();
+        let outcome = drv.wait_for_selector(&req, &cancel).await.unwrap();
+        assert!(outcome.matched);
+        assert_eq!(outcome.matched_node.unwrap().label, "Play");
+        assert_eq!(outcome.hierarchy, None, "nobody asked for it");
+        assert_eq!(waits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_action_does_not_wait_for_the_tree_while_the_breaker_is_open() {
+        let asked = Arc::new(super::StdMutex::new(Vec::new()));
+        let asked_in = Arc::clone(&asked);
+        let (port, server) = spawn_mock_agent(move |_method, path, body| {
+            if path != "/act" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let wants_tree = body["returnHierarchy"].as_bool().unwrap();
+            asked_in.lock().unwrap().push(wants_tree);
+            let mut answer = json!({"ok": true, "elapsedMs": 5});
+            if wants_tree {
+                answer["hierarchyError"] = json!("never idle");
+            }
+            (200, answer.to_string())
+        })
+        .await;
+        let cancel = CancellationToken::new();
+        let tap = ActPayload {
+            app_id: "com.example.app".to_string(),
+            action: ActAction::Tap { x: 10.0, y: 10.0 },
+            post_action_delay_ms: None,
+            return_hierarchy: true,
+            include_system_ui: false,
+            known_hash: None,
+        };
+        let drv = driver_with_open_breaker(port, Duration::from_secs(60));
+        let outcome = drv.act_and_observe(&tap, &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy.is_none());
+        assert_eq!(
+            outcome.hierarchy_error.as_deref(),
+            Some(super::SKIPPED_TREE)
+        );
+
+        // On a closed breaker the agent tries, and its failure counts.
+        drv.tree_busy.reset();
+        let outcome = drv.act_and_observe(&tap, &cancel).await.unwrap();
+        assert!(outcome.action_ok);
+        assert_eq!(outcome.hierarchy_error.as_deref(), Some("never idle"));
+        assert!(!drv.tree_busy.is_closed());
+        assert_eq!(*asked.lock().unwrap(), [false, true]);
         server.abort();
     }
 
@@ -4392,7 +4562,7 @@ case "$*" in
   "-s R5CT123 shell getprop ro.serialno")
     echo "R5CT123"
     ;;
-  "-s adb-R5CT123-xyz._adb-tls-connect._tcp shell getprop ro.serialno")
+  "-t 2 shell getprop ro.serialno")
     echo "R5CT123"
     ;;
   *)
@@ -4720,11 +4890,10 @@ esac
             crate::test_executable::make_executable(&fake_adb);
 
             let mut inst = ManagedInstrumentation::spawn(
-                fake_adb,
-                "emulator-5554".to_string(),
+                &Adb::from_path(fake_adb, BTreeMap::new()),
+                "emulator-5554",
                 "strict-token-secret",
                 port,
-                BTreeMap::new(),
             )
             .unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(250);

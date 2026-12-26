@@ -1462,6 +1462,39 @@ pub(crate) fn observe<'a, D: PlatformDriver + ?Sized>(
     }
 }
 
+/// Looks for the selector of `req` in the hierarchy of a wait that ended without a match, and completes
+/// `outcome` if the condition is met there. An agent that needed longer than its time for the last capture
+/// reports a miss, although that capture can show what was waited for.
+pub fn recheck_last_capture(
+    req: &WaitSelectorRequest,
+    platform: &str,
+    outcome: &mut WaitSelectorOutcome,
+) {
+    // One capture does not show that a screen is stable.
+    if outcome.matched || req.wait_stable {
+        return;
+    }
+    let Some(hierarchy) = outcome.hierarchy.as_ref().filter(|h| !h.unchanged) else {
+        return;
+    };
+    let Ok(compiled) = CompiledSelector::compile_for(&req.selector, platform) else {
+        return;
+    };
+    let found = compiled
+        .match_one(&hierarchy.nodes)
+        .filter(|node| !req.require_hittable || node.hittable)
+        .cloned();
+    outcome.matched = if req.not_visible {
+        found.is_none() && !hierarchy.truncated && !hierarchy.has_pixel_nodes()
+    } else {
+        found.is_some()
+    };
+    if outcome.matched {
+        outcome.matched_node = found;
+        outcome.visible_context = VisibleContext::default();
+    }
+}
+
 /// Adaptive local selector polling loop using [`PollSchedule`], [`SettleTracker`],
 /// [`CancellationToken`], and `knownHash` cached-node reuse.
 pub async fn wait_local<D: PlatformDriver + ?Sized>(

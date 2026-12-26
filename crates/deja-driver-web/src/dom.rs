@@ -439,6 +439,20 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
 
   const root = document.body || document.documentElement;
 
+  // What the CSS queries match, once for each document or shadow root, which is what `:scope` means there.
+  // In `el.matches` it would be `el` itself.
+  const matchesByRoot = new Map();
+  function cssMatchesOf(el) {
+    if (CSS_QUERIES.length === 0) return [];
+    const scope = el.getRootNode();
+    let sets = matchesByRoot.get(scope);
+    if (!sets) {
+      sets = CSS_QUERIES.map((query) => new Set(scope.querySelectorAll(query)));
+      matchesByRoot.set(scope, sets);
+    }
+    return CSS_QUERIES.filter((_query, i) => sets[i].has(el));
+  }
+
   // With `cssOnly`, only what a CSS query matches is listed.
   function walk(el, parentIdx, depth, inheritedClip, ancestorOpaque, cssOnly) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
@@ -467,10 +481,9 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     const effectiveOpaque = ancestorOpaque && selfOpaque;
 
     const effectiveClip = style.position === 'fixed' ? vpClip : inheritedClip;
-    // The document fills the window, also if its content is shorter.
-    const rect = isDocument && style.display !== 'none'
-      ? new DOMRect(0, 0, vw, vh)
-      : el.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    // The document is visible in the whole window, also if its own box is shorter.
+    const rect = isDocument && style.display !== 'none' ? new DOMRect(0, 0, vw, vh) : box;
     const role = (el.getAttribute('role') || '').trim().toLowerCase();
     const interactive = isInteractive(el, tag, role);
     const isSlot = tag === 'SLOT';
@@ -490,7 +503,7 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       ? visibleText
       : titleAttr;
 
-    const cssMatches = CSS_QUERIES.filter((query) => el.matches(query));
+    const cssMatches = cssMatchesOf(el);
     const hasMeaning = !isSlot && !cssOnly && !isDocument && (
       tag === 'BODY' ||
       interactive ||
@@ -579,10 +592,10 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
         cssMatches: cssMatches,
         cssOnly: !hasMeaning,
         frame: {
-          x: Number.isFinite(rect.left) ? rect.left : 0,
-          y: Number.isFinite(rect.top) ? rect.top : 0,
-          width: Number.isFinite(rect.width) ? rect.width : 0,
-          height: Number.isFinite(rect.height) ? rect.height : 0,
+          x: Number.isFinite(box.left) ? box.left : 0,
+          y: Number.isFinite(box.top) ? box.top : 0,
+          width: Number.isFinite(box.width) ? box.width : 0,
+          height: Number.isFinite(box.height) ? box.height : 0,
         },
         visibleFrame: isOnScreen
           ? {
