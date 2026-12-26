@@ -1,7 +1,6 @@
 //! `maestro/v1` flow execution engine ([`FlowExecutor`]), scoped [`EnvStack`] interpolation,
 //! workspace-confined subflow/media/screenshot path resolution, lifecycle hooks, and telemetry.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -14,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::{AuditCategories, SnapshotAudit, SnapshotAuditor};
+use deja_core::screenshot_file_path;
 use deja_core::{
     LaunchArgumentValue, MAX_DEPTH, MAX_FILE_BYTES, MAX_MEDIA_BYTES, ProviderKeyRedactor, Redactor,
     StepTraceError, StepTraceRecord, StepTraceStatus, TraceHierarchy, TraceTapPoint, WalkFailure,
@@ -47,13 +47,13 @@ use crate::js::{
 };
 use crate::observe::{StepObservationLog, StepRecorder};
 use crate::parser::{
-    AppTargetStep, AssertNotVisibleStep, AssertTrueStep, AssertVisibleStep, Condition,
-    CopyTextFromStep, EraseTextStep, EvalScriptStep, ExtendedWaitUntilStep, FlowParseError,
-    FlowStep, InputRandomStep, InputTextStep, LaunchAppStep, OpenBrowserStep, OpenLinkStep,
-    ParsedFlow, PressKeyStep, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, RunScriptStep,
-    ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep, SetLocationStep, SetOrientationStep,
-    StepLines, SwipeStep, TakeScreenshotStep, TapStep, TravelStep, WaitForAnimationToEndStep,
-    parse_flow,
+    AppTargetStep, AssertNotVisibleStep, AssertScreenshotStep, AssertTrueStep, AssertVisibleStep,
+    Condition, CopyTextFromStep, DEFAULT_MAX_DIFF_PERCENT, EraseTextStep, EvalScriptStep,
+    ExtendedWaitUntilStep, FlowParseError, FlowStep, InputRandomStep, InputTextStep, LaunchAppStep,
+    OpenBrowserStep, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep, RetryStep, RunFlowStep,
+    RunFlowTarget, RunScriptStep, ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep,
+    SetLocationStep, SetOrientationStep, StepLines, SwipeStep, TakeScreenshotStep, TapStep,
+    TravelStep, WaitForAnimationToEndStep, parse_flow,
 };
 use crate::random::Random;
 use crate::selector::{
@@ -66,6 +66,7 @@ use crate::trace::{
     ActiveStepTrace, CAPTURE_TIMEOUT, StepScreen, StepTrace, StepTraceSink, capture,
     summarize_hierarchy,
 };
+use crate::visual_diff::{Comparison, DEFAULT_PIXEL_TOLERANCE, PixelDiff, Pixels};
 use crate::workspace_config::WorkspaceHooks;
 
 /// Maximum byte length produced by a single `${VAR}` interpolation pass (64 KiB).
@@ -595,6 +596,18 @@ pub struct FlowExecutionOutcome {
     /// The PNG for [`FlowExecutionConfig::capture_final_screenshot`], or why there is none.
     #[serde(skip)]
     pub final_screenshot: Option<Result<Vec<u8>, String>>,
+    /// What an `assertScreenshot` saw that failed the flow. Not redacted.
+    #[serde(skip)]
+    pub visual_mismatch: Option<VisualMismatch>,
+}
+
+/// The pictures of a failed `assertScreenshot`, as PNGs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualMismatch {
+    /// The screen that was compared.
+    pub current: Vec<u8>,
+    /// The changed pixels in red. `None` if the sizes differ.
+    pub diff: Option<Vec<u8>>,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -694,6 +707,8 @@ struct RuntimeState {
     recorder: StepRecorder,
     audit: Option<ScreenAudit>,
     final_screenshot: Option<Result<Vec<u8>, String>>,
+    /// From the last `assertScreenshot`, if it failed.
+    visual_mismatch: Option<VisualMismatch>,
     /// Whether the current step acted on the app, so that the last screen can be mid-transition.
     step_acted: bool,
     /// The running step, when [`FlowExecutionConfig::trace`] is set.
@@ -1121,6 +1136,7 @@ impl FlowExecutor {
             audit: self.screen_audit(driver.platform()),
             step_acted: false,
             final_screenshot: None,
+            visual_mismatch: None,
             trace: self.config.trace.as_ref().map(|sink| {
                 sink.begin();
                 Box::default()
@@ -1245,6 +1261,7 @@ impl FlowExecutor {
                     last_hierarchy: None,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    visual_mismatch: None,
                 }
             }
             Ok(()) => {
@@ -1284,6 +1301,7 @@ impl FlowExecutor {
                     last_hierarchy: state.last_hierarchy,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    visual_mismatch: None,
                 }
             }
             Err(mut failed_step) => {
@@ -1370,6 +1388,11 @@ impl FlowExecutor {
                     raw_artifact_path: self.config.raw_artifact_path.clone(),
                 });
 
+                // An optional or retried one can have failed before, without failing the flow.
+                let visual_mismatch = state.visual_mismatch.take().filter(|_| {
+                    failed_step.command == "assertScreenshot"
+                        && failed_step.kind == StepFailureKind::AssertionFailed
+                });
                 let audit = state.finish_audit();
                 FlowExecutionOutcome {
                     passed: false,
@@ -1388,6 +1411,7 @@ impl FlowExecutor {
                     last_hierarchy: state.last_hierarchy,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    visual_mismatch,
                 }
             }
         }
@@ -1444,6 +1468,7 @@ impl FlowExecutor {
             last_hierarchy: None,
             audit: SnapshotAudit::default(),
             final_screenshot: None,
+            visual_mismatch: None,
         }
     }
 
@@ -1657,13 +1682,18 @@ impl FlowExecutor {
     }
 
     /// Combines a flow's result with that of its `onFlowComplete` steps. An earlier failure wins, and
-    /// the hook's error is then only recorded.
+    /// the hook's error is then only recorded. `primary_mismatch` is what `state` had before the hook.
     fn merge_complete_hook(
         &self,
         primary: StepResult,
+        primary_mismatch: Option<VisualMismatch>,
         complete: StepResult,
         state: &mut RuntimeState,
     ) -> StepResult {
+        if primary.is_err() {
+            // An `assertScreenshot` of the hook replaced or cleared it.
+            state.visual_mismatch = primary_mismatch;
+        }
         let Err(mut hook_err) = complete else {
             return primary;
         };
@@ -1723,6 +1753,7 @@ impl FlowExecutor {
         if cancel.is_cancelled() || state.checkpoint_info.abort.is_some() {
             return result;
         }
+        let mismatch = state.visual_mismatch.take();
         let complete = self
             .execute_workspace_hook(
                 driver,
@@ -1733,7 +1764,7 @@ impl FlowExecutor {
                 cancel,
             )
             .await;
-        self.merge_complete_hook(result, complete, state)
+        self.merge_complete_hook(result, mismatch, complete, state)
     }
 
     /// Runs hook steps with the workspace config on top of the call stack, so failures point at it.
@@ -1888,6 +1919,7 @@ impl FlowExecutor {
             {
                 // The hooks can leave the last screen of the flow.
                 state.audit_screen();
+                let mismatch = state.visual_mismatch.take();
                 let complete_result = self
                     .execute_steps(
                         driver,
@@ -1898,7 +1930,8 @@ impl FlowExecutor {
                         cancel,
                     )
                     .await;
-                primary_result = self.merge_complete_hook(primary_result, complete_result, state);
+                primary_result =
+                    self.merge_complete_hook(primary_result, mismatch, complete_result, state);
             }
 
             if is_child_flow {
@@ -2079,6 +2112,7 @@ impl FlowExecutor {
         // options, or screenshots. Checked over the root prefix steps and every reached flow.
         let mut audit = PrefixAudit::default();
         audit.add_steps(&flow.steps[..shape.prefix_len]);
+        audit.screenshots |= asserts_screenshot(&flow.steps[..shape.prefix_len]);
         audit.add_expressions(&flow.steps[..shape.prefix_len].to_vec());
         audit.add_expressions(&flow.header.env);
         for path in files.keys() {
@@ -2090,6 +2124,13 @@ impl FlowExecutor {
                 && let Ok(parsed) = parse_flow(&String::from_utf8_lossy(&bytes))
             {
                 audit.add_flow(&parsed);
+                audit.screenshots |= [
+                    &parsed.steps,
+                    &parsed.header.on_flow_start,
+                    &parsed.header.on_flow_complete,
+                ]
+                .into_iter()
+                .any(|steps| asserts_screenshot(steps));
             }
         }
         if let Some(reason) = audit.ineligible_reason() {
@@ -2872,6 +2913,13 @@ impl FlowExecutor {
                     self.exec_assert_true(s, step, step_index, state, cancel)
                         .await
                 }
+                FlowStep::AssertScreenshot(s) => {
+                    state.assertions_executed = state.assertions_executed.saturating_add(1);
+                    self.exec_assert_screenshot(
+                        driver, s, step, flow_dir, step_index, state, cancel,
+                    )
+                    .await
+                }
                 FlowStep::EvalScript(EvalScriptStep { script, .. }) => self
                     .run_script(script, None, false, state, cancel)
                     .await
@@ -3621,6 +3669,118 @@ impl FlowExecutor {
                 params.condition.trim()
             ),
         ))
+    }
+
+    /// Compares the screen with the baseline once, without waiting for it to match.
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_assert_screenshot<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        params: &AssertScreenshotStep,
+        step: &FlowStep,
+        flow_dir: &Path,
+        step_index: usize,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        const COMMAND: &str = "assertScreenshot";
+        state.visual_mismatch = None;
+        let fail = |kind, message: &str| {
+            self.failed_step(step_index, COMMAND, step.display_label(), kind, message)
+        };
+        let max_diff = match &params.threshold {
+            None => DEFAULT_MAX_DIFF_PERCENT,
+            Some(threshold) => {
+                let text = self
+                    .expand(
+                        step_index,
+                        COMMAND,
+                        step.display_label(),
+                        threshold.text(),
+                        state,
+                        cancel,
+                    )
+                    .await?;
+                threshold
+                    .max_diff_percent(&text)
+                    .map_err(|err| fail(StepFailureKind::ParseOrConfinement, &err))?
+            }
+        };
+        let baseline = self
+            .read_baseline(&params.path, flow_dir, state)
+            .map_err(|err| fail(StepFailureKind::ParseOrConfinement, &err.to_string()))?;
+        let app_id = self
+            .resolve_app_id(None, state, step_index, COMMAND, cancel)
+            .await?;
+        let current = driver
+            .take_screenshot(&app_id, cancel)
+            .await
+            .map_err(|err| {
+                self.driver_err_to_failed_step(step_index, COMMAND, step.display_label(), err)
+            })?;
+
+        let compared = tokio::task::spawn_blocking(move || {
+            let baseline = Pixels::decode(&baseline).ok_or("the baseline is not a readable PNG")?;
+            let screen = Pixels::decode(&current)
+                .ok_or("the screenshot of the device is not a readable PNG")?;
+            let comparison = Comparison::allowing(
+                max_diff,
+                Some(&baseline),
+                Some(&screen),
+                DEFAULT_PIXEL_TOLERANCE,
+            );
+            let overlay = comparison.overlay.and_then(|overlay| overlay.encode());
+            Ok::<_, &str>((comparison.diff, overlay, current))
+        })
+        .await
+        .map_err(|err| fail(StepFailureKind::Other, &err.to_string()))?;
+        let (diff, overlay, current) =
+            compared.map_err(|err| fail(StepFailureKind::ParseOrConfinement, err))?;
+        if diff.is_within(max_diff) {
+            return Ok(());
+        }
+        let path = &params.path;
+        let message = match diff {
+            PixelDiff::SizeDiffers {
+                baseline_size,
+                current_size,
+            } => format!(
+                "assertion failed: the screen is {current_size} pixels, but `{path}` is {baseline_size}"
+            ),
+            PixelDiff::Compared {
+                changed_pct,
+                changed_pixels,
+                total_pixels,
+            } => format!(
+                "assertion failed: {changed_pct:.4}% of the screen differs from `{path}` ({changed_pixels} of {total_pixels} pixels), more than the allowed {max_diff}%"
+            ),
+            PixelDiff::Missing | PixelDiff::Unreadable => {
+                format!("assertion failed: the screen cannot be compared with `{path}`")
+            }
+        };
+        state.visual_mismatch = Some(VisualMismatch {
+            current,
+            diff: overlay,
+        });
+        Err(fail(StepFailureKind::AssertionFailed, &message))
+    }
+
+    /// The baseline of `assertScreenshot`: from the closure if there is one, or else from a file inside the
+    /// workspace.
+    fn read_baseline(
+        &self,
+        raw_path: &str,
+        flow_dir: &Path,
+        state: &RuntimeState,
+    ) -> Result<Vec<u8>, FlowExecutionError> {
+        let workspace = &state.canonical_workspace;
+        if let Some(ref snapshot) = self.config.closure_snapshot {
+            return snapshot_media(workspace, flow_dir, raw_path, snapshot)
+                .map(|(_, bytes)| bytes.to_vec());
+        }
+        let confined =
+            confine_relative_read_path(workspace, flow_dir, raw_path, MAX_MEDIA_BYTES, "baseline")?;
+        read_bounded_file(&confined.canonical, MAX_MEDIA_BYTES)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7002,6 +7162,24 @@ fn resolve_with_nearest_existing_ancestor(path: &Path) -> Result<PathBuf, FlowEx
 /// Why a screenshot was not written, before scrubbing.
 type ScreenshotError = (StepFailureKind, String);
 
+/// Whether `steps` compare the screen with a picture, also in nested commands. A restored checkpoint would
+/// skip that.
+fn asserts_screenshot(steps: &[FlowStep]) -> bool {
+    steps.iter().any(|step| match step {
+        FlowStep::AssertScreenshot(_) => true,
+        FlowStep::RunFlow(RunFlowStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        })
+        | FlowStep::Retry(RetryStep {
+            target: RunFlowTarget::Commands(commands),
+            ..
+        }) => asserts_screenshot(commands),
+        FlowStep::Repeat(repeat) => asserts_screenshot(&repeat.commands),
+        _ => false,
+    })
+}
+
 fn create_new_screenshot(target: &Path, png: &[u8]) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -7019,18 +7197,6 @@ fn create_new_screenshot(target: &Path, png: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(target);
     }
     written
-}
-
-/// The file a `takeScreenshot` path names: `.png` is appended, as in Maestro, unless the path already
-/// ends in it (in any case). Another extension is part of the name: `home.v2` writes `home.v2.png`.
-#[must_use]
-pub fn screenshot_file_path(path: &str) -> Cow<'_, str> {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".png") {
-        Cow::Borrowed(path)
-    } else {
-        Cow::Owned(format!("{path}.png"))
-    }
 }
 
 fn confine_write_path(
@@ -7343,14 +7509,13 @@ fn ensure_strict_screenshot_dir(
     Ok(())
 }
 
-fn stage_snapshot_media_file(
-    staging: &StagingDir,
-    idx: usize,
+/// The absolute path and content of a media file in the closure `snapshot`.
+fn snapshot_media<'a>(
     canonical_workspace: &Path,
     flow_dir: &Path,
     raw_path: &str,
-    snapshot: &BTreeMap<String, Vec<u8>>,
-) -> Result<PathBuf, FlowExecutionError> {
+    snapshot: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<(PathBuf, &'a [u8]), FlowExecutionError> {
     validate_relative_path_syntax(raw_path, "media")?;
     let lexical = lexical_normalize(&flow_dir.join(raw_path));
     if lexical == canonical_workspace || !lexical.starts_with(canonical_workspace) {
@@ -7372,6 +7537,18 @@ fn stage_snapshot_media_file(
             "media file exceeds maximum size of {MAX_MEDIA_BYTES} bytes: {rel_key}"
         )));
     }
+    Ok((lexical, bytes))
+}
+
+fn stage_snapshot_media_file(
+    staging: &StagingDir,
+    idx: usize,
+    canonical_workspace: &Path,
+    flow_dir: &Path,
+    raw_path: &str,
+    snapshot: &BTreeMap<String, Vec<u8>>,
+) -> Result<PathBuf, FlowExecutionError> {
+    let (lexical, bytes) = snapshot_media(canonical_workspace, flow_dir, raw_path, snapshot)?;
     let file_name = lexical.file_name().ok_or_else(|| {
         FlowExecutionError::PathConfinement(format!("media file has no filename: {raw_path}"))
     })?;

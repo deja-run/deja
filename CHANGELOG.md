@@ -9,6 +9,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
 - [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
 - A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
+- `deja shots` can check for visual regressions: `--fail-on-diff` exits `1` if a screenshot differs from `--baseline` by more than `--threshold` percent of its pixels, has another size, or has no baseline. `--pixel-tolerance` sets how much a color channel may differ. The contact sheet shows pass or fail and the old screenshot, the new one and the changed pixels in red, which are also saved as PNG files in `diff/`.
+- `deja shots --themes` also works on Android (night mode) and the web (`prefers-color-scheme`), and `--status-bar-clean` on Android (demo mode). The device gets its settings back afterwards. `--clean-status-bar` is another name for that option.
+- `assertScreenshot` compares the screen with a PNG next to the flow. It takes `thresholdPercentage`, as in Maestro, or `maxDiffPercent`. A difference is a product assertion failure, which `deja heal` never repairs, and the failure evidence has the screen and the changed pixels. The baseline is part of the flow's hash. `cropOn` is not supported.
 - Android: `setLocation`, `travel`, `setOrientation`, `setAirplaneMode` and `toggleAirplaneMode`. Rotation, airplane mode and test locations are put back when the session ends.
 - Android: `setClipboard`, `copyTextFrom` and `pasteText` use the clipboard of the device.
 - Android: `clearKeychain` is accepted and does nothing, as in Maestro. `clearState` deletes an app's credentials.
@@ -18,6 +21,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
 - Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
+- `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
+- Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
+- `scripts/check-publish-ready.sh` reports what is missing before the crates could go to crates.io. Nothing is published there.
 
 ### Changed
 

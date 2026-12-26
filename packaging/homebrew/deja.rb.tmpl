@@ -1,0 +1,41 @@
+# Rendered by scripts/render-homebrew-formula.sh. Do not edit a rendered copy.
+class Deja < Formula
+  desc "Native test runner and verified flow memory for maestro/v1 app tests"
+  homepage "https://github.com/deja-run/deja"
+  version "@VERSION@"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/deja-run/deja/releases/download/v@VERSION@/deja-@VERSION@-darwin-arm64"
+      sha256 "@SHA256_DARWIN_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/deja-run/deja/releases/download/v@VERSION@/deja-@VERSION@-darwin-x64"
+      sha256 "@SHA256_DARWIN_X64@"
+    end
+  end
+
+  # The Linux binaries need glibc 2.35 or newer.
+  on_linux do
+    on_arm do
+      url "https://github.com/deja-run/deja/releases/download/v@VERSION@/deja-@VERSION@-linux-arm64"
+      sha256 "@SHA256_LINUX_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/deja-run/deja/releases/download/v@VERSION@/deja-@VERSION@-linux-x64"
+      sha256 "@SHA256_LINUX_X64@"
+    end
+  end
+
+  def install
+    bin.install Dir["deja-*"].first => "deja"
+    chmod 0755, bin/"deja"
+    generate_completions_from_executable(bin/"deja", "completions")
+  end
+
+  test do
+    assert_equal "deja #{version}", shell_output("#{bin}/deja --version").strip
+    assert_match "Agent Guide", shell_output("#{bin}/deja guide")
+  end
+end

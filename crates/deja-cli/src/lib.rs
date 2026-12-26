@@ -1,6 +1,7 @@
 //! Internal library exports and testable CLI entrypoint for `deja-cli`.
 
 pub mod android_proxy;
+pub mod android_screen;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -257,6 +258,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Migrate(ref args)) => {
             commands::migrate::run(args, explicit_config, cli.json, effective_deps)
+        }
+        Some(Commands::Bench(ref args)) => {
+            commands::bench::run(args, explicit_config, cli.json, effective_deps).await
         }
         Some(Commands::Guide) => commands::guide::run(effective_deps),
         Some(Commands::Completions(ref args)) => commands::completions::run(args, effective_deps),

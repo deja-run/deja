@@ -11,14 +11,20 @@ create a GitHub release on your own. Everything below describes the steps for wh
 | File | Platform |
 | --- | --- |
 | `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-latest`) |
+| `deja-<version>-darwin-x64` | macOS on Intel (built and smoke-checked on `macos-15-intel`) |
 | `deja-<version>-linux-x64` | Linux x86-64, `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04`; the smoke test fails if the binary needs a newer glibc) |
+| `deja-<version>-linux-arm64` | Linux arm64, the same `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04-arm`, with Chromium from Playwright, because that image has no browser) |
 | `SHA256SUMS` | SHA-256 checksum of each binary above |
 | `install.sh` | The one-line installer, a copy of [`scripts/install.sh`](../scripts/install.sh) from the tagged commit |
+| `deja.rb` | A [Homebrew formula](#homebrew-formula) with the URLs and checksums of the four binaries |
+
+Releases up to `0.5.0` have only `darwin-arm64` and `linux-x64`, and no `deja.rb`. Every target is built on its own
+architecture, so nothing is cross-compiled.
 
 The release notes are the version's section of [`CHANGELOG.md`](../CHANGELOG.md), followed by the
 commit the binaries were built from. Without such a section, only that last part is posted.
 [`scripts/release-notes.sh`](../scripts/release-notes.sh) writes them. A manual run for an older tag
-without these scripts leaves out `install.sh` and posts only the last part.
+without these scripts leaves out `install.sh` and `deja.rb`, and posts only the last part.
 
 ## Cut a release (only when Sean asks)
 
@@ -35,11 +41,11 @@ without these scripts leaves out `install.sh` and posts only the last part.
 
 3. The [Release workflow](../.github/workflows/release.yml) runs on the tag push (or on manual
    dispatch with the tag name). A `resolve` job pins the tag to one commit on `main` and verifies
-   `Cargo.toml`, both platform builds check out that exact SHA, run
+   `Cargo.toml`, all four platform builds check out that exact SHA, run
    `deja-repo-check --require-clean --check-chart`, and build the native binaries. Each binary then
    runs [`scripts/release-smoke.sh`](../scripts/release-smoke.sh), the clean-PATH behavioral smoke
-   test (see below). Only when both pass does the workflow re-verify that the tag did not move,
-   compute `SHA256SUMS`, add `install.sh`, and create a **draft** GitHub release with the notes from
+   test (see below). Only when all of them pass does the workflow re-verify that the tag did not move,
+   compute `SHA256SUMS`, render `deja.rb`, add `install.sh`, and create a **draft** GitHub release with the notes from
    `CHANGELOG.md`.
 4. Open the draft, verify the files, `SHA256SUMS` and the notes, then publish it by hand. The
    one-line installer reads `releases/latest`, which skips drafts and pre-releases. Publish with
@@ -64,11 +70,59 @@ Chromium. It checks:
 The [Release smoke workflow](../.github/workflows/release-smoke.yml) runs the same test on pull
 requests that touch the release path, so the gate is proven before any tag exists.
 
+## Windows
+
+There is no Windows binary, and the workflow has no Windows job. It is not verified that Déjà compiles
+or runs on Windows, so a job for it could fail or ship something broken. These parts are Unix-only today:
+
+- The warm driver daemon talks over a Unix socket. Without it, each command attaches its driver again.
+- Drivers stop process groups with `/bin/kill`, and check for stale processes with `ps`.
+- The build fingerprint cache and several checks against symbolic links and other users rely on inode numbers,
+  `O_NOFOLLOW` and file modes. On other systems the cache never hits, and those checks are weaker.
+- Chromium is only looked up on `PATH` under its Unix names, with no Windows install locations.
+- The smoke test needs `/usr/bin/python3`, `/bin/ps` and `env -i`.
+
+A `windows-x64` target needs a port of these, a Windows job in the regular checks, and a smoke test first. iOS flows
+need macOS in any case. Windows users can try the Linux binary in WSL 2, which is not tested either.
+
+## Homebrew formula
+
+[`scripts/render-homebrew-formula.sh`](../scripts/render-homebrew-formula.sh) fills the template
+[`deja.rb.tmpl`](../packaging/homebrew/deja.rb.tmpl) with a version and the checksums of `SHA256SUMS`. It fails if one
+of the four binaries is missing there. The release workflow attaches the result as `deja.rb`:
+
+```sh
+scripts/render-homebrew-formula.sh <version> SHA256SUMS > deja.rb
+```
+
+There is no tap yet, and the workflow does not publish to one. When Sean decides to have one, create a repository
+named `homebrew-<tap>`, and copy `deja.rb` of each published release to its `Formula/` directory. The formula
+downloads from the release, so it only works after the draft is published. Test it with
+`brew install --formula <tap>/deja && brew test deja`.
+
+## crates.io readiness
+
+Nothing is published on crates.io, and `publish = false` in the root `Cargo.toml` prevents it.
+[`scripts/check-publish-ready.sh`](../scripts/check-publish-ready.sh) shows what each crate still needs, in publish
+order. It is offline and changes nothing. With `--strict` it exits `1` while anything is left:
+
+```sh
+scripts/check-publish-ready.sh
+```
+
+Before the first `cargo publish`, only when Sean asks:
+
+1. Add `version` next to `path` for the internal crates in `[workspace.dependencies]`. Each release then has to
+   change it together with `[workspace.package].version`.
+2. Move the files that `deja-cli`, `deja-driver-ios` and `deja-driver-android` compile in from outside of their
+   directory (`docs/AGENT_GUIDE.md` and `drivers/`) into the crates. A package has only files of its own crate.
+3. Remove `publish = false`, check that the crate names are free, and publish in the order that the script prints.
+
 ## Build and check locally
 
 ```sh
 cargo build --locked --release --bin deja
-scripts/test-install.sh                        # offline test of install.sh and release-notes.sh
+scripts/test-install.sh                        # offline test of install.sh, release-notes.sh and the formula
 scripts/release-smoke.sh target/release/deja   # needs Chromium/Chrome and /usr/bin/python3
 cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart
 ```

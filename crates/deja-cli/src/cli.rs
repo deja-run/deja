@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use deja_core::audit::{AuditCategories, DEFAULT_BUDGET_PCT, DEFAULT_SLOW_STEP_MS};
+use deja_flow::DEFAULT_PIXEL_TOLERANCE;
 
 /// What `deja --help` prints. A test makes sure that the command map has every visible command.
 const HELP_TEMPLATE: &str = "\
@@ -44,6 +45,7 @@ Setup and runtime:
   guide        Print the agent guide
   completions  Print a shell completion script
   migrate      Import a legacy `walks.json`
+  bench        Time Déjà itself and compare with an earlier result
 
 Options:
 {options}
@@ -135,6 +137,9 @@ pub enum Commands {
 
     /// Import legacy `walks.json` into SQLite v5 (read-only on `walks.json`).
     Migrate(MigrateArgs),
+
+    /// Time Déjà's own hot paths, and with `--live` warm runs, and compare with a baseline.
+    Bench(BenchArgs),
 
     /// Print the embedded Déjà agent workflow guide (`docs/AGENT_GUIDE.md`).
     Guide,
@@ -400,12 +405,12 @@ pub struct ShotsArgs {
     #[arg(long, value_name = "DIR", default_value = ".deja/shots")]
     pub out: PathBuf,
 
-    /// iOS: run every flow once per theme.
+    /// Run every flow once per theme.
     #[arg(long, value_enum, value_delimiter = ',', value_name = "THEMES")]
     pub themes: Vec<Theme>,
 
-    /// iOS: show 9:41, a full battery and full signal while capturing.
-    #[arg(long)]
+    /// iOS and Android: show 9:41, a full battery and full signal while capturing.
+    #[arg(long, visible_alias = "clean-status-bar")]
     pub status_bar_clean: bool,
 
     /// Write `contact-sheet.html` with all screenshots (`--contact-sheet=false` to skip it).
@@ -416,6 +421,18 @@ pub struct ShotsArgs {
     #[arg(long, value_name = "DIR")]
     pub baseline: Option<PathBuf>,
 
+    /// Percent of the pixels of a screenshot that may differ from the baseline (default 0).
+    #[arg(long, value_name = "PCT", requires = "baseline", value_parser = parse_share)]
+    pub threshold: Option<f64>,
+
+    /// Exit 1 if a screenshot differs by more than `--threshold`, has another size, or is not in the baseline.
+    #[arg(long, requires = "baseline")]
+    pub fail_on_diff: bool,
+
+    /// How much a color channel of a pixel may differ (0-255) before the pixel counts as changed.
+    #[arg(long, value_name = "N", requires = "baseline", default_value_t = DEFAULT_PIXEL_TOLERANCE)]
+    pub pixel_tolerance: u8,
+
     /// Override target device / simulator UDID (`--device` > `DEJA_DEVICE` > `config.device`).
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
@@ -425,7 +442,7 @@ pub struct ShotsArgs {
     pub env: Vec<String>,
 }
 
-/// Appearance of an iOS simulator.
+/// Appearance of a device or browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Theme {
     Light,
@@ -463,11 +480,25 @@ impl Default for AuditArgs {
     }
 }
 
+fn parse_share(raw: &str) -> Result<f64, String> {
+    parse_percent(raw)
+        .ok()
+        .filter(|pct| *pct <= 100.0)
+        .ok_or_else(|| "must be a number of percent, from 0 to 100".to_string())
+}
+
 fn parse_percent(raw: &str) -> Result<f64, String> {
     raw.parse::<f64>()
         .ok()
         .filter(|pct| pct.is_finite() && *pct >= 0.0)
         .ok_or_else(|| "must be a number of percent, 0 or more".to_string())
+}
+
+fn parse_milliseconds(raw: &str) -> Result<f64, String> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .ok_or_else(|| "must be a number of milliseconds, 0 or more".to_string())
 }
 
 /// Arguments for `deja run [<goal>... | --goals <FILE> | --all]`.
@@ -893,6 +924,54 @@ pub struct StatsArgs {
     /// passed runs before it.
     #[arg(long, value_name = "PCT", value_parser = parse_percent)]
     pub budget_regression_pct: Option<f64>,
+}
+
+/// Arguments for `deja bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// With `--json`: write the JSON report to this file, and print the table.
+    #[arg(value_name = "FILE", conflicts_with = "out")]
+    pub json_file: Option<PathBuf>,
+
+    /// Write the JSON report to this file.
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+
+    /// Write the Markdown table to this file.
+    #[arg(long, value_name = "FILE")]
+    pub markdown: Option<PathBuf>,
+
+    /// Samples of each microbenchmark (default: up to 200, for at most about half a second).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    pub iterations: Option<u32>,
+
+    /// Compare with this JSON report of `deja bench`, and exit 10 if a benchmark got too slow.
+    #[arg(long, value_name = "FILE")]
+    pub baseline: Option<PathBuf>,
+
+    /// How many percent slower than the baseline a benchmark may be (median and fastest sample).
+    #[arg(long, value_name = "PCT", default_value_t = 25.0, value_parser = parse_percent, requires = "baseline")]
+    pub max_regression_pct: f64,
+
+    /// Ignore a slowdown of this many milliseconds or less.
+    #[arg(long, value_name = "MS", default_value_t = 0.25, value_parser = parse_milliseconds, requires = "baseline")]
+    pub min_delta_ms: f64,
+
+    /// Also time `deja run` for remembered goals, on the platform and device of `deja.config.json`.
+    #[arg(long)]
+    pub live: bool,
+
+    /// Only this remembered goal (repeatable; default: all of this app).
+    #[arg(long = "goal", value_name = "NAME", requires = "live")]
+    pub goals: Vec<String>,
+
+    /// Timed runs of each goal, after one warm-up run.
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=1000), requires = "live")]
+    pub live_iterations: u32,
+
+    /// Show recorded timings of flows with the same names next to the live ones.
+    #[arg(long, value_name = "FILE", requires = "live")]
+    pub live_reference: Option<PathBuf>,
 }
 
 /// Arguments for `deja serve`.

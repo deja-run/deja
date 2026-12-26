@@ -416,10 +416,44 @@ An `id` on Android matches with or without the package: `save` and `com.example:
 `launchApp` accepts the `notifications` permission on iOS, but `simctl` has no way to set it. Déjà prints a warning,
 and the app still shows the system prompt, so tap it in the flow.
 
-`assertScreenshot`, `assertWithAI`, `assertNoDefectsWithAi`, `startRecording` and `stopRecording` are not
+`assertWithAI`, `assertNoDefectsWithAi`, `startRecording` and `stopRecording` are not
 supported. A flow that uses them is refused before it runs.
 
 All commands in this section except the unsupported ones take `label` and `optional: true`.
+
+### Compare the screen with a picture: `assertScreenshot`
+
+```yaml
+- waitForAnimationToEnd
+- assertScreenshot: baselines/home.png     # relative to this file; .png is added if it is missing
+- assertScreenshot:
+    path: baselines/checkout
+    maxDiffPercent: 0.5                    # or thresholdPercentage: 99.5
+    label: Checkout looks right
+```
+
+It takes one screenshot and compares it with the baseline, a PNG that you keep next to the flow. It does not wait
+for the screen to match, so let animations end first.
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The baseline, relative to the flow file. It must be inside the workspace, without variables, and not in a hidden directory, except one that the main flow is in, such as `.maestro`. |
+| `thresholdPercentage` | How much of the picture has to match, from 0 to 100. The default is `95`, as in Maestro. |
+| `maxDiffPercent` | The same limit the other way round: how much may differ. Use one of the two. |
+| `optional`, `label` | As for other commands. |
+
+- A pixel counts as different if any of its color channels differs by more than 2 of 255. A screen of another size
+  always fails.
+- A difference over the limit is a product assertion failure (`product_assertion`), so `deja heal` does not repair
+  it. The evidence of the failed attempt then also has `failure-attempt-<n>-current.png`, the screen that was
+  compared, and `failure-attempt-<n>-diff.png`, which shows the changed pixels in red. There is no diff picture if
+  the sizes differ.
+- The baseline is part of `closureSha256`, like the files of `addMedia`, with the same size limits. If you change
+  it, remember the goal again.
+- To make a baseline, use `takeScreenshot` or the `-current.png` of a failed run. Paths of `takeScreenshot`
+  start at the workspace, not at the flow file.
+- The screenshot shows the whole screen, with the clock in the status bar. The limit has to leave room for that.
+- `cropOn` is not supported. A flow that uses it is refused.
 
 ### Build the iOS runner ahead of time
 
@@ -800,6 +834,8 @@ what it saved. `deja_run` and `deja_remember` over MCP save only the hierarchy a
 | File | Artifact `kind` | Content |
 | --- | --- | --- |
 | `failure-attempt-<n>.png` | `failure-screenshot` | The screen after the failure |
+| `failure-attempt-<n>-current.png` | `failure-screenshot` | The screen that a failed `assertScreenshot` compared |
+| `failure-attempt-<n>-diff.png` | `diff` | The pixels in it that changed, in red |
 | `failure-attempt-<n>-hierarchy.json` | `failure-hierarchy` | The last UI hierarchy the flow read (`null` if it read none) and `visibleContext` |
 | `failure-attempt-<n>-trace.json` | `failure-trace` | Failing step, command, error, `visibleContext`, duration and crash report path |
 | `failure-attempt-<n>-crash.ips` | `crash-report` | The app's crash report, if one was found; `failure.rawArtifactPath` points to it |
@@ -889,6 +925,58 @@ before it, within `--days`, and needs at least 3 of those. The output gets a tab
 the JSON), and the command exits `10` if a goal is over a budget. A goal with too few passed runs is shown but
 does not fail.
 
+### Benchmarks: `deja bench`
+
+`deja bench` times Déjà's own hot paths. It needs no config, device or network, works in a temporary directory that
+it deletes, and usually takes less than 5 seconds.
+
+```sh
+deja bench                                      # print a Markdown table
+deja bench --json bench.json                    # print the table, write the JSON report
+deja bench --json                               # print the JSON report
+deja bench --out bench.json --markdown bench.md
+deja bench --baseline bench.json --max-regression-pct 25
+```
+
+| Benchmark | One iteration |
+| --- | --- |
+| `fingerprint_tree_cold` | Read and hash a build of 128 files of 16 KiB. The files are in the cache of the operating system |
+| `fingerprint_tree_cached` | Get the hash of that unchanged build from the store, by comparing file stats |
+| `yaml_closure_sha256` | Parse a flow with 8 subflows, and compute its closure hash and `assertionsSha256` |
+| `store_1000_walks_lookup_upsert` | One lookup and one update in a store with 1,000 walks |
+| `selector_match_2048_nodes` | Compile 4 selectors and match them on a screen with 2,048 elements |
+
+- Each result has the number of iterations and `min`, `p50`, `p95` and `max`. `--iterations <n>` sets the number.
+  Without it, each benchmark has its own number (50 to 200) and stops early after about half a second.
+- The report also has the peak memory of the process. On Linux it is the kernel's own peak (`vmhwm`). On macOS it is
+  the highest value after a benchmark (`ps-sampled`), so a short peak can be missing.
+- `--baseline <file>` compares with an earlier JSON report. A benchmark regressed if both its median and its
+  fastest sample are slower by more than `--max-regression-pct` (default `25`) and by more than `--min-delta-ms`
+  (default `0.25`). Then the command exits `10`, after writing the reports.
+- A baseline only counts for the same build profile (release or debug), operating system and architecture. Any
+  other one is refused. Record it on the same computer while nothing else is running: a busy one can look like a
+  regression.
+
+`--live` also times real runs, on the platform and device of `deja.config.json`:
+
+```sh
+deja bench --live --goal checkout --live-iterations 5
+deja bench --live --live-reference docs/benchmarks/ios-maestro-vs-deja.json
+```
+
+- For each remembered goal of the app, or each `--goal`, it runs `deja run` once to warm up and then
+  `--live-iterations` times (default 3). The result is the wall clock time of the command, as `live:<platform>:<goal>`.
+- `workload` in the JSON has a hash of the app, the flow with its subflows, and the OS or browser version with its
+  screen size. With `--baseline`, a goal is only compared if it is the same, or else shown as `workload changed`.
+- These are normal runs: they count in `deja stats` and for `deja gate`, and a failed one is recorded as failed.
+- Without a config or remembered goals, live runs are skipped with a note. A goal that does not pass has no
+  timing, and the command exits `1`.
+- `--live-reference <file>` shows recorded timings next to goals with the same name. They are not measured
+  again, and only compare on the same app, build and device. They never change the exit code.
+
+Exit codes: `0`; `1` if a benchmark or live goal failed; `2` for wrong flags or a file that cannot be used; `10` for a
+regression.
+
 ### Audit accessibility, layout and speed: `--audit`
 
 `deja run` and `deja test` can check the screens and timings that a run captures anyway:
@@ -927,8 +1015,9 @@ pixels on Android. At most 500 a11y and layout findings are listed, errors first
 
 ```sh
 deja shots .maestro/login.yaml checkout                       # flow files, suite directories or goals
-deja shots .maestro --themes light,dark --status-bar-clean    # iOS: both themes, 9:41, full battery
+deja shots .maestro --themes light,dark --status-bar-clean    # both themes, 9:41, full battery
 deja shots .maestro --out shots/new --baseline shots/old      # compare with an earlier run
+deja shots .maestro --out shots/new --baseline shots/old --fail-on-diff --threshold 0.5   # for CI
 ```
 
 It runs each flow, once per theme, and collects what `takeScreenshot` captures. A flow without that step gets one
@@ -938,19 +1027,28 @@ if it has spaces.
 | Option | Meaning |
 | --- | --- |
 | `--out <dir>` | Where to write (default `.deja/shots`). It must be inside the workspace, without `..` or symbolic links. An existing directory must be empty or from an earlier `deja shots`, whose screenshots are deleted unless they changed since. If a new screenshot would replace a file that was edited or that `deja shots` did not write, the command fails and changes nothing there. |
-| `--themes light,dark` | iOS simulators only. Switches the appearance between passes and restores it afterwards. |
-| `--status-bar-clean` | iOS simulators only. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. |
+| `--themes light,dark` | Switches the theme between passes and restores it afterwards: the appearance of an iOS simulator, the night mode of an Android device (also `auto` or a schedule), or `prefers-color-scheme` in the browser. On the web this starts a browser of its own, without the daemon. |
+| `--status-bar-clean`, `--clean-status-bar` | iOS simulators and Android. Shows 9:41, a full battery and full signal, and clears that afterwards, also after a failure or Ctrl-C. On Android it uses the demo mode of the system UI, which also hides notifications. If that demo mode is already on, or a version before Android 12 allows it and so could have it on, the command stops and changes nothing, because it could not put it back. |
 | `--contact-sheet=false` | Do not write `contact-sheet.html`. |
-| `--baseline <dir>` | Compare with the `--out` directory of an earlier run. Screenshots are matched by flow, name and theme from its `shots.json`, or by file name if that file is gone. A difference does not fail the command. |
+| `--baseline <dir>` | Compare with the `--out` directory of an earlier run. Screenshots are matched by flow, name and theme from its `shots.json`, or by file name if that file is gone. A difference does not fail the command without `--fail-on-diff`. |
+| `--threshold <pct>` | Percent of the pixels of a screenshot that may differ from the baseline, from 0 to 100 (default `0`). Marks each screenshot as pass or fail. |
+| `--fail-on-diff` | Exit `1` if a screenshot differs by more than the threshold, has another size, cannot be read, or is not in the baseline. |
+| `--pixel-tolerance <n>` | How much a color channel of a pixel may differ, from 0 to 255 (default `2`), before the pixel counts as changed. A higher value ignores differences in anti-aliasing. |
 | `--device <id>`, `-e KEY=VAL` | As for `deja run`. |
 
 The directory gets `<theme>/<flow>/<name>.png` (`default/` without `--themes`), `shots.json` (with the SHA-256 of each
 screenshot; also printed with `--json`) and `contact-sheet.html`. The sheet is one file that loads nothing from elsewhere. It shows light
 and dark side by side, with the share of pixels that changed between them and since the baseline. Large
-screenshots are scaled down in the sheet; the PNG files are the originals. On macOS and Linux only your user can
+screenshots are scaled down in the sheet; the PNG files are the originals.
+
+With `--baseline`, a screenshot that changed also gets `diff/<theme>/<flow>/<name>.png`, with the changed pixels in
+red. The sheet shows it next to the old and the new screenshot. In `shots.json`, each image has `baseline` (`status`,
+`changedPct`, `changedPixels`, `totalPixels`), `diff` (`path`, `sha256`) and, with a threshold, `baselinePassed`. The
+`baseline` object of the report counts the `changed` and `failed` screenshots. Screenshots that are only in the
+baseline are not reported. On macOS and Linux only your user can
 read the files.
 
-`deja shots` exits `0` if every flow passed and `1` if one failed; the screenshots taken so far are kept. It records
+`deja shots` exits `0` if every flow passed, and `1` if one failed or `--fail-on-diff` found a difference; the screenshots taken so far are kept. It records
 no run and no validation. **Screenshots are not redacted**, so check them before you share them.
 
 ### UI graph: `deja graph`
@@ -1429,7 +1527,7 @@ fails with exit 2 or 4 after it was parsed, the line still prints, with `outcome
 be used safely, so nothing was recorded or written. The flow was not run, unless the result carries an
 `execution` (the error came after the run). Causes: a reference that is unsafe or
 missing (a variable, an absolute path, a hidden file, a path outside the workspace, a flow in a cycle,
-two spellings of one path, an `assertScreenshot`), a manifest or flow path that is refused, or stored
+two spellings of one path), a manifest or flow path that is refused, or stored
 files that no longer match what the walk recorded (a subflow swapped before a new-build replay runs).
 The message names the file. Before DEJA-32 the same problems were thrown out of `run`: exit `2`, and a
 summary with `outcome=error`. The exit code is the same; the summary now carries the outcome.
@@ -1438,9 +1536,9 @@ With a manifest, `run` can refuse such files before there is a result. It then p
 A manifest that cannot be parsed still exits `2` with its own message and `outcome=error`. A stored
 file of a classic store that changed on disk is still corrupt memory (exit `4`).
 
-Files a flow reads are `runFlow` and `retry` files, `runScript` files and `addMedia` files (a list, or a
-`files` list). Media is hashed as bytes (limit 8 MiB; flows and scripts 1 MiB). `assertScreenshot`
-reads a reference image Déjà does not store, so it is refused. `takeScreenshot` and `startRecording`
+Files a flow reads are `runFlow` and `retry` files, `runScript` files, `addMedia` files (a list, or a
+`files` list) and the baselines of `assertScreenshot`. Media, which includes baselines, is hashed as bytes (limit
+8 MiB; flows and scripts 1 MiB). `takeScreenshot` and `startRecording`
 write their paths and are not part of the closure.
 
 Media files are hashed and copied as bytes, up to 8 MiB each and 32 MiB in total per closure; more is a
@@ -1454,7 +1552,7 @@ into your tree; a classic store has no fixture values to check.
 - `run` now returns a `closure-error` result where it used to throw `FlowClosureError` (and the
   related closure and manifest errors). A host that caught the error around `run` must read the
   outcome instead. `RunOutcome` has a new member, so an exhaustive `switch` needs a case for it.
-- `findFlowReferences` now throws `FlowFileCommandError` (a `FlowReferenceError`) for `assertScreenshot`,
+- `findFlowReferences` now throws `FlowFileCommandError` (a `FlowReferenceError`) for
   a malformed `addMedia`, and `retry` with a bare value. `retry` takes a mapping, as in Maestro.
 - `FlowReference` has a new `command` field, and its `kind` can be `media`.
 - `CandidateSnapshot` has an optional `files` list.

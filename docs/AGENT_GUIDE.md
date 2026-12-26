@@ -79,7 +79,7 @@ deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
 deja stats --budget-ms 60000 --budget-regression-pct 25          # exit 10 if a goal got too slow
-deja shots .maestro --themes light,dark --status-bar-clean       # screenshots and a contact sheet (themes: iOS)
+deja shots .maestro --themes light,dark --status-bar-clean       # screenshots and a contact sheet (themes: iOS, Android, web)
 deja run <goal> --trace                          # record every step (also: deja test --trace)
 deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
 deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run

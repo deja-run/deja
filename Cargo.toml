@@ -19,6 +19,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/deja-run/deja"
 homepage = "https://github.com/deja-run/deja#readme"
+readme = "README.md"
 publish = false
 
 [workspace.lints.rust]
