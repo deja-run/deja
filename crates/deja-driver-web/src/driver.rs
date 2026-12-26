@@ -2,7 +2,7 @@
 //! Chrome DevTools Protocol WebSockets with zero Maestro, Node, or Playwright dependencies.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -31,8 +31,12 @@ use crate::emulation::{WebEmulation, WebViewport};
 use crate::error::{Result, WebDriverError, map_web_err};
 use crate::input::{
     CdpKeySpec, MAX_KEY_REPEAT_COUNT, ResolvedKeyAction, ScreenSize, backspace_key_spec,
-    resolve_key_press, validate_http_url,
+    resolve_key_press, validate_http_url, validate_loopback_http_url,
 };
+
+pub(crate) mod storage_state;
+
+use storage_state::{Resume, StorageState, unsupported};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -239,6 +243,8 @@ pub struct WebDriver {
     /// ensuring `known_hash` short-circuits invalidate whenever any node's `visible_frame` changes
     /// even if unclipped `frame` & `hittable` are unchanged.
     last_clipped_hash: StdMutex<Option<(String, u64)>>,
+    /// Set by a restored checkpoint for the launch that follows it. Any other page change clears it.
+    resume: StdMutex<Option<Resume>>,
 }
 
 impl WebDriver {
@@ -261,6 +267,7 @@ impl WebDriver {
             color_scheme: StdMutex::new(None),
             session_broken: AtomicBool::new(false),
             last_clipped_hash: StdMutex::new(None),
+            resume: StdMutex::new(None),
         }
     }
 
@@ -472,6 +479,7 @@ impl WebDriver {
         *guard = handle;
         drop(guard);
         self.clear_clipped_hash();
+        self.clear_resume();
     }
 
     fn record_browser_exit_crash(&self, status: Option<i32>) {
@@ -814,6 +822,7 @@ impl WebDriver {
             return Err(WebDriverError::Cancelled);
         }
 
+        handle.cdp.reset_context_state();
         let new_ids = create_isolated_context_and_page(
             &handle.cdp,
             self.config.proxy_server.as_deref(),
@@ -849,6 +858,7 @@ impl WebDriver {
         self.session_broken.store(true, Ordering::SeqCst);
         handle.cdp.set_active_target(None, None);
         handle.cdp.reset_network_state();
+        handle.cdp.forget_page(&handle.ids.target_id);
         if let Err(WebDriverError::Cancelled) = handle
             .cdp
             .call_browser(
@@ -893,6 +903,7 @@ impl WebDriver {
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.mark_context_dirty();
+        self.clear_resume();
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.config.navigation_timeout;
         let seq_before = handle.cdp.load_seq();
@@ -1753,6 +1764,16 @@ impl PlatformDriver for WebDriver {
 
             let mut handle = self.require_active_handle(cancel).await?;
 
+            if !opts.clear_state
+                && let Some(resume_url) = self.take_resume(&url)
+            {
+                // The restore already made a new context, and `sessionStorage` belongs to its page.
+                return self
+                    .resume_page(&handle, &url, &resume_url, cancel)
+                    .await
+                    .map_err(|err| self.map_active_err(&handle, "launch_app", err));
+            }
+
             if opts.clear_state || opts.stop_app {
                 let _lifecycle = tokio::select! {
                     biased;
@@ -1825,6 +1846,58 @@ impl PlatformDriver for WebDriver {
                 .await
                 .map_err(|err| self.map_active_err(&handle, "clear_state", err))?;
             Ok(())
+        })
+    }
+
+    fn checkpoint_scope<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let handle = self.require_active_handle(cancel).await?;
+            self.browser_scope(&handle, cancel)
+                .await
+                .map(Some)
+                .map_err(|err| self.map_active_err(&handle, "checkpoint_scope", err))
+        })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let url = match validate_loopback_http_url(app_id) {
+                Ok(url) => url,
+                // Its sessions are real ones, which do not belong in a file.
+                Err(_) if validate_http_url(app_id, self.config.allow_remote_url).is_ok() => {
+                    return Err(unsupported("the app is not on this computer"));
+                }
+                Err(err) => return Err(map_web_err("snapshot_app_state", err)),
+            };
+            let handle = self.require_active_handle(cancel).await?;
+            let _lifecycle = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                guard = self.lifecycle.lock() => guard,
+            };
+            self.save_storage_state(&handle, &url, dest, cancel).await
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let checked = validate_loopback_http_url(app_id)
+                .and_then(|url| Ok((url, StorageState::load(src)?)));
+            let (url, state) = checked.map_err(|err| map_web_err("restore_app_state", err))?;
+            self.restore_storage_state(&url, &state, cancel).await
         })
     }
 

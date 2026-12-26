@@ -950,6 +950,16 @@ pub trait PlatformDriver: Send + Sync {
 
     /// Stops `app_id` and copies its persistent app state into the absolute, not-yet-existing
     /// directory `dest`. Only called when [`Self::checkpoint_scope`] returned `Some`.
+    ///
+    /// - If the state of this app cannot be saved, the driver must find out before it touches the app, and
+    ///   return [`DriverError::Unsupported`] for [`DriverCapability::StateCheckpoints`]. Only then the run
+    ///   goes on as if it had no checkpoints. After any other error it fails, because its steps so far
+    ///   must not be repeated.
+    /// - The next [`Self::launch_app`] must find what [`Self::restore_app_state`] would leave behind. If
+    ///   `dest` does not hold everything that the app keeps, the driver restores it here too. The screen
+    ///   check then covers what is missing, instead of the first run that restores the checkpoint.
+    /// - The state can hold sessions, so only the owner may be able to read `dest`, and no error or log may
+    ///   contain any of it.
     fn snapshot_app_state<'a>(
         &'a self,
         _app_id: &'a str,
@@ -965,7 +975,8 @@ pub trait PlatformDriver: Send + Sync {
 
     /// Stops `app_id`, wipes its persistent app state exactly like `clearState`, and copies the
     /// state previously captured by [`Self::snapshot_app_state`] from the absolute directory
-    /// `src` back in place. The app is left stopped.
+    /// `src` back in place. The app is left stopped. It checks `src` before it changes anything, and after
+    /// a later failure it leaves an app without state, never one with a part of it.
     fn restore_app_state<'a>(
         &'a self,
         _app_id: &'a str,

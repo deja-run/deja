@@ -572,8 +572,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub summary: bool,
 
-    /// Opt in to verified app-state checkpoints (iOS): restore a saved post-login state instead
-    /// of replaying a shared clean-launch `runFlow` prefix (also `DEJA_CHECKPOINTS=1`).
+    /// Opt in to verified app-state checkpoints (iOS, Android, Web): restore a saved
+    /// post-login state instead of replaying a shared clean-launch prefix (also `DEJA_CHECKPOINTS=1`).
     #[arg(long)]
     pub checkpoints: bool,
 
