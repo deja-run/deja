@@ -13,7 +13,8 @@ use deja_driver_android::ADB_SOCKET_FILE_PREFIX;
 use deja_flow::{
     ActOutcome, ActPayload, DeviceOrientation, DriverCapability, DriverCrashSignal, DriverError,
     GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, Selector, SwipeParams, UiHierarchy, UiNode,
-    UiPoint, UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
+    UiPoint, UiSize, UnsupportedCapability, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -718,6 +719,8 @@ pub enum DriverOp {
     ClearKeychain,
     /// Resolve the checkpoint scope. Returns [`WireDriverValue::CheckpointScope`].
     CheckpointScope,
+    /// Returns [`WireDriverValue::Viewport`].
+    LastViewport,
     /// `path` is an absolute directory chosen by the caller (the daemon never resolves `DEJA_HOME`).
     SnapshotAppState {
         app_id: String,
@@ -818,6 +821,7 @@ pub enum WireDriverValue {
     ScreenshotHex(String),
     CrashSignal(Option<DriverCrashSignal>),
     CheckpointScope(Option<String>),
+    Viewport(Option<UiSize>),
     Clipboard(Option<String>),
     ActOutcome(ActOutcome),
     WaitSelectorOutcome(Box<WireWaitSelectorOutcome>),
@@ -999,6 +1003,9 @@ pub enum ServerMessage {
         /// The same for the clipboard, location, orientation, and airplane mode ops.
         #[serde(default)]
         device_commands: bool,
+        /// The same for [`DriverOp::LastViewport`].
+        #[serde(default)]
+        last_viewport: bool,
         /// [`deja_flow::PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
         #[serde(default = "default_can_drop_hierarchy_capture")]
         can_drop_hierarchy_capture: bool,
@@ -1256,10 +1263,11 @@ mod tests {
             ServerMessage::LeaseAcquired {
                 checkpoints,
                 device_commands,
+                last_viewport,
                 can_drop_hierarchy_capture,
                 ..
             } => {
-                assert!(!checkpoints && !device_commands);
+                assert!(!checkpoints && !device_commands && !last_viewport);
                 assert!(can_drop_hierarchy_capture);
             }
             other => panic!("unexpected message: {other:?}"),

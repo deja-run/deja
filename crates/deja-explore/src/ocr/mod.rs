@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use deja_core::ObservationSource;
+use deja_core::{ObservationSource, ObservedElement};
 use deja_flow::{
     CancellationToken, DriverError, PlatformDriver, UiHierarchy, UiNode, UiRect, UiSize,
     live_controls, static_texts,
@@ -148,21 +148,45 @@ impl OcrFallback {
         screen: UiSize,
         redact: &(dyn Fn(&str) -> String + Sync),
     ) -> Vec<UiNode> {
-        let mut lines: Vec<(&OcrLine, UiRect)> = frame
+        let mut lines: Vec<(&OcrLine, Option<UiRect>)> = frame
             .lines
             .iter()
-            .filter(|line| line.confidence >= MIN_CONFIDENCE && !line.text.trim().is_empty())
-            .filter_map(|line| Some((line, screen_rect(line, screen)?)))
+            .filter(|line| !line.text.trim().is_empty())
+            .map(|line| (line, screen_rect(line, screen)))
             .collect();
         sort_for_reading(&mut lines);
-        lines.truncate(MAX_LINES);
+        let is_shown = |(line, rect): &(&OcrLine, Option<UiRect>)| {
+            line.confidence >= MIN_CONFIDENCE && rect.is_some()
+        };
 
-        let texts: Vec<&str> = lines.iter().map(|(line, _)| line.text.as_str()).collect();
-        redact_lines(&texts, &self.secrets, redact)
+        // Before any line is dropped: the rest of a secret can be on one that is not shown. Once more
+        // without those, since noise between two parts of a secret would hide that they belong together.
+        let text = |at: &usize| lines[*at].0.text.as_str();
+        let all: Vec<usize> = (0..lines.len()).collect();
+        let shown: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|at| is_shown(&lines[*at]))
+            .collect();
+        let mut hides_secret = vec![false; lines.len()];
+        for group in [&all, &shown] {
+            let texts: Vec<&str> = group.iter().map(text).collect();
+            for (at, hides) in group.iter().zip(lines_with_secrets(&texts, &self.secrets)) {
+                hides_secret[*at] |= hides;
+            }
+        }
+
+        shown
             .into_iter()
-            .zip(lines)
+            .take(MAX_LINES)
+            .filter_map(|at| {
+                Some((
+                    redact_line(text(&at), hides_secret[at], redact),
+                    lines[at].1?,
+                ))
+            })
             .enumerate()
-            .map(|(index, ((label, is_public), (_, frame)))| UiNode {
+            .map(|(index, ((label, is_public), frame))| UiNode {
                 index,
                 observation_source: ObservationSource::Pixels,
                 element_type: OCR_ELEMENT_TYPE.to_string(),
@@ -209,18 +233,15 @@ impl fmt::Display for OcrScreenError {
     }
 }
 
-/// Whether the tree names nothing that a flow could use.
+/// Whether the tree names nothing that a flow could use. A control without an id and a name is nothing.
 pub(crate) fn is_opaque(hierarchy: &UiHierarchy) -> bool {
     let as_is = |text: &str| text.to_string();
-    live_controls(hierarchy, &as_is).is_empty() && static_texts(hierarchy, &as_is).is_empty()
-}
-
-/// Whether `err` means that the tree of this screen cannot be read, rather than that something broke.
-pub(crate) const fn is_tree_unreadable(err: &DriverError) -> bool {
-    matches!(
-        err,
-        DriverError::TreeBusy { .. } | DriverError::Timeout { .. }
-    )
+    let is_unnamed =
+        |control: &ObservedElement| control.id.trim().is_empty() && control.label.trim().is_empty();
+    live_controls(hierarchy, &as_is)
+        .iter()
+        .all(|(control, _)| is_unnamed(control))
+        && static_texts(hierarchy, &as_is).is_empty()
 }
 
 /// The size of the screen in the units of taps.
@@ -268,18 +289,23 @@ fn screen_rect(line: &OcrLine, screen: UiSize) -> Option<UiRect> {
         .then_some(rect)
 }
 
-/// From top to bottom, and from left to right in one row, whose boxes never line up exactly.
-fn sort_for_reading(lines: &mut [(&OcrLine, UiRect)]) {
-    lines.sort_by(|(_, a), (_, b)| a.center().y.total_cmp(&b.center().y));
+/// From top to bottom, and from left to right in one row, whose boxes never line up exactly. Lines
+/// without a usable box come last.
+fn sort_for_reading(lines: &mut [(&OcrLine, Option<UiRect>)]) {
+    let middle = |rect: &Option<UiRect>| rect.map_or(f64::INFINITY, |rect| rect.center().y);
+    let left = |rect: &Option<UiRect>| rect.map_or(f64::INFINITY, |rect| rect.x);
+    lines.sort_by(|(_, a), (_, b)| middle(a).total_cmp(&middle(b)));
     let mut start = 0;
     while start < lines.len() {
-        let bottom = lines[start].1.bottom();
+        let Some(first) = lines[start].1 else {
+            break;
+        };
         let len = lines[start..]
             .iter()
-            .take_while(|(_, rect)| rect.center().y < bottom)
+            .take_while(|(_, rect)| middle(rect) < first.bottom())
             .count()
             .max(1);
-        lines[start..start + len].sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x));
+        lines[start..start + len].sort_by(|(_, a), (_, b)| left(a).total_cmp(&left(b)));
         start += len;
     }
 }
@@ -299,14 +325,9 @@ fn fold(ch: char) -> Option<char> {
     }
 }
 
-/// Redacts `texts`, which are in reading order, and tells which of them held no secret.
-///
-/// On top of `redact` this finds secrets that OCR misread, spaced out, or split over several lines.
-fn redact_lines(
-    texts: &[&str],
-    secrets: &BTreeSet<String>,
-    redact: &dyn Fn(&str) -> String,
-) -> Vec<(String, bool)> {
+/// Which of `texts`, in reading order, hold a part of a secret that OCR misread, spaced out, or split
+/// over several lines.
+fn lines_with_secrets(texts: &[&str], secrets: &BTreeSet<String>) -> Vec<bool> {
     // Everything as one folded text, with the line of each character.
     let (folded, line_of): (Vec<char>, Vec<usize>) = texts
         .iter()
@@ -326,21 +347,20 @@ fn redact_lines(
             }
         }
     }
-    texts
-        .iter()
-        .zip(hides_secret)
-        .map(|(text, hides_secret)| {
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let shown = redact(&redact(&line));
-            // What is still secret without the spaces was spaced out by OCR.
-            let packed: String = shown.split_whitespace().collect();
-            if hides_secret || redact(&packed) != packed {
-                return (MASK.to_string(), false);
-            }
-            let is_public = shown == line;
-            (shown, is_public)
-        })
-        .collect()
+    hides_secret
+}
+
+/// `text` as it may be shown, and whether it held no secret at all.
+fn redact_line(text: &str, hides_secret: bool, redact: &dyn Fn(&str) -> String) -> (String, bool) {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = redact(&redact(&line));
+    // What is still secret without the spaces was spaced out by OCR.
+    let packed: String = shown.split_whitespace().collect();
+    if hides_secret || redact(&packed) != packed {
+        return (MASK.to_string(), false);
+    }
+    let is_public = shown == line;
+    (shown, is_public)
 }
 
 /// The place of `rect` for a `point` of a flow, in whole numbers, as Maestro wants them.
@@ -493,6 +513,67 @@ mod tests {
                 "pixels"
             );
         }
+    }
+
+    #[test]
+    fn a_secret_that_continues_on_a_dropped_line_stays_hidden() {
+        let fallback = OcrFallback::new(Arc::new(Nothing), ["hunter2-zoo"]);
+        let screen = UiSize::new(100.0, 100.0);
+        let shown = |lines: Vec<OcrLine>| -> Vec<String> {
+            let frame = OcrFrame {
+                width: 100,
+                height: 100,
+                lines,
+            };
+            let nodes = fallback.nodes(&frame, screen, &|text: &str| text.to_string());
+            nodes.into_iter().map(|node| node.label).collect()
+        };
+        let kept = || line("code hunter2", 0.1, 0.6, 0.5, 0.1);
+        let rest = || line("-zoo", 0.1, 0.5, 0.5, 0.1);
+        let unsure = |line: OcrLine| OcrLine {
+            confidence: 0.1,
+            ..line
+        };
+        assert_eq!(shown(vec![kept(), unsure(rest())]), [MASK]);
+        assert_eq!(shown(vec![unsure(kept()), rest()]), [MASK]);
+        // Without a usable box.
+        let outside = OcrLine { x: 2.0, ..rest() };
+        assert_eq!(shown(vec![kept(), outside]), [MASK]);
+        // Noise between the parts, which is not shown either.
+        let noise = unsure(line("x", 0.1, 0.55, 0.5, 0.02));
+        assert_eq!(shown(vec![kept(), noise, rest()]), [MASK, MASK]);
+        // Behind the last line that is shown.
+        let mut many: Vec<OcrLine> = (0..MAX_LINES)
+            .map(|nth| line("row", 0.1, 0.99 - nth as f64 * 0.004, 0.5, 0.001))
+            .collect();
+        many[MAX_LINES - 1].text = "hunter2".to_string();
+        many.push(line("-zoo", 0.1, 0.01, 0.5, 0.001));
+        let texts = shown(many);
+        assert_eq!(texts.len(), MAX_LINES);
+        assert_eq!(texts[MAX_LINES - 1], MASK);
+        assert_eq!(texts[0], "row");
+    }
+
+    #[test]
+    fn a_tree_with_only_unnamed_controls_is_opaque() {
+        let tree = |identifier: &str, label: &str| UiHierarchy {
+            viewport: Some(UiSize::new(100.0, 100.0)),
+            nodes: vec![UiNode {
+                element_type: "Button".to_string(),
+                identifier: identifier.to_string(),
+                label: label.to_string(),
+                enabled: true,
+                hittable: true,
+                is_on_screen: true,
+                frame: UiRect::new(0.0, 0.0, 100.0, 100.0),
+                ..UiNode::default()
+            }],
+            ..UiHierarchy::default()
+        };
+        assert!(is_opaque(&UiHierarchy::default()));
+        assert!(is_opaque(&tree("", " ")));
+        assert!(!is_opaque(&tree("play", "")));
+        assert!(!is_opaque(&tree("", "Play")));
     }
 
     #[test]

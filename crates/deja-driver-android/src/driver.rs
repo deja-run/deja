@@ -1089,7 +1089,10 @@ impl AndroidDriver {
                 } = err
                 {
                     rpc_guard.disarm();
-                    self.record_tree_busy(handle, TreeBusyKind::Refused, operation, body)?;
+                    // An input or the clipboard can meet a busy agent too, which says nothing about the tree.
+                    if is_tree_capture(operation) {
+                        self.record_tree_busy(handle, TreeBusyKind::Refused, operation, body)?;
+                    }
                 }
                 let timed_out = is_reqwest_timeout_error(&err);
                 if is_dead_session_error(&err) || timed_out {
@@ -1133,7 +1136,34 @@ impl AndroidDriver {
         req: &WaitSelectorRequest,
         cancel: &CancellationToken,
     ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
-        self.admit_tree_capture("wait_for_selector")?;
+        let started = Instant::now();
+        let probe = match self.admit_tree_capture("wait_for_selector")? {
+            TreeAccess::Normal => return self.server_wait_once(req, None, cancel).await,
+            TreeAccess::Probe => self.tree_busy.config().probe_timeout,
+        };
+        let mut first = req.clone();
+        first.timeout = req.timeout.min(probe_wait(probe));
+        let mut outcome = self.server_wait_once(&first, Some(probe), cancel).await?;
+        let remaining = req.timeout.saturating_sub(started.elapsed());
+        if outcome.matched || first.timeout == req.timeout || remaining.is_zero() {
+            return Ok(outcome);
+        }
+        // The tree is readable again, so the element gets the rest of its time.
+        let polls = outcome.polls;
+        first.timeout = remaining;
+        outcome = self.server_wait_once(&first, None, cancel).await?;
+        outcome.polls = outcome.polls.saturating_add(polls);
+        outcome.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(outcome)
+    }
+
+    /// One `/waitForSelector` request, which must be answered within `limit`.
+    async fn server_wait_once(
+        &self,
+        req: &WaitSelectorRequest,
+        limit: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<WaitSelectorOutcome, DriverError> {
         let handle = self.get_handle_or_start(cancel).await?;
         let timeout_ms = u64::try_from(req.timeout.as_millis()).unwrap_or(60_000);
         let wire_req = WaitForSelectorRequest {
@@ -1158,6 +1188,7 @@ impl AndroidDriver {
                 .request_timeout
                 .min(ZERO_TIMEOUT_SINGLE_PROBE_CAP)
         };
+        let rpc_timeout = limit.map_or(rpc_timeout, |limit| rpc_timeout.min(limit));
 
         let resp = self
             .call_agent_with_timeout(
@@ -2566,6 +2597,12 @@ fn is_input(operation: &str) -> bool {
     !is_tree_capture(operation) && !READS_ONLY.iter().any(|name| operation.starts_with(name))
 }
 
+/// How long the agent may wait when it has to answer within `limit`. The rest is for the answer: a healthy
+/// screen without the element must not look like a busy one.
+fn probe_wait(limit: Duration) -> Duration {
+    limit.saturating_sub(Duration::from_millis(SERVER_WAIT_GRACE_MS).min(limit / 2))
+}
+
 fn is_dead_session_error(err: &AndroidDriverError) -> bool {
     match err {
         AndroidDriverError::Http { source, .. } => !source.is_timeout(),
@@ -3502,6 +3539,110 @@ esac
         assert!(started.elapsed() < Duration::from_millis(300));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_that_is_not_asked_for_the_tree_never_opens_the_breaker() {
+        let (port, server) = spawn_mock_agent(|_method, path, _body| match path.as_str() {
+            "/health" => (200, json!({"status": "ok"}).to_string()),
+            _ => (409, json!({"error": "agent busy"}).to_string()),
+        })
+        .await;
+        let mut cfg = AndroidDriverConfig::new("emulator-5554");
+        cfg.tree_busy.threshold = 2;
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+        let cancel = CancellationToken::new();
+        let handle = drv.get_handle_or_start(&cancel).await.unwrap();
+        for operation in ["tap_point", "get_clipboard", "set_clipboard", "launch_app"] {
+            for _ in 0..3 {
+                let busy = async {
+                    Err::<(), _>(super::AndroidDriverError::AgentHttpStatus {
+                        status: 409,
+                        endpoint: "/act".to_string(),
+                        body: "agent busy".to_string(),
+                    })
+                };
+                let err = drv
+                    .call_agent_with_timeout(&handle, operation, busy, None, &cancel)
+                    .await
+                    .unwrap_err();
+                let is_transient = matches!(
+                    err,
+                    DriverError::Transport {
+                        transient: true,
+                        ..
+                    }
+                );
+                assert!(is_transient, "{operation}: {err:?}");
+            }
+        }
+        assert!(!drv.session_needs_quiesce());
+        // None of them counted: the first capture is still below the threshold.
+        let look = || drv.hierarchy("com.example.app", false, None, &cancel);
+        assert!(matches!(look().await, Err(DriverError::Transport { .. })));
+        assert!(matches!(look().await, Err(DriverError::TreeBusy { .. })));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_probe_of_a_server_side_wait_is_short_and_the_wait_goes_on_if_it_succeeds() {
+        let asked = Arc::new(super::StdMutex::new(Vec::new()));
+        let asked_in = Arc::clone(&asked);
+        let (port, server) = spawn_mock_agent(move |_method, path, body| {
+            if path != "/waitForSelector" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let wait_ms = body["timeoutMs"].as_u64().unwrap();
+            asked_in.lock().unwrap().push(wait_ms);
+            // The element comes only after the time of the probe.
+            let answer = json!({
+                "matched": wait_ms > 400, "elapsedMs": 1, "polls": 2,
+                "hierarchyHash": "0123456789abcdef", "visibleSample": [],
+            });
+            (200, answer.to_string())
+        })
+        .await;
+        // Accepts and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let req = WaitSelectorRequest::visible(
+            "com.example.app",
+            Selector::by_text("Play"),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let driver = |port| {
+            let mut cfg = AndroidDriverConfig::new("emulator-5554");
+            cfg.tree_busy.threshold = 1;
+            cfg.tree_busy.cooldown = Duration::ZERO;
+            cfg.tree_busy.probe_timeout = Duration::from_millis(400);
+            let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+            let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+            assert!(
+                drv.tree_busy
+                    .record_busy(super::TreeBusyKind::Refused)
+                    .is_some()
+            );
+            drv
+        };
+
+        let outcome = driver(port).wait_for_selector(&req, &cancel).await.unwrap();
+        assert!(outcome.matched);
+        assert_eq!(outcome.polls, 4);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0] < 400 && asked[1] > 9_000, "{asked:?}");
+
+        let started = std::time::Instant::now();
+        let err = driver(silent_port)
+            .wait_for_selector(&req, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
         server.abort();
     }
 

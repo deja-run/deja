@@ -304,6 +304,13 @@ impl PlatformDriver for DaemonMockDriver {
         })
     }
 
+    fn last_viewport<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async move { Ok(Some(UiSize::new(390.0, 844.0))) })
+    }
+
     fn checkpoint_scope<'a>(
         &'a self,
         _cancel: &'a CancellationToken,
@@ -1951,6 +1958,10 @@ async fn dropped_hierarchy_future_sends_cancel_rpc_without_corrupting_framing_an
     driver.kill_app(&ctx.app_id, &cancel).await.unwrap();
     driver.clear_state(&ctx.app_id, &cancel).await.unwrap();
     driver.clear_keychain(&cancel).await.unwrap();
+    assert_eq!(
+        driver.last_viewport(&cancel).await.unwrap(),
+        Some(UiSize::new(390.0, 844.0))
+    );
     assert_eq!(
         driver.checkpoint_scope(&cancel).await.unwrap().as_deref(),
         Some("mock:scope")

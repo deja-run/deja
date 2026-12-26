@@ -16,7 +16,7 @@ use deja_core::{
 };
 use deja_flow::{
     CancellationToken, ClassificationInput, DriverCapability, DriverError, FailureClassifier,
-    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver, StepFailureKind,
+    FlowExecutionConfig, FlowExecutionOutcome, FlowExecutor, PlatformDriver,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -304,10 +304,14 @@ impl Run {
         !is_masked(text) && self.redact(text) == text
     }
 
-    /// Whether the step failed because the accessibility tree could not be read.
-    fn is_tree_busy(&self) -> bool {
-        let step = self.outcome.failed_step.as_ref();
-        step.is_some_and(|step| step.kind == StepFailureKind::TreeBusy)
+    /// Whether the step failed because the accessibility tree could not be read. A flow that ran out of
+    /// time and an app that crashed are something else.
+    fn is_tree_unreadable(&self) -> bool {
+        self.outcome.tree_was_unreadable
+            && matches!(
+                self.category(),
+                Some(FailureCategory::Runner | FailureCategory::Timeout)
+            )
     }
 
     fn message(&self) -> String {
@@ -359,7 +363,7 @@ impl Healer<'_> {
         let refusal = match category {
             Some(FailureCategory::Selector | FailureCategory::Navigation) => None,
             // The step may be fine but for a screen that only pixels can tell something about.
-            _ if self.request.ocr.is_some() && baseline.is_tree_busy() => None,
+            _ if self.request.ocr.is_some() && baseline.is_tree_unreadable() => None,
             Some(FailureCategory::ProductAssertion) => {
                 Some("an assertion failed; fix the app, not the flow")
             }
@@ -600,11 +604,16 @@ impl Healer<'_> {
     async fn elements_from_pixels(&mut self, failed: &Run) -> Option<Vec<CandidateElement>> {
         let ocr = self.request.ocr?;
         let tree = failed.outcome.last_hierarchy.as_ref();
-        let is_busy = failed.is_tree_busy();
+        let is_busy = failed.is_tree_unreadable();
         if !is_busy && tree.is_some_and(|tree| !is_opaque(tree)) {
             return None;
         }
-        let viewport = tree.and_then(|tree| tree.viewport);
+        let mut viewport = tree.and_then(|tree| tree.viewport);
+        if viewport.is_none_or(|size| !size.is_positive()) {
+            // The first step after a launch has not seen a tree yet, but the launch has.
+            let driver = self.request.driver;
+            viewport = driver.last_viewport(self.cancel).await.unwrap_or(None);
+        }
         let redact = |text: &str| failed.redact(text);
         let app_id = self.request.app_id;
         let pixels = ocr

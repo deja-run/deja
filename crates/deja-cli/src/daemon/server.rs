@@ -519,6 +519,7 @@ async fn handle_connection(
                                             warm_hit: acquired.warm_hit(),
                                             checkpoints: true,
                                             device_commands: true,
+                                            last_viewport: true,
                                             can_drop_hierarchy_capture: driver
                                                 .can_drop_hierarchy_capture(),
                                         };
@@ -746,6 +747,10 @@ async fn dispatch_driver_op(
             .checkpoint_scope(&cancel)
             .await
             .map(WireDriverValue::CheckpointScope),
+        DriverOp::LastViewport => driver
+            .last_viewport(&cancel)
+            .await
+            .map(WireDriverValue::Viewport),
         DriverOp::SnapshotAppState { app_id, path } => match absolute_checkpoint_path(&path) {
             Ok(dest) => driver
                 .snapshot_app_state(&app_id, &dest, &cancel)

@@ -589,6 +589,10 @@ pub struct FlowExecutionOutcome {
     /// outcome; callers must redact it before saving it.
     #[serde(skip)]
     pub last_hierarchy: Option<UiHierarchy>,
+    /// Whether the failing step failed because the accessibility tree could not be read in time, as
+    /// opposed to a flow that ran out of time. See [`DriverError::is_unreadable_tree`].
+    #[serde(skip)]
+    pub tree_was_unreadable: bool,
     /// What [`FlowExecutionConfig::audit`] found. Redacted with the secrets known at that time.
     #[serde(skip)]
     pub audit: SnapshotAudit,
@@ -678,6 +682,8 @@ struct RuntimeState {
     call_stack: Vec<PathBuf>,
     last_hierarchy: Option<UiHierarchy>,
     last_hierarchy_is_fresh: bool,
+    /// `step_counter` when the last look at the tree failed with [`DriverError::is_unreadable_tree`].
+    unreadable_tree_at: Option<usize>,
     screenshots: Vec<PathBuf>,
     created_strict_screenshot_dir: bool,
     hook_errors: Vec<String>,
@@ -706,6 +712,12 @@ impl RuntimeState {
         self.last_hierarchy
             .as_ref()
             .filter(|h| self.last_hierarchy_is_fresh && !h.truncated && !h.unchanged)
+    }
+
+    /// Remembers whether the tree could be read, for the outcome of the current step.
+    fn note_capture<T>(&mut self, captured: &Result<T, DriverError>) {
+        let is_unreadable = matches!(captured, Err(err) if err.is_unreadable_tree());
+        self.unreadable_tree_at = is_unreadable.then_some(self.step_counter);
     }
 
     fn record_action_start(&mut self) {
@@ -1102,6 +1114,7 @@ impl FlowExecutor {
             call_stack: root_file.into_iter().collect(),
             last_hierarchy: None,
             last_hierarchy_is_fresh: false,
+            unreadable_tree_at: None,
             screenshots: Vec::new(),
             created_strict_screenshot_dir: false,
             hook_errors: Vec::new(),
@@ -1243,6 +1256,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context,
                     last_hierarchy: None,
+                    tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
                 }
@@ -1282,6 +1296,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
                 }
@@ -1291,6 +1306,10 @@ impl FlowExecutor {
                     failed_step.kind = StepFailureKind::Timeout;
                     failed_step.message = "flow exceeded configured timeout".to_string();
                 }
+
+                let tree_was_unreadable = !did_time_out
+                    && !child_cancel.is_cancelled()
+                    && state.unreadable_tree_at == Some(failed_step.step_index.saturating_add(1));
 
                 // Check OS/driver crash signal for the exact app targeted by the failing step
                 // (e.g. a child subflow's `appId` or an explicit `launchApp` override) before
@@ -1386,6 +1405,7 @@ impl FlowExecutor {
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
+                    tree_was_unreadable,
                     audit,
                     final_screenshot: state.final_screenshot,
                 }
@@ -1442,6 +1462,7 @@ impl FlowExecutor {
             checkpoint: None,
             final_visible_context: None,
             last_hierarchy: None,
+            tree_was_unreadable: false,
             audit: SnapshotAudit::default(),
             final_screenshot: None,
         }
@@ -4413,16 +4434,18 @@ impl FlowExecutor {
 
         // Regex, relational, indexed, state-filtered, and hittable-required selectors ALWAYS
         // execute locally.
-        let outcome = if driver
+        let waited = if driver
             .capabilities()
             .supports(DriverCapability::ServerSideWait)
             && !require_hittable
             && selector.is_simple_literal_for_server_wait()
         {
-            driver.wait_for_selector(&req, cancel).await?
+            driver.wait_for_selector(&req, cancel).await
         } else {
-            selector::wait_local(driver, &req, cancel).await?
+            selector::wait_local(driver, &req, cancel).await
         };
+        state.note_capture(&waited);
+        let outcome = waited?;
 
         if let Some(ref h) = outcome.hierarchy
             && !h.unchanged
@@ -4475,14 +4498,16 @@ impl FlowExecutor {
         } else {
             None
         };
-        let resp = driver
+        let captured = driver
             .hierarchy(
                 app_id,
                 self.config.include_system_ui,
                 known_hash.as_deref(),
                 cancel,
             )
-            .await?;
+            .await;
+        state.note_capture(&captured);
+        let resp = captured?;
 
         if resp.unchanged {
             if let Some(ref cached) = state.last_hierarchy {
@@ -4492,9 +4517,11 @@ impl FlowExecutor {
                 return Ok(merged);
             }
             // No cached nodes yet; re-fetch uncached.
-            let fresh = driver
+            let captured = driver
                 .hierarchy(app_id, self.config.include_system_ui, None, cancel)
-                .await?;
+                .await;
+            state.note_capture(&captured);
+            let fresh = captured?;
             if !fresh.unchanged {
                 state.last_hierarchy_is_fresh = !fresh.truncated;
                 state.last_hierarchy = Some(fresh.clone());

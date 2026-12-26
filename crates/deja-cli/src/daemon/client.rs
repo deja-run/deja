@@ -12,8 +12,9 @@ use deja_core::{provider_key_redactor, redact_combined};
 use deja_flow::{
     ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
     DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
-    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint, UnsupportedCapability,
-    VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context_for_target,
+    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint, UiSize,
+    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
+    build_visible_context_for_target,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -464,6 +465,7 @@ impl DaemonClient {
                 warm_hit,
                 checkpoints,
                 device_commands,
+                last_viewport,
                 can_drop_hierarchy_capture,
             } => Ok((
                 lease_id,
@@ -474,6 +476,7 @@ impl DaemonClient {
                 DaemonFeatures {
                     checkpoints,
                     device_commands,
+                    last_viewport,
                     can_drop_hierarchy_capture,
                 },
             )),
@@ -619,6 +622,7 @@ pub struct DaemonFeatures {
     /// Op groups that the daemon can decode. Any other op would make it close the connection.
     pub checkpoints: bool,
     pub device_commands: bool,
+    pub last_viewport: bool,
     /// [`PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
     pub can_drop_hierarchy_capture: bool,
 }
@@ -628,6 +632,7 @@ impl Default for DaemonFeatures {
         Self {
             checkpoints: false,
             device_commands: false,
+            last_viewport: false,
             can_drop_hierarchy_capture: true,
         }
     }
@@ -1156,6 +1161,26 @@ impl PlatformDriver for DaemonDriver {
                 other => Err(DriverError::Transport {
                     operation: "take_screenshot".to_string(),
                     detail: format!("unexpected daemon RPC payload for take_screenshot: {other:?}"),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
+    fn last_viewport<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async move {
+            // An older daemon would close the connection on an op it cannot decode.
+            if !self.features.last_viewport {
+                return Ok(None);
+            }
+            match self.client.call_rpc(DriverOp::LastViewport, cancel).await? {
+                WireDriverValue::Viewport(size) => Ok(size),
+                other => Err(DriverError::Transport {
+                    operation: "last_viewport".to_string(),
+                    detail: format!("unexpected daemon RPC payload for last_viewport: {other:?}"),
                     transient: false,
                 }),
             }

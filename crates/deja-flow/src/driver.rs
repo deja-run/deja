@@ -778,6 +778,29 @@ pub enum DriverError {
     Io(#[from] std::io::Error),
 }
 
+impl DriverError {
+    /// For an error of [`PlatformDriver::hierarchy`] or [`PlatformDriver::wait_for_selector`]: whether the
+    /// tree of the screen could not be read, rather than that the device or the session is broken.
+    #[must_use]
+    pub fn is_unreadable_tree(&self) -> bool {
+        let is_capture = |operation: &str| matches!(operation, "hierarchy" | "wait_for_selector");
+        match self {
+            Self::TreeBusy { .. } => true,
+            // The web driver names the browser command. Starting a session has other names everywhere.
+            Self::Timeout { operation, .. } => {
+                is_capture(operation) || operation.starts_with("cdp:")
+            }
+            // Busy, or no answer before the deadline of a wait.
+            Self::Transport {
+                operation,
+                transient: true,
+                ..
+            } => is_capture(operation),
+            _ => false,
+        }
+    }
+}
+
 /// A valid position on Earth, in degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GeoPoint {
@@ -923,6 +946,16 @@ pub trait PlatformDriver: Send + Sync {
     /// releasing a client lease when [`Self::needs_idle_reuse_prep`] returns `true`.
     fn prepare_idle_reuse<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Size of the app's screen in the units of taps, from the last tree that this driver read, also while
+    /// it launched the app. Asks nothing of the device, so it answers while the tree is unreadable.
+    /// `None` if the driver does not keep it.
+    fn last_viewport<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Stable identity of the device/runtime this driver targets for app-state checkpoints
@@ -1261,6 +1294,33 @@ pub trait PlatformDriver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_capture_is_an_unreadable_tree() {
+        let timeout = |operation: &str| DriverError::Timeout {
+            operation: operation.to_string(),
+            elapsed_ms: 1,
+            detail: String::new(),
+        };
+        let transport = |operation: &str, transient| DriverError::Transport {
+            operation: operation.to_string(),
+            detail: String::new(),
+            transient,
+        };
+        for (err, expected) in [
+            (timeout("hierarchy"), true),
+            (timeout("wait_for_selector"), true),
+            (timeout("cdp:Runtime.evaluate"), true),
+            (timeout("ensure_booted"), false),
+            (timeout("tap_point"), false),
+            (transport("wait_for_selector", true), true),
+            (transport("wait_for_selector", false), false),
+            (transport("tap_point", true), false),
+            (DriverError::Cancelled, false),
+        ] {
+            assert_eq!(err.is_unreadable_tree(), expected, "{err:?}");
+        }
+    }
 
     #[test]
     fn nodes_say_where_they_were_read_and_old_snapshots_still_load() {

@@ -263,7 +263,7 @@ pub fn propose_deterministic_selector_patch_with(
     );
     let (new_id, new_text) = if replacement.source.is_pixels() {
         // Replay never matches text from pixels, so only the place can be written.
-        let point = point_repair(step, &target, replacement).map_err(&unsupported)?;
+        let point = point_repair(step, &target, replacement).map_err(unsupported)?;
         (Some(point.clone()), Some(point))
     } else {
         (new_id, new_text)

@@ -17,7 +17,7 @@ use deja_explore::{
     ReceiptManifest, ResolvedFlow, apply_heal, check_added_forbidden_values, check_receipt,
     heal_flow, is_healed_closure, manifest_index, manifest_sha256, resolve_flow, stored_closure,
 };
-use deja_flow::{CancellationToken, DriverCrashSignal, FlowExecutionConfig};
+use deja_flow::{CancellationToken, DriverCrashSignal, DriverError, FlowExecutionConfig, UiSize};
 use deja_store::{
     ConsumerFlows, ConsumerFlowsOptions, ManifestSnapshot, PersistVerifiedCandidateOptions,
     RecordValidationInput, SqliteStoreOptions, SqliteWalkStore,
@@ -80,6 +80,7 @@ struct Options<'a> {
     limits: HealLimits,
     forbidden: Option<&'a str>,
     ocr: Option<&'a OcrFallback>,
+    flow_timeout: Option<Duration>,
 }
 
 async fn heal(ws: &Workspace, app: &App, options: Options<'_>) -> HealReport {
@@ -98,6 +99,9 @@ async fn heal_closure(
         config.app_id_override = Some(APP.to_string());
         config.default_step_timeout = Duration::from_millis(60);
         config.tap_settle_timeout = Duration::ZERO;
+        if options.flow_timeout.is_some() {
+            config.flow_timeout = options.flow_timeout;
+        }
         config
     };
     let forbidden = options.forbidden.map(str::to_string);
@@ -1129,4 +1133,94 @@ async fn ocr_is_not_used_where_the_tree_has_names() {
     let report = heal(&ws, &app, options).await;
     assert_eq!(report.status, HealStatus::Healed, "{report:?}");
     assert_eq!(app.count("screenshot"), 0);
+}
+
+fn timed_out(operation: &str) -> DriverError {
+    DriverError::Timeout {
+        operation: operation.to_string(),
+        elapsed_ms: 5,
+        detail: "no answer".to_string(),
+    }
+}
+
+/// The tree of the first screen after the launch cannot be read, so only the launch knows its size.
+#[tokio::test]
+async fn heals_the_first_step_of_an_ios_flow_on_a_screen_with_an_unreadable_tree() {
+    let ws = Workspace::with_flow("unreadable", FLOW);
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let app = |error: fn() -> DriverError| {
+        let mut app = App::renamed();
+        app.canvas = Some((0, Vec::new()));
+        app.canvas_error = Some(error);
+        app.launch_viewport = Some(UiSize::new(390.0, 844.0));
+        app
+    };
+    let with_ocr = || Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let busy: fn() -> DriverError = || DriverError::TreeBusy {
+        operation: "hierarchy".to_string(),
+        consecutive: 5,
+        retry_after_ms: 5000,
+        detail: "never idle".to_string(),
+    };
+    let overrun: fn() -> DriverError = || DriverError::Transport {
+        operation: "wait_for_selector".to_string(),
+        detail: "exceeded local deadline".to_string(),
+        transient: true,
+    };
+    for error in [busy, || timed_out("hierarchy"), overrun] {
+        let report = heal(&ws, &app(error), with_ocr()).await;
+        assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+        let diff = &report.diff.as_ref().unwrap().contents;
+        assert!(diff.contains("point: \"120,122\""), "{diff}");
+
+        // Without the opt-in, nothing changes.
+        let report = heal(&ws, &app(error), Options::default()).await;
+        assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    }
+
+    let mut unknown_size = app(busy);
+    unknown_size.launch_viewport = None;
+    let report = heal(&ws, &unknown_size, with_ocr()).await;
+    assert_eq!(report.status, HealStatus::NoCandidate, "{report:?}");
+    let notes = report.notes.join("\n");
+    assert!(notes.contains("size of its screen"), "{notes}");
+
+    // Only the tree of the screen has a second source.
+    let not_the_tree = app(|| timed_out("ensure_booted"));
+    let report = heal(&ws, &not_the_tree, with_ocr()).await;
+    assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    assert_eq!(not_the_tree.count("screenshot"), 0);
+
+    // The flow ran out of time while the tree could not be read.
+    let slow = app(overrun);
+    let options = Options {
+        flow_timeout: Some(Duration::from_millis(20)),
+        ..with_ocr()
+    };
+    let report = heal(&ws, &slow, options).await;
+    assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+    assert_eq!(report.category, Some(FailureCategory::Timeout));
+    assert_eq!(slow.count("screenshot"), 0);
+}
+
+#[tokio::test]
+async fn heals_a_canvas_with_an_unnamed_control() {
+    let ws = Workspace::with_flow("unnamed-control", FLOW);
+    let mut app = App::new(
+        vec![vec![("save", "Save note")], vec![("done", "Saved")]],
+        vec![(0, "Save note", 1)],
+    );
+    app.canvas = Some((0, Vec::new()));
+    app.canvas_has_unnamed_control = true;
+    let ocr = OcrFallback::new(Arc::new(FakeOcr), [""; 0]);
+    let options = Options {
+        ocr: Some(&ocr),
+        ..Options::default()
+    };
+    let report = heal(&ws, &app, options).await;
+    assert_eq!(report.status, HealStatus::Healed, "{report:?}");
+    assert!(report.diff.unwrap().contents.contains("point: "));
 }

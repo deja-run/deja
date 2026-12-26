@@ -23,9 +23,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
 
-use crate::ocr::{
-    OcrError, OcrFallback, OcrScreenError, is_opaque, is_tree_unreadable, point_spec,
-};
+use crate::ocr::{OcrError, OcrFallback, OcrScreenError, is_opaque, point_spec};
 use crate::{ChooseContext, Chooser, ChooserError, ExploreAction, HistoryEntry};
 
 pub const DEFAULT_MAX_STEPS: usize = 15;
@@ -632,7 +630,7 @@ impl Explorer<'_> {
                 Err(DriverError::Transport {
                     transient: true, ..
                 }) if !is_last_poll => continue,
-                Err(err) if has_ocr && is_tree_unreadable(&err) => {
+                Err(err) if has_ocr && err.is_unreadable_tree() => {
                     debug!(error = %self.redact(&err.to_string()), "reading the screenshot instead");
                     pixel_reads += 1;
                     (self.read_pixels().await?, false)
@@ -657,7 +655,10 @@ impl Explorer<'_> {
     }
 
     /// What the screenshot says, redacted. Only call it with [`ExploreOptions::ocr`].
-    async fn read_pixels(&self) -> Result<UiHierarchy, ExploreError> {
+    async fn read_pixels(&mut self) -> Result<UiHierarchy, ExploreError> {
+        if self.viewport.is_none() {
+            self.viewport = self.driver.last_viewport(self.cancel).await.unwrap_or(None);
+        }
         let Some(ocr) = &self.options.ocr else {
             return Ok(UiHierarchy::default());
         };

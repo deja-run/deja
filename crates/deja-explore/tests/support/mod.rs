@@ -31,6 +31,12 @@ pub struct App {
     pub crash: Option<DriverCrashSignal>,
     /// A screen that the accessibility tree says nothing about, and its screenshot.
     pub canvas: Option<(usize, Vec<u8>)>,
+    /// What reading the tree of the `canvas` screen fails with. `None` gives an empty tree.
+    pub canvas_error: Option<fn() -> DriverError>,
+    /// The tree of the `canvas` screen has one button without an id and a name.
+    pub canvas_has_unnamed_control: bool,
+    /// The size of the screen that the driver knows from launching the app.
+    pub launch_viewport: Option<UiSize>,
     /// `None` when the device cannot save app states.
     pub saved_states: Option<SavedStates>,
     /// The next separate keychain reset fails, and the clean launch after it opens an app that ignores
@@ -58,6 +64,9 @@ impl App {
             links,
             crash: None,
             canvas: None,
+            canvas_error: None,
+            canvas_has_unnamed_control: false,
+            launch_viewport: None,
             saved_states: None,
             hiccup: Arc::default(),
             ignores_next_taps: Arc::default(),
@@ -164,14 +173,21 @@ impl PlatformDriver for App {
         Box::pin(async move {
             let screen = *self.screen.lock().unwrap();
             let is_canvas = self.canvas.as_ref().is_some_and(|(at, _)| *at == screen);
-            let nodes = self.screens[screen]
+            if is_canvas && let Some(error) = self.canvas_error {
+                return Err(error());
+            }
+            let shown: &[(&str, &str)] = match (is_canvas, self.canvas_has_unnamed_control) {
+                (false, _) => &self.screens[screen],
+                (true, true) => &[("", "")],
+                (true, false) => &[],
+            };
+            let nodes = shown
                 .iter()
-                .filter(|_| !is_canvas)
                 .enumerate()
                 .map(|(i, (id, label))| UiNode {
                     index: i,
                     source: "app".to_string(),
-                    element_type: if id.is_empty() {
+                    element_type: if id.is_empty() && !is_canvas {
                         "StaticText"
                     } else {
                         "Button"
@@ -273,6 +289,9 @@ impl PlatformDriver for App {
     }
     fn back<'a>(&'a self, _: &'a str, _: &'a CancellationToken) -> DriverFuture<'a, ()> {
         self.act("back")
+    }
+    fn last_viewport<'a>(&'a self, _: &'a CancellationToken) -> DriverFuture<'a, Option<UiSize>> {
+        Box::pin(async { Ok(self.launch_viewport) })
     }
     /// Only asked by a run that may use checkpoints.
     fn checkpoint_scope<'a>(
