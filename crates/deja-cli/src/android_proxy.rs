@@ -37,7 +37,7 @@ pub struct AdbDevice {
 }
 
 impl AdbDevice {
-    fn run(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<String, String> {
         let shown = format!("`adb {}`", args.join(" "));
         let mut command = Command::new(&self.adb);
         command
@@ -95,12 +95,12 @@ impl AdbDevice {
         Err(format!("{shown} failed: {stderr}"))
     }
 
-    fn setting(&self, name: &str) -> Result<Option<String>, String> {
+    pub(crate) fn setting(&self, name: &str) -> Result<Option<String>, String> {
         let value = self.run(&["shell", "settings", "get", "global", name])?;
         Ok(Some(value).filter(|value| !value.is_empty() && value != "null"))
     }
 
-    fn put_setting(&self, name: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn put_setting(&self, name: &str, value: &str) -> Result<(), String> {
         let value = shell_quote(value);
         self.run(&["shell", "settings", "put", "global", name, &value])
             .map(drop)
@@ -126,7 +126,7 @@ impl AdbDevice {
         }
     }
 
-    fn delete_setting(&self, name: &str) -> Result<(), String> {
+    pub(crate) fn delete_setting(&self, name: &str) -> Result<(), String> {
         self.run(&["shell", "settings", "delete", "global", name])
             .map(drop)
     }

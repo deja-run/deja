@@ -16,8 +16,9 @@ use deja_cli::{CliDeps, run_cli_from_args};
 use deja_core::{DEFAULT_FLOW_SCHEMA_VERSION, WalkIdentity};
 use deja_driver_ios::Appearance;
 use deja_flow::{
-    DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture, KeyPress, LaunchOptions,
-    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
+    ColorScheme, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverFuture, KeyPress,
+    LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
+    UiRect, UiSize,
 };
 use deja_store::{RunEvent, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, now_iso8601};
 use serde_json::{Value, json};
@@ -122,6 +123,8 @@ struct Device {
     shutdowns: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     screen: Arc<Screen>,
+    /// Every theme set in the browser, in order.
+    schemes: Arc<Mutex<Vec<&'static str>>>,
 }
 
 struct Screen {
@@ -197,6 +200,7 @@ impl Device {
             hierarchy_calls: Arc::default(),
             shutdowns: Arc::default(),
             stopped: Arc::default(),
+            schemes: Arc::default(),
             screen: Arc::new(Screen {
                 appearance: Mutex::new(Appearance::Dark),
                 log: Mutex::default(),
@@ -313,6 +317,20 @@ impl PlatformDriver for Device {
             screenshot(*self.screen.appearance.lock().unwrap())
         };
         Box::pin(async { Ok(png) })
+    }
+
+    fn set_color_scheme<'a>(
+        &'a self,
+        scheme: Option<ColorScheme>,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let name = scheme.map_or("none", ColorScheme::as_str);
+        self.schemes.lock().unwrap().push(name);
+        *self.screen.appearance.lock().unwrap() = match scheme {
+            Some(ColorScheme::Dark) => Appearance::Dark,
+            _ => Appearance::Light,
+        };
+        Box::pin(async { Ok(()) })
     }
 
     fn check_app_crash<'a>(
@@ -628,6 +646,7 @@ async fn stats_budgets_pass_or_exit_10() {
 
 // --- `deja shots` ----------------------------------------------------------------------------------
 
+const WEB_APP: &str = "http://127.0.0.1:4174";
 const SHOT_FLOW: &str = "- launchApp\n- takeScreenshot: home\n";
 
 fn files_below(dir: &Path) -> Vec<PathBuf> {
@@ -1054,12 +1073,175 @@ async fn shots_takes_goals_and_checks_its_arguments() {
     assert_eq!(deja(&ws, &device, &["shots", "flows/none.yaml"]).await.0, 2);
 
     ws.config("android", json!({}));
-    for flags in [&["--themes", "dark"][..], &["--status-bar-clean"]] {
-        let args = [&["shots", "flows/login.yaml"], flags].concat();
-        let (code, report) = deja_json(&ws, &device, &args).await;
-        assert_eq!(code, 2, "{report}");
-        assert!(report["error"]["message"].as_str().unwrap().contains("iOS"));
+    let themed = ["shots", "flows/login.yaml", "--themes", "dark"];
+    let args = [&themed[..], &["--clean-status-bar"]].concat();
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(
+        device.screen.log(),
+        ["status bar 9:41", "dark", "status bar clear", "dark"]
+    );
+}
+
+#[tokio::test]
+async fn web_shots_set_the_theme_in_the_browser_and_reset_it() {
+    let ws = Workspace::new("shots-web");
+    ws.config("web", json!({"appId": WEB_APP, "device": "chromium", "browser": "chromium", "adapter": "maestro-web/v1"}));
+    let flow = |steps: &str| ws.write("flows/a.yaml", &format!("appId: {WEB_APP}\n---\n{steps}"));
+    let mut device = Device::new();
+    device.platform = "web";
+    let args = ["shots", "flows/a.yaml", "--themes", "light,dark"];
+
+    flow(SHOT_FLOW);
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["shots"][0]["lightVsDark"]["changedPct"], 90.0);
+    assert_eq!(*device.schemes.lock().unwrap(), ["light", "dark", "none"]);
+    assert_eq!(device.screen.log(), [""; 0], "no device setting changes");
+
+    // Also after a failure.
+    device.schemes.lock().unwrap().clear();
+    flow("- launchApp\n- assertVisible:\n    text: Nowhere\n    timeout: 50\n");
+    let (code, _) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 1);
+    assert_eq!(*device.schemes.lock().unwrap(), ["light", "dark", "none"]);
+
+    let args = ["shots", "flows/a.yaml", "--status-bar-clean"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 2);
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no status bar"), "{message}");
+}
+
+#[tokio::test]
+async fn shots_fail_on_a_difference_over_the_threshold() {
+    let ws = Workspace::new("shots-gate");
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+    let device = Device::new();
+    let shots = async |args: &[&str]| {
+        let args = [&["shots", "flows/login.yaml"], args].concat();
+        deja_json(&ws, &device, &args).await
+    };
+    assert_eq!(shots(&["--out", "old"]).await.0, 0);
+    let compare = ["--out", "new", "--baseline", "old"];
+    let gate = async |flags: &[&str]| shots(&[&compare, flags].concat()).await;
+    let image = |report: &Value| report["shots"][0]["images"][0].clone();
+    let html = || fs::read_to_string(ws.0.join("new/contact-sheet.html")).unwrap();
+    let diff_file = ws.0.join("new/diff/default/flows-login/home.png");
+
+    let (code, report) = gate(&["--fail-on-diff"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["passed"], true);
+    assert_eq!(image(&report)["baselinePassed"], true);
+    assert!(image(&report)["diff"].is_null() && !diff_file.exists());
+    assert!(html().contains("badge pass"));
+
+    // 90 of the 100 pixels change.
+    *device.screen.appearance.lock().unwrap() = Appearance::Light;
+    for (flags, expected, passed) in [
+        (&["--fail-on-diff"][..], 1, json!(false)),
+        (&["--fail-on-diff", "--threshold", "89.9"], 1, json!(false)),
+        (&["--fail-on-diff", "--threshold", "90"], 0, json!(true)),
+        // Shown, but the command does not fail.
+        (&["--threshold", "0.5"], 0, json!(false)),
+        (&[], 0, Value::Null),
+    ] {
+        let (code, report) = gate(flags).await;
+        assert_eq!(code, expected, "{flags:?}: {report}");
+        assert_eq!(report["passed"], code == 0, "{flags:?}");
+        let image = image(&report);
+        assert_eq!(image["baselinePassed"], passed, "{flags:?}");
+        assert_eq!(image["baseline"]["changedPixels"], 90);
+        assert_eq!(
+            image["diff"]["path"],
+            "new/diff/default/flows-login/home.png"
+        );
+        assert_eq!(report["baseline"]["changed"], 1);
+        let failed = i32::from(passed == json!(false));
+        assert_eq!(report["baseline"]["failed"], failed);
+        let html = html();
+        assert_eq!(html.contains("badge fail"), failed == 1);
+        assert_eq!(html.matches("<img src=\"data:image/png;base64,").count(), 3);
     }
+    let diff = deja_flow::Pixels::decode(&fs::read(&diff_file).unwrap()).unwrap();
+    let (pixels, _) = diff.rgba().as_chunks::<4>();
+    assert!(pixels[..10].iter().all(|p| *p != [255, 0, 0, 255]));
+    assert!(pixels[10..].iter().all(|p| *p == [255, 0, 0, 255]));
+
+    let (code, report) = gate(&["--fail-on-diff", "--pixel-tolerance", "255"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(image(&report)["baseline"]["changedPixels"], 0);
+    assert!(!diff_file.exists(), "the one of the last run is deleted");
+
+    // A flow that fails still does so.
+    ws.flow("flows/login.yaml", "- launchApp\n- takeScreenshot: home\n- assertVisible:\n    text: Nowhere\n    timeout: 50\n");
+    let (code, _) = gate(&["--fail-on-diff", "--threshold", "100"]).await;
+    assert_eq!(code, 1);
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+
+    // Neither another size nor a missing baseline is ever within the threshold.
+    let baseline = ws.0.join("old/default/flows-login/home.png");
+    let wide = deja_flow::Pixels::from_rgba(20, 5, vec![255; 400]).unwrap();
+    fs::write(&baseline, wide.encode().unwrap()).unwrap();
+    let any = ["--fail-on-diff", "--threshold", "100"];
+    let (code, report) = gate(&any).await;
+    assert_eq!(code, 1);
+    let size_diff = &image(&report)["baseline"];
+    assert_eq!(size_diff["status"], "size-differs");
+    assert_eq!(size_diff["baselineSize"], json!({"width": 20, "height": 5}));
+    fs::remove_file(&baseline).unwrap();
+    let (code, report) = gate(&any).await;
+    assert_eq!(code, 1);
+    assert_eq!(image(&report)["baseline"]["status"], "missing");
+
+    // Options that would silently do nothing.
+    for flags in [
+        &["--fail-on-diff"][..],
+        &["--threshold", "1"],
+        &["--pixel-tolerance", "1"],
+        &["--baseline", "old", "--threshold", "101"],
+        &["--baseline", "old", "--pixel-tolerance", "256"],
+    ] {
+        let args = [&["shots", "flows/login.yaml", "--out", "new"], flags].concat();
+        assert_eq!(deja(&ws, &device, &args).await.0, 2, "{flags:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_assert_screenshot_saves_what_it_saw() {
+    let ws = Workspace::new("assert-screenshot");
+    ws.flow(
+        "flows/home.yaml",
+        "- launchApp\n- assertScreenshot: baselines/home\n",
+    );
+    fs::create_dir_all(ws.0.join("flows/baselines")).unwrap();
+    let baseline = ws.0.join("flows/baselines/home.png");
+    fs::write(&baseline, screenshot(Appearance::Dark)).unwrap();
+    let device = Device::new();
+    let args = ["remember", "see home", "--flow", "flows/home.yaml"];
+    let (code, report) = deja_json(&ws, &device, &args).await;
+    assert_eq!(code, 0, "{report}");
+
+    *device.screen.appearance.lock().unwrap() = Appearance::Light;
+    let (code, report) = deja_json(&ws, &device, &["run", "see home"]).await;
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["failure"]["category"], "product_assertion");
+    assert_eq!(report["failure"]["repairEligible"], false);
+    let artifact = |suffix: &str| {
+        let artifacts = report["artifacts"].as_array().unwrap();
+        let path = |artifact: &Value| artifact["path"].as_str().unwrap().to_string();
+        let found = artifacts.iter().map(path).find(|p| p.ends_with(suffix));
+        fs::read(ws.0.join(found.expect(suffix))).unwrap()
+    };
+    assert_eq!(artifact("-1-current.png"), screenshot(Appearance::Light));
+    assert!(deja_flow::Pixels::decode(&artifact("-1-diff.png")).is_some());
+
+    // A repair must not make the regression disappear.
+    let before = fs::read(ws.0.join("flows/home.yaml")).unwrap();
+    let (code, output) = deja(&ws, &device, &["heal", "flows/home.yaml", "--apply"]).await;
+    assert_ne!(code, 0, "{output:?}");
+    assert_eq!(fs::read(ws.0.join("flows/home.yaml")).unwrap(), before);
+    assert_eq!(fs::read(&baseline).unwrap(), screenshot(Appearance::Dark));
 }
 
 #[tokio::test]

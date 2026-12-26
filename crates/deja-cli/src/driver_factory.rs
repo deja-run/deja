@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::android_proxy::{AdbDevice, AndroidProxy};
+use crate::android_screen::AndroidScreen;
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
 use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV};
@@ -189,13 +190,23 @@ pub struct DriverContext {
     pub resolved_runtime: Option<String>,
 }
 
-/// Changes how a simulator looks for `deja shots`. Blocking, so that a destructor can undo it.
+/// Changes how a simulator or an Android device looks for `deja shots`. Blocking, so that a destructor can undo it.
 pub trait SimulatorScreen: Send + Sync {
     fn override_status_bar(&self) -> Result<(), String>;
     fn clear_status_bar(&self) -> Result<(), String>;
-    /// `None` if the simulator has no light and dark appearance.
+    /// `None` if the device has no light and dark appearance.
     fn appearance(&self) -> Result<Option<Appearance>, String>;
     fn set_appearance(&self, appearance: Appearance) -> Result<(), String>;
+
+    /// Goes back to `prior`, which [`Self::appearance`] returned before the first change.
+    fn restore_appearance(&self, prior: Appearance) -> Result<(), String> {
+        self.set_appearance(prior)
+    }
+
+    /// What to tell the user if restoring failed.
+    fn restore_hint(&self) -> String {
+        "could not restore the simulator's status bar or appearance; `xcrun simctl status_bar <udid> clear` and `xcrun simctl ui <udid> appearance light` do it by hand".to_string()
+    }
 }
 
 impl SimulatorScreen for ScreenSetup {
@@ -499,12 +510,22 @@ impl DriverFactory for RealDriverFactory {
         &self,
         ctx: &DriverContext,
     ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
-        if ctx.platform != "ios" {
-            return Ok(None);
+        match ctx.platform.as_str() {
+            "ios" => {
+                let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
+                    .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
+                Ok(Some(Arc::new(screen)))
+            }
+            "android" => {
+                let adb = Adb::discover(ctx.env.clone()).map_err(map_android_factory_err)?;
+                Ok(Some(Arc::new(AndroidScreen::new(AdbDevice {
+                    adb: adb.path().to_path_buf(),
+                    env: ctx.env.clone(),
+                    serial: ctx.device.clone(),
+                }))))
+            }
+            _ => Ok(None),
         }
-        let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
-            .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
-        Ok(Some(Arc::new(screen)))
     }
 
     fn attach_proxy<'a>(

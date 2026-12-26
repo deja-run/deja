@@ -68,6 +68,7 @@ pub use flow_closure::{
 };
 pub use flow_references::{
     FlowReference, FlowReferenceCommand, FlowReferenceKind, find_flow_references,
+    screenshot_file_path,
 };
 pub use flow_scalars::find_flow_strings;
 pub use graph::{

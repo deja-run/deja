@@ -520,7 +520,8 @@ impl ClosureCollector {
     }
 }
 
-/// Collect a flow and every file it transitively runs (`runFlow`, `retry`, `runScript`, `addMedia`),
+/// Collect a flow and every file it transitively runs (`runFlow`, `retry`, `runScript`, `addMedia`,
+/// `assertScreenshot`),
 /// enforcing lexical and canonical workspace confinement, secret/hidden path checks, and size/count caps.
 pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, CoreError> {
     let canonical_root = fs::canonicalize(root)?;
@@ -859,7 +860,9 @@ pub fn check_stored_subflows(
             if !listed.contains(target.as_str()) {
                 if matches!(
                     reference.command,
-                    FlowReferenceCommand::AddMedia | FlowReferenceCommand::Retry
+                    FlowReferenceCommand::AddMedia
+                        | FlowReferenceCommand::AssertScreenshot
+                        | FlowReferenceCommand::Retry
                 ) {
                     return Ok(StoredClosureCheck::Legacy);
                 }

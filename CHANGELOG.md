@@ -6,6 +6,9 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `deja shots` can check for visual regressions: `--fail-on-diff` exits `1` if a screenshot differs from `--baseline` by more than `--threshold` percent of its pixels, has another size, or has no baseline. `--pixel-tolerance` sets how much a color channel may differ. The contact sheet shows pass or fail and the old screenshot, the new one and the changed pixels in red, which are also saved as PNG files in `diff/`.
+- `deja shots --themes` also works on Android (night mode) and the web (`prefers-color-scheme`), and `--status-bar-clean` on Android (demo mode). The device gets its settings back afterwards. `--clean-status-bar` is another name for that option.
+- `assertScreenshot` compares the screen with a PNG next to the flow. It takes `thresholdPercentage`, as in Maestro, or `maxDiffPercent`. A difference is a product assertion failure, which `deja heal` never repairs, and the failure evidence has the screen and the changed pixels. The baseline is part of the flow's hash. `cropOn` is not supported.
 - Android: `setLocation`, `travel`, `setOrientation`, `setAirplaneMode` and `toggleAirplaneMode`. Rotation, airplane mode and test locations are put back when the session ends.
 - Android: `setClipboard`, `copyTextFrom` and `pasteText` use the clipboard of the device.
 - Android: `clearKeychain` is accepted and does nothing, as in Maestro. `clearState` deletes an app's credentials.
