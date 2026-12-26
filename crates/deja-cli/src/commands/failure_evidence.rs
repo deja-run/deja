@@ -275,6 +275,7 @@ impl FailureEvidence<'_> {
                 &self.run.files.dir().join(&name),
             ),
             sha256: None,
+            unavailable: false,
             attempt: Some(self.attempt),
         })
     }

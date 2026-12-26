@@ -871,6 +871,7 @@ pub async fn run(
             kind: ArtifactKind::Yaml,
             path: candidate_rel,
             sha256: Some(main_sha256),
+            unavailable: false,
             attempt: None,
         });
         report.core.artifacts.extend(attempt.artifacts.clone());
@@ -1043,6 +1044,7 @@ pub async fn run(
         kind: ArtifactKind::Yaml,
         path: stored_flow_path,
         sha256: Some(stored_flow_sha256),
+        unavailable: false,
         attempt: None,
     });
     if manifest_changed && let Some(ref manifest_rel) = config.manifest {
@@ -1050,6 +1052,7 @@ pub async fn run(
             kind: ArtifactKind::Manifest,
             path: manifest_rel.clone(),
             sha256: None,
+            unavailable: false,
             attempt: None,
         });
     }

@@ -3,11 +3,12 @@
 //! Bun.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ const LINK: &str = "dejaparity://item/7";
 const PARITY: &str = "use every shared command";
 const ORDER: &str = "check the order";
 const LINKED: &str = "open an item link";
+const WAITING: &str = "wait until it is cancelled";
 
 pub fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -102,6 +104,91 @@ fn a_clean_path_has_no_forbidden_tool_of_the_system_directories() {
 
     // What the live tests really use, on this computer.
     assert!(is_clean(clean_path()));
+}
+
+/// Tells the test how far a flow is. The flow asks it what to wait for on the screen, right before it does.
+struct StepSignal {
+    port: u16,
+    /// What the flow then waits for.
+    text: Arc<Mutex<&'static str>>,
+    reached: Receiver<()>,
+}
+
+impl StepSignal {
+    /// The app shows this, so the flow passes.
+    const SHOWN: &'static str = "Déjà parity";
+    /// The app never shows this, so the flow waits.
+    const NEVER_SHOWN: &'static str = "This is never shown";
+
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let text = Arc::new(Mutex::new(Self::SHOWN));
+        let (sender, reached) = channel();
+        let answer = Arc::clone(&text);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut line = String::new();
+                while stream.read_line(&mut line).is_ok_and(|len| len > 2) {
+                    line.clear();
+                }
+                let text = *answer.lock().unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    text.len()
+                );
+                let _ = write!(stream.get_mut(), "{head}{text}");
+                // The test is over once nobody listens.
+                if sender.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            port,
+            text,
+            reached,
+        }
+    }
+
+    fn flow(&self, app_id: &str) -> String {
+        format!(
+            "appId: {app_id}\n---\n- launchApp\n- evalScript: ${{output.text = http.get('http://127.0.0.1:{}/').body}}\n- extendedWaitUntil:\n    visible: ${{output.text}}\n    timeout: 120000\n",
+            self.port
+        )
+    }
+
+    /// From now on the flow waits in vain. Forgets the runs before.
+    fn block(&self) {
+        *self.text.lock().unwrap() = Self::NEVER_SHOWN;
+        while self.reached.try_recv().is_ok() {}
+    }
+
+    fn wait_until_reached(&self) {
+        let reached = self.reached.recv_timeout(Duration::from_secs(120));
+        reached.expect("the flow gets to the step that waits");
+    }
+}
+
+#[test]
+fn a_flow_signals_that_it_waits() {
+    let signal = StepSignal::start();
+    let ask = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", signal.port)).unwrap();
+        write!(stream, "GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(ask().ends_with(StepSignal::SHOWN));
+    signal.wait_until_reached();
+    ask();
+    signal.block();
+    let early = signal.reached.recv_timeout(Duration::from_millis(50));
+    assert!(early.is_err(), "only runs after `block` count");
+    assert!(ask().ends_with(StepSignal::NEVER_SHOWN));
+    signal.wait_until_reached();
 }
 
 pub struct Parity<'a> {
@@ -182,6 +269,8 @@ impl Parity<'_> {
         config["appId"] = json!(self.app_id);
         self.write("deja.config.json", &config.to_string());
         self.copy_flows(&fixture_dir().join("flows"), "flows");
+        let signal = StepSignal::start();
+        self.write("flows/waiting.yaml", &signal.flow(self.app_id));
         self.write("goals.txt", &format!("{PARITY}\n{ORDER}\n{LINKED}\n"));
         (self.set_order)("WC-1001");
         self.deja(&["doctor"], 0);
@@ -192,6 +281,7 @@ impl Parity<'_> {
             (PARITY, "flows/parity.yaml"),
             (ORDER, "flows/order.yaml"),
             (LINKED, "flows/link.yaml"),
+            (WAITING, "flows/waiting.yaml"),
         ] {
             let remembered = self.deja(&["remember", goal, "--flow", flow], 0);
             assert_eq!(remembered["outcome"], "remembered", "{remembered:#}");
@@ -220,11 +310,11 @@ impl Parity<'_> {
             true
         );
 
-        self.run_mcp();
+        self.run_mcp(&signal);
         self.run_negative_controls(&gate);
     }
 
-    fn run_mcp(&self) {
+    fn run_mcp(&self, signal: &StepSignal) {
         let mut mcp = McpClient::start(self.command(&["mcp"]));
         let init = mcp.request("initialize", json!({"protocolVersion": "2024-11-05"}));
         assert_eq!(init["result"]["serverInfo"]["name"], "deja", "{init:#}");
@@ -235,7 +325,7 @@ impl Parity<'_> {
         }
 
         let list = mcp.call("deja_list", json!({}));
-        assert_eq!(list["walks"].as_array().unwrap().len(), 3, "{list:#}");
+        assert_eq!(list["walks"].as_array().unwrap().len(), 4, "{list:#}");
         let run = mcp.call("deja_run", json!({"goal": PARITY}));
         assert_eq!(run["outcome"], "passed", "{run:#}");
         assert_eq!(run["modelCalls"], 0);
@@ -244,9 +334,9 @@ impl Parity<'_> {
         assert_eq!(saved["outcome"], "passed");
 
         // Cancelling stops the run in the middle of the flow, and frees the store and the device.
-        let id = mcp.send_call("deja_run", json!({"goal": PARITY}));
-        let early = mcp.answers.recv_timeout(Duration::from_millis(1500));
-        assert!(early.is_err(), "the run ended before it was cancelled");
+        signal.block();
+        let id = mcp.send_call("deja_run", json!({"goal": WAITING}));
+        signal.wait_until_reached();
         let cancelled = Instant::now();
         mcp.send(&json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}));
         let answer = mcp.receive();

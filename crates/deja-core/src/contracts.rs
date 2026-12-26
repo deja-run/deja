@@ -440,6 +440,10 @@ pub struct RunArtifact {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Whether `path` is only for display and must not be opened: a part of it was redacted, or it cannot be
+    /// written as text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
     /// 1-based failed attempt this belongs to; set only on failure evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,

@@ -184,6 +184,7 @@ pub(super) fn build_core_run_result(
                 kind: ArtifactKind::Yaml,
                 path: p.clone(),
                 sha256: yaml_sha256.clone(),
+                unavailable: false,
                 attempt: None,
             }]
         })

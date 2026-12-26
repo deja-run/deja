@@ -232,6 +232,7 @@ pub(super) fn save_failure_evidence(
                 kind,
                 path,
                 sha256: None,
+                unavailable: false,
                 attempt: Some(attempt),
             }),
             Err(err) => tracing::warn!(error = %err, "could not save failure evidence"),

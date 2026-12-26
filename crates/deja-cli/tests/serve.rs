@@ -726,7 +726,7 @@ fn junit_files_are_only_read_from_the_path_that_a_report_recorded() {
     let report = |id: &str, path: &str| {
         let report = json!({
             "schemaVersion": 1, "outcome": "passed", "passed": true,
-            "identity": {"goal": format!("login {SECRET}")},
+            "identity": {"goal": format!("login {SECRET}"), "appId": APP, "platform": "ios"},
             "artifacts": [{"kind": "yaml", "path": "private.xml"}, {"kind": "junit", "path": path}],
         });
         ws.write(&format!(".deja/reports/{id}.json"), report.to_string());
@@ -753,7 +753,7 @@ fn junit_files_are_only_read_from_the_path_that_a_report_recorded() {
     report("run-config", "deja.config.json");
     ws.write(
         ".deja/reports/run-plain.json",
-        json!({"outcome": "passed", "passed": true, "artifacts": [{"kind": "yaml", "path": "private.xml"}]})
+        json!({"outcome": "passed", "passed": true, "appId": APP, "platform": "ios", "artifacts": [{"kind": "yaml", "path": "private.xml"}]})
             .to_string(),
     );
 
@@ -841,7 +841,8 @@ fn a_junit_file_that_was_replaced_or_deleted_does_not_keep_its_old_result() {
     let report = |id: &str, passed: bool, seconds: u64| {
         let outcome = if passed { "passed" } else { "failed" };
         let report = json!({
-            "outcome": outcome, "passed": passed, "identity": {"goal": id},
+            "outcome": outcome, "passed": passed,
+            "identity": {"goal": id, "appId": APP, "platform": "ios"},
             "artifacts": [{"kind": "junit", "path": format!("out/{id}.xml")}],
         });
         let path = format!(".deja/reports/{id}.json");
@@ -896,6 +897,278 @@ fn a_junit_file_that_was_replaced_or_deleted_does_not_keep_its_old_result() {
     assert_eq!(server.get("/api/junit/deleted-0").status, 404);
 }
 
+/// Writes `text` to `path`, `seconds` after some time in the past.
+fn write_at(ws: &Ws, path: &str, text: &str, seconds: u64) {
+    ws.write(path, text);
+    let time = SystemTime::now() - Duration::from_secs(100_000) + Duration::from_secs(seconds);
+    let file = fs::File::options().write(true).open(ws.0.join(path));
+    file.unwrap().set_modified(time).unwrap();
+}
+
+fn junit_xml(name: &str) -> String {
+    format!("<testsuites><testsuite name=\"{name}\"/></testsuites>")
+}
+
+fn junit_report(goal: &str, path: &str, xml: &str) -> Value {
+    use sha2::Digest as _;
+    json!({
+        "outcome": "passed", "passed": true,
+        "identity": {"goal": goal, "appId": APP, "platform": "ios"},
+        "artifacts": [{"kind": "junit", "path": path, "sha256": hex::encode(sha2::Sha256::digest(xml))}],
+    })
+}
+
+/// The time of a file says little: a copy is newer, and a replaced file can be older.
+#[test]
+fn a_junit_file_belongs_to_the_run_whose_digest_it_has() {
+    let ws = Ws::empty("junit-digest");
+    let report = |id: &str, goal: &str, path: &str, xml: &str, seconds: u64| {
+        let report = junit_report(goal, path, xml).to_string();
+        write_at(&ws, &format!(".deja/reports/{id}.json"), &report, seconds);
+    };
+    let (first, second) = (junit_xml("first"), junit_xml("second"));
+    // Copied by a later step of CI.
+    report("run-1", "copied", "out/copied.xml", &first, 10);
+    write_at(&ws, "out/copied.xml", &first, 90);
+    // Replaced by another passed run without a report, but with an old time.
+    report("run-2", "replaced", "out/replaced.xml", &first, 20);
+    write_at(&ws, "out/replaced.xml", &second, 5);
+    // Two runs at once: the one that wrote the file last was the first to write its report.
+    report("run-3", "owner", "out/shared.xml", &second, 30);
+    report("run-4", "other", "out/shared.xml", &first, 31);
+    write_at(&ws, "out/shared.xml", &second, 29);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let found: Vec<Value> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!([r["path"], r["id"], r["goal"], r["outcome"], r["isCurrent"]]))
+        .collect();
+    assert_eq!(
+        json!(found),
+        json!([
+            ["out/copied.xml", "run-1", "copied", "passed", true],
+            ["out/shared.xml", "run-3", "owner", "passed", true],
+            ["out/replaced.xml", "run-2", null, "unknown", false],
+        ])
+    );
+    for (id, is_current) in [
+        ("run-1", true),
+        ("run-2", false),
+        ("run-3", true),
+        ("run-4", false),
+    ] {
+        let answer = server.get(&format!("/api/junit/{id}")).json();
+        assert_eq!(answer["isCurrent"], is_current, "{id}: {answer}");
+    }
+}
+
+/// Two targets can write to the same `--junit` path. The file is of the one that wrote it last.
+#[test]
+fn a_junit_file_that_another_target_wrote_last_is_not_shown() {
+    let ws = Ws::empty("junit-overwritten");
+    let (ours, theirs) = (junit_xml("ours"), junit_xml("theirs"));
+    let report = |id: &str, platform: &str, path: &str, xml: Option<&str>, seconds: u64| {
+        let mut report = junit_report(id, path, xml.unwrap_or_default());
+        report["identity"]["platform"] = json!(platform);
+        if xml.is_none() {
+            report["artifacts"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("sha256");
+        }
+        let path = format!(".deja/reports/{id}.json");
+        write_at(&ws, &path, &report.to_string(), seconds);
+    };
+    report("digest-a", "ios", "out/digest.xml", Some(&ours), 10);
+    report("digest-b", "android", "out/digest.xml", Some(&theirs), 20);
+    write_at(&ws, "out/digest.xml", &theirs, 19);
+    // Our report is newer and has no digest, so its time and result fit.
+    report("mixed-b", "android", "out/mixed.xml", Some(&theirs), 20);
+    report("mixed-a", "ios", "out/mixed.xml", None, 30);
+    write_at(&ws, "out/mixed.xml", &theirs, 19);
+    // Neither has a digest: the newest report that fits counts.
+    report("legacy-a", "ios", "out/legacy.xml", None, 10);
+    report("legacy-b", "android", "out/legacy.xml", None, 20);
+    write_at(&ws, "out/legacy.xml", &junit_xml("legacy"), 9);
+    // We wrote last.
+    report("back-b", "android", "out/back.xml", Some(&theirs), 10);
+    report("back-a", "ios", "out/back.xml", Some(&ours), 20);
+    write_at(&ws, "out/back.xml", &ours, 19);
+    // Of nobody that is known.
+    report("lost-b", "android", "out/lost.xml", Some(&theirs), 10);
+    report("lost-a", "ios", "out/lost.xml", Some(&ours), 20);
+    write_at(&ws, "out/lost.xml", &junit_xml("lost"), 18);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let found: Vec<Value> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!([r["id"], r["outcome"], r["isCurrent"]]))
+        .collect();
+    assert_eq!(
+        json!(found),
+        json!([["back-a", "passed", true], ["lost-a", "unknown", false]])
+    );
+    for id in ["digest", "mixed", "legacy"] {
+        for target in ["a", "b"] {
+            let answer = server.get(&format!("/api/junit/{id}-{target}"));
+            assert_eq!(answer.status, 404, "{id}-{target}");
+        }
+    }
+    for (id, is_current) in [("back-a", true), ("lost-a", false)] {
+        let answer = server.get(&format!("/api/junit/{id}")).json();
+        assert_eq!(answer["isCurrent"], is_current, "{id}: {answer}");
+    }
+}
+
+#[test]
+fn a_digest_counts_more_than_a_newer_report_without_one() {
+    let ws = Ws::empty("junit-legacy");
+    let xml = junit_xml("a");
+    let owner = junit_report("owner", "out/junit.xml", &xml);
+    let mut legacy = junit_report("legacy", "out/junit.xml", &xml);
+    legacy["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    write_at(&ws, "out/junit.xml", &xml, 9);
+    write_at(&ws, ".deja/reports/run-1.json", &owner.to_string(), 10);
+    write_at(&ws, ".deja/reports/run-2.json", &legacy.to_string(), 20);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let reports = list["reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "{list}");
+    assert_eq!(reports[0]["id"], "run-1", "{list}");
+    assert_eq!(reports[0]["goal"], "owner", "{list}");
+    for (id, is_current) in [("run-1", true), ("run-2", false)] {
+        let answer = server.get(&format!("/api/junit/{id}")).json();
+        assert_eq!(answer["isCurrent"], is_current, "{id}: {answer}");
+    }
+}
+
+/// The limit keeps the files that were written last, whatever order the reports are in.
+#[test]
+fn the_newest_junit_files_are_listed() {
+    let ws = Ws::empty("junit-newest");
+    for at in 0..55_u64 {
+        let (path, xml) = (format!("out/{at:02}.xml"), junit_xml("a"));
+        let report = junit_report("a", &path, &xml).to_string();
+        write_at(&ws, &path, &xml, 1000 + at);
+        write_at(
+            &ws,
+            &format!(".deja/reports/run-{at}.json"),
+            &report,
+            3000 - at,
+        );
+    }
+    // The newest of all, but it cannot be shown and takes no place.
+    write_at(&ws, "out/notes.xml", "<notes/>", 5000);
+    let report = junit_report("a", "out/notes.xml", "<notes/>").to_string();
+    write_at(&ws, ".deja/reports/run-notes.json", &report, 5000);
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let paths: Vec<&str> = list["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| report["path"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (5..55).rev().map(|at| format!("out/{at:02}.xml")).collect();
+    assert_eq!(paths, expected);
+}
+
+#[test]
+fn junit_files_of_other_targets_and_unavailable_paths_are_not_served() {
+    let ws = Ws::empty("junit-target");
+    let config = json!({
+        "workspaceRoot": ".", "platform": "ios", "appId": format!("dev.{SECRET}"), "buildPath": "build",
+        "device": "11111111-2222-3333-4444-555555555555", "secrets": [SECRET], "adapter": "maestro-ios/v1",
+    });
+    ws.write("deja.config.json", config.to_string());
+    let xml = junit_xml("a");
+    let write = |id: &str, target: Value, is_batch: bool, unavailable: bool| {
+        let path = format!("out/{id}.xml");
+        ws.write(&path, &xml);
+        let mut report = junit_report(id, &path, &xml);
+        if is_batch {
+            report.as_object_mut().unwrap().remove("identity");
+            report
+                .as_object_mut()
+                .unwrap()
+                .extend(target.as_object().unwrap().clone());
+        } else {
+            report["identity"] = target;
+            report["identity"]["goal"] = json!(id);
+        }
+        if unavailable {
+            report["artifacts"][0]["unavailable"] = json!(true);
+        }
+        ws.write(&format!(".deja/reports/{id}.json"), report.to_string());
+    };
+    // As a report has it.
+    let app = "dev.<redacted-fixture-value>";
+    let target = |app: &str, platform: &str, adapter: Value| json!({"appId": app, "platform": platform, "adapter": adapter});
+    let ours = target(app, "ios", json!("maestro-ios/v1"));
+    write("run-ours", ours.clone(), false, false);
+    write("batch-ours", ours.clone(), true, false);
+    write("run-lossy", ours, false, true);
+    for (name, other) in [
+        ("app", target("dev.other", "ios", json!("maestro-ios/v1"))),
+        ("platform", target(app, "android", json!("maestro-ios/v1"))),
+        ("adapter", target(app, "ios", json!("other/v1"))),
+        ("no-adapter", target(app, "ios", Value::Null)),
+        ("nothing", json!({})),
+    ] {
+        write(&format!("run-{name}"), other.clone(), false, false);
+        write(&format!("batch-{name}"), other, true, false);
+    }
+
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let list = server.get("/api/junit").json();
+    let reports = list["reports"].as_array().unwrap().iter();
+    let mut ids: Vec<&str> = reports.map(|r| r["id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["batch-ours", "run-ours"], "{list:#}");
+    for file in fs::read_dir(ws.0.join(".deja/reports")).unwrap().flatten() {
+        let name = file.file_name().into_string().unwrap();
+        let id = name.strip_suffix(".json").unwrap();
+        let expected = if id.ends_with("-ours") { 200 } else { 404 };
+        assert_eq!(
+            server.get(&format!("/api/junit/{id}")).status,
+            expected,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn secrets_in_the_status_and_time_of_a_junit_file_are_hidden() {
+    let ws = Ws::empty("junit-fields");
+    let xml = format!(
+        "<testsuites time=\"1.250\"><testsuite tests=\"1\"><testcase status=\"{SECRET}\" time='Hunter2&#45;Horse'/><testcase status=\"SUCCESS\"/></testsuite></testsuites>"
+    );
+    ws.write("out/junit.xml", &xml);
+    let report = junit_report("a", "out/junit.xml", &xml);
+    ws.write(".deja/reports/run-1.json", report.to_string());
+    let server = Server::start(&mut ws.command(&["--bind", "127.0.0.1:0"]));
+    let answer = server.get("/api/junit/run-1").json();
+    let shown = answer["xml"].as_str().unwrap();
+    assert!(
+        !shown.contains("Hunter2") && !shown.contains("Horse"),
+        "{shown}"
+    );
+    for kept in ["time=\"1.250\"", "tests=\"1\"", "status=\"SUCCESS\""] {
+        assert!(shown.contains(kept), "{kept}: {shown}");
+    }
+}
+
 /// The real path from `--junit` to the dashboard.
 #[test]
 fn junit_of_a_real_run_can_be_viewed() {
@@ -926,4 +1199,14 @@ fn junit_of_a_real_run_can_be_viewed() {
         xml.as_str().unwrap(),
         fs::read_to_string(ws.0.join("out/junit.xml")).unwrap()
     );
+    // The report knows the file by its contents.
+    let recorded = fs::read_to_string(ws.0.join(format!(".deja/reports/{id}.json"))).unwrap();
+    let recorded: Value = serde_json::from_str(&recorded).unwrap();
+    let artifact = &recorded["artifacts"][0];
+    assert_eq!(artifact["kind"], "junit", "{recorded:#}");
+    assert_eq!(artifact["sha256"].as_str().unwrap().len(), 64);
+    assert!(artifact.get("unavailable").is_none(), "{recorded:#}");
+    ws.write("out/junit.xml", junit_xml("other"));
+    let list = server.get("/api/junit").json();
+    assert_eq!(list["reports"][0]["isCurrent"], false, "{list:#}");
 }

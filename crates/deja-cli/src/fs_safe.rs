@@ -439,6 +439,9 @@ pub(crate) struct PairFile<'a> {
 /// before the first one is published, and on an error everything is as before. Only one call at a time
 /// publishes in a directory, also across processes, so that none undoes or mixes the work of another. The
 /// error has the index of the file that could not be written.
+///
+/// A process that is killed between the two can leave the new first file next to the old second one, since
+/// no file system replaces two files at once. Whoever reads them has to check that they match.
 pub(crate) fn write_pair_nofollow(
     files: [PairFile<'_>; 2],
     replace: bool,
@@ -452,10 +455,105 @@ pub(crate) fn write_pair_nofollow(
     publish_pair([&first, &second], files, replace)
 }
 
-/// Locks the directories of `targets` until the result is dropped. The lock is on the directory itself, so
-/// it leaves no file behind. Everyone locks in the same order, so two calls never wait for each other.
+/// A lock file for directories that cannot be locked themselves.
 #[cfg(unix)]
-fn lock_parents(targets: [&Path; 2]) -> Result<Vec<File>, (usize, io::Error)> {
+const PAIR_LOCK_FILE: &str = ".deja-pair.lock";
+
+/// Waits for the lock on `file`.
+#[cfg(unix)]
+fn lock_waiting(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// The lock of one directory. It ends when this is dropped.
+#[cfg(unix)]
+struct DirLock {
+    /// Only there for [`Self::with_file`]. Deleted before the lock ends.
+    path: Option<PathBuf>,
+    _locked: File,
+}
+
+#[cfg(unix)]
+impl DirLock {
+    /// Locks `dir` itself, which leaves no file behind. That needs read permission, or on macOS only the
+    /// permission to search it. Where neither works, as with mode `0300` on Linux, a file in it is locked.
+    /// All processes of one user take the same way, so they still exclude each other.
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let opened = match File::open(dir) {
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => Self::open_search_only(dir),
+            result => result.map(Some),
+        }?;
+        let Some(file) = opened else {
+            return Self::with_file(dir);
+        };
+        lock_waiting(&file)?;
+        Ok(Self {
+            path: None,
+            _locked: file,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_search_only(dir: &Path) -> io::Result<Option<File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(libc::O_SEARCH);
+        options.open(dir).map(Some)
+    }
+
+    /// Linux has `O_PATH`, but such a file cannot be locked.
+    #[cfg(not(target_os = "macos"))]
+    fn open_search_only(_dir: &Path) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+
+    /// The file is deleted while its lock is still held. Whoever waited for it then has the lock of a file
+    /// that is gone, sees that, and starts again. One that a killed process left behind is used again.
+    fn with_file(dir: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = dir.join(PAIR_LOCK_FILE);
+        loop {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            lock_waiting(&file)?;
+            let locked = FileIdentity::from_metadata(&file.metadata()?);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if FileIdentity::from_metadata(&meta) == locked => {
+                    return Ok(Self {
+                        path: Some(path),
+                        _locked: file,
+                    });
+                }
+                Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Locks the directories of `targets` until the result is dropped. Everyone locks in the same order, so
+/// two calls never wait for each other.
+#[cfg(unix)]
+fn lock_parents(targets: [&Path; 2]) -> Result<Vec<DirLock>, (usize, io::Error)> {
     let mut dirs = std::collections::BTreeMap::new();
     for (index, target) in targets.into_iter().enumerate() {
         let parent = match target.parent() {
@@ -466,15 +564,7 @@ fn lock_parents(targets: [&Path; 2]) -> Result<Vec<File>, (usize, io::Error)> {
         // Locking the same directory twice would wait forever.
         dirs.entry(dir).or_insert(index);
     }
-    let lock = |(dir, index): (PathBuf, usize)| {
-        let dir = File::open(dir).map_err(|err| (index, err))?;
-        loop {
-            match dir.lock() {
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                result => return result.map(|()| dir).map_err(|err| (index, err)),
-            }
-        }
-    };
+    let lock = |(dir, index): (PathBuf, usize)| DirLock::acquire(&dir).map_err(|err| (index, err));
     dirs.into_iter().map(lock).collect()
 }
 
@@ -1124,6 +1214,68 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pair_is_written_into_a_directory_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = make_temp_dir("pair-0300");
+        let paths = [dir.join("first"), dir.join("second")];
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o300);
+        let written = std::thread::scope(|scope| {
+            let write = |name: &'static str| {
+                let paths = &paths;
+                scope.spawn(move || {
+                    let files = [0, 1].map(|index: usize| PairFile {
+                        target: &paths[index],
+                        bytes: name.as_bytes(),
+                        unix_mode: 0o600,
+                    });
+                    (0..50).try_for_each(|_| write_pair_nofollow(files, true))
+                })
+            };
+            ["a", "b"].map(write).map(|writer| writer.join().unwrap())
+        });
+        mode(0o700);
+        for result in written {
+            result.unwrap();
+        }
+        let [first, second] = [0, 1].map(|index: usize| fs::read(&paths[index]).unwrap());
+        assert_eq!(first, second);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "a file was left");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What Linux uses for such a directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_excludes_others_and_is_gone_afterwards() {
+        use std::sync::atomic::AtomicBool;
+        let dir = make_temp_dir("pair-lock-file");
+        // Left behind by a killed process.
+        fs::write(dir.join(PAIR_LOCK_FILE), "").unwrap();
+        let is_held = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let lock = DirLock::with_file(&dir).unwrap();
+                        assert!(!is_held.swap(true, Ordering::SeqCst), "two have the lock");
+                        std::thread::yield_now();
+                        is_held.store(false, Ordering::SeqCst);
+                        drop(lock);
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "a file was left");
+        let target = dir.join("target");
+        std::os::unix::fs::symlink(&target, dir.join(PAIR_LOCK_FILE)).unwrap();
+        assert!(DirLock::with_file(&dir).is_err());
+        assert!(!target.exists(), "a link was followed");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

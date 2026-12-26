@@ -79,6 +79,8 @@ impl WatchSet {
 
     /// Whether [`Self::scan`] finds `path` if there is such a file.
     fn covers(&self, path: &Path) -> bool {
+        // Looked up on disk last, since most paths are answered without it.
+        let is_output = || self.outputs.contains(path) || leads_to_output(path, &self.outputs);
         let is_below = |root: &Path| {
             path.strip_prefix(root).is_ok_and(|inside| {
                 let dirs = inside.parent().into_iter().flat_map(Path::components);
@@ -90,8 +92,9 @@ impl WatchSet {
             })
         };
         self.files.contains(path)
-            || self.extra.iter().any(|root| is_below(root))
-            || (is_suite_file(path) && self.suite_dir.as_deref().is_some_and(is_below))
+            || ((self.extra.iter().any(|root| is_below(root))
+                || (is_suite_file(path) && self.suite_dir.as_deref().is_some_and(is_below)))
+                && !is_output())
     }
 
     fn scan(&self) -> Snapshot {
@@ -105,7 +108,7 @@ impl WatchSet {
         for path in &self.extra {
             if path.is_dir() {
                 scan_dir(path, &self.outputs, &mut found, &|_| true);
-            } else if !self.outputs.contains(path) {
+            } else if !self.outputs.contains(path) && !leads_to_output(path, &self.outputs) {
                 add_file(path, &mut found);
             }
         }
@@ -125,6 +128,21 @@ fn is_in_deja_dir(path: &Path) -> bool {
 
 fn resolved(path: &Path) -> PathBuf {
     resolve_with_nearest_ancestor(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path` is a link to something at or below one of `outputs` or in `.deja`, also if that does not
+/// exist at the moment.
+fn leads_to_output(path: &Path, outputs: &BTreeSet<PathBuf>) -> bool {
+    /// As many as Linux follows.
+    const MAX_LINKS: usize = 40;
+    let mut real = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(target) = fs::read_link(&real) else {
+            break;
+        };
+        real = resolved(&real.parent().unwrap_or(Path::new("")).join(target));
+    }
+    real != path && (is_in_deja_dir(&real) || real.ancestors().any(|above| outputs.contains(above)))
 }
 
 fn add_file(path: &Path, found: &mut Snapshot) {
@@ -162,12 +180,8 @@ fn scan_dir(
                     }
                 }
                 Ok(kind) if wanted(&path) => {
-                    if kind.is_symlink() {
-                        let real = resolved(&path);
-                        let is_output = real.ancestors().any(|above| skipped.contains(above));
-                        if is_output || is_in_deja_dir(&real) {
-                            continue;
-                        }
+                    if kind.is_symlink() && leads_to_output(&path, skipped) {
+                        continue;
                     }
                     add_file(&path, found);
                 }
@@ -838,6 +852,85 @@ mod tests {
         let found = WatchSet::new(&watched, &[root.join("link")]).scan();
         let found: Vec<_> = found.into_keys().collect();
         assert_eq!(found, [root.join("link/app.ts"), root.join("suite/a.yaml")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The config got a JUnit path, or lost it, while a link to that file is in a watched directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_became_an_output_starts_no_run() {
+        let root = std::env::temp_dir().join(format!("deja-watch-rebase-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let junit = root.join("out/junit.xml");
+        fs::write(root.join("src/app.ts"), "x").unwrap();
+        fs::write(root.join("report.xml"), "x").unwrap();
+        std::os::unix::fs::symlink(&junit, root.join("src/last.xml")).unwrap();
+        let extra = [root.join("src"), root.join("report.xml")];
+        let watching = |outputs: Vec<PathBuf>| {
+            let mut watched = suite(&[], &[]);
+            watched.outputs = outputs;
+            WatchSet::new(&watched, &extra)
+        };
+        let plain = watching(Vec::new());
+        let excluding = watching(vec![junit.clone(), root.join("report.xml")]);
+        for is_deleted in [false, true] {
+            for (before, after) in [(&plain, &excluding), (&excluding, &plain)] {
+                fs::write(&junit, "x").unwrap();
+                let mut detector = ChangeDetector::new(before.scan(), Duration::ZERO);
+                if is_deleted {
+                    fs::remove_file(&junit).unwrap();
+                }
+                detector.rebase(after.scan(), before, after);
+                assert_eq!(detector.poll(after.scan(), Instant::now()), None);
+                // Other files are still watched.
+                fs::write(root.join("src/new.ts"), "x").unwrap();
+                let changed = detector.poll(after.scan(), Instant::now());
+                assert_eq!(changed, Some(BTreeSet::from([root.join("src/new.ts")])));
+                fs::remove_file(root.join("src/new.ts")).unwrap();
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The link is `--watch-path` itself, and there is no JUnit file before the first run.
+    #[test]
+    fn a_watched_link_to_an_output_starts_no_run() {
+        let root = std::env::temp_dir().join(format!("deja-watch-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("out")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let junit = root.join("out/junit.xml");
+        let link = root.join("last.xml");
+        std::os::unix::fs::symlink(&junit, &link).unwrap();
+        let watching = |outputs: Vec<PathBuf>| {
+            let mut watched = suite(&[], &[]);
+            watched.outputs = outputs;
+            WatchSet::new(&watched, std::slice::from_ref(&link))
+        };
+        let plain = watching(Vec::new());
+        let excluding = watching(vec![junit.clone()]);
+        assert!(!excluding.covers(&link));
+
+        let mut detector = ChangeDetector::new(excluding.scan(), Duration::ZERO);
+        for text in ["first", "second run"] {
+            fs::write(&junit, text).unwrap();
+            assert!(excluding.scan().is_empty());
+            assert_eq!(detector.poll(excluding.scan(), Instant::now()), None);
+        }
+        // The file becomes an output, and then stops being one.
+        for (before, after) in [(&plain, &excluding), (&excluding, &plain)] {
+            let mut detector = ChangeDetector::new(before.scan(), Duration::ZERO);
+            detector.rebase(after.scan(), before, after);
+            assert_eq!(detector.poll(after.scan(), Instant::now()), None);
+        }
+        // Without the output, the link is watched like any file.
+        let mut detector = ChangeDetector::new(plain.scan(), Duration::ZERO);
+        fs::write(&junit, "changed by hand").unwrap();
+        let changed = detector.poll(plain.scan(), Instant::now());
+        assert_eq!(changed, Some(BTreeSet::from([link.clone()])));
         fs::remove_dir_all(&root).unwrap();
     }
 

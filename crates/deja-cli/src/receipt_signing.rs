@@ -248,8 +248,54 @@ impl fmt::Debug for ReceiptSigner {
     }
 }
 
+/// The public key that [`generate`] writes next to the private key at `path`.
+fn public_key_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let prefix = name.strip_suffix(".pem")?;
+    (!prefix.ends_with(".pub")).then(|| path.with_file_name(format!("{prefix}.pub.pem")))
+}
+
 impl ReceiptSigner {
+    /// Loads the private key at `path`. If its public key is next to it, the two have to match: a
+    /// [`generate`] that was killed while it replaced a pair can leave a new and an old key together, and
+    /// nobody could verify what is signed then.
     pub fn load(path: &Path) -> Result<Self, String> {
+        /// A pair that is being replaced right now matches again after a moment.
+        const ATTEMPTS: u32 = 5;
+        for attempt in 1.. {
+            let signer = Self::load_unchecked(path)?;
+            match signer.check_public_key(path) {
+                Ok(()) => return Ok(signer),
+                Err(err) if attempt == ATTEMPTS => return Err(err),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    fn check_public_key(&self, path: &Path) -> Result<(), String> {
+        let Some(public) = public_key_path(path) else {
+            return Ok(());
+        };
+        if public
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        let name = public.file_name().unwrap_or_default().to_string_lossy();
+        let verifier = ReceiptVerifier::load(&public)
+            .map_err(|err| format!("the public key `{name}` next to it cannot be used: {err}"))?;
+        if verifier.public_key == self.key.public_key().as_ref() {
+            Ok(())
+        } else {
+            Err(format!(
+                "it does not match the public key `{name}` next to it, maybe because `deja verify keygen --force` was interrupted; make a new pair with `deja verify keygen --force`, or restore the file that is wrong"
+            ))
+        }
+    }
+
+    fn load_unchecked(path: &Path) -> Result<Self, String> {
         let pem = read_key(path, true)?;
         let key = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
             .ok()
@@ -631,6 +677,73 @@ mod tests {
             assert!(before == after, "{blocked}: a key was replaced or lost");
             assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3, "a file was left");
         }
+    }
+
+    /// `kill -9` between the two renames of `--force` leaves the new private key next to the old public one.
+    #[test]
+    fn half_of_a_replaced_pair_never_signs() {
+        let dir = Dir::new("half");
+        dir.keys("keys");
+        let (private, public) = (dir.0.join("keys.pem"), dir.0.join("keys.pub.pem"));
+        let old = [&private, &public].map(|path| fs::read(path).unwrap());
+        generate(&dir.0, Path::new("keys"), true).unwrap();
+        ReceiptSigner::load(&private).unwrap();
+
+        fs::write(&public, &old[1]).unwrap();
+        let err = ReceiptSigner::load(&private).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(err.contains("keygen --force"), "{err}");
+        // Either way out works.
+        generate(&dir.0, Path::new("keys"), true).unwrap();
+        ReceiptSigner::load(&private).unwrap();
+        fs::write(&public, &old[1]).unwrap();
+        fs::write(&private, &old[0]).unwrap();
+        ReceiptSigner::load(&private).unwrap();
+
+        fs::write(&public, "no key").unwrap();
+        let err = ReceiptSigner::load(&private).unwrap_err();
+        assert!(err.contains("cannot be used"), "{err}");
+        // CI often has the private key only.
+        fs::remove_file(&public).unwrap();
+        ReceiptSigner::load(&private).unwrap();
+        let renamed = dir.0.join("key");
+        fs::rename(&private, &renamed).unwrap();
+        ReceiptSigner::load(&renamed).unwrap();
+    }
+
+    #[test]
+    fn signing_works_while_the_pair_is_replaced() {
+        let dir = Dir::new("replace-race");
+        dir.keys("keys");
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..30 {
+                    generate(&dir.0, Path::new("keys"), true).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            while !writer.is_finished() {
+                ReceiptSigner::load(&dir.0.join("keys.pem")).unwrap();
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_can_be_made_in_a_directory_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("keygen-0300");
+        let out = dir.0.join("keys");
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o300)).unwrap();
+        let results = [false, false, true].map(|force| generate(&dir.0, Path::new("keys"), force));
+        let loaded = ReceiptSigner::load(&out.join("deja-verify.pem"));
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        let [first, again, forced] = results;
+        first.unwrap();
+        assert!(again.unwrap_err().contains("already exists"));
+        assert_eq!(loaded.unwrap().fingerprint(), forced.unwrap().fingerprint);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2, "a file was left");
     }
 
     #[test]
