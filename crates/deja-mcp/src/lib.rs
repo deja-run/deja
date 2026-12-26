@@ -10,9 +10,9 @@ pub mod server;
 pub mod tools;
 
 pub use backend::{
-    McpBoxFuture, McpCommand, McpCommandError, McpCommandReport, McpCommandRunner,
-    McpDriverContext, McpDriverFactory, McpGateCommand, McpServerConfig, McpServerError,
-    McpShotsCommand, McpStatsCommand, McpTestCommand, NoCommandRunner,
+    McpApprovedSuite, McpBoxFuture, McpCommand, McpCommandError, McpCommandReport,
+    McpCommandRunner, McpDriverContext, McpDriverFactory, McpGateCommand, McpServerConfig,
+    McpServerError, McpShotsCommand, McpStatsCommand, McpTestCommand, NoCommandRunner,
 };
 pub use protocol::{FramingMode, MAX_FRAME_BYTES};
 pub use server::{

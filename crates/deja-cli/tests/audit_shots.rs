@@ -798,6 +798,16 @@ async fn shots_compares_with_a_baseline() {
 
 /// Calls `deja_shots` on a new `deja mcp`: its `structuredContent`.
 async fn mcp_shots(ws: &Workspace, device: &Device, arguments: Value) -> Value {
+    mcp_shots_in(ws, device, None, arguments).await
+}
+
+/// [`mcp_shots`] with `deja mcp --store`.
+async fn mcp_shots_in(
+    ws: &Workspace,
+    device: &Device,
+    store: Option<&str>,
+    arguments: Value,
+) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (mut to_server, input) = tokio::io::duplex(1024 * 1024);
@@ -808,7 +818,7 @@ async fn mcp_shots(ws: &Workspace, device: &Device, arguments: Value) -> Value {
         "params": {"name": "deja_shots", "arguments": arguments},
     });
     let args = deja_cli::cli::McpArgs {
-        store: None,
+        store: store.map(str::to_string),
         device: None,
     };
     let client = async {
@@ -829,6 +839,20 @@ async fn mcp_shots(ws: &Workspace, device: &Device, arguments: Value) -> Value {
     assert_eq!(code, 0);
     assert_eq!(answer["result"]["isError"], false, "{answer}");
     answer["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn mcp_shots_use_only_the_store_of_the_server() {
+    let ws = Workspace::new("mcp-shots-store");
+    ws.flow("flows/login.yaml", SHOT_FLOW);
+    let arguments = json!({"flows": ["flows"]});
+    let shots = mcp_shots_in(&ws, &Device::new(), Some("shard-a"), arguments).await;
+    assert_eq!(shots["passed"], true, "{shots}");
+    let memory = ws.0.join(".deja/memory");
+    assert!(memory.join("stores/shard-a/walks.sqlite").is_file());
+    let names = fs::read_dir(&memory).unwrap();
+    let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["stores"], "the default store was opened");
 }
 
 #[tokio::test]

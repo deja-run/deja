@@ -21,8 +21,8 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer};
 
 use crate::fs_safe::{
-    create_private_dir_confined, open_read_nofollow, write_atomic_nofollow_excl_with_mode,
-    write_new_confined_with_mode,
+    check_target_not_symlink_or_dir, create_private_dir_confined, open_read_nofollow,
+    replace_pair_nofollow, write_new_confined_with_mode,
 };
 use crate::net_ca::to_pem;
 
@@ -384,16 +384,20 @@ pub fn generate(cwd: &Path, out: &Path, force: bool) -> Result<GeneratedKeys, St
     let dir = prepare_dir(dir).map_err(|err| failed(&private_key, err))?;
     let in_dir = |path: &Path| dir.join(path.file_name().expect("has a prefix"));
     let (private_target, public_target) = (in_dir(&private_key), in_dir(&public_key));
-    if !force {
-        // Before anything is written, so that there is never half of a new pair next to an old file.
-        for (path, target) in [
-            (&private_key, &private_target),
-            (&public_key, &public_target),
-        ] {
-            if target.symlink_metadata().is_ok() {
-                return Err(failed(path, ErrorKind::AlreadyExists.into()));
-            }
+    // Before anything is written, so that there is never half of a new pair next to an old file.
+    for (path, target) in [
+        (&private_key, &private_target),
+        (&public_key, &public_target),
+    ] {
+        if !force && target.symlink_metadata().is_ok() {
+            return Err(failed(path, ErrorKind::AlreadyExists.into()));
         }
+        check_target_not_symlink_or_dir(target).map_err(|_| {
+            format!(
+                "cannot replace {}: it is a link or not a regular file",
+                path.display()
+            )
+        })?;
     }
 
     let no_key = |_| "cannot make a key: there are no random numbers".to_string();
@@ -402,24 +406,23 @@ pub fn generate(cwd: &Path, out: &Path, force: bool) -> Result<GeneratedKeys, St
     let pkcs8 = key.to_pkcs8v1().map_err(no_key)?;
     let private_pem = to_pem("PRIVATE KEY", pkcs8.as_ref());
     let public_pem = to_pem("PUBLIC KEY", &to_spki(key.public_key().as_ref()));
-    let write = |target: &Path, pem: &str, mode: u32| {
-        if force {
-            write_atomic_nofollow_excl_with_mode(target, pem.as_bytes(), Some(mode))
-        } else {
-            write_new_confined_with_mode(&dir, target, pem.as_bytes(), Some(mode))
-        }
-    };
+    let private = (private_target.as_path(), private_pem.as_bytes(), 0o600);
+    let public = (public_target.as_path(), public_pem.as_bytes(), 0o644);
     if force {
-        // If this stops halfway, a missing public key is better than one that does not belong to the new key.
-        match std::fs::remove_file(&public_target) {
-            Err(err) if err.kind() != ErrorKind::NotFound => {
-                return Err(failed(&public_key, err));
-            }
-            _ => {}
+        replace_pair_nofollow(private, public).map_err(|err| {
+            format!(
+                "cannot replace {} and {}: {}",
+                private_key.display(),
+                public_key.display(),
+                err.kind()
+            )
+        })?;
+    } else {
+        for (path, (target, pem, mode)) in [(&private_key, private), (&public_key, public)] {
+            write_new_confined_with_mode(&dir, target, pem, Some(mode))
+                .map_err(|err| failed(path, err))?;
         }
     }
-    write(&private_target, &private_pem, 0o600).map_err(|err| failed(&private_key, err))?;
-    write(&public_target, &public_pem, 0o644).map_err(|err| failed(&public_key, err))?;
     Ok(GeneratedKeys {
         private_key,
         public_key,
@@ -434,6 +437,7 @@ mod tests {
     use deja_core::ReceiptSubject;
 
     use super::*;
+    use crate::fs_safe::write_atomic_nofollow_excl_with_mode;
 
     struct Dir(PathBuf);
 
@@ -602,6 +606,49 @@ mod tests {
         let named = generate(&dir.0, Path::new("ci.pem"), false).unwrap();
         assert_eq!(named.private_key, Path::new("ci.pem"));
         assert_eq!(named.public_key, Path::new("ci.pub.pem"));
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_both_old_keys() {
+        for blocked in ["keys.pem", "keys.pub.pem"] {
+            let dir = Dir::new(&format!("replace-{blocked}"));
+            dir.keys("keys");
+            let (private, public) = (dir.0.join("keys.pem"), dir.0.join("keys.pub.pem"));
+            let moved = dir.0.join("moved.pem");
+            fs::rename(dir.0.join(blocked), &moved).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&moved, dir.0.join(blocked)).unwrap();
+            #[cfg(not(unix))]
+            fs::create_dir(dir.0.join(blocked)).unwrap();
+            let other = if blocked == "keys.pem" {
+                &public
+            } else {
+                &private
+            };
+            let before = (fs::read(other).unwrap(), fs::read(&moved).unwrap());
+
+            let err = generate(&dir.0, Path::new("keys"), true).unwrap_err();
+            assert!(err.contains(blocked), "{err}");
+            assert!(err.contains("not a regular file"), "{err}");
+            let after = (fs::read(other).unwrap(), fs::read(&moved).unwrap());
+            assert!(before == after, "{blocked}: a key was replaced or lost");
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3, "a file was left");
+        }
+    }
+
+    #[test]
+    fn both_files_are_staged_before_one_is_replaced() {
+        let dir = Dir::new("staged");
+        let (first, second) = (dir.0.join("first"), dir.0.join("second"));
+        fs::write(&first, "old").unwrap();
+        let long = dir.0.join("x".repeat(250));
+        // The name of the second staged file is too long.
+        assert!(replace_pair_nofollow((&first, b"new", 0o600), (&long, b"new", 0o644)).is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "old");
+        replace_pair_nofollow((&first, b"new", 0o600), (&second, b"new", 0o644)).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "new");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "a file was left");
     }
 
     #[test]

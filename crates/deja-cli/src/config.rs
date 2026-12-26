@@ -6,13 +6,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deja_core::{StaleBuildPolicy, validate_forbidden_values};
+use deja_core::{FlowClosure, StaleBuildPolicy, validate_forbidden_values};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::validate_udid;
 use deja_driver_web::{ScreenSize, validate_loopback_http_url};
 use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::commands::audit::AuditSettings;
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
@@ -20,6 +21,7 @@ use crate::commands::net::NetSession;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
 use crate::glob::compile_glob;
 use crate::net_proxy::{NET_PROXY_ENV, NET_PROXY_URL_ENV};
+use crate::run_approval::RunApproval;
 
 /// Maximum `deja.config.json` file size (1 MiB).
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -91,6 +93,8 @@ pub struct LoadedConfig {
     pub raw_config_arg: Option<String>,
     /// Resolved path of the config file.
     pub config_path: PathBuf,
+    /// SHA-256 of the text that this was loaded from.
+    pub config_sha256: String,
     /// Parent directory of the config file.
     pub config_dir: PathBuf,
     /// Canonicalized workspace root directory.
@@ -164,6 +168,8 @@ pub struct LoadedConfig {
     pub workspace_hooks: Option<Arc<deja_flow::WorkspaceHooks>>,
     /// What `--audit` asks for.
     pub audit: Option<AuditSettings>,
+    /// What `deja mcp` allows this run to do. `None` allows everything.
+    pub approval: Option<Arc<RunApproval>>,
     /// The network proxy of this run, set with [`Self::attach_net`].
     pub net: Option<Arc<NetSession>>,
 }
@@ -174,6 +180,14 @@ impl LoadedConfig {
     #[must_use]
     pub fn is_ad_hoc(&self) -> bool {
         !self.env_overrides.is_empty() || self.net.is_some()
+    }
+
+    /// Fails if this run was approved for something else than `closure` with this configuration.
+    pub(crate) fn check_approved(&self, closure: &FlowClosure) -> Result<(), String> {
+        match &self.approval {
+            Some(approval) => approval.check_flow(self, closure),
+            None => Ok(()),
+        }
     }
 
     /// Why the network that the flags ask for could not be set up. Then nothing may run.
@@ -250,6 +264,11 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         })?;
 
     parse_config(&contents, config_path, opts)
+}
+
+/// [`LoadedConfig::config_sha256`] for `contents`.
+pub(crate) fn config_sha256(contents: &str) -> String {
+    hex::encode(Sha256::digest(contents))
 }
 
 /// Validate the text of a `deja.config.json` that is, or will be, at `config_path` (absolute).
@@ -836,6 +855,7 @@ pub fn parse_config(
     Ok(LoadedConfig {
         raw_config_arg,
         config_path,
+        config_sha256: config_sha256(contents),
         config_dir,
         workspace_root,
         platform,
@@ -872,6 +892,7 @@ pub fn parse_config(
         step_timeout_ms: None,
         workspace_hooks: None,
         audit: None,
+        approval: None,
         net: None,
     })
 }

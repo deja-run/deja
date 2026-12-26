@@ -32,7 +32,7 @@ use crate::commands::exec_common::{
     parse_goal_tokens, validate_run_app_id_confinement,
 };
 use crate::commands::run::{RunPlan, plan_execution};
-use crate::commands::test_suite::{SuiteInputs, check_suite_app};
+use crate::commands::test_suite::{Selection, SuiteInputs, check_suite_app};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::contact_sheet::{SheetBaseline, SheetCard, SheetImage, embed, embed_overlay, render};
 use crate::driver_factory::{DriverContext, DriverFactory, SimulatorScreen};
@@ -46,6 +46,7 @@ use crate::fs_safe::{
     write_new_confined_with_mode,
 };
 use crate::output::{OutputSink, RedactionContext, workspace_relative_display};
+use crate::run_approval::FLOW_CHANGED;
 
 const REPORT_KIND: &str = "deja-shots";
 const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -201,6 +202,24 @@ pub async fn run(
     json_mode: bool,
     deps: &CliDeps,
 ) -> u8 {
+    run_for(
+        args,
+        explicit_config,
+        json_mode,
+        deps,
+        &Selection::default(),
+    )
+    .await
+}
+
+/// [`run`] for a caller inside Déjà. `selection.only` is for `deja test`.
+pub(crate) async fn run_for(
+    args: &ShotsArgs,
+    explicit_config: Option<&Path>,
+    json_mode: bool,
+    deps: &CliDeps,
+    selection: &Selection,
+) -> u8 {
     let mut redaction = RedactionContext::with_flow_env(
         &deps.cwd,
         deps.home_dir.as_deref(),
@@ -208,7 +227,7 @@ pub async fn run(
         &deps.env,
         &parse_env_args(&args.env).unwrap_or_default(),
     );
-    let result = match plan(args, explicit_config, deps, &mut redaction).await {
+    let result = match plan(args, explicit_config, deps, selection, &mut redaction).await {
         Ok(plan) => shoot(args, &plan, json_mode, deps, &redaction).await,
         Err(err) => Err(err),
     };
@@ -248,6 +267,7 @@ async fn plan(
     args: &ShotsArgs,
     explicit_config: Option<&Path>,
     deps: &CliDeps,
+    selection: &Selection,
     redaction: &mut RedactionContext,
 ) -> Result<Plan, ShotsError> {
     let env_overrides = parse_env_args(&args.env).map_err(usage)?;
@@ -266,6 +286,7 @@ async fn plan(
         deps.output.writeln_stderr(warning);
     }
     config.env_overrides = env_overrides;
+    config.approval.clone_from(&selection.approval);
     let mut known_env: BTreeSet<(String, String)> = config
         .env
         .iter()
@@ -329,12 +350,22 @@ async fn plan(
             known_env: &mut known_env,
             redaction,
         },
+        selection.store.as_deref(),
         &mut flows,
     )
     .await?;
 
+    if let Some(approval) = &config.approval {
+        let labels = flows.iter().map(|flow| flow.label.as_str());
+        approval
+            .check_members(labels)
+            .map_err(|message| ShotsError(FLOW_CHANGED, message, EXIT_USAGE_OR_CONFIG))?;
+    }
     let mut slugs = HashSet::new();
     for flow in &mut flows {
+        flow.config
+            .check_approved(&flow.closure)
+            .map_err(|message| ShotsError(FLOW_CHANGED, message, EXIT_USAGE_OR_CONFIG))?;
         validate_run_app_id_confinement(&flow.closure, &flow.config)
             .map_err(|message| ShotsError("APP_ID_CONFINEMENT", message, EXIT_USAGE_OR_CONFIG))?;
         flow.label = redaction.redact_str(&flow.label);
@@ -446,6 +477,7 @@ fn plan_path(
 async fn plan_goals(
     goals: Vec<String>,
     mut context: SuiteContext<'_>,
+    store_id: Option<&str>,
     flows: &mut Vec<PlannedFlow>,
 ) -> Result<String, ShotsError> {
     let (config, deps) = (context.config, context.deps);
@@ -457,7 +489,11 @@ async fn plan_goals(
         }
         return Ok(INSTALLED_APP_FINGERPRINT.to_string());
     };
-    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&config.workspace_root))
+    let mut options = SqliteStoreOptions::new(&config.workspace_root);
+    if let Some(store_id) = store_id {
+        options = options.with_store_id(store_id);
+    }
+    let store = SqliteWalkStore::open_writable(options)
         .map(Arc::new)
         .map_err(|err| store_error(&err))?;
     let result = async {

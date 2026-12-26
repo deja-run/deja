@@ -355,7 +355,8 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn check_target_not_symlink_or_dir(target: &Path) -> io::Result<()> {
+/// Fails with [`ErrorKind::InvalidInput`] if there is something other than a regular file at `target`.
+pub(crate) fn check_target_not_symlink_or_dir(target: &Path) -> io::Result<()> {
     if let Ok(lmeta) = fs::symlink_metadata(target) {
         if lmeta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -423,6 +424,39 @@ pub fn write_atomic_pair_nofollow_excl(
         return Err(err);
     }
     second_guard.disarm();
+    Ok(())
+}
+
+/// Replaces two files that belong together, each given as target, bytes and Unix permissions. Both are
+/// checked and staged before the first one is replaced. On an error, the old files are as before.
+pub(crate) fn replace_pair_nofollow(
+    first: (&Path, &[u8], u32),
+    second: (&Path, &[u8], u32),
+) -> io::Result<()> {
+    let (first_tmp, mut first_guard) = stage_temp_file(first.0, first.1, Some(first.2))?;
+    let (second_tmp, mut second_guard) = stage_temp_file(second.0, second.1, Some(second.2))?;
+    check_target_not_symlink_or_dir(first.0)?;
+    check_target_not_symlink_or_dir(second.0)?;
+
+    let backup = first_tmp.with_extension("old");
+    let backup_guard = TempFileGuard::new(backup.clone());
+    let had_first = first.0.symlink_metadata().is_ok();
+    if had_first {
+        // Some file systems have no hard links.
+        fs::hard_link(first.0, &backup).or_else(|_| fs::copy(first.0, &backup).map(drop))?;
+    }
+    fs::rename(&first_tmp, first.0)?;
+    first_guard.disarm();
+    if let Err(err) = fs::rename(&second_tmp, second.0) {
+        if had_first {
+            fs::rename(&backup, first.0)?;
+        } else {
+            fs::remove_file(first.0)?;
+        }
+        return Err(err);
+    }
+    second_guard.disarm();
+    drop(backup_guard);
     Ok(())
 }
 

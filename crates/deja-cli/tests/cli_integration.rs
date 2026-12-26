@@ -15442,6 +15442,79 @@ async fn watch_reports_a_suite_that_breaks_and_recovers() {
 }
 
 #[tokio::test]
+async fn watch_ignores_the_traces_that_its_runs_write() {
+    let ws = TempWs::new("watch-trace");
+    write_watched_suite(&ws);
+    ws.write("src/app.txt", "v1");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let args = [
+        "suite/three.yaml",
+        "--watch-path",
+        "src",
+        "--trace=src/out/traces",
+        "--watch-max-runs",
+        "3",
+    ];
+    let watch = Watching::start(&ws, &factory, &args);
+    for run in 1..=2 {
+        watch.idle_after_run(run).await;
+        // Much longer than the debounce time.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(typed(&factory), ["three"], "after run {run}");
+        let traces = fs::read_dir(ws.path.join("src/out/traces")).unwrap();
+        assert!(traces.count() >= run, "no trace was written");
+        ws.write("src/app.txt", &"v".repeat(run + 5));
+    }
+    let (code, out) = watch.end().await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stderr.matches("  changed: ").count(), 2);
+    assert_eq!(out.stderr.matches("  changed: src/app.txt\n").count(), 2);
+}
+
+#[tokio::test]
+async fn watch_runs_again_when_a_missing_dependency_is_back() {
+    let ws = TempWs::new("watch-missing");
+    write_watched_suite(&ws);
+    // Outside the suite directory, where only named files are watched. `lib/later.js` never existed.
+    let flow = |name: &str, script: &str| {
+        format!(
+            "appId: {TEST_APP_ID}\n---\n- launchApp\n- runScript: ../lib/{script}.js\n- inputText: {name}\n"
+        )
+    };
+    ws.write("suite/one.yaml", &flow("one", "now"));
+    ws.write("suite/two.yaml", &flow("two", "later"));
+    ws.write("lib/now.js", "output.now = 1");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let watch = Watching::start(&ws, &factory, &["suite", "--watch-max-runs", "5"]);
+    watch.idle_after_run(1).await;
+    assert_eq!(sorted(typed(&factory)), ["one", "three"]);
+
+    fs::remove_file(ws.path.join("lib/now.js")).unwrap();
+    watch.idle_after_run(2).await;
+    assert_eq!(typed(&factory), [""; 0]);
+    ws.write("lib/now.js", "output.now = 1");
+    watch.idle_after_run(3).await;
+    assert_eq!(typed(&factory), ["one"]);
+    ws.write("lib/later.js", "output.later = 1");
+    watch.idle_after_run(4).await;
+    assert_eq!(typed(&factory), ["two"]);
+
+    // The whole suite cannot be read while a script of its hooks is missing.
+    ws.write(
+        "suite/config.yaml",
+        "flows: ['*']\nonFlowStart:\n  - runScript: ../lib/hook.js\n",
+    );
+    watch.until("the suite cannot be read", 1).await;
+    ws.write("lib/hook.js", "output.hook = 1");
+    let (_, out) = watch.end().await;
+    assert!(
+        out.stderr.contains("  changed: lib/now.js\n"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[tokio::test]
 async fn watch_ends_with_the_status_of_the_last_finished_run() {
     let ws = TempWs::new("watch-interrupt");
     write_watched_suite(&ws);
@@ -15500,6 +15573,10 @@ async fn watch_refuses_flags_that_do_not_fit() {
         (&["--watch", "--record-net", "net.json"], "--record-net"),
         (&["--watch", "--watch-path", "nope"], "--watch-path nope"),
         (&["--watch", "--watch-path", ".deja/memory"], ".deja"),
+        (
+            &["--watch", "--watch-path", "suite/steps", "--trace=suite"],
+            "directory of --trace",
+        ),
     ] {
         let argv = [&["deja", "test", "suite", "--json"], args].concat();
         let (code, out) = run_deja(&ws, &factory, &argv).await;
@@ -15769,4 +15846,46 @@ async fn cancelling_an_mcp_test_frees_the_device() {
     assert!(!lock_exists(&ws));
     drop(to_server);
     assert_eq!(server.await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_mcp_test_never_runs_a_flow_that_changed_after_the_check() {
+    for restored in [false, true] {
+        let ws = TempWs::new("mcp-swap");
+        write_suite_config(&ws, json!({}));
+        for flow in ["a", "b", "c"] {
+            write_suite_flow(&ws, &format!("suite/{flow}.yaml"), "", flow);
+        }
+        ws.write(
+            "suite/config.yaml",
+            "executionOrder:\n  flowsOrder: [a, b, c]\n",
+        );
+        // `b` changes while `a` runs, and may be back to what it was before the command ends.
+        let root = ws.path.clone();
+        let original = fs::read_to_string(root.join("suite/b.yaml")).unwrap();
+        let hook: AsyncGoalHook = Arc::new(move |_, tag, _| {
+            let (path, original) = (root.join("suite/b.yaml"), original.clone());
+            Box::pin(async move {
+                if tag == "a" {
+                    fs::write(path, original.replace("\"b\"", "\"swapped\"")).unwrap();
+                } else if tag == "c" && restored {
+                    fs::write(path, original).unwrap();
+                }
+            })
+        });
+        let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")).with_on_goal(hook));
+        let calls = [("deja_test", json!({"path": "suite"}))];
+        let answers = call_mcp_tools(&ws, &factory, &calls, |_| {}).await;
+        assert_eq!(typed(&factory), ["a", "c"]);
+        let (answer, is_error) = &answers[0];
+        if restored {
+            assert!(!is_error, "{answer}");
+            assert_eq!(answer["passed"], false, "{answer}");
+            let error = answer["flows"][1]["errors"][0].as_str().unwrap();
+            assert!(error.contains("changed after it was checked"), "{error}");
+        } else {
+            assert!(is_error, "{answer}");
+            assert_eq!(answer["code"], "FLOW_CHANGED", "{answer}");
+        }
+    }
 }

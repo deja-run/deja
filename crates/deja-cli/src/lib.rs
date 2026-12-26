@@ -18,6 +18,7 @@ pub mod output;
 pub mod private_files;
 pub mod receipt_signing;
 pub mod repo_check;
+pub mod run_approval;
 pub mod script_http;
 pub mod sim_lock;
 #[cfg(all(test, unix))]

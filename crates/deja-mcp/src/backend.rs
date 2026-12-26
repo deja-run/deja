@@ -85,6 +85,18 @@ pub enum McpCommand {
     Gate(McpGateCommand),
 }
 
+/// A suite directory or flow file as the server checked it. The files can change after that, so a runner
+/// must refuse to run anything else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpApprovedSuite {
+    /// `env` of the suite's `config.yaml`, overlaid with `env` of the server's configuration.
+    pub env: BTreeMap<String, String>,
+    /// Closure digest of the suite's hooks.
+    pub hooks_sha256: Option<String>,
+    /// Closure digest of every selected flow, by its workspace-relative path.
+    pub flows: BTreeMap<String, String>,
+}
+
 /// `deja test`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpTestCommand {
@@ -96,6 +108,7 @@ pub struct McpTestCommand {
     pub rerun_failed: bool,
     pub audit: Option<AuditCategories>,
     pub trace: bool,
+    pub approved: McpApprovedSuite,
 }
 
 /// `deja shots`.
@@ -109,6 +122,8 @@ pub struct McpShotsCommand {
     pub baseline: Option<String>,
     /// With `baseline`: percent of the pixels that may differ. `None` is 0.
     pub threshold: Option<f64>,
+    /// One for each of `flows`.
+    pub approved: Vec<McpApprovedSuite>,
 }
 
 /// `deja stats`.

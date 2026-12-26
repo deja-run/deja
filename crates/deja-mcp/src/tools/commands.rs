@@ -29,8 +29,8 @@ use super::policy::{
 use super::session::mcp_screenshots_dir;
 use super::{ToolContext, ToolDispatchResult};
 use crate::backend::{
-    McpCommand, McpCommandError, McpCommandReport, McpGateCommand, McpServerConfig,
-    McpShotsCommand, McpStatsCommand, McpTestCommand,
+    McpApprovedSuite, McpCommand, McpCommandError, McpCommandReport, McpGateCommand,
+    McpServerConfig, McpShotsCommand, McpStatsCommand, McpTestCommand,
 };
 use crate::fs_safe::{
     open_read_nofollow_regular, parse_safe_relative_segments, verify_closure_files_nofollow,
@@ -295,8 +295,12 @@ impl<'a> FlowChecker<'a> {
         self.redaction = flow_redaction_with(self.config, &self.env);
     }
 
-    /// Checks the flow file or suite directory `relative`, and returns the clean path.
-    fn check(&mut self, relative: &str, tags: &TagFilter) -> Result<String, Stopped> {
+    /// Checks the flow file or suite directory `relative`, and returns the clean path and what may run.
+    fn check(
+        &mut self,
+        relative: &str,
+        tags: &TagFilter,
+    ) -> Result<(String, McpApprovedSuite), Stopped> {
         let root = &self.config.canonical_workspace_root;
         let (path, relative) = existing_path(root, relative)?;
         let mut suite = Suite::discover(&SuiteOptions {
@@ -335,6 +339,10 @@ impl<'a> FlowChecker<'a> {
             )
             .map_err(|(code, message)| (code.into(), message))?;
         }
+        let mut approved = McpApprovedSuite {
+            hooks_sha256: suite.hooks.map(|hooks| hooks.closure.sha256),
+            ..McpApprovedSuite::default()
+        };
         for flow in &suite.flows {
             let closure = collect_flow_closure(root, &flow.path)
                 .map_err(|err| ("CLOSURE_ERROR".into(), err.to_string()))?;
@@ -363,6 +371,10 @@ impl<'a> FlowChecker<'a> {
                 check_closure_forbidden_values(&closure, &self.config.forbidden_values)
                     .map_err(|message| ("FORBIDDEN_SECRET".into(), message))?;
             }
+            approved.flows.insert(
+                workspace_relative_display(root, &flow.path),
+                closure.sha256.clone(),
+            );
             self.flows.push(CheckedFlow {
                 path: flow.path.clone(),
                 assertions_sha256: assertions_sha256(&closure)
@@ -370,7 +382,8 @@ impl<'a> FlowChecker<'a> {
                 closure_sha256: closure.sha256,
             });
         }
-        Ok(relative)
+        approved.env = base_env;
+        Ok((relative, approved))
     }
 
     /// Fails if a flow is no longer the one that was checked, so the command may have run another one.
@@ -528,6 +541,7 @@ fn parse_test(raw_args: &Value) -> Result<McpTestCommand, String> {
         rerun_failed: optional_bool(map, "rerunFailed", false)?,
         audit,
         trace: optional_bool(map, "trace", false)?,
+        approved: McpApprovedSuite::default(),
     })
 }
 
@@ -547,7 +561,7 @@ pub(super) async fn handle_test(
             include: args.tags.clone(),
             exclude: args.exclude_tags.clone(),
         };
-        args.path = checker.check(&args.path, &tags)?;
+        (args.path, args.approved) = checker.check(&args.path, &tags)?;
         Ok(McpCommand::Test(args))
     })
     .await
@@ -635,6 +649,7 @@ fn parse_shots(raw_args: &Value) -> Result<McpShotsCommand, String> {
         themes,
         baseline,
         threshold,
+        approved: Vec::new(),
     })
 }
 
@@ -651,7 +666,9 @@ pub(super) async fn handle_shots(
     let mut checker = FlowChecker::new(&ctx.config, &overrides);
     let result = run_on_device(ctx, cancel, &mut checker, |checker| {
         for flow in &mut args.flows {
-            *flow = checker.check(flow, &TagFilter::default())?;
+            let (path, approved) = checker.check(flow, &TagFilter::default())?;
+            *flow = path;
+            args.approved.push(approved);
         }
         if let Some(baseline) = &mut args.baseline {
             *baseline = baseline_dir(&ctx.config.canonical_workspace_root, baseline)?;

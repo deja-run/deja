@@ -12,12 +12,12 @@ use crate::CliDeps;
 use crate::cli::TestArgs;
 use crate::commands::exec_common::emit_early_exec_error;
 use crate::commands::manifest::escape_unsafe_chars;
-use crate::commands::test_suite::{Selection, WatchedSuite, run_once, watched_suite};
+use crate::commands::test_suite::{Selection, WatchedSuite, named_files, run_once, watched_suite};
 use crate::exit_codes::{
     CANCEL_SIGNAL_NONE, CANCEL_SIGNAL_SIGTERM, EXIT_SIGTERM, EXIT_USAGE_OR_CONFIG,
     exit_code_for_cancel_signal,
 };
-use crate::fs_safe::lexical_normalize;
+use crate::fs_safe::{lexical_normalize, resolve_with_nearest_ancestor};
 use crate::output::{OutputSink, RedactionContext, workspace_relative_display};
 
 /// Directories that are never searched for changes.
@@ -47,22 +47,32 @@ struct WatchSet {
     suite_dir: Option<PathBuf>,
     /// `--watch-path`: every file counts.
     extra: Vec<PathBuf>,
-    /// Files that a run writes, which must not start the next one.
+    /// Files that a run writes, and directories for them, which must not start the next one.
     outputs: BTreeSet<PathBuf>,
 }
 
 impl WatchSet {
     fn new(suite: &WatchedSuite, extra: &[PathBuf]) -> Self {
-        let used = suite.flows.values().flatten().flatten();
+        let used = suite.flows.values().flat_map(|flow| &flow.files);
+        // A scan names files like the directory it starts from, which can be a link.
+        let mut outputs: BTreeSet<PathBuf> = suite.outputs.iter().cloned().collect();
+        for output in &suite.outputs {
+            let output = resolved(output);
+            for dir in extra.iter().chain(&suite.dir) {
+                if let Ok(inside) = output.strip_prefix(resolved(dir)) {
+                    outputs.insert(dir.join(inside));
+                }
+            }
+        }
         Self {
             files: used
-                .chain(suite.flows.keys())
                 .chain(&suite.shared)
+                .filter(|file| !outputs.contains(*file))
                 .cloned()
                 .collect(),
             suite_dir: suite.dir.clone(),
             extra: extra.to_vec(),
-            outputs: suite.outputs.iter().cloned().collect(),
+            outputs,
         }
     }
 
@@ -72,7 +82,7 @@ impl WatchSet {
             add_file(file, &mut found);
         }
         if let Some(dir) = &self.suite_dir {
-            scan_dir(dir, &mut found, &|path| {
+            scan_dir(dir, &self.outputs, &mut found, &|path| {
                 path.extension()
                     .and_then(|extension| extension.to_str())
                     .is_some_and(|extension| SUITE_EXTENSIONS.contains(&extension))
@@ -80,14 +90,17 @@ impl WatchSet {
         }
         for path in &self.extra {
             if path.is_dir() {
-                scan_dir(path, &mut found, &|_| true);
-            } else {
+                scan_dir(path, &self.outputs, &mut found, &|_| true);
+            } else if !self.outputs.contains(path) {
                 add_file(path, &mut found);
             }
         }
-        found.retain(|path, _| !self.outputs.contains(path));
         found
     }
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    resolve_with_nearest_ancestor(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn add_file(path: &Path, found: &mut Snapshot) {
@@ -102,13 +115,22 @@ fn add_file(path: &Path, found: &mut Snapshot) {
     }
 }
 
-/// Adds the files below `dir`. Links to directories are not followed, so this always ends.
-fn scan_dir(dir: &Path, found: &mut Snapshot, wanted: &dyn Fn(&Path) -> bool) {
+/// Adds the files below `dir`, but nothing at or below `skipped`. Links to directories are not followed,
+/// so this always ends.
+fn scan_dir(
+    dir: &Path,
+    skipped: &BTreeSet<PathBuf>,
+    found: &mut Snapshot,
+    wanted: &dyn Fn(&Path) -> bool,
+) {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         // A directory that disappears or cannot be read has no files to compare.
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
+            if skipped.contains(&path) {
+                continue;
+            }
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => {
                     if !IGNORED_DIRS.iter().any(|name| entry.file_name() == *name) {
@@ -213,21 +235,18 @@ fn affected(
             return Affected::All;
         }
         let mut users = 0;
-        for (flow, files) in &after.flows {
-            let known = [
-                before.flows.get(flow).and_then(Option::as_ref),
-                files.as_ref(),
-            ];
+        for (path, flow) in &after.flows {
+            let known = [before.flows.get(path), Some(flow)];
             if known
                 .into_iter()
                 .flatten()
-                .any(|files| files.contains(file))
+                .any(|flow| flow.files.contains(file))
             {
                 users += 1;
-                flows.insert(flow.clone());
-            } else if files.is_none() {
-                // Its files cannot be listed, so any of them may be the changed one.
-                flows.insert(flow.clone());
+                flows.insert(path.clone());
+            } else if !flow.complete {
+                // Some of its files are not known, so any of them may be the changed one.
+                flows.insert(path.clone());
             }
         }
         if users > 1 {
@@ -262,12 +281,22 @@ fn check_flags(args: &TestArgs) -> Result<(), &'static str> {
 }
 
 fn watch_paths(args: &TestArgs, deps: &CliDeps) -> Result<Vec<PathBuf>, String> {
+    let traces = args.trace.as_ref().and_then(Option::as_ref);
+    let traces = traces.map(|dir| resolved(&lexical_normalize(&deps.cwd.join(dir))));
     let absolute = |path: &PathBuf| {
         let shown = path.display();
         let path = lexical_normalize(&deps.cwd.join(path));
         if path.components().any(|part| part.as_os_str() == ".deja") {
             return Err(format!(
                 "--watch-path {shown} is in .deja, where Déjà writes during every run"
+            ));
+        }
+        if traces
+            .as_ref()
+            .is_some_and(|dir| resolved(&path).starts_with(dir))
+        {
+            return Err(format!(
+                "--watch-path {shown} is in the directory of --trace, where every run writes. Choose another --trace directory"
             ));
         }
         match fs::metadata(&path) {
@@ -438,8 +467,9 @@ pub async fn run(
             changed.extend(new);
             let root = suite.workspace_root.clone();
             let flows = match watched_suite(args, explicit_config, deps) {
-                Ok(after) => {
+                Ok(mut after) => {
                     let affected = affected(&changed, &suite, &after, &extra);
+                    after.keep_known(&suite);
                     suite = after;
                     set = WatchSet::new(&suite, &extra);
                     detector.rebase(scan(&set).await);
@@ -471,6 +501,14 @@ pub async fn run(
                 }
                 // The run reports what is wrong, in the same way as without `--watch`.
                 Err(_) => {
+                    // The suite's config can name a file that does not exist yet.
+                    let yaml = changed.iter().filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "yaml" || extension == "yml")
+                    });
+                    set.files
+                        .extend(yaml.flat_map(|path| named_files(&root, path)));
+                    detector.rebase(scan(&set).await);
                     uncovered.clone_from(&changed);
                     selection.only = None;
                     "the suite cannot be read".to_string()
@@ -504,6 +542,7 @@ fn finish(code: u8, last_code: Option<u8>, deps: &CliDeps) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_suite::WatchedFlow;
 
     fn stamp(len: u64) -> Stamp {
         Stamp {
@@ -530,7 +569,13 @@ mod tests {
             workspace_root: root.to_path_buf(),
             dir: None,
             flows: flows
-                .map(|(flow, files)| (PathBuf::from(flow), files.map(paths)))
+                .map(|(flow, files)| {
+                    let watched = WatchedFlow {
+                        files: files.map(paths).unwrap_or_default(),
+                        complete: files.is_some(),
+                    };
+                    (PathBuf::from(flow), watched)
+                })
                 .collect(),
             shared: paths(shared),
             outputs: Vec::new(),
@@ -658,6 +703,42 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_with_a_missing_file_keeps_what_it_used() {
+        let used: &[&str] = &["a", "step", "lib/setup.js"];
+        let before = suite(&[("a", Some(used)), ("b", Some(&["b", "step"]))], &[]);
+        let mut after = suite(&[("a", None), ("b", Some(&["b"]))], &[]);
+        after.keep_known(&before);
+        let set = WatchSet::new(&after, &[]);
+        assert_eq!(set.files, paths(&["a", "b", "step", "lib/setup.js"]));
+        // It came back.
+        let restored = suite(&[("a", Some(used)), ("b", Some(&["b"]))], &[]);
+        assert_eq!(
+            affected(&paths(&["lib/setup.js"]), &after, &restored, &[]),
+            Affected::Flows(paths(&["a"]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outputs_are_found_through_links_and_never_hide_the_suite() {
+        let root = std::env::temp_dir().join(format!("deja-watch-outputs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for file in ["real/app.ts", "real/traces/run/trace.html", "suite/a.yaml"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let mut watched = suite(&[], &[]);
+        watched.dir = Some(root.join("suite"));
+        watched.outputs = vec![root.join("real/traces"), root.join("suite")];
+        let found = WatchSet::new(&watched, &[root.join("link")]).scan();
+        let found: Vec<_> = found.into_keys().collect();
+        assert_eq!(found, [root.join("link/app.ts"), root.join("suite/a.yaml")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn scans_skip_tool_directories_and_outputs() {
         let root = std::env::temp_dir().join(format!("deja-watch-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -672,6 +753,8 @@ mod tests {
             "src/.git/HEAD",
             "src/target/out",
             "src/report.xml",
+            "src/traces/run-1/a/trace.html",
+            "suite/traces/step.js",
         ] {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -683,7 +766,11 @@ mod tests {
             files: BTreeSet::from([root.join("suite/a.yaml"), root.join("missing.yaml")]),
             suite_dir: Some(root.join("suite")),
             extra: vec![root.join("src")],
-            outputs: BTreeSet::from([root.join("src/report.xml")]),
+            outputs: BTreeSet::from([
+                root.join("src/report.xml"),
+                root.join("src/traces"),
+                root.join("suite/traces"),
+            ]),
         };
         let found = set.scan();
         let names: Vec<_> = found

@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deja_core::{CoreError, FlowClosure, collect_flow_closure};
+use deja_core::flow_closure::{MAX_FILE_BYTES, MAX_FILES};
+use deja_core::{
+    CoreError, FlowClosure, FlowReferenceKind, collect_flow_closure, find_flow_references,
+};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{validate_bundle_id, validate_udid};
 use deja_driver_web::validate_loopback_http_url;
@@ -31,12 +34,14 @@ use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suit
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
-    lexical_normalize, path_inside, resolve_with_nearest_ancestor, write_atomic_nofollow_excl,
+    lexical_normalize, path_inside, read_to_string_nofollow_bounded, resolve_with_nearest_ancestor,
+    write_atomic_nofollow_excl,
 };
 use crate::markdown_summary::render_error_markdown;
 use crate::output::{
     RedactionContext, SuiteReport, prepare_safe_junit, workspace_relative_display,
 };
+use crate::run_approval::{FLOW_CHANGED, RunApproval};
 
 /// A refusal before any flow runs: error code and message.
 type Refusal = (&'static str, String);
@@ -72,8 +77,10 @@ struct ErrorReporting {
 pub struct Selection {
     /// Of the flows that the suite and the tags select, only these (`--watch`).
     pub only: Option<BTreeSet<PathBuf>>,
-    /// The store to record in, instead of the default one (`deja mcp --store`).
+    /// The store to use instead of the default one (`deja mcp --store`).
     pub store: Option<String>,
+    /// Refuse to run anything but this (`deja mcp`).
+    pub approval: Option<Arc<RunApproval>>,
 }
 
 /// One `deja test`, with its network proxy if a flag asks for one.
@@ -486,6 +493,14 @@ fn plan(
                 .unwrap_or(true)
     };
     config.workspace_hooks = suite.hooks.take().map(Arc::new);
+    if let Some(approval) = &selection.approval {
+        approval
+            .check_config(&config)
+            .and_then(|()| approval.check_members(flows.iter().map(|flow| flow.name.as_str())))
+            .map_err(|message| (FLOW_CHANGED, message))?;
+        // Every flow is checked again once its files are read.
+        config.approval = Some(Arc::clone(approval));
+    }
     let report = SuiteReport {
         path: match workspace_relative_display(&config.workspace_root, suite_path) {
             path if path.is_empty() => ".".to_string(),
@@ -625,18 +640,64 @@ pub(crate) fn plan_single_flow(
     }
 }
 
+/// The files of a flow, itself included. All paths are absolute.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WatchedFlow {
+    /// Files that are missing are here too, if something names them.
+    pub(crate) files: BTreeSet<PathBuf>,
+    /// Whether these are all files. If not, one of them is missing or cannot be used.
+    pub(crate) complete: bool,
+}
+
 /// The files behind a `deja test`, for `--watch`. All paths are absolute.
 pub(crate) struct WatchedSuite {
     pub(crate) workspace_root: PathBuf,
     /// The suite directory, or `None` for a single flow.
     pub(crate) dir: Option<PathBuf>,
-    /// The selected flows with every file they use, or `None` for a flow whose files cannot be listed.
-    pub(crate) flows: BTreeMap<PathBuf, Option<BTreeSet<PathBuf>>>,
+    /// The selected flows.
+    pub(crate) flows: BTreeMap<PathBuf, WatchedFlow>,
     /// Files that every flow depends on: the configuration, and what the suite's hooks use.
     pub(crate) shared: BTreeSet<PathBuf>,
-    /// Files that a run writes.
+    /// Files and directories that a run writes.
     pub(crate) outputs: Vec<PathBuf>,
     pub(crate) redaction: RedactionContext,
+}
+
+impl WatchedSuite {
+    /// A file that is missing or broken for a while hides what it uses, so those flows keep the files
+    /// that they had in `before`.
+    pub(crate) fn keep_known(&mut self, before: &Self) {
+        for (path, flow) in self.flows.iter_mut().filter(|(_, flow)| !flow.complete) {
+            let known = before.flows.get(path).into_iter();
+            flow.files.extend(known.flat_map(|flow| flow.files.clone()));
+        }
+    }
+}
+
+/// `main` and what it uses, directly or not, as far as the files can be read. Unlike
+/// [`collect_flow_closure`], this also names files that are missing.
+pub(crate) fn named_files(root: &Path, main: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::from([main.to_path_buf()]);
+    let mut flows = vec![main.to_path_buf()];
+    let mut read = 0;
+    while let Some(flow) = flows.pop() {
+        read += 1;
+        if read > MAX_FILES {
+            break;
+        }
+        let text = read_to_string_nofollow_bounded(&flow, MAX_FILE_BYTES).unwrap_or_default();
+        for reference in find_flow_references(&text).unwrap_or_default() {
+            let Some(dir) = flow.parent() else { continue };
+            let path = lexical_normalize(&dir.join(&reference.path));
+            if path.starts_with(root)
+                && found.insert(path.clone())
+                && reference.kind == FlowReferenceKind::Flow
+            {
+                flows.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// Finds the files of the suite like [`plan`] does, but without checking whether it can run.
@@ -698,11 +759,20 @@ pub(crate) fn watched_suite(
             }
             flows.insert(
                 flow.path.clone(),
-                closure.map(|closure| {
-                    let mut files = files(&closure);
-                    files.insert(flow.path.clone());
-                    files
-                }),
+                match &closure {
+                    Some(closure) => {
+                        let mut files = files(closure);
+                        files.insert(flow.path.clone());
+                        WatchedFlow {
+                            files,
+                            complete: true,
+                        }
+                    }
+                    None => WatchedFlow {
+                        files: named_files(&config.workspace_root, &flow.path),
+                        complete: false,
+                    },
+                },
             );
         }
         flow_env.extend(suite.config.env.clone());

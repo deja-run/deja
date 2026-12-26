@@ -180,16 +180,7 @@ where
         &deps.env,
     );
 
-    let commands = match CliCommandRunner::new(&config, args.store.as_deref(), deps) {
-        Ok(commands) => commands,
-        Err(message) => {
-            deps.output.writeln_stderr(&format!(
-                "deja mcp error: {}",
-                redaction.redact_str(&message)
-            ));
-            return EXIT_USAGE_OR_CONFIG;
-        }
-    };
+    let commands = CliCommandRunner::new(&config, args.store.as_deref(), deps);
     let server_cfg = McpServerConfig {
         workspace_root: config.workspace_root.clone(),
         canonical_workspace_root: config.workspace_root.clone(),

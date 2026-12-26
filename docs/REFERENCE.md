@@ -243,7 +243,8 @@ deja test .maestro --include-tags smoke --watch --watch-path build/App.app
 | Another YAML or JavaScript file in the suite directory | Nothing, until a flow uses it |
 
 - Déjà compares times and sizes of the files several times per second. It does not look into `.git`, `.deja`, `target`
-  and `node_modules`, does not follow links to directories, and ignores the report files that the run itself writes.
+  and `node_modules`, does not follow links to directories, and ignores the reports and the `--trace` directory that the run itself writes.
+- A subflow, script or media file can be missing for a while, for example during a branch switch. The flows that name it run again when it is back.
 - Files saved shortly after each other count as one change: the next run starts when nothing has changed for
   `--watch-debounce-ms` (default 300). A change during a run starts another run after it.
 - Déjà does not build your app. Watch the build output with `--watch-path`, so that a new build starts a run.
@@ -1788,8 +1789,8 @@ What the server will not do, whatever a tool call says:
   with `cacheMissReason: "not-found"` and `modelCalls: 0`. A stale selector is reported, not patched.
   `staleBuild` from the config still applies (iOS), because it replays an already verified flow.
 - `deja_test` and `deja_shots` check every selected flow and the suite's hooks first, with the variables of `env`, by the rules for all MCP
-  flows: the configured app only, files in the workspace and outside `.deja/`, no links, no device-wide commands. If a flow changes during
-  the run, the answer is `FLOW_CHANGED` instead of a result. The values of secret-like names in `env` are redacted.
+  flows: the configured app only, files in the workspace and outside `.deja/`, no links, no device-wide commands. Only what was checked
+  can run: a flow that changed since then is not run, and if a change is found, the answer is `FLOW_CHANGED` instead of a result. The values of secret-like names in `env` are redacted.
 - After a change of `deja.config.json`, `deja_test`, `deja_shots`, `deja_stats` and `deja_gate` answer `CONFIG_CHANGED`: restart the server.
 - A cancelled `deja_test` or `deja_shots` answers when it has let go of the device. `deja_stats`, `deja_gate` and `deja_net` do not wait for the device.
 - No tool takes `acceptAssertionChange`. A `flaky` outcome and `attempts` appear in a

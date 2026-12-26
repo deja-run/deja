@@ -11,9 +11,9 @@ use std::time::Duration;
 use deja_core::{CassetteEntry, CassetteHeader, NetworkCassette};
 use deja_flow::{CancellationToken, DriverError, PlatformDriver};
 use deja_mcp::{
-    McpBoxFuture, McpCommand, McpCommandError, McpCommandReport, McpCommandRunner,
-    McpDriverContext, McpDriverFactory, McpGateCommand, McpServerConfig, McpShotsCommand,
-    McpStatsCommand, McpTestCommand, serve,
+    McpApprovedSuite, McpBoxFuture, McpCommand, McpCommandError, McpCommandReport,
+    McpCommandRunner, McpDriverContext, McpDriverFactory, McpGateCommand, McpServerConfig,
+    McpShotsCommand, McpStatsCommand, McpTestCommand, serve,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -108,6 +108,17 @@ struct Ws {
 }
 
 impl Ws {
+    /// What the runner may run if only `flow` was checked.
+    fn approved(&self, flow: &str) -> McpApprovedSuite {
+        let root = self.root.canonicalize().unwrap();
+        let closure = deja_core::collect_flow_closure(&root, &root.join(flow)).unwrap();
+        McpApprovedSuite {
+            env: BTreeMap::new(),
+            hooks_sha256: None,
+            flows: BTreeMap::from([(flow.to_string(), closure.sha256)]),
+        }
+    }
+
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +391,7 @@ async fn test_runs_the_suite_and_shortens_its_report() {
             rerun_failed: true,
             audit: Some("a11y,perf".parse().unwrap()),
             trace: true,
+            approved: ws.approved("flows/save.yaml"),
         })]
     );
     assert_eq!(report["passed"], false);
@@ -563,6 +575,7 @@ async fn shots_report_every_image_against_the_threshold() {
             themes: vec!["light".to_string(), "dark".to_string()],
             baseline: Some("baseline".to_string()),
             threshold: Some(1.0),
+            approved: vec![ws.approved("flows/save.yaml")],
         })]
     );
     assert_eq!(answer["passed"], false);

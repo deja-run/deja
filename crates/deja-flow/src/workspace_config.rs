@@ -339,10 +339,11 @@ impl Suite {
             None if is_dir => find_config(&root)?,
             None => None,
         };
+        let mut config_text = None;
         let config = match &config_path {
             Some(path) => {
-                let text = read_confined(options.workspace_root, path)?;
-                WorkspaceConfig::parse(&text)
+                let text = config_text.insert(read_confined(options.workspace_root, path)?);
+                WorkspaceConfig::parse(text)
                     .map_err(|err| invalid(format!("{}: {err}", path.display())))?
             }
             None => WorkspaceConfig::default(),
@@ -393,12 +394,25 @@ impl Suite {
         }
 
         let hooks = match &config_path {
-            Some(source) if config.has_hooks() => Some(WorkspaceHooks {
-                source: source.clone(),
-                flow: config.hooks.clone(),
-                closure: collect_flow_closure(options.workspace_root, source)
-                    .map_err(|err| invalid(format!("{}: {err}", source.display())))?,
-            }),
+            Some(source) if config.has_hooks() => {
+                let closure = collect_flow_closure(options.workspace_root, source)
+                    .map_err(|err| invalid(format!("{}: {err}", source.display())))?;
+                // The digest of the closure must also stand for `flow`, which was read before it.
+                let main = closure.files.iter().find(|file| file.path == closure.main);
+                if main.map(|file| file.bytes.as_slice())
+                    != config_text.as_ref().map(|text| text.as_bytes())
+                {
+                    return Err(invalid(format!(
+                        "{} changed while it was read",
+                        source.display()
+                    )));
+                }
+                Some(WorkspaceHooks {
+                    source: source.clone(),
+                    flow: config.hooks.clone(),
+                    closure,
+                })
+            }
             _ => None,
         };
         Ok(Self {
