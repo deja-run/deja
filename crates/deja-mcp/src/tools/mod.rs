@@ -1,13 +1,15 @@
 //! MCP tool definitions, strict input validation, warm-session execution, and redacted
 //! structured responses for `deja_list`, `deja_inspect`, `deja_run`, `deja_remember`,
 //! `deja_exec_batch` (`deja_run_steps` alias), `deja_graph`, `deja_heal`, `deja_fix`, `deja_verify`,
-//! and gated `deja_explore`.
+//! `deja_test`, `deja_shots`, `deja_stats`, `deja_gate`, `deja_net`, and gated `deja_explore`.
 
 mod agent;
 mod args;
 mod batch;
+mod commands;
 mod graph_explore;
 mod inspect;
+mod net;
 mod policy;
 mod remember;
 mod reports;
@@ -84,6 +86,11 @@ pub fn is_known_tool(name: &str) -> bool {
             | "deja_heal"
             | "deja_fix"
             | "deja_verify"
+            | "deja_test"
+            | "deja_shots"
+            | "deja_stats"
+            | "deja_gate"
+            | "deja_net"
             | "deja_explore"
     )
 }
@@ -92,6 +99,7 @@ pub fn is_known_tool(name: &str) -> bool {
 ///
 /// Every tool sets `additionalProperties: false` and never exposes confinement overrides
 /// (`workspaceRoot`, `appId`, `platform`, `device`, `store`, `buildPath`, `acceptAssertionChange`).
+/// `deja_gate` can name other `stores`, but only reads them.
 /// `deja_explore` is included ONLY when BOTH `mcp_explore` AND `explore_backend_available` are `true`.
 #[must_use]
 pub fn tool_definitions(mcp_explore: bool, explore_backend_available: bool) -> Vec<Value> {
@@ -234,6 +242,8 @@ pub fn tool_definitions(mcp_explore: bool, explore_backend_available: bool) -> V
         }),
     ];
     tools.extend(agent::definitions());
+    tools.extend(commands::definitions());
+    tools.push(net::definition());
 
     if mcp_explore && explore_backend_available {
         tools.push(json!({
@@ -297,6 +307,11 @@ pub async fn dispatch_tool_call(
         "deja_heal" => agent::handle_heal(&ctx, raw_arguments, &cancel).await,
         "deja_fix" => agent::handle_fix(&ctx, &raw_arguments),
         "deja_verify" => agent::handle_verify(&ctx, &raw_arguments, &cancel).await,
+        "deja_test" => commands::handle_test(&ctx, &raw_arguments, &cancel).await,
+        "deja_shots" => commands::handle_shots(&ctx, &raw_arguments, &cancel).await,
+        "deja_stats" => commands::handle_stats(&ctx, &raw_arguments, &cancel).await,
+        "deja_gate" => commands::handle_gate(&ctx, &raw_arguments, &cancel).await,
+        "deja_net" => net::handle_net(&ctx, &raw_arguments, &cancel).await,
         "deja_explore" => handle_deja_explore(&ctx, raw_arguments, &cancel).await,
         _ => ToolDispatchResult::Response(tool_error(
             &ctx.redaction,

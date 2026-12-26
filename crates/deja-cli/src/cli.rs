@@ -721,6 +721,44 @@ pub struct TestArgs {
     /// Write the repairs that `--heal` verified to the flow files.
     #[arg(long, requires = "heal")]
     pub apply_heal: bool,
+
+    #[command(flatten)]
+    pub watch: WatchArgs,
+}
+
+/// Watch options of `deja test`.
+#[derive(Debug, Clone, Args)]
+pub struct WatchArgs {
+    /// Keep running: wait for changes of the flows and the files they use, and run the affected flows
+    /// again. Ctrl-C ends it with the exit code of the last finished run.
+    #[arg(long)]
+    pub watch: bool,
+
+    /// Also watch this file or directory (repeatable). A change there runs all selected flows.
+    #[arg(long, value_name = "PATH", requires = "watch")]
+    pub watch_path: Vec<PathBuf>,
+
+    /// How long files must stay unchanged before the next run starts.
+    #[arg(long, value_name = "MS", requires = "watch", default_value_t = DEFAULT_WATCH_DEBOUNCE_MS, value_parser = clap::value_parser!(u64).range(0..=60_000))]
+    pub watch_debounce_ms: u64,
+
+    /// Stop after this many runs. For tests.
+    #[arg(long, hide = true, value_name = "N", requires = "watch", value_parser = clap::value_parser!(u32).range(1..))]
+    pub watch_max_runs: Option<u32>,
+}
+
+/// Default of `--watch-debounce-ms`.
+pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 300;
+
+impl Default for WatchArgs {
+    fn default() -> Self {
+        Self {
+            watch: false,
+            watch_path: Vec::new(),
+            watch_debounce_ms: DEFAULT_WATCH_DEBOUNCE_MS,
+            watch_max_runs: None,
+        }
+    }
 }
 
 /// Arguments for `deja heal <flow-or-goal>`.
@@ -765,7 +803,11 @@ pub struct FixArgs {
 
 /// Arguments for `deja verify`.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct VerifyArgs {
+    #[command(subcommand)]
+    pub command: Option<VerifyCommand>,
+
     /// Required goals (plain lines, JSON array, or `deja.walks.json`).
     #[arg(long, value_name = "FILE", conflicts_with = "all")]
     pub goals: Option<PathBuf>,
@@ -787,8 +829,22 @@ pub struct VerifyArgs {
     pub markdown: Option<PathBuf>,
 
     /// Check this receipt against the flows and the manifest on disk. Runs nothing.
-    #[arg(long, value_name = "RECEIPT", conflicts_with_all = ["out", "markdown", "device", "installed_app"])]
+    #[arg(long, value_name = "RECEIPT", conflicts_with_all = ["out", "markdown", "device", "installed_app", "sign_key"])]
     pub check: Option<PathBuf>,
+
+    /// Sign the receipt with this Ed25519 private key, made with `deja verify keygen`. Only you may be
+    /// able to read the file (`0600`). Default: the path in `DEJA_VERIFY_SIGNING_KEY`, if set.
+    #[arg(long, value_name = "FILE")]
+    pub sign_key: Option<PathBuf>,
+
+    /// With `--check`: the receipt must be signed by the key that belongs to this public key.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    pub verify_key: Option<PathBuf>,
+
+    /// With `--check`: refuse a receipt whose signature is missing or was not verified. A signature can
+    /// only be verified with `--verify-key`, which implies this.
+    #[arg(long, requires = "check")]
+    pub require_signed: bool,
 
     /// Override the target device (`--device` > `DEJA_DEVICE` > `config.device`).
     #[arg(long, value_name = "ID")]
@@ -797,6 +853,26 @@ pub struct VerifyArgs {
     /// Always refused: an app without a build has nothing to verify.
     #[arg(long, hide = true)]
     pub installed_app: bool,
+}
+
+/// Subcommands under `deja verify`.
+#[derive(Debug, Subcommand)]
+pub enum VerifyCommand {
+    /// Create an Ed25519 key pair for signing receipts.
+    Keygen(VerifyKeygenArgs),
+}
+
+/// Arguments for `deja verify keygen`.
+#[derive(Debug, Args)]
+pub struct VerifyKeygenArgs {
+    /// A directory (an existing one, or with a `/` at the end) for `deja-verify.pem` and
+    /// `deja-verify.pub.pem`, or else a prefix: `keys/ci` writes `keys/ci.pem` and `keys/ci.pub.pem`.
+    #[arg(long, value_name = "DIR_OR_PREFIX")]
+    pub out: PathBuf,
+
+    /// Replace keys that are already there. Receipts signed with the old key then need its public key.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Platform names accepted on the command line.

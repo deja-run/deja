@@ -7,11 +7,13 @@ use std::sync::Arc;
 use deja_flow::{DriverError, PlatformDriver};
 use deja_mcp::{McpBoxFuture, McpDriverContext, McpDriverFactory, McpServerConfig, McpServerError};
 use deja_store::validate_store_id;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::CliDeps;
 use crate::cli::McpArgs;
 use crate::commands::exec_common::without_net_proxy;
+use crate::commands::mcp_runner::CliCommandRunner;
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
@@ -115,6 +117,22 @@ pub async fn run(
     json_mode: bool,
     deps: &CliDeps,
 ) -> u8 {
+    let stdio = (tokio::io::stdin(), tokio::io::stdout());
+    run_on(args, explicit_config, json_mode, deps, stdio).await
+}
+
+/// [`run`] on other streams than stdin and stdout.
+pub async fn run_on<R, W>(
+    args: &McpArgs,
+    explicit_config: Option<&Path>,
+    json_mode: bool,
+    deps: &CliDeps,
+    (input, output): (R, W),
+) -> u8
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     if json_mode {
         deps.output.writeln_stderr(
             "deja mcp error: `--json` is not valid with `deja mcp` (stdout is reserved for the MCP JSON-RPC 2.0 stream)",
@@ -162,6 +180,7 @@ pub async fn run(
         &deps.env,
     );
 
+    let commands = CliCommandRunner::new(&config, args.store.as_deref(), deps);
     let server_cfg = McpServerConfig {
         workspace_root: config.workspace_root.clone(),
         canonical_workspace_root: config.workspace_root.clone(),
@@ -191,6 +210,7 @@ pub async fn run(
         headless: config.headless,
         screen_size: config.screen_size.clone(),
         script_http: Arc::new(ReqwestScriptHttpClient::default()),
+        commands: Arc::new(commands),
     };
 
     let deja_home = deps
@@ -204,15 +224,7 @@ pub async fn run(
         server_cancel: deps.cancel.clone(),
     });
 
-    match deja_mcp::serve(
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        server_cfg,
-        factory,
-        deps.cancel.clone(),
-    )
-    .await
-    {
+    match deja_mcp::serve(input, output, server_cfg, factory, deps.cancel.clone()).await {
         Ok(()) => EXIT_OK,
         Err(McpServerError::InvalidConfig(msg)) => {
             deps.output

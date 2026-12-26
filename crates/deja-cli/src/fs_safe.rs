@@ -355,7 +355,8 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn check_target_not_symlink_or_dir(target: &Path) -> io::Result<()> {
+/// Fails with [`ErrorKind::InvalidInput`] if there is something other than a regular file at `target`.
+pub(crate) fn check_target_not_symlink_or_dir(target: &Path) -> io::Result<()> {
     if let Ok(lmeta) = fs::symlink_metadata(target) {
         if lmeta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -424,6 +425,102 @@ pub fn write_atomic_pair_nofollow_excl(
     }
     second_guard.disarm();
     Ok(())
+}
+
+/// One of two files that belong together.
+#[derive(Clone, Copy)]
+pub(crate) struct PairFile<'a> {
+    pub(crate) target: &'a Path,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) unix_mode: u32,
+}
+
+/// Writes two files that belong together. Existing ones are replaced only with `replace`. Both are staged
+/// before the first one is published, and on an error everything is as before. Only one call at a time
+/// publishes in a directory, also across processes, so that none undoes or mixes the work of another. The
+/// error has the index of the file that could not be written.
+pub(crate) fn write_pair_nofollow(
+    files: [PairFile<'_>; 2],
+    replace: bool,
+) -> Result<(), (usize, io::Error)> {
+    let stage = |index: usize| {
+        let file = files[index];
+        stage_temp_file(file.target, file.bytes, Some(file.unix_mode)).map_err(|err| (index, err))
+    };
+    let (first, _first_guard) = stage(0)?;
+    let (second, _second_guard) = stage(1)?;
+    publish_pair([&first, &second], files, replace)
+}
+
+/// Locks the directories of `targets` until the result is dropped. The lock is on the directory itself, so
+/// it leaves no file behind. Everyone locks in the same order, so two calls never wait for each other.
+#[cfg(unix)]
+fn lock_parents(targets: [&Path; 2]) -> Result<Vec<File>, (usize, io::Error)> {
+    let mut dirs = std::collections::BTreeMap::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        let parent = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let dir = parent.canonicalize().map_err(|err| (index, err))?;
+        // Locking the same directory twice would wait forever.
+        dirs.entry(dir).or_insert(index);
+    }
+    let lock = |(dir, index): (PathBuf, usize)| {
+        let dir = File::open(dir).map_err(|err| (index, err))?;
+        loop {
+            match dir.lock() {
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                result => return result.map(|()| dir).map_err(|err| (index, err)),
+            }
+        }
+    };
+    dirs.into_iter().map(lock).collect()
+}
+
+/// Other systems cannot open a directory like a file.
+#[cfg(not(unix))]
+fn lock_parents(_targets: [&Path; 2]) -> Result<(), (usize, io::Error)> {
+    Ok(())
+}
+
+/// The part of [`write_pair_nofollow`] that only one call at a time can do.
+fn publish_pair(
+    staged: [&Path; 2],
+    files: [PairFile<'_>; 2],
+    replace: bool,
+) -> Result<(), (usize, io::Error)> {
+    let _locks = lock_parents(files.map(|file| file.target))?;
+    for (index, file) in files.iter().enumerate() {
+        check_target_not_symlink_or_dir(file.target).map_err(|err| (index, err))?;
+    }
+    let publish = |index: usize| {
+        let file = files[index];
+        if replace {
+            fs::rename(staged[index], file.target)
+        } else {
+            publish_new(staged[index], file.target, file.bytes, Some(file.unix_mode))
+        }
+        .map_err(|err| (index, err))
+    };
+    let first = files[0].target;
+    let backup = staged[0].with_extension("old");
+    let _backup_guard = TempFileGuard::new(backup.clone());
+    let has_backup = replace && first.symlink_metadata().is_ok();
+    if has_backup {
+        // Some file systems have no hard links.
+        fs::hard_link(first, &backup)
+            .or_else(|_| fs::copy(first, &backup).map(drop))
+            .map_err(|err| (0, err))?;
+    }
+    publish(0)?;
+    publish(1).inspect_err(|_| {
+        let _ = if has_backup {
+            fs::rename(&backup, first)
+        } else {
+            fs::remove_file(first)
+        };
+    })
 }
 
 /// Atomically write `bytes` to `target` strictly inside `canonical_root` with full ancestor
@@ -932,6 +1029,162 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deja-fs-safe-{label}-{}", temp_nonce()));
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn a_pair_of_files_is_written_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("deja-pair-{}", std::process::id()));
+        let paths = [dir.join("first"), dir.join("second")];
+        let staged = [dir.join("staged-1.tmp"), dir.join("staged-2.tmp")];
+        let files = [0, 1].map(|index: usize| PairFile {
+            target: &paths[index],
+            bytes: b"new",
+            unix_mode: 0o600,
+        });
+        let start = || {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+        };
+        let left = || fs::read_dir(&dir).unwrap().count();
+
+        // Someone else wrote the second file after the caller looked.
+        start();
+        fs::write(&paths[1], "other").unwrap();
+        let (index, err) = write_pair_nofollow(files, false).unwrap_err();
+        assert_eq!((index, err.kind()), (1, ErrorKind::AlreadyExists));
+        assert!(!paths[0].exists(), "half a pair is left");
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "other");
+        assert_eq!(left(), 1);
+
+        // The second file cannot be published, because it is no longer staged.
+        for old in [None, Some("old")] {
+            start();
+            fs::write(&staged[0], "new").unwrap();
+            if let Some(old) = old {
+                fs::write(&paths[0], old).unwrap();
+            }
+            let (index, _) = publish_pair([&staged[0], &staged[1]], files, true).unwrap_err();
+            assert_eq!(index, 1);
+            assert_eq!(fs::read_to_string(&paths[0]).ok().as_deref(), old);
+            assert_eq!(left(), usize::from(old.is_some()));
+        }
+
+        for replace in [false, true] {
+            start();
+            if replace {
+                fs::write(&paths[0], "old").unwrap();
+            }
+            write_pair_nofollow(files, replace).unwrap();
+            for path in &paths {
+                assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            }
+            assert_eq!(left(), 2);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pair_waits_for_the_lock_of_its_directories() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let dir = make_temp_dir("pair-lock");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // In the same directory, and in two, in either order.
+        for (first, second) in [(&a, &a), (&a, &b), (&b, &a)] {
+            let paths = [first.join("first"), second.join("second")];
+            let held = File::open(&a).unwrap();
+            held.lock().unwrap();
+            let (done, result) = channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let files = [0, 1].map(|index: usize| PairFile {
+                        target: &paths[index],
+                        bytes: b"new",
+                        unix_mode: 0o600,
+                    });
+                    done.send(write_pair_nofollow(files, false).is_ok())
+                        .unwrap();
+                });
+                let early = result.recv_timeout(Duration::from_millis(200));
+                let written = paths.iter().any(|path| path.exists());
+                held.unlock().unwrap();
+                assert_eq!(early, Err(RecvTimeoutError::Timeout));
+                assert!(!written, "a file was published without the lock");
+                assert_eq!(result.recv_timeout(Duration::from_secs(20)), Ok(true));
+            });
+            for path in &paths {
+                fs::remove_file(path).unwrap();
+            }
+            for dir in [&a, &b] {
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "a file was left");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn racing_writers_never_break_a_pair() {
+        let dir = make_temp_dir("pair-race");
+        let paths = [dir.join("first"), dir.join("second")];
+        // Staging takes long and spreads the writers out, so most rounds only publish.
+        let write = |name: &str, replace: bool, staged: Option<&[PathBuf; 2]>| {
+            let files = [0, 1].map(|index: usize| PairFile {
+                target: &paths[index],
+                bytes: name.as_bytes(),
+                unix_mode: 0o600,
+            });
+            match staged {
+                Some([first, second]) => publish_pair([first, second], files, replace),
+                None => write_pair_nofollow(files, replace),
+            }
+        };
+        for round in 0..2_000 {
+            let staged = |name: &str| {
+                let staged = ["1", "2"].map(|file| dir.join(format!("{name}-{file}.tmp")));
+                (round >= 50).then(|| {
+                    for path in &staged {
+                        fs::write(path, name).unwrap();
+                    }
+                    staged
+                })
+            };
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                let [new, forced @ ..] = ["new", "forced-1", "forced-2"].map(|name| {
+                    let (start, write, staged) = (&start, &write, staged(name));
+                    scope.spawn(move || {
+                        start.wait();
+                        write(name, name != "new", staged.as_ref())
+                    })
+                });
+                if let Err((_, err)) = new.join().unwrap() {
+                    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "round {round}");
+                }
+                for forced in forced {
+                    forced.join().unwrap().unwrap();
+                }
+            });
+            let [first, second] = [0, 1].map(|index: usize| {
+                fs::read_to_string(&paths[index])
+                    .unwrap_or_else(|err| panic!("round {round}, file {index}: {err}"))
+            });
+            assert_eq!(first, second, "round {round}: the files do not match");
+            assert!(first.starts_with("forced"), "round {round}: {first}");
+            // The caller removes what it staged, which a new file is linked to.
+            for name in ["new-1.tmp", "new-2.tmp"] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "round {round}");
+            for path in &paths {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

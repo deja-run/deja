@@ -41,7 +41,7 @@ Verification gates every saved test, and replay uses no model. `deja explore` le
 - Replay never needs a model or a provider key.
 - Self-heal (`deja heal`, `deja test --heal`) works without a model. It refuses failed assertions and crashes, never changes an assertion, and writes only when asked. An OpenAI-compatible model is optional and sees only redacted screen elements.
 - The everyday loop for people and agents is `init`, `test`, `fix`, `heal`, `verify`, then `graph` and `trace`. `deja --help` and the agent guide lead with it.
-- A `deja verify` receipt has an integrity digest, not a signature. Don't call it signed or tamper-proof.
+- A `deja verify` receipt has an integrity digest by default, not a signature. Signing is optional: `--sign-key` adds an Ed25519 signature, and `--check --verify-key` verifies it. Only call a receipt signed if it was made with a key, and never call one tamper-proof: a signature shows who signed it, not that their machine was honest.
 
 ## Brand Commitments
 

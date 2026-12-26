@@ -59,6 +59,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 # already brings.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# Ed25519 signatures of `deja verify` receipts (used by `deja-cli` only). `rustls` already builds this library.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }
 time = { version = "0.3", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"

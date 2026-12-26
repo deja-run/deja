@@ -304,6 +304,23 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         };
 
         let closure = exec_plan.closure;
+        // The flow runs from these bytes, so nothing can change after this check.
+        if let Err(msg) = ctx.config.check_approved(&closure) {
+            clear_attaching_shard(&ctx, shard.shard_idx).await;
+            let rec = make_error_goal_record(
+                &bg,
+                EXIT_USAGE_OR_CONFIG,
+                &msg,
+                Some(shard.device.clone()),
+                shard.store_id.clone(),
+                shard.runtime.clone(),
+                "FlowChanged",
+                &ctx.redaction,
+            );
+            store_goal_record(&ctx, bg.index, rec).await;
+            shard.goals_executed.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
         let extra_prot_refs: Vec<&Path> =
             ctx.extra_protected.iter().map(PathBuf::as_path).collect();
 

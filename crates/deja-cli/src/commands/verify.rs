@@ -1,5 +1,5 @@
 //! `deja verify`: runs required goals on the current build and writes a receipt, or checks a receipt
-//! against the workspace (`--check`).
+//! against the workspace (`--check`). Receipts can be signed (`keygen`, `--sign-key`, `--verify-key`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
@@ -15,9 +15,10 @@ use deja_explore::{
 use deja_store::{
     ConsumerFlows, ManifestSnapshot, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601,
 };
+use serde_json::{Value, json};
 
 use crate::CliDeps;
-use crate::cli::{AuditArgs, NetFlags, RunArgs, VerifyArgs};
+use crate::cli::{AuditArgs, NetFlags, RunArgs, VerifyArgs, VerifyCommand, VerifyKeygenArgs};
 use crate::commands::exec_common::{
     GoalTargetFilter, build_consumer_flows, emit_early_exec_error, make_walk_identity,
     parse_goals_file_for_target, validate_distinct_outputs, validate_explicit_output_path,
@@ -33,6 +34,9 @@ use crate::fs_safe::{
     write_atomic_nofollow_excl, write_atomic_nofollow_excl_with_mode,
 };
 use crate::output::{CliBatchRunReport, OutputSink, RedactionContext};
+use crate::receipt_signing::{
+    ALGORITHM, ReceiptFile, ReceiptSigner, ReceiptVerifier, SIGNING_KEY_ENV, generate,
+};
 
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -63,6 +67,10 @@ pub async fn run(
             deps, "verify", "verify", None, json_mode, false, redaction, code, &message, exit,
         )
     };
+    if let Some(VerifyCommand::Keygen(ref keygen_args)) = args.command {
+        return keygen(keygen_args, json_mode, deps)
+            .unwrap_or_else(|stopped| stop(stopped, &early));
+    }
     if args.installed_app {
         return stop(
             usage(
@@ -102,6 +110,88 @@ pub async fn run(
     result.unwrap_or_else(|stopped| stop(stopped, &redaction))
 }
 
+fn keygen(args: &VerifyKeygenArgs, json_mode: bool, deps: &CliDeps) -> Result<u8, Stopped> {
+    let keys = generate(&deps.cwd, &args.out, args.force)
+        .map_err(|message| Stopped(EXIT_USAGE_OR_CONFIG, "KEYGEN_ERROR", message))?;
+    // The paths are the ones the user gave, and are not redacted: other tools need them.
+    deps.output.writeln_stdout(&if json_mode {
+        json!({
+            "algorithm": ALGORITHM,
+            "privateKey": keys.private_key,
+            "publicKey": keys.public_key,
+            "publicKeyFingerprint": keys.fingerprint,
+        })
+        .to_string()
+    } else {
+        format!(
+            "Private key: {}\nPublic key:  {}\nFingerprint: {}\nKeep the private key secret and out of version control. Whoever checks receipts needs the public key.",
+            keys.private_key.display(),
+            keys.public_key.display(),
+            keys.fingerprint
+        )
+    });
+    Ok(EXIT_OK)
+}
+
+/// The file of `--sign-key`, or else of the environment variable.
+fn sign_key_path(args: &VerifyArgs, deps: &CliDeps) -> Option<(PathBuf, &'static str)> {
+    let from_env = || {
+        let path = deps
+            .env
+            .get(SIGNING_KEY_ENV)
+            .filter(|path| !path.is_empty());
+        path.map(|path| (PathBuf::from(path), SIGNING_KEY_ENV))
+    };
+    let from_flag = args.sign_key.clone().map(|path| (path, "--sign-key"));
+    let (path, source) = from_flag.or_else(from_env)?;
+    Some((lexical_normalize(&deps.cwd.join(path)), source))
+}
+
+/// An unusable key file. Never shows the path: someone can have put the key itself into the variable.
+fn key_error(source: &str, reason: &str) -> Stopped {
+    Stopped(
+        EXIT_USAGE_OR_CONFIG,
+        "KEY_ERROR",
+        format!("cannot use the key file of `{source}`: {reason}"),
+    )
+}
+
+/// What `--check` says about the signature, or `None` if there is none and nobody asked. Adds a problem
+/// unless the receipt is what the flags ask for.
+fn check_signature(
+    file: &ReceiptFile,
+    verifier: Option<&ReceiptVerifier>,
+    require_signed: bool,
+    problems: &mut Vec<String>,
+) -> Option<Value> {
+    let verified = match verifier.map(|verifier| verifier.verify(file)) {
+        Some(Ok(())) => true,
+        Some(Err(problem)) => {
+            problems.push(problem);
+            false
+        }
+        None => {
+            if require_signed {
+                problems.push(match file.signature {
+                    Some(_) => "the signature cannot be verified without `--verify-key`: anyone can sign a receipt with a key of their own".to_string(),
+                    None => "the receipt is not signed".to_string(),
+                });
+            }
+            false
+        }
+    };
+    if file.signature.is_none() && verifier.is_none() && !require_signed {
+        return None;
+    }
+    let signature = file.signature.as_ref();
+    Some(json!({
+        "signed": signature.is_some(),
+        "verified": verified,
+        "algorithm": signature.map(|signature| &signature.algorithm),
+        "publicKeyFingerprint": signature.map(|signature| &signature.public_key_fingerprint),
+    }))
+}
+
 fn consumer_of(config: &LoadedConfig) -> Result<Option<ConsumerFlows>, Stopped> {
     build_consumer_flows(config)
         .map_err(|msg| Stopped(EXIT_USAGE_OR_CONFIG, "INVALID_MANIFEST", msg))
@@ -124,11 +214,17 @@ fn check(
     json_mode: bool,
     deps: &CliDeps,
 ) -> Result<u8, Stopped> {
+    let verifier = args
+        .verify_key
+        .as_ref()
+        .map(|key| ReceiptVerifier::load(&lexical_normalize(&deps.cwd.join(key))))
+        .transpose()
+        .map_err(|reason| key_error("--verify-key", &reason))?;
     let path = lexical_normalize(&deps.cwd.join(receipt));
     let refuse = |message: String| Stopped(EXIT_GATE_CLOSED, "INVALID_RECEIPT", message);
     let text = read_to_string_nofollow_bounded(&path, MAX_RECEIPT_BYTES)
         .map_err(|err| refuse(format!("cannot read the receipt: {err}")))?;
-    let receipt = VerificationReceipt::parse(&text).map_err(|err| refuse(err.to_string()))?;
+    let file = ReceiptFile::parse(&text).map_err(|err| refuse(err.to_string()))?;
 
     let required = match args.goals {
         Some(ref goals) => {
@@ -163,8 +259,8 @@ fn check(
         }
     };
     let identity = target_identity(config);
-    let result = check_receipt(
-        &receipt,
+    let mut result = check_receipt(
+        &file.receipt,
         &ReceiptCheckContext {
             workspace_root: &config.workspace_root,
             identity: &identity,
@@ -180,8 +276,18 @@ fn check(
             redact: &|goal| redaction.redact_str(goal),
         },
     );
+    let signature = check_signature(
+        &file,
+        verifier.as_ref(),
+        args.require_signed,
+        &mut result.problems,
+    );
+    result.valid = result.problems.is_empty();
     if json_mode {
-        let value = serde_json::to_value(&result).expect("receipt check serializes");
+        let mut value = serde_json::to_value(&result).expect("receipt check serializes");
+        if let Some(ref signature) = signature {
+            value["signature"] = signature.clone();
+        }
         let text = serde_json::to_string_pretty(&redaction.redact_json(&value));
         deps.output
             .writeln_stdout(&text.expect("receipt check serializes"));
@@ -190,6 +296,14 @@ fn check(
             "Déjà verify: receipt is valid ({} goal(s), build {})",
             result.goals_checked, result.build_fingerprint
         ));
+        if let Some(ref signature) = file.signature {
+            let key = &signature.public_key_fingerprint;
+            deps.output.writeln_stdout(&if verifier.is_some() {
+                format!("  signature verified ({ALGORITHM}, key {key})")
+            } else {
+                format!("  signed with key {key}, but NOT verified; pass `--verify-key`")
+            });
+        }
     } else {
         deps.output
             .writeln_stdout("Déjà verify: receipt is NOT valid");
@@ -213,6 +327,7 @@ struct Outputs {
 fn check_outputs(
     args: &VerifyArgs,
     goals: Option<&Path>,
+    sign_key: Option<&Path>,
     config: &LoadedConfig,
     deps: &CliDeps,
 ) -> Result<Outputs, Stopped> {
@@ -233,7 +348,7 @@ fn check_outputs(
         ("--markdown", markdown.as_deref()),
     )
     .map_err(refuse)?;
-    let inputs: Vec<&Path> = goals.into_iter().collect();
+    let inputs: Vec<&Path> = goals.into_iter().chain(sign_key).collect();
     for (flag, path) in [("--out", Some(&receipt)), ("--markdown", markdown.as_ref())] {
         if let Some(path) = path {
             validate_explicit_output_path(path, flag, config, None, &inputs).map_err(refuse)?;
@@ -279,7 +394,16 @@ async fn verify(
         .goals
         .as_ref()
         .map(|goals| lexical_normalize(&deps.cwd.join(goals)));
-    let outputs = check_outputs(args, goals.as_deref(), config, deps)?;
+    // First, so that a key that cannot be used is found before anything runs or is deleted.
+    let sign_key = sign_key_path(args, deps);
+    let signer = match sign_key {
+        Some((ref path, source)) => {
+            Some(ReceiptSigner::load(path).map_err(|reason| key_error(source, &reason))?)
+        }
+        None => None,
+    };
+    let sign_key = sign_key.as_ref().map(|(path, _)| path.as_path());
+    let outputs = check_outputs(args, goals.as_deref(), sign_key, config, deps)?;
     let consumer = consumer_of(config)?;
     let manifest_hash = || {
         let hash = consumer.as_ref().map(manifest_sha256).transpose();
@@ -333,9 +457,18 @@ async fn verify(
     }
 
     let receipt = build_receipt(&report, &verification, config, redaction, manifest)?;
-    let mut text = serde_json::to_string_pretty(&receipt).expect("receipt serializes");
-    text.push('\n');
-    let markdown = format_receipt_markdown(&receipt);
+    let signature = signer
+        .map(|signer| signer.sign(&receipt))
+        .transpose()
+        .map_err(|message| Stopped(EXIT_GATE_CLOSED, "SIGNING_ERROR", message))?;
+    let file = ReceiptFile { receipt, signature };
+    let receipt = &file.receipt;
+    let text = file.to_json();
+    let markdown = format!(
+        "{}\n{}\n",
+        format_receipt_markdown(receipt),
+        file.markdown_line()
+    );
     let write_error = |flag: &str, err: std::io::Error| {
         let message = format!("cannot write {flag}: {err}");
         Stopped(EXIT_USAGE_OR_CONFIG, "OUTPUT_ERROR", message)

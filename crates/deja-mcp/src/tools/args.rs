@@ -83,3 +83,52 @@ pub(super) fn optional_u64_in_range(
         )),
     }
 }
+
+/// The distinct strings of an array, trimmed, or an empty list if it is absent.
+pub(super) fn optional_strings(
+    map: &Map<String, Value>,
+    key: &str,
+    max: usize,
+) -> Result<Vec<String>, String> {
+    let values = match map.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(values)) => values,
+        Some(_) => return Err(format!("`{key}` must be an array of strings")),
+    };
+    if values.is_empty() || values.len() > max {
+        return Err(format!("`{key}` must have 1 to {max} entries"));
+    }
+    let mut strings: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(text) = value.as_str() else {
+            return Err(format!("`{key}` must be an array of strings"));
+        };
+        let text = text.trim();
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return Err(format!(
+                "`{key}` entries must not be empty or contain control characters"
+            ));
+        }
+        if !strings.iter().any(|known| known == text) {
+            strings.push(text.to_string());
+        }
+    }
+    Ok(strings)
+}
+
+/// A finite number from 0 to `max`.
+pub(super) fn optional_number_up_to(
+    map: &Map<String, Value>,
+    key: &str,
+    max: f64,
+) -> Result<Option<f64>, String> {
+    let error = || format!("`{key}` must be a number between 0 and {max}");
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| (0.0..=max).contains(number))
+            .map(Some)
+            .ok_or_else(error),
+    }
+}

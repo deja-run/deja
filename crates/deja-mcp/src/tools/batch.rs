@@ -428,6 +428,7 @@ fn validate_batch_steps_confinement(
         screenshots_dir,
         canonical_workspace,
         base_env,
+        &BTreeMap::new(),
         false,
         Some(total_ast_steps),
     )

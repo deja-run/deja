@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deja_core::{CoreError, FlowClosure, collect_flow_closure};
+use deja_core::flow_closure::{MAX_FILE_BYTES, MAX_FILES};
+use deja_core::{
+    CoreError, FlowClosure, FlowReferenceKind, collect_flow_closure, find_flow_references,
+};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_bundle_id, validate_udid};
 use deja_driver_web::validate_http_url;
@@ -19,23 +22,26 @@ use deja_flow::{
 };
 
 use crate::CliDeps;
-use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs};
+use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs, WatchArgs};
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
     validate_explicit_output_path_with_precomputed_manifest,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::net::{self, NetRequest};
 use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
-    lexical_normalize, path_inside, resolve_with_nearest_ancestor, write_atomic_nofollow_excl,
+    lexical_normalize, path_inside, read_to_string_nofollow_bounded, resolve_with_nearest_ancestor,
+    write_atomic_nofollow_excl,
 };
 use crate::markdown_summary::render_error_markdown;
 use crate::output::{
     RedactionContext, SuiteReport, prepare_safe_junit, workspace_relative_display,
 };
+use crate::run_approval::{FLOW_CHANGED, RunApproval};
 
 /// A refusal before any flow runs: error code and message.
 type Refusal = (&'static str, String);
@@ -66,11 +72,62 @@ struct ErrorReporting {
     redaction: Arc<RedactionContext>,
 }
 
-pub async fn run(
+/// What a caller inside Déjà adds to the command line.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    /// Of the flows that the suite and the tags select, only these (`--watch`).
+    pub only: Option<BTreeSet<PathBuf>>,
+    /// The store to use instead of the default one (`deja mcp --store`).
+    pub store: Option<String>,
+    /// Refuse to run anything but this (`deja mcp`).
+    pub approval: Option<Arc<RunApproval>>,
+}
+
+/// One `deja test`, with its network proxy if a flag asks for one.
+pub async fn run_once(
     args: &TestArgs,
     explicit_config: Option<&Path>,
     json_mode: bool,
     deps: &CliDeps,
+    selection: &Selection,
+) -> u8 {
+    let net = NetRequest {
+        command: "test",
+        flags: &args.net,
+        explicit_config,
+        capability: CommandCapability::Test {
+            installed_app: args.installed_app,
+        },
+        usage: parse_flags(args).map(drop),
+        platform: args.platform,
+        devices: args.devices.iter().map(String::as_str).collect(),
+        shards: args.shards,
+        env: &args.env,
+        junit: args.junit.as_deref(),
+        outputs: vec![
+            args.report.as_deref(),
+            args.markdown_summary.as_deref(),
+            args.trace.as_ref().and_then(Option::as_deref),
+        ],
+        json_mode,
+        summary: false,
+    };
+    match net::begin(net, deps).await {
+        Ok(None) => run(args, explicit_config, json_mode, deps, selection).await,
+        Ok(Some(net)) => {
+            let code = run(args, explicit_config, json_mode, net.deps(), selection).await;
+            net.finish(code).await
+        }
+        Err(code) => code,
+    }
+}
+
+async fn run(
+    args: &TestArgs,
+    explicit_config: Option<&Path>,
+    json_mode: bool,
+    deps: &CliDeps,
+    selection: &Selection,
 ) -> u8 {
     let early_redaction = RedactionContext::with_flow_env(
         &deps.cwd,
@@ -119,6 +176,7 @@ pub async fn run(
         outputs,
         &mut reporting,
         deps,
+        selection,
     );
     let ErrorReporting { outputs, redaction } = reporting;
     let (suite, run_args) = match planned {
@@ -242,11 +300,6 @@ fn parse_flags(args: &TestArgs) -> Result<ParsedFlags, Refusal> {
     Ok(ParsedFlags { env, tags, shard })
 }
 
-/// Refuses flags that need no config to be wrong.
-pub(crate) fn check_flags(args: &TestArgs) -> Result<(), Refusal> {
-    parse_flags(args).map(drop)
-}
-
 /// `--platform` never selects a platform. It only makes sure that the config is the right one.
 pub(crate) fn check_platform(wanted: Option<Platform>, configured: &str) -> Result<(), String> {
     match wanted.map(Platform::as_str) {
@@ -257,6 +310,7 @@ pub(crate) fn check_platform(wanted: Option<Platform>, configured: &str) -> Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan(
     args: &TestArgs,
     explicit_config: Option<&Path>,
@@ -265,6 +319,7 @@ fn plan(
     outputs: Outputs,
     reporting: &mut ErrorReporting,
     deps: &CliDeps,
+    selection: &Selection,
 ) -> Result<(Arc<SuiteBatch>, RunArgs), Refusal> {
     let ParsedFlags {
         env: env_overrides,
@@ -390,6 +445,13 @@ fn plan(
 
     let mut flows = Vec::with_capacity(suite.flows.len());
     for flow in &suite.flows {
+        if selection
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.contains(&flow.path))
+        {
+            continue;
+        }
         let name = workspace_relative_display(&config.workspace_root, &flow.path);
         if has_unsafe_control_or_bidi_char(&name) {
             return Err((
@@ -431,6 +493,14 @@ fn plan(
                 .unwrap_or(true)
     };
     config.workspace_hooks = suite.hooks.take().map(Arc::new);
+    if let Some(approval) = &selection.approval {
+        approval
+            .check_config(&config)
+            .and_then(|()| approval.check_members(flows.iter().map(|flow| flow.name.as_str())))
+            .map_err(|message| (FLOW_CHANGED, message))?;
+        // Every flow is checked again once its files are read.
+        config.approval = Some(Arc::clone(approval));
+    }
     let report = SuiteReport {
         path: match workspace_relative_display(&config.workspace_root, suite_path) {
             path if path.is_empty() => ".".to_string(),
@@ -466,7 +536,7 @@ fn plan(
         trace: args.trace.clone(),
         flow: None,
         device: None,
-        store: None,
+        store: selection.store.clone(),
         junit: None,
         report: None,
         summary: false,
@@ -497,24 +567,18 @@ fn plan(
     Ok((Arc::new(batch), run_args))
 }
 
-/// The configuration and the redaction with which `deja test <flow>` would run one flow file.
-pub(crate) fn plan_single_flow(
-    flow: &Path,
-    device: Option<&str>,
-    env: &[String],
-    explicit_config: Option<&Path>,
-    deps: &CliDeps,
-) -> Result<(LoadedConfig, RedactionContext), Refusal> {
-    let args = TestArgs {
-        path: flow.to_path_buf(),
+/// The arguments of `deja test <path>` without any flag.
+pub(crate) fn new_test_args(path: PathBuf) -> TestArgs {
+    TestArgs {
+        path,
         config_yaml: None,
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
-        env: env.to_vec(),
+        env: Vec::new(),
         platform: None,
         app_id: None,
         installed_app: false,
-        devices: device.map(str::to_string).into_iter().collect(),
+        devices: Vec::new(),
         shards: None,
         shard: None,
         continue_on_failure: false,
@@ -522,7 +586,7 @@ pub(crate) fn plan_single_flow(
         rerun_failed: false,
         retries: None,
         checkpoints: false,
-        no_checkpoints: true,
+        no_checkpoints: false,
         net: NetFlags::default(),
         audit: AuditArgs::default(),
         timeout: None,
@@ -533,6 +597,23 @@ pub(crate) fn plan_single_flow(
         trace: None,
         heal: false,
         apply_heal: false,
+        watch: WatchArgs::default(),
+    }
+}
+
+/// The configuration and the redaction with which `deja test <flow>` would run one flow file.
+pub(crate) fn plan_single_flow(
+    flow: &Path,
+    device: Option<&str>,
+    env: &[String],
+    explicit_config: Option<&Path>,
+    deps: &CliDeps,
+) -> Result<(LoadedConfig, RedactionContext), Refusal> {
+    let args = TestArgs {
+        env: env.to_vec(),
+        devices: device.map(str::to_string).into_iter().collect(),
+        no_checkpoints: true,
+        ..new_test_args(flow.to_path_buf())
     };
     let mut reporting = ErrorReporting {
         outputs: Outputs::default(),
@@ -552,10 +633,181 @@ pub(crate) fn plan_single_flow(
         outputs,
         &mut reporting,
         deps,
+        &Selection::default(),
     ) {
         Ok((suite, _)) => Ok(((*suite.config).clone(), (*suite.redaction).clone())),
         Err((code, msg)) => Err((code, reporting.redaction.redact_str(&msg))),
     }
+}
+
+/// The files of a flow, itself included. All paths are absolute.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WatchedFlow {
+    /// Files that are missing are here too, if something names them.
+    pub(crate) files: BTreeSet<PathBuf>,
+    /// Whether these are all files. If not, one of them is missing or cannot be used.
+    pub(crate) complete: bool,
+}
+
+/// The files behind a `deja test`, for `--watch`. All paths are absolute.
+pub(crate) struct WatchedSuite {
+    pub(crate) workspace_root: PathBuf,
+    /// The suite directory, or `None` for a single flow.
+    pub(crate) dir: Option<PathBuf>,
+    /// The selected flows.
+    pub(crate) flows: BTreeMap<PathBuf, WatchedFlow>,
+    /// Files that every flow depends on: the configuration, and what the suite's hooks use.
+    pub(crate) shared: BTreeSet<PathBuf>,
+    /// Files and directories that a run writes.
+    pub(crate) outputs: Vec<PathBuf>,
+    pub(crate) redaction: RedactionContext,
+}
+
+impl WatchedSuite {
+    /// A file that is missing or broken for a while hides what it uses, so those flows keep the files
+    /// that they had in `before`.
+    pub(crate) fn keep_known(&mut self, before: &Self) {
+        for (path, flow) in self.flows.iter_mut().filter(|(_, flow)| !flow.complete) {
+            let known = before.flows.get(path).into_iter();
+            flow.files.extend(known.flat_map(|flow| flow.files.clone()));
+        }
+    }
+}
+
+/// `main` and what it uses, directly or not, as far as the files can be read. Unlike
+/// [`collect_flow_closure`], this also names files that are missing.
+pub(crate) fn named_files(root: &Path, main: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::from([main.to_path_buf()]);
+    let mut flows = vec![main.to_path_buf()];
+    let mut read = 0;
+    while let Some(flow) = flows.pop() {
+        read += 1;
+        if read > MAX_FILES {
+            break;
+        }
+        let text = read_to_string_nofollow_bounded(&flow, MAX_FILE_BYTES).unwrap_or_default();
+        for reference in find_flow_references(&text).unwrap_or_default() {
+            let Some(dir) = flow.parent() else { continue };
+            let path = lexical_normalize(&dir.join(&reference.path));
+            if path.starts_with(root)
+                && found.insert(path.clone())
+                && reference.kind == FlowReferenceKind::Flow
+            {
+                flows.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Finds the files of the suite like [`plan`] does, but without checking whether it can run.
+pub(crate) fn watched_suite(
+    args: &TestArgs,
+    explicit_config: Option<&Path>,
+    deps: &CliDeps,
+) -> Result<WatchedSuite, (Refusal, RedactionContext)> {
+    let absolute = |path: &PathBuf| lexical_normalize(&deps.cwd.join(path));
+    let env_overrides = parse_env_args(&args.env).unwrap_or_default();
+    let mut redaction = RedactionContext::with_flow_env(
+        &deps.cwd,
+        deps.home_dir.as_deref(),
+        &[],
+        &deps.env,
+        &env_overrides,
+    );
+    let load = |redaction: &mut RedactionContext| -> Result<WatchedSuite, Refusal> {
+        let tags = parse_flags(args)?.tags;
+        let mut config = load_config(&LoadConfigOptions {
+            cwd: &deps.cwd,
+            explicit_config,
+            capability: CommandCapability::Test {
+                installed_app: args.installed_app,
+            },
+            device_override: args.devices.first().map(|device| device.trim()),
+            build_override: None,
+            env: &deps.env,
+        })
+        .map_err(|err| ("CONFIG_ERROR", err.to_string()))?;
+        config.env_overrides = env_overrides.clone();
+        *redaction = RedactionContext::with_flow_env(
+            &config.workspace_root,
+            deps.home_dir.as_deref(),
+            &config.forbidden_values,
+            &deps.env,
+            config.env.iter().chain(&config.env_overrides),
+        );
+        let invalid = |err: WorkspaceConfigError| ("INVALID_SUITE", err.to_string());
+        let path = absolute(&args.path);
+        let mut suite = Suite::discover(&SuiteOptions {
+            workspace_root: &config.workspace_root,
+            path: &path,
+            config_file: args.config_yaml.as_ref().map(absolute).as_deref(),
+        })
+        .map_err(invalid)?;
+        let in_workspace = |source: &str| lexical_normalize(&config.workspace_root.join(source));
+        let files = |closure: &FlowClosure| -> BTreeSet<PathBuf> {
+            let sources = closure.files.iter().map(|file| in_workspace(&file.source));
+            sources.collect()
+        };
+        let mut flow_env = BTreeSet::new();
+        let mut flows = BTreeMap::new();
+        for flow in &suite.flows {
+            let closure = collect_flow_closure(&config.workspace_root, &flow.path).ok();
+            flow_env.extend(flow.frontmatter.env.clone());
+            if let Some(closure) = &closure {
+                flow_env.extend(closure_env(closure, &config.env, &config.env_overrides));
+            }
+            flows.insert(
+                flow.path.clone(),
+                match &closure {
+                    Some(closure) => {
+                        let mut files = files(closure);
+                        files.insert(flow.path.clone());
+                        WatchedFlow {
+                            files,
+                            complete: true,
+                        }
+                    }
+                    None => WatchedFlow {
+                        files: named_files(&config.workspace_root, &flow.path),
+                        complete: false,
+                    },
+                },
+            );
+        }
+        flow_env.extend(suite.config.env.clone());
+        *redaction = RedactionContext::with_flow_env(
+            &config.workspace_root,
+            deps.home_dir.as_deref(),
+            &config.forbidden_values,
+            &deps.env,
+            config
+                .env
+                .iter()
+                .chain(&config.env_overrides)
+                .chain(flow_env.iter().map(|(name, value)| (name, value))),
+        );
+        suite.select(&tags).map_err(invalid)?;
+        flows.retain(|path, _| suite.flows.iter().any(|flow| flow.path == *path));
+
+        let mut shared = BTreeSet::from([config.config_path.clone()]);
+        shared.extend(suite.config_path.clone());
+        if let Some(hooks) = &suite.hooks {
+            shared.extend(files(&hooks.closure));
+        }
+        let outputs = [&args.junit, &args.report, &args.markdown_summary];
+        let trace = args.trace.as_ref().and_then(Option::as_ref);
+        let outputs = outputs.into_iter().flatten().chain(trace).map(absolute);
+        Ok(WatchedSuite {
+            outputs: outputs.chain(config.junit.clone()).collect(),
+            dir: path.is_dir().then(|| suite.root.clone()),
+            workspace_root: config.workspace_root,
+            flows,
+            shared,
+            redaction: redaction.clone(),
+        })
+    };
+    load(&mut redaction).map_err(|refusal| (refusal, redaction))
 }
 
 /// `K/N` with `1 <= K <= N`.

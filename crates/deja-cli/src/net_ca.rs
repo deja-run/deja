@@ -301,7 +301,7 @@ fn generate() -> Result<String, rcgen::Error> {
     Ok(key + &to_pem("CERTIFICATE", cert.der()))
 }
 
-fn to_pem(label: &str, der: &[u8]) -> String {
+pub(crate) fn to_pem(label: &str, der: &[u8]) -> String {
     let mut pem = format!("-----BEGIN {label}-----\n");
     let mut rest = BASE64.encode(der);
     while !rest.is_empty() {

@@ -74,9 +74,35 @@ pub(super) fn validate_closure_mcp_policy(
     canonical_workspace: &Path,
     base_env: &BTreeMap<String, String>,
 ) -> Result<(), (&'static str, String)> {
+    validate_closure_mcp_policy_with_overrides(
+        closure,
+        None,
+        platform,
+        expected_app_id,
+        screenshots_dir,
+        canonical_workspace,
+        base_env,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`validate_closure_mcp_policy`] with variables that win over every other `env`. `parsed_main` stands
+/// in for a main file that is not itself a flow, as for the hooks of a workspace `config.yaml`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_closure_mcp_policy_with_overrides(
+    closure: &FlowClosure,
+    parsed_main: Option<&ParsedFlow>,
+    platform: &str,
+    expected_app_id: &str,
+    screenshots_dir: &Path,
+    canonical_workspace: &Path,
+    base_env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), (&'static str, String)> {
     let mut parsed_by_path: BTreeMap<&str, ParsedFlow> = BTreeMap::new();
     for file in &closure.files {
-        if file.kind != FlowReferenceKind::Flow {
+        let has_parsed = parsed_main.is_some() && file.path == closure.main;
+        if file.kind != FlowReferenceKind::Flow || has_parsed {
             continue;
         }
         let text = std::str::from_utf8(&file.bytes).map_err(|err| {
@@ -93,6 +119,9 @@ pub(super) fn validate_closure_mcp_policy(
         })?;
         parsed_by_path.insert(file.path.as_str(), parsed);
     }
+    if let Some(parsed) = parsed_main {
+        parsed_by_path.insert(closure.main.as_str(), parsed.clone());
+    }
 
     let mut validated: HashSet<String> = HashSet::new();
     let mut visited_states: HashSet<(String, BTreeMap<String, String>)> = HashSet::new();
@@ -108,6 +137,7 @@ pub(super) fn validate_closure_mcp_policy(
             screenshots_dir,
             canonical_workspace,
             base_env,
+            overrides,
             &mut validated,
             &mut visited_states,
             &mut visits,
@@ -126,6 +156,7 @@ pub(super) fn validate_closure_mcp_policy(
                 screenshots_dir,
                 canonical_workspace,
                 base_env,
+                overrides,
                 true,
                 None,
             )?;
@@ -143,6 +174,7 @@ fn validate_closure_mcp_tree(
     screenshots_dir: &Path,
     canonical_workspace: &Path,
     env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
@@ -174,12 +206,13 @@ fn validate_closure_mcp_tree(
         screenshots_dir,
         canonical_workspace,
         env,
+        overrides,
         true,
         None,
     )?;
     validated.insert(rel_path.to_string());
 
-    let mut env_stack = EnvStack::new(env.clone());
+    let mut env_stack = EnvStack::with_overrides(env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = env_stack.interpolate(v).map_err(|err| {
@@ -212,6 +245,7 @@ fn validate_closure_mcp_tree(
             screenshots_dir,
             canonical_workspace,
             &mut env_stack,
+            overrides,
             validated,
             visited_states,
             visits,
@@ -232,6 +266,7 @@ fn validate_closure_mcp_subflows(
     screenshots_dir: &Path,
     canonical_workspace: &Path,
     env_stack: &mut EnvStack,
+    overrides: &BTreeMap<String, String>,
     validated: &mut HashSet<String>,
     visited_states: &mut HashSet<(String, BTreeMap<String, String>)>,
     visits: &mut usize,
@@ -266,6 +301,7 @@ fn validate_closure_mcp_subflows(
                             screenshots_dir,
                             canonical_workspace,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -281,6 +317,7 @@ fn validate_closure_mcp_subflows(
                         screenshots_dir,
                         canonical_workspace,
                         env_stack,
+                        overrides,
                         validated,
                         visited_states,
                         visits,
@@ -319,6 +356,7 @@ fn validate_closure_mcp_subflows(
                             screenshots_dir,
                             canonical_workspace,
                             &merged,
+                            overrides,
                             validated,
                             visited_states,
                             visits,
@@ -334,6 +372,7 @@ fn validate_closure_mcp_subflows(
                         screenshots_dir,
                         canonical_workspace,
                         env_stack,
+                        overrides,
                         validated,
                         visited_states,
                         visits,
@@ -355,6 +394,7 @@ fn validate_closure_mcp_subflows(
                     screenshots_dir,
                     canonical_workspace,
                     env_stack,
+                    overrides,
                     validated,
                     visited_states,
                     visits,
@@ -398,10 +438,11 @@ pub(super) fn validate_mcp_flow_policy(
     screenshots_dir: &Path,
     canonical_workspace: &Path,
     base_env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
     allow_file_and_media: bool,
     mut total_ast_steps: Option<&mut usize>,
 ) -> Result<(), (&'static str, String)> {
-    let mut env_stack = EnvStack::new(base_env.clone());
+    let mut env_stack = EnvStack::with_overrides(base_env.clone(), overrides.clone());
     let mut header_frame = BTreeMap::new();
     for (k, v) in &parsed.header.env {
         let interp = env_stack.interpolate(v).map_err(|err| {

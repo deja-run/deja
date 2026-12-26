@@ -134,7 +134,7 @@ pub(super) fn flow_redaction(config: &McpServerConfig) -> RedactionContext {
 }
 
 /// [`flow_redaction`] that also hides the secret variables in `flow_env`, which a flow sets itself.
-fn flow_redaction_with(
+pub(super) fn flow_redaction_with(
     config: &McpServerConfig,
     flow_env: &BTreeSet<(String, String)>,
 ) -> RedactionContext {
@@ -160,14 +160,16 @@ fn flow_redaction_with(
     )
 }
 
-fn respond(
+pub(super) fn respond(
     redaction: &RedactionContext,
-    result: Result<Option<Value>, Stopped>,
+    result: Result<Option<Value>, (impl AsRef<str>, String)>,
 ) -> ToolDispatchResult {
     match result {
         Ok(Some(payload)) => ToolDispatchResult::Response(tool_response(redaction, payload, false)),
         Ok(None) => ToolDispatchResult::Cancelled,
-        Err((code, message)) => ToolDispatchResult::Response(tool_error(redaction, code, &message)),
+        Err((code, message)) => {
+            ToolDispatchResult::Response(tool_error(redaction, code.as_ref(), &message))
+        }
     }
 }
 

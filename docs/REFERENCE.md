@@ -204,6 +204,7 @@ its repair is remembered with the flow's path as the goal.
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
 | `--audit <list>`, `--audit-strict` | See [Audit accessibility, layout and speed](#audit-accessibility-layout-and-speed---audit). |
 | `--trace[=<dir>]` | Record every step for an HTML viewer. See [Step traces](#step-traces---trace-and-deja-trace). |
+| `--watch`, `--watch-path <path>`, `--watch-debounce-ms <ms>` | Run again when files change. See [Watch mode](#watch-mode). |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
@@ -223,6 +224,34 @@ a new file outside the suite directory. Existing files outside the workspace, su
 
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
+
+#### Watch mode
+
+`--watch` keeps `deja test` open. It runs the suite once, waits for a file to change, and runs what the change affects:
+
+```sh
+deja test .maestro --watch
+deja test .maestro --include-tags smoke --watch --watch-path build/App.app
+```
+
+| Change | What runs |
+| --- | --- |
+| A flow, or a subflow, script or media file that only one selected flow uses | That flow |
+| A file that several selected flows use | All selected flows |
+| `deja.config.json`, the suite's `config.yaml`, or a file its hooks use | All selected flows |
+| Anything in a `--watch-path` (repeatable; a file or a directory, but not where Déjà writes, such as `.deja`) | All selected flows |
+| Another YAML or JavaScript file in the suite directory | Nothing, until a flow uses it |
+
+- Déjà compares times and sizes of the files several times per second. It does not look into `.git`, `.deja`, `target`
+  and `node_modules`, does not follow links to directories, and ignores the reports and the `--trace` directory that the run itself writes.
+- A subflow, script or media file can be missing for a while, for example during a branch switch. The flows that name it run again when it is back.
+- Files saved shortly after each other count as one change: the next run starts when nothing has changed for
+  `--watch-debounce-ms` (default 300). A change during a run starts another run after it.
+- Déjà does not build your app. Watch the build output with `--watch-path`, so that a new build starts a run.
+- The warm driver of the daemon stays open between runs. With `--no-daemon`, each run starts its own.
+- A header names the run and the changed files. It goes to stderr, so with `--json` stdout has one report per run.
+- Ctrl-C ends it with the exit code of the last finished run, or `130` if the first one had not finished. `SIGTERM` ends it with `143`.
+- `--shard`, `--shards` above 1, several devices and `--record-net` cannot be used with `--watch` (exit `2`).
 
 #### Installed and system apps (iOS)
 
@@ -1906,6 +1935,9 @@ assertions, passed on which build.
 deja verify                                          # every goal in the manifest
 deja verify --goals goals.txt --markdown receipt.md  # a list of goals, and a table for a pull request
 deja verify --check .deja/receipts/latest.json       # check a receipt; runs nothing
+deja verify keygen --out keys/ci                     # a key pair for signed receipts
+deja verify --sign-key keys/ci.pem                   # sign the receipt
+deja verify --check receipt.json --verify-key ci.pub.pem   # who signed it?
 ```
 
 | Option | Meaning |
@@ -1914,6 +1946,9 @@ deja verify --check .deja/receipts/latest.json       # check a receipt; runs not
 | `--out <file>` | The receipt, inside the workspace. Default `.deja/receipts/latest.json`. Only your user can read it (`0600`). An old receipt is deleted first; any other existing file is refused. |
 | `--markdown <file>` | Also write a Markdown table |
 | `--check <file>` | Check a receipt instead of running goals |
+| `--sign-key <file>` | Sign the receipt with this Ed25519 private key. Default: the path in `DEJA_VERIFY_SIGNING_KEY`, if set. |
+| `--verify-key <file>` | With `--check`: the receipt must be signed by the key of this public key |
+| `--require-signed` | With `--check`: refuse a receipt whose signature is missing or was not verified. Without `--verify-key`, no receipt passes. |
 
 A goal passes only if the flow is exactly the remembered one and passes. A flow that no longer matches the manifest
 does not run: review it and use `deja run <goal> --verify` first. A flaky goal does not pass. `--installed-app` is refused, since
@@ -1927,7 +1962,21 @@ The receipt (`schemaVersion` 1) has `appId`, `platform`, `adapter`, `browser` (W
 differ from the files or the manifest now. A redacted goal is found by its `manifestIndex`. Without a manifest, it is found by its hashes and the rest of its
 text, so check with the same secrets configured; if several remembered goals have the same flow, nobody can tell which ran, and the check fails. It does not look at the build, so compare `buildFingerprint` yourself if you need that.
 **The digest is not a signature.** It shows that a receipt was damaged or edited by accident, but anyone can compute a new one. Only trust
-a receipt from a place you trust, such as your own CI job.
+an unsigned receipt from a place you trust, such as your own CI job.
+
+**Signed receipts** are optional. `deja verify keygen --out <directory or prefix>` creates an Ed25519 key pair: `keys/ci` gives `keys/ci.pem` (the
+private key, `0600`) and `keys/ci.pub.pem`, and a directory gets `deja-verify.pem` and `deja-verify.pub.pem`. Existing keys stay without `--force`.
+Keep the private key in the secret store of your CI and out of version control. Give the public key to whoever checks receipts, in a
+way they trust.
+
+- A signed receipt has one more field, `signature`: `algorithm` (`ed25519`), `publicKeyFingerprint` (the SHA-256 of the public key) and the
+  signature of `receiptSha256`, and so of all other fields. Without a key, a receipt has the same fields as before.
+- Déjà refuses a private key that your group or others can access (use `0600`) before any goal runs, and never prints the key.
+- The Markdown says `Signed: yes (ed25519, key <fingerprint>)` or `Signed: no (integrity digest only)`.
+- `--check` without `--verify-key` says that a signature is there but was not verified. Anyone can sign with a key of their own.
+- A signature proves that somebody with the private key signed this receipt. It does not prove that the machine that ran the goals was
+  honest, and an old signed receipt stays valid, so compare `buildFingerprint` and `generatedAt` too.
+- Déjà `0.5.0` and older cannot check signed receipts. `deja_verify` over MCP writes unsigned ones.
 
 Exit codes: `0` every goal passed, or the receipt is valid; `10` a goal failed, or the receipt is not valid; `2` usage or config error.
 
@@ -1938,7 +1987,7 @@ worktree can run the loop: edit the app, build, call `deja_run`, read a structur
 Stdout carries the protocol and nothing else; warnings go to stderr. It exits when the host closes stdin.
 
 The device, app ID, workspace and store come from the host's config and flags. No tool can name
-another workspace, device or store. Tool names use underscores because the Claude API rejects dots.
+another workspace or device, or write to another store. Only `deja_gate` can read other stores. Tool names use underscores because the Claude API rejects dots.
 
 | Tool | Input (strict: an unknown field is an error) | Result |
 | --- | --- | --- |
@@ -1950,6 +1999,11 @@ another workspace, device or store. Tool names use underscores because the Claud
 | `deja_heal` | `goal` or `flow` (workspace-relative), `candidateYaml?`, `apply?`, `maxChangedSteps?` | The heal report with the diff, plus `goal`, `flowPath` and `applied`. The rules of [`deja heal`](#repair-a-flow-deja-heal) apply; it needs a build. |
 | `deja_fix` | `failure?` (inside `.deja/reports/failures/`) | `{ packet, markdown }`, see [`deja fix`](#explain-a-failure-deja-fix) |
 | `deja_verify` | `goals?` (an array; default: every goal of the manifest) | `{ receipt, markdown, receiptPath, failures }`, see [`deja verify`](#verification-receipts-deja-verify) |
+| `deja_test` | `path` (a flow or suite directory), `tags?`, `excludeTags?`, `env?` (an object), `shards?`, `rerunFailed?`, `audit?` (array of `a11y`, `layout`, `perf`), `trace?` | `{ passed, outcome, exitCode, counts, flows: [{ flow, outcome, passed, durationMs, failureClass?, failedStep?, errors, audit?, reportPath?, tracePath? }] }`, see [`deja test`](#run-a-maestro-suite-deja-test). The server drives one device, so `shards` above 1 is refused. |
+| `deja_shots` | `flows` (an array of flows and suite directories), `themes?` (`light`, `dark`), `baseline?` (directory), `threshold?` (percent, default 0) | `{ passed, flowsPassed, matchesBaseline?, contactSheet, counts, runs, shots: [{ flow, name, theme, status, diffPct?, path, diffPath? }] }`. `status` is `captured` without a baseline, or else `matched`, `changed`, `size-differs`, `new` or `unreadable-baseline`. With a baseline it judges like `--fail-on-diff`: every status but `matched` fails, also `new`. Files go to `.deja/shots/`. |
+| `deja_stats` | `goal?`, `days?`, `limit?`, `budgetMs?`, `budgetRegressionPct?` | The JSON of `deja stats`: `goals` with pass and flake rates, `medianDurationMs` and `p95DurationMs`, `topFailingSteps`, and `budget` if one was given. No device. |
+| `deja_gate` | `goals?` (default: every goal of the manifest) or `requiredTags?`, `stores?` (default: the server's store), `runtime?` | `{ passed, verdict, counts, missingGoals, failingGoals, goals }`. Decides like `deja gate`, but writes no evidence file and leaves an existing one alone. Every tag must be on a goal's flow. No device. |
+| `deja_net` | `action` (`list` or `inspect`), `cassette` for `inspect`, `directory?` for `list`, `limit?` | `list`: the cassettes in the workspace with hosts and statuses. `inspect`: for each request `method`, `host`, `path`, `queryParameters` and header names, `status`, `responseBytes`, `durationMs`. Never bodies, header values or query values, and known secrets are hidden, also those in `env` of `deja.config.json`. It starts no proxy. |
 | `deja_explore` | `goal`, `maxSteps?`, `maxDepth?`, `deterministic?` | `{ passed, stopReason, yaml, steps, modelCalls, ... }`, see [Explore](#explore-deja-explore). Advertised only with `"mcp": { "explore": true }`; otherwise a call returns `EXPLORE_DISABLED`. It writes no flow file and saves no walk: save `yaml` in the workspace and call `deja_remember`. |
 
 What the server will not do, whatever a tool call says:
@@ -1957,7 +2011,12 @@ What the server will not do, whatever a tool call says:
 - `deja_run` never explores and never repairs. A goal with no saved walk returns `exploration-rejected`
   with `cacheMissReason: "not-found"` and `modelCalls: 0`. A stale selector is reported, not patched.
   `staleBuild` from the config still applies (iOS), because it replays an already verified flow.
-- No tool takes `verify`, `rerunFailed` or `acceptAssertionChange`. A `flaky` outcome and `attempts` appear in a
+- `deja_test` and `deja_shots` check every selected flow and the suite's hooks first, with the variables of `env`, by the rules for all MCP
+  flows: the configured app only, files in the workspace and outside `.deja/`, no links, no device-wide commands. Only what was checked
+  can run: a flow that changed since then is not run, and if a change is found, the answer is `FLOW_CHANGED` instead of a result. The values of secret-like names in `env` are redacted.
+- After a change of `deja.config.json`, `deja_test`, `deja_shots`, `deja_stats` and `deja_gate` answer `CONFIG_CHANGED`: restart the server.
+- A cancelled `deja_test` or `deja_shots` answers when it has let go of the device. `deja_stats`, `deja_gate` and `deja_net` do not wait for the device.
+- No tool takes `acceptAssertionChange`. A `flaky` outcome and `attempts` appear in a
   `deja_run` result only if the result carries them; they are results, never `isError`. `deja_remember` keeps the CLI rule: a failing
   candidate is never saved, and a flow whose assertions changed returns `assertions-changed`. Accepting
   that change stays a person's decision on the CLI (`deja remember --accept-assertion-change`).
