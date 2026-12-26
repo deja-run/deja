@@ -142,8 +142,8 @@ const OTHER_USER: &str = "another Android user than the first one is active";
 const OTHER_USER_EXIT: i32 = 86;
 
 /// A shell command that runs `command` only while the first user is active, and otherwise exits with
-/// [`OTHER_USER_EXIT`]. `run-as` and `pm clear` are always about the app of the first user, but a flow
-/// works with that of the active one.
+/// [`OTHER_USER_EXIT`]. The commands here are always about the app of the first user, but a flow works with
+/// that of the active one.
 fn as_first_user(command: &str) -> String {
     // Without `/dev/null`, `am` could read from an archive that is meant for `command`.
     format!(
@@ -162,9 +162,28 @@ fn refused_for_other_user(err: AndroidDriverError) -> AndroidDriverError {
     }
 }
 
+/// `err` for an app that was already changed or stopped. "Unsupported" would mean that it was not, so that
+/// a run can go on.
+fn touched(err: AndroidDriverError) -> AndroidDriverError {
+    match err {
+        AndroidDriverError::Unsupported(reason) => AndroidDriverError::CommandFailed {
+            program: "adb".to_string(),
+            args: "restore the app data".to_string(),
+            status: None,
+            stderr: reason,
+        },
+        other => other,
+    }
+}
+
 /// Stopped apps do not get broadcasts, so nothing starts the app while its data comes back.
 fn clear_command(pkg: &str) -> String {
-    format!("pm clear {pkg} && am force-stop {pkg}")
+    format!("pm clear --user 0 {pkg} && am force-stop --user 0 {pkg}")
+}
+
+/// Runs `script` as the app of the first user, in its data directory, no matter who is active.
+fn run_as(pkg: &str, script: &str) -> String {
+    format!("run-as {pkg} --user 0 sh -c {}", shell_quote(script))
 }
 
 /// The locked device. Every command checks that it runs there.
@@ -184,7 +203,7 @@ impl<'a> AppStateDevice<'a> {
     }
 
     async fn shell(&self, command: &str, cancel: &CancellationToken) -> Result<String> {
-        let command = only_on_device(self.lock_key, command);
+        let command = self.locked(command);
         self.adb.shell(self.serial, &[&command], cancel).await
     }
 
@@ -231,12 +250,12 @@ impl<'a> AppStateDevice<'a> {
         };
         // Everything that `find` prints is a reason to refuse, also its errors.
         let command = format!(
-            r#"e=$(run-as {pkg} true 2>&1) || {{ echo "refused: run-as cannot read the data of the app, which must be a debuggable build ($e)"; exit 0; }}
+            r#"e=$(run-as {pkg} --user 0 true 2>&1) || {{ echo "refused: run-as cannot read the data of the app, which must be a debuggable build ($e)"; exit 0; }}
 for d in /sdcard/Android/data/{pkg} /sdcard/Android/media/{pkg}; do
   [ -d "$d" ] || continue
   [ -z "$(find "$d" -type f ! -path "$d/cache/*" 2>&1 | head -n 1)" ] || {{ echo "refused: the app has files in shared storage"; exit 0; }}
 done
-[ -z "$(run-as {pkg} find . {de} \( {} -o {} \) -prune -o \( -type s -o -type p \) -print 2>&1 | head -n 1)" ] || {{ echo "refused: the data of the app has sockets or cannot be listed"; exit 0; }}
+[ -z "$(run-as {pkg} --user 0 find . {de} \( {} -o {} \) -prune -o \( -type s -o -type p \) -print 2>&1 | head -n 1)" ] || {{ echo "refused: the data of the app has sockets or cannot be listed"; exit 0; }}
 echo ready"#,
             skipped("."),
             skipped(&de),
@@ -273,7 +292,7 @@ echo ready"#,
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dest).map_err(io_err("save the app data"))?;
-        self.shell_as_first_user(&format!("am force-stop {pkg}"), cancel)
+        self.shell_as_first_user(&format!("am force-stop --user 0 {pkg}"), cancel)
             .await?;
         let mut archives = Vec::new();
         for area in Area::ALL {
@@ -294,7 +313,7 @@ done
             self.adb
                 .shell_transfer(
                     self.serial,
-                    &self.run_as(&pkg, &script),
+                    &self.locked(&as_first_user(&run_as(&pkg, &script))),
                     "save the app data",
                     Stdio::null(),
                     out.into(),
@@ -320,22 +339,15 @@ done
         create_private(&dest.join(STATE_FILE))?
             .write_all(&text)
             .map_err(io_err("save the app data"))?;
-        self.restore(&pkg, dest, cancel)
-            .await
-            .map_err(|err| match err {
-                // Unsupported would mean that the app still runs.
-                AndroidDriverError::Unsupported(reason) => AndroidDriverError::CommandFailed {
-                    program: "adb".to_string(),
-                    args: "restore the app data".to_string(),
-                    status: None,
-                    stderr: reason,
-                },
-                other => other,
-            })
+        self.restore(&pkg, dest, cancel).await.map_err(touched)
     }
 
     /// Replaces the data of `pkg` with that in `src`, and leaves the app stopped. Nothing changes if `src`
-    /// is damaged or another user than the first one is active. If anything fails later, the app is empty, and never has a part of the data.
+    /// is damaged or another user than the first one is active, which is the only case that is unsupported.
+    /// If `pm clear` or `tar` fails later, the app is empty, and never has a part of the data.
+    ///
+    /// If the user switches in between, the first one still gets all of the data, because theirs is already
+    /// deleted. Only then this fails, because the flow would go on with the app of the other user.
     pub(crate) async fn restore(
         &self,
         pkg: &str,
@@ -350,7 +362,7 @@ done
                 .map_err(io_err("read the saved app data"))?;
             files.push((archive.area, file));
         }
-        self.shell_as_first_user(&format!("run-as {pkg} true"), cancel)
+        self.shell_as_first_user(&format!("run-as {pkg} --user 0 true"), cancel)
             .await?;
 
         // `pm clear` checks the user in the same command, because the user can switch at any time.
@@ -367,8 +379,12 @@ done
             let _ = self
                 .clear(&clear_command(&pkg), &CancellationToken::new())
                 .await;
+            return result;
         }
-        result
+        self.shell_as_first_user("true", cancel)
+            .await
+            .map_err(touched)?;
+        Ok(())
     }
 
     async fn extract(
@@ -382,7 +398,7 @@ done
             self.adb
                 .shell_transfer(
                     self.serial,
-                    &self.run_as(pkg, &script),
+                    &self.locked(&run_as(pkg, &script)),
                     "restore the app data",
                     file.into(),
                     Stdio::null(),
@@ -393,9 +409,8 @@ done
         Ok(())
     }
 
-    fn run_as(&self, pkg: &str, script: &str) -> String {
-        let command = format!("run-as {pkg} sh -c {}", shell_quote(script));
-        only_on_device(self.lock_key, &as_first_user(&command))
+    fn locked(&self, command: &str) -> String {
+        only_on_device(self.lock_key, command)
     }
 
     /// Runs `command`, which contains a [`clear_command`].
@@ -453,7 +468,8 @@ mod tests {
 
     /// A phone whose commands run on this computer: `ce` and `de` have the data of the app. These files
     /// change what it does: `not-debuggable`, `fail-extract` (stops half-way), `fail-clear`,
-    /// `switch-after-stop` (the user changes when an app is stopped), `truncate` (loses the end of an archive), and `hang-extract`.
+    /// `switch-after-clear` (another user becomes active right after `pm clear`), `truncate` (loses the end
+    /// of an archive), and `hang-extract`.
     struct Phone {
         dir: PathBuf,
         adb: Adb,
@@ -480,19 +496,22 @@ exec sh -c "$command""#,
                     "run-as",
                     r#"[ "$1" = com.example.shop ] || exit 1
 [ -e "$D/not-debuggable" ] && { echo "run-as: package not debuggable: $1" >&2; exit 1; }
-shift; cd "$D/ce" && exec "$@""#,
+[ "$2 $3" = "--user 0" ] || exit 1
+shift 3; cd "$D/ce" && exec "$@""#,
                 ),
                 (
                     "pm",
-                    r#"echo "pm $*" >> "$D/log"
+                    r#"[ "$1 $2 $3" = "clear --user 0" ] || exit 1
+echo "pm $*" >> "$D/log"
 [ -e "$D/fail-clear" ] && { echo Failed; exit 0; }
-rm -rf "$D/ce" "$D/de"; mkdir -p "$D/ce/cache" "$D/ce/code_cache" "$D/de/cache"; echo Success"#,
+rm -rf "$D/ce" "$D/de"; mkdir -p "$D/ce/cache" "$D/ce/code_cache" "$D/de/cache"; echo Success
+[ -e "$D/switch-after-clear" ] && echo 10 > "$D/user"
+exit 0"#,
                 ),
                 (
                     "am",
                     r#"[ "$1" = get-current-user ] && { cat; cat "$D/user"; exit 0; }
 echo "am $*" >> "$D/log"
-[ -e "$D/switch-after-stop" ] && echo 10 > "$D/user"
 exit 0"#,
                 ),
                 (
@@ -640,15 +659,19 @@ exec /usr/bin/tar "$@""#,
         let after_snapshot = phone.data();
         assert_eq!(after_snapshot.keys().collect::<Vec<_>>(), signed_in_files());
         let restore = [
-            "pm clear com.example.shop",
-            "am force-stop com.example.shop",
+            "pm clear --user 0 com.example.shop",
+            "am force-stop --user 0 com.example.shop",
         ];
-        let expected = [&["am force-stop com.example.shop", "tar -cf", "tar -cf"][..]]
-            .into_iter()
-            .chain([&restore[..], &["tar -xf", "tar -xf"][..]])
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
+        let expected = [&[
+            "am force-stop --user 0 com.example.shop",
+            "tar -cf",
+            "tar -cf",
+        ][..]]
+        .into_iter()
+        .chain([&restore[..], &["tar -xf", "tar -xf"][..]])
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
         assert_eq!(phone.log(), expected);
 
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -767,22 +790,37 @@ exec /usr/bin/tar "$@""#,
         assert!(matches!(err, AndroidDriverError::Unsupported(_)), "{err}");
         assert_eq!(phone.data(), data);
 
-        // After `pm clear`, the first user gets all of the data or none.
+        // After `pm clear`, the first user still gets all of the data. The run fails, and "unsupported"
+        // would mean that it can go on.
+        phone.flag("switch-after-clear", true);
+        for is_snapshot in [false, true] {
+            phone.write("user", "0");
+            let result = if is_snapshot {
+                driver.snapshot_app_state(PKG, &unused, &cancel).await
+            } else {
+                driver.restore_app_state(PKG, &saved, &cancel).await
+            };
+            match result {
+                Err(DriverError::Transport { detail, .. }) => {
+                    assert!(detail.contains(OTHER_USER), "{detail}");
+                }
+                other => panic!("{other:?}"),
+            }
+            let user = fs::read_to_string(phone.dir.join("user")).unwrap();
+            assert_eq!(user.trim(), "10");
+            assert_eq!(phone.data().keys().collect::<Vec<_>>(), signed_in_files());
+            assert_eq!(phone.data()["ce/shared_prefs/session.xml"], TOKEN);
+        }
+
+        // An archive that cannot be unpacked for them is still never there in part.
         phone.write("user", "0");
-        phone.flag("switch-after-stop", true);
+        phone.flag("fail-extract", true);
         phone.restore().await.unwrap_err();
         assert!(phone.data().is_empty());
-
-        // A snapshot has stopped the app by then, so the run must not go on.
-        phone.write("user", "0");
-        phone.sign_in();
-        let data = phone.data();
-        let err = driver.snapshot_app_state(PKG, &unused, &cancel).await;
-        assert!(matches!(err, Err(DriverError::Transport { .. })), "{err:?}");
-        assert_eq!(phone.data(), data);
+        phone.flag("fail-extract", false);
 
         phone.write("user", "0");
-        phone.flag("switch-after-stop", false);
+        phone.flag("switch-after-clear", false);
         driver
             .restore_app_state(PKG, &saved, &cancel)
             .await

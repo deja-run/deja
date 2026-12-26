@@ -126,7 +126,8 @@ pub(crate) enum AttemptMode {
     Off,
 }
 
-/// Why an attempt stopped before any step of the flow ran, so that a cold replay repeats nothing.
+/// Why an attempt stopped before any step of the flow ran, so that a cold replay repeats nothing. It
+/// follows after all of these but [`Self::DeviceChanged`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttemptAbort {
     /// The restored app did not land on the recorded screen.
@@ -137,6 +138,9 @@ pub(crate) enum AttemptAbort {
     OutOfTime,
     /// The screen could not be read to verify; replay cold and keep the checkpoint.
     Inconclusive,
+    /// The restore failed because the device is no longer in the state that the run was planned for. The
+    /// run fails, since a cold replay could change the data of another user.
+    DeviceChanged(String),
 }
 
 impl AttemptAbort {
@@ -150,7 +154,7 @@ impl AttemptAbort {
             Self::VerifyMismatch => {
                 "the restored app did not land on the recorded screen".to_string()
             }
-            Self::RestoreRelaunchFailed(reason) => reason,
+            Self::RestoreRelaunchFailed(reason) | Self::DeviceChanged(reason) => reason,
             Self::OutOfTime => "checkpoint work ran into the flow timeout".to_string(),
             Self::Inconclusive => {
                 "the screen could not be read to verify the checkpoint".to_string()
@@ -167,7 +171,8 @@ pub(crate) struct AttemptInfo {
     pub reason: Option<String>,
     /// The attempt removed the checkpoint and went on cold.
     pub invalidated: bool,
-    /// Set only while no step of the flow has run. The caller then discards the attempt.
+    /// Set only while no step of the flow has run. The caller then discards the attempt,
+    /// or fails the run for [`AttemptAbort::DeviceChanged`].
     pub abort: Option<AttemptAbort>,
     /// See [`Self::used_checkpoint`].
     pub verified: bool,

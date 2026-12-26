@@ -75,6 +75,9 @@ struct Model {
     unsupported_app: bool,
     /// The driver refuses to look up checkpoints now.
     unsupported_scope: bool,
+    /// `restore_app_state` sets `unsupported_scope`, or else `scope` to `scope_after_restore`.
+    refuse_scope_after_restore: bool,
+    scope_after_restore: Option<String>,
     fail_restore: bool,
     fail_keychain_clear: bool,
     /// Runs at the start of `restore_app_state`.
@@ -247,6 +250,12 @@ impl PlatformDriver for AppModel {
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
+            self.with(|m| {
+                m.unsupported_scope |= std::mem::take(&mut m.refuse_scope_after_restore);
+                if let Some(scope) = m.scope_after_restore.take() {
+                    m.scope = Some(scope);
+                }
+            });
             if self.with(|m| m.fail_restore) {
                 return Err(simulated("restore"));
             }
@@ -1450,6 +1459,126 @@ async fn a_driver_that_refuses_the_lookup_never_restores() {
     assert_eq!(status(&outcome), CheckpointStatus::Unsupported);
     assert_eq!(reason(&outcome), "another user is active");
     driver.with(|m| assert_eq!((m.logins, m.restores), (2, 0)));
+}
+
+/// Another Android user became active during the restore. A cold replay would clear the wrong app.
+#[tokio::test]
+async fn a_restore_on_a_changed_device_fails_the_run_and_keeps_the_checkpoint() {
+    let root = root_with(REST).replacen("---", "onFlowComplete:\n  - inputText: complete\n---", 1);
+    for refuses in [true, false] {
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let driver = Arc::new(AppModel::on("android"));
+        let created = fx.run(&driver, true).await;
+        assert_eq!(status(&created), CheckpointStatus::Created);
+        let scope = driver.with(|m| m.scope.clone());
+        let inputs = driver.with(|m| m.inputs.len());
+        driver.with(|m| {
+            m.fail_restore = true;
+            m.refuse_scope_after_restore = refuses;
+            m.scope_after_restore = Some("mock:device-2:runtime-1".to_string());
+        });
+        let outcome = fx.run(&driver, true).await;
+        assert!(!outcome.passed);
+        let failed = outcome.failed_step.as_ref().unwrap();
+        assert_eq!(failed.command, "checkpoint");
+        assert!(failed.message.contains("the flow did not start"));
+        assert_eq!(status(&outcome), CheckpointStatus::Unsupported);
+        assert!(!report(&outcome).invalidated);
+        let expected = if refuses {
+            "another user is active"
+        } else {
+            "the device changed"
+        };
+        assert!(reason(&outcome).contains(expected), "{}", reason(&outcome));
+        driver.with(|m| {
+            assert_eq!(m.clean_launches, 1, "no cold replay");
+            assert_eq!(m.inputs.len(), inputs, "no step and no hook ran");
+            m.fail_restore = false;
+            m.unsupported_scope = false;
+            m.scope = scope;
+        });
+        let outcome = fx.run(&driver, true).await;
+        assert_eq!(status(&outcome), CheckpointStatus::Hit);
+    }
+}
+
+/// Every level runs the next one twice, so there are 2^14 ways to the last one.
+fn write_fan_out(fx: &Fixture, last: &str, env: bool) {
+    const LEVELS: usize = 14;
+    for level in 1..=LEVELS {
+        let run_next = |letter: &str| {
+            let file = format!("- runFlow:\n    file: level{}.yaml\n", level + 1);
+            if env {
+                format!("{file}    env:\n      WAY: ${{WAY}}{letter}\n")
+            } else {
+                file
+            }
+        };
+        let steps = if level == LEVELS {
+            last.to_string()
+        } else {
+            run_next("a") + &run_next("b")
+        };
+        let text = format!("appId: app.test\n---\n{steps}");
+        fs::write(fx.ws.0.join(format!("level{level}.yaml")), text).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repeated_subflows_do_not_multiply_the_planning() {
+    let branch =
+        |when: &str, file: &str| format!("- runFlow:\n    when:\n      {when}\n    file: {file}\n");
+    let never = "visible: Never there";
+    let login = |extra: &str| format!("{LOGIN_PLAIN}{extra}");
+    let keychain = "    clearKeychain: true\n";
+
+    // The same variables: each file is checked once, and what the last one does still counts.
+    for (last, expected) in [
+        ("- assertVisible: Home\n", CheckpointStatus::Created),
+        ("- stopApp: app.other\n", CheckpointStatus::Ineligible),
+    ] {
+        let fx = Fixture::new(&root_with(REST), &login(&branch(never, "level1.yaml")));
+        write_fan_out(&fx, last, false);
+        let driver = AppModel::new();
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+
+    // Different variables on every way: there is a limit.
+    let fx = Fixture::new(&root_with(REST), &login(&branch(never, "level1.yaml")));
+    write_fan_out(&fx, "- stopApp\n", true);
+    let driver = AppModel::new();
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    assert!(reason(&outcome).contains("too many nested flows"));
+
+    // A branch for another platform is not looked at.
+    let android = "platform: Android";
+    let fx = Fixture::new(&root_with(REST), &login(&branch(android, "level1.yaml")));
+    write_fan_out(&fx, "- stopApp: app.other\n", true);
+    for (platform, expected) in [
+        ("ios", CheckpointStatus::Created),
+        ("ios", CheckpointStatus::Hit),
+    ] {
+        let outcome = fx.run(&AppModel::on(platform), true).await;
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+
+    // The steps after the prefix of a Web flow.
+    for (when, last, expected) in [
+        (never, "- assertVisible: Home\n", CheckpointStatus::Created),
+        (never, "- back\n", CheckpointStatus::Ineligible),
+        (android, "- back\n", CheckpointStatus::Created),
+    ] {
+        let root = root_with(&branch(when, "level1.yaml")).replace(keychain, "");
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        write_fan_out(&fx, last, true);
+        let outcome = fx.run(&AppModel::on("web"), true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
 }
 
 /// A hit would skip what the prefix does to the other app.

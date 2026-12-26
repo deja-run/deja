@@ -1179,6 +1179,7 @@ Déjà never silently runs a step of the flow twice. What happens after a failur
 | Failure | Result | Checkpoint |
 | --- | --- | --- |
 | The restore fails, the restored app does not launch, or it shows another screen | One cold replay decides the result. No step of the flow had run yet. | Removed |
+| The restore fails and the device is not the same any more, such as with another active Android user | The run fails with `checkpoint` as the failing step. No step or hook of the flow runs. | Kept |
 | Before the first step, the keychain cannot be cleared, the screen cannot be read, or the time runs out | One cold replay, as above | Kept |
 | After the prefix, the screen never settles, the app has data that cannot be saved, or the checkpoint directory cannot be written | The run goes on. The app was not touched yet. | Not saved |
 | After the prefix, the app was stopped to save it, but saving, relaunching or comparing the screen fails, or the time runs out | The run fails with `checkpoint` as the failing step. The prefix is not replayed. | Not saved |
@@ -1211,8 +1212,8 @@ More rules:
   replay never starts with a part of the saved data. `pm clear` also deletes the Keystore keys of the app, so
   an app that encrypts its session with them (such as with `EncryptedSharedPreferences`) lands on a different
   screen and is never checkpointed.
-  Saving and restoring only work while the first Android user is active. For any other user, the run goes on
-  without checkpoints, and the data of the first one stays as it is.
+  Saving and restoring only work while the first Android user is active. For any other user, the flow runs
+  cold. If the user switches during a restore, the first one still gets all of their data back, and the run fails.
 - On Web, every restore uses a new browser context. Saved cookies that have expired by then cause a cold replay.
   The history of the tab starts with the restored page, so a flow that can run `back` or `pressKey: Back` after
   its prefix, also in a subflow or in `onFlowComplete`, always runs cold. A button of the app that goes back in
