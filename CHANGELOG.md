@@ -15,6 +15,10 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
 - Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
+- `--checkpoints` works on Web. It saves cookies, `localStorage`, `sessionStorage` and the URL. An app that uses other storage, such as IndexedDB, runs as without checkpoints, and the run says why.
+- `--checkpoints` works on Android for debuggable apps. It saves their private data without caches. Any other app runs as without checkpoints, and the run says why.
+- `--checkpoints` also skips the `onFlowStart` steps of a flow if they start with a clean launch and have no conditions.
+- `deja checkpoints list` shows the platform of each checkpoint, and `deja checkpoints prune` lists what it removes. Both print small sizes in B or KiB.
 
 ### Fixed
 

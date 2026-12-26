@@ -2,7 +2,7 @@
 //! browser-level calls and flat `sessionId`-scoped page calls (`Target.attachToTarget` with
 //! `flatten: true`), RAII cancellation cleanup, event routing, and isolated `BrowserContext` setup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
 
+use crate::driver::storage_state::http_origin;
 use crate::error::{Result, WebDriverError};
 use crate::input::ScreenSize;
 
@@ -68,6 +69,18 @@ impl NetworkTracker {
     }
 }
 
+/// What the pages of the current browser context loaded. Only pages of an origin can fill its storage.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoadedDocuments {
+    /// Origins of all documents, also those in frames.
+    pub origins: BTreeSet<String>,
+    /// Origin of the last document of the page itself.
+    main: Option<String>,
+    /// A frame showed another site than the page around it. Its storage is separate from the storage that
+    /// the same site has in a page of its own.
+    pub has_foreign_frames: bool,
+}
+
 /// Shared CDP event & crash tracking state updated by the WebSocket reader task.
 #[derive(Debug)]
 pub(crate) struct CdpEventState {
@@ -84,6 +97,12 @@ pub(crate) struct CdpEventState {
     detached_notify: Notify,
     session_crash: StdMutex<Option<RecordedCrash>>,
     crash_sink: Arc<StdMutex<Option<RecordedCrash>>>,
+    documents: StdMutex<LoadedDocuments>,
+    /// Browser context of every page that was opened, by target id.
+    pages: StdMutex<HashMap<String, String>>,
+    /// `(URL, request id)` of the requests that wait for `Fetch.fulfillRequest`.
+    paused: StdMutex<Vec<(String, String)>>,
+    paused_notify: Notify,
 }
 
 impl CdpEventState {
@@ -102,7 +121,33 @@ impl CdpEventState {
             detached_notify: Notify::new(),
             session_crash: StdMutex::new(None),
             crash_sink,
+            documents: StdMutex::new(LoadedDocuments::default()),
+            pages: StdMutex::new(HashMap::new()),
+            paused: StdMutex::new(Vec::new()),
+            paused_notify: Notify::new(),
         }
+    }
+
+    fn record_document(&self, params: &Value) {
+        let Some(origin) = params
+            .pointer("/request/url")
+            .and_then(Value::as_str)
+            .and_then(http_origin)
+        else {
+            return;
+        };
+        let frame = params.get("frameId").and_then(Value::as_str);
+        let is_main = {
+            let main = self.main_frame_id.lock().unwrap_or_else(|p| p.into_inner());
+            main.is_none() || main.as_deref() == frame
+        };
+        let mut documents = self.documents.lock().unwrap_or_else(|p| p.into_inner());
+        if is_main {
+            documents.main = Some(origin.to_string());
+        } else if documents.main.as_deref().map(site) != Some(site(origin)) {
+            documents.has_foreign_frames = true;
+        }
+        documents.origins.insert(origin.to_string());
     }
 
     pub(crate) fn set_active_target(&self, target_id: Option<String>, session_id: Option<String>) {
@@ -282,7 +327,34 @@ impl CdpEventState {
                 self.load_seq.fetch_add(1, Ordering::SeqCst);
                 self.load_notify.notify_waiters();
             }
+            "Target.targetCreated" => {
+                let field = |name: &str| {
+                    let info = params.get("targetInfo")?;
+                    info.get(name)?.as_str().map(ToString::to_string)
+                };
+                if field("type").as_deref() == Some("page")
+                    && let (Some(target), Some(context)) =
+                        (field("targetId"), field("browserContextId"))
+                {
+                    let mut pages = self.pages.lock().unwrap_or_else(|p| p.into_inner());
+                    pages.insert(target, context);
+                }
+            }
+            "Fetch.requestPaused" if self.matches_active_session(session_id) => {
+                let url = params.pointer("/request/url").and_then(Value::as_str);
+                let id = params.get("requestId").and_then(Value::as_str);
+                if let (Some(url), Some(id)) = (url, id) {
+                    self.paused
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((url.to_string(), id.to_string()));
+                    self.paused_notify.notify_waiters();
+                }
+            }
             "Network.requestWillBeSent" if self.matches_active_session(session_id) => {
+                if params.get("type").and_then(Value::as_str) == Some("Document") {
+                    self.record_document(params);
+                }
                 let is_data_url = params
                     .get("request")
                     .and_then(|r| r.get("url"))
@@ -645,6 +717,63 @@ impl CdpClient {
         self.inner.events.reset_network_state();
     }
 
+    pub(crate) fn documents(&self) -> LoadedDocuments {
+        self.inner
+            .events
+            .documents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Whether the app opened a page besides the one of `ids`, even if it is closed by now.
+    pub(crate) fn has_opened_pages(&self, ids: &PageSessionIds) -> bool {
+        let pages = self.inner.events.pages.lock();
+        pages
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(target, context)| *context == ids.browser_context_id && *target != ids.target_id)
+    }
+
+    /// Stops counting `target_id`, which the driver itself replaces.
+    pub(crate) fn forget_page(&self, target_id: &str) {
+        let pages = self.inner.events.pages.lock();
+        pages.unwrap_or_else(|p| p.into_inner()).remove(target_id);
+    }
+
+    /// Forgets what was loaded, for a new browser context.
+    pub(crate) fn reset_context_state(&self) {
+        let events = &self.inner.events;
+        *events.documents.lock().unwrap_or_else(|p| p.into_inner()) = LoadedDocuments::default();
+        events
+            .pages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        events
+            .paused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Waits until `Fetch.enable` stops the request for `url`, and returns its id. The caller limits the time.
+    pub(crate) async fn next_paused_request(&self, url: &str) -> String {
+        let events = &self.inner.events;
+        loop {
+            let notified = events.paused_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut paused = events.paused.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(index) = paused.iter().position(|(paused_url, _)| paused_url == url) {
+                    return paused.remove(index).1;
+                }
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn nav_seq(&self) -> u64 {
         self.inner.events.nav_seq.load(Ordering::SeqCst)
     }
@@ -725,6 +854,15 @@ impl CdpClient {
             writer.abort();
             reader.abort();
         }
+    }
+}
+
+/// `origin` without its port, which does not count for a site. Subdomains count as other sites here, so
+/// that this errs on the side of foreign.
+fn site(origin: &str) -> &str {
+    match origin.rfind(':') {
+        Some(at) if origin[at + 1..].bytes().all(|b| b.is_ascii_digit()) => &origin[..at],
+        _ => origin,
     }
 }
 

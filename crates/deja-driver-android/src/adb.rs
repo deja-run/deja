@@ -994,13 +994,25 @@ impl Adb {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<std::process::Output> {
+        self.run_with_io(args, Stdio::null(), Stdio::piped(), timeout, cancel)
+            .await
+    }
+
+    async fn run_with_io(
+        &self,
+        args: &[&str],
+        stdin: Stdio,
+        stdout: Stdio,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<std::process::Output> {
         if cancel.is_cancelled() {
             return Err(AndroidDriverError::Cancelled);
         }
         let mut cmd = Command::new(&self.path);
         cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdin(stdin)
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_adb_env(&mut cmd, &self.env);
@@ -1113,6 +1125,47 @@ impl Adb {
         args.extend_from_slice(shell_args);
         let out = self.run_ok(&args, cancel).await?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Runs `command` on `serial` with a bulk transfer from `stdin` or to `stdout`. Errors name `what`
+    /// instead of the command.
+    pub(crate) async fn shell_transfer(
+        &self,
+        serial: &str,
+        command: &str,
+        what: &str,
+        stdin: Stdio,
+        stdout: Stdio,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let canonical = validate_serial(serial)?;
+        let args = ["-s", &canonical, "shell", command];
+        let failed = |status, stderr| AndroidDriverError::CommandFailed {
+            program: "adb".to_string(),
+            args: what.to_string(),
+            status,
+            stderr,
+        };
+        let out = self
+            .run_with_io(&args, stdin, stdout, self.transfer_timeout, cancel)
+            .await
+            .map_err(|err| match err {
+                AndroidDriverError::Timeout(_) => AndroidDriverError::Timeout(format!(
+                    "`adb` could not {what} within {}ms",
+                    self.transfer_timeout.as_millis()
+                )),
+                AndroidDriverError::Io { source, .. } => AndroidDriverError::Io {
+                    context: what.to_string(),
+                    source,
+                },
+                other => other,
+            })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first_line = stderr.lines().next().unwrap_or("").trim().to_string();
+        Err(failed(out.status.code(), first_line))
     }
 
     /// [`Self::shell`] for `Drop`: whether `command` succeeded, or `None` if it did not finish in time.

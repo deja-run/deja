@@ -2,6 +2,7 @@
 
 pub mod adb;
 pub mod apk;
+mod app_state;
 pub mod cache;
 pub mod client;
 pub mod crash;

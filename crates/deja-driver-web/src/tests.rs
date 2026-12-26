@@ -2881,3 +2881,452 @@ async fn the_app_context_sends_everything_to_the_proxy() {
         );
     }
 }
+
+// ===========================================================================
+// App-state checkpoints
+// ===========================================================================
+
+const CHECKPOINT_APP: &str = "http://127.0.0.1:4174/";
+const CHECKPOINT_OTHER: &str = "http://127.0.0.1:5000";
+const SECRET: &str = "s3cr3t-token";
+
+/// The part of a browser that a checkpoint saves. A new context starts empty.
+#[derive(Default)]
+struct FakeProfile {
+    url: String,
+    cookies: Vec<Value>,
+    /// `localStorage` and `sessionStorage` by origin.
+    storage: BTreeMap<String, (Value, Value)>,
+    /// What the page keeps besides simple storage.
+    unsaved: Vec<&'static str>,
+    /// `Storage.getUsageAndQuota` by origin.
+    usage: BTreeMap<String, f64>,
+    /// Cookies that the browser refuses, by name.
+    refused_cookie: Option<String>,
+    /// The navigation that waits for its content.
+    pending: Option<(u64, String)>,
+}
+
+impl FakeProfile {
+    fn origin(&self) -> String {
+        self.url.split('/').take(3).collect::<Vec<_>>().join("/")
+    }
+}
+
+fn stateful_mock_handler(profile: Arc<StdMutex<FakeProfile>>) -> MockCdpHandler {
+    let standard = standard_mock_handler(
+        Arc::new(StdMutex::new(sample_dom_snapshot(false))),
+        Arc::new(StdMutex::new(None)),
+    );
+    Arc::new(move |call, out_tx| {
+        let mut state = profile.lock().unwrap();
+        let param = |name: &str| {
+            call.params
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let event = |method: &str, params: Value| {
+            let _ = out_tx.send(json!({
+                "method": method, "sessionId": call.session_id, "params": params
+            }));
+        };
+        let result = match call.method.as_str() {
+            "Browser.getVersion" => json!({ "product": "Chrome/1.2.3.4", "revision": "@abc" }),
+            "Target.createBrowserContext" => {
+                let refused_cookie = state.refused_cookie.take();
+                *state = FakeProfile {
+                    refused_cookie,
+                    ..FakeProfile::default()
+                };
+                return standard(call, out_tx.clone());
+            }
+            "Network.getAllCookies" => json!({ "cookies": state.cookies }),
+            "Network.setCookies" => {
+                let refused = state.refused_cookie.clone();
+                let cookies = call.params["cookies"].as_array().unwrap().iter();
+                let kept: Vec<Value> = cookies
+                    .filter(|cookie| cookie["name"].as_str() != refused.as_deref())
+                    .cloned()
+                    .collect();
+                state.cookies.extend(kept);
+                json!({})
+            }
+            "Storage.getUsageAndQuota" => {
+                let usage = state.usage.get(&param("origin")).copied().unwrap_or(0.0);
+                json!({ "usage": usage, "quota": 1000.0 })
+            }
+            "Fetch.enable" | "Fetch.disable" | "Page.resetNavigationHistory" => json!({}),
+            "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+            "Page.navigate" => {
+                let url = param("url");
+                event(
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "doc", "type": "Document", "frameId": "f1",
+                        "request": { "url": url }
+                    }),
+                );
+                event("Network.loadingFinished", json!({ "requestId": "doc" }));
+                state.url.clone_from(&url);
+                if url.contains("__deja") {
+                    state.pending = Some((call.id, url.clone()));
+                    event(
+                        "Fetch.requestPaused",
+                        json!({ "requestId": "paused-1", "request": { "url": url } }),
+                    );
+                    return None;
+                }
+                return standard(call, out_tx.clone());
+            }
+            "Fetch.fulfillRequest" => {
+                let (id, _) = state.pending.take().unwrap();
+                event("Page.loadEventFired", json!({ "timestamp": 1.0 }));
+                let _ = out_tx.send(json!({
+                    "id": id, "result": { "frameId": "f1", "loaderId": "blank" }
+                }));
+                json!({})
+            }
+            "Runtime.evaluate" if call.params.get("contextId").is_some() => {
+                let origin = state.origin();
+                let empty = (json!([]), json!([]));
+                let (local, session) = state.storage.get(&origin).cloned().unwrap_or(empty);
+                json!({ "result": { "type": "object", "value": {
+                    "url": state.url, "origin": origin, "localStorage": local,
+                    "sessionStorage": session, "unsaved": state.unsaved
+                } } })
+            }
+            "Runtime.evaluate" if param("expression").contains("a value was not kept") => {
+                let expression = param("expression");
+                let data = expression.rsplit_once("\n})(").unwrap().1;
+                let data: Value = serde_json::from_str(&data[..data.len() - 1]).unwrap();
+                let origin = state.origin();
+                assert_eq!(data["origin"].as_str(), Some(origin.as_str()));
+                state.storage.insert(
+                    origin,
+                    (data["localStorage"].clone(), data["sessionStorage"].clone()),
+                );
+                json!({ "result": { "type": "string", "value": "ok" } })
+            }
+            _ => return standard(call, out_tx.clone()),
+        };
+        Some(json!({ "id": call.id, "result": result }))
+    })
+}
+
+fn checkpoint_config(server: &MockCdpServer) -> WebDriverConfig {
+    WebDriverConfig {
+        cdp_ws_url_override: Some(server.ws_url.clone()),
+        request_timeout: Duration::from_secs(2),
+        navigation_timeout: Duration::from_secs(2),
+        ..WebDriverConfig::default()
+    }
+}
+
+fn clean_launch() -> LaunchOptions {
+    LaunchOptions {
+        clear_state: true,
+        stop_app: true,
+        ..LaunchOptions::default()
+    }
+}
+
+fn relaunch() -> LaunchOptions {
+    LaunchOptions {
+        clear_state: false,
+        stop_app: true,
+        ..LaunchOptions::default()
+    }
+}
+
+/// Signs in: two origins with storage, two cookies, and a page with a token in its URL.
+async fn signed_in(driver: &WebDriver, profile: &StdMutex<FakeProfile>) {
+    let cancel = CancellationToken::new();
+    driver.ensure_session(&cancel).await.unwrap();
+    driver
+        .launch_app(CHECKPOINT_APP, &clean_launch(), &cancel)
+        .await
+        .unwrap();
+    for url in [
+        format!("{CHECKPOINT_OTHER}/login"),
+        format!("{CHECKPOINT_APP}home?token={SECRET}#tab"),
+    ] {
+        driver
+            .open_link(
+                Some(CHECKPOINT_APP),
+                &url,
+                &OpenLinkOptions::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let mut state = profile.lock().unwrap();
+    state.cookies = vec![
+        json!({
+            "name": "sid", "value": SECRET, "domain": "127.0.0.1", "path": "/", "expires": -1,
+            "size": 9, "httpOnly": true, "secure": false, "session": true, "priority": "Medium",
+            "sourceScheme": "NonSecure", "sourcePort": 4174
+        }),
+        json!({
+            "name": "theme", "value": "dark", "domain": "127.0.0.1", "path": "/app",
+            "expires": 4_000_000_000.5, "size": 9, "httpOnly": false, "secure": false,
+            "session": false, "sameSite": "Lax", "priority": "Medium",
+            "sourceScheme": "NonSecure", "sourcePort": 4174
+        }),
+    ];
+    state.storage = BTreeMap::from([
+        (
+            "http://127.0.0.1:4174".to_string(),
+            (
+                json!([{ "name": "user", "value": "ada" }]),
+                json!([{ "name": "tab", "value": SECRET }]),
+            ),
+        ),
+        (
+            CHECKPOINT_OTHER.to_string(),
+            (json!([{ "name": "sso", "value": SECRET }]), json!([])),
+        ),
+    ]);
+}
+
+fn assert_signed_in(profile: &StdMutex<FakeProfile>) {
+    let state = profile.lock().unwrap();
+    assert_eq!(
+        state.url,
+        format!("{CHECKPOINT_APP}home?token={SECRET}#tab")
+    );
+    let names: Vec<_> = state.cookies.iter().map(|c| c["name"].clone()).collect();
+    assert_eq!(names, ["sid", "theme"]);
+    assert_eq!(state.cookies[0]["value"], SECRET);
+    assert_eq!(state.cookies[0]["httpOnly"], true);
+    assert!(state.cookies[0].get("expires").is_none());
+    assert_eq!(state.cookies[1]["expires"], 4_000_000_000.5);
+    assert_eq!(state.cookies[1]["path"], "/app");
+    assert_eq!(state.storage.len(), 2);
+    let app = &state.storage["http://127.0.0.1:4174"];
+    assert_eq!(app.0, json!([{ "name": "user", "value": "ada" }]));
+    assert_eq!(app.1, json!([{ "name": "tab", "value": SECRET }]));
+    let other = &state.storage[CHECKPOINT_OTHER];
+    assert_eq!(other.0, json!([{ "name": "sso", "value": SECRET }]));
+}
+
+fn assert_unsupported(err: &DriverError, reason: &str) {
+    match err {
+        DriverError::Unsupported(err) => {
+            assert_eq!(err.capability, DriverCapability::StateCheckpoints);
+            assert!(err.reason.contains(reason), "{}", err.reason);
+            assert!(!err.reason.contains(SECRET), "{}", err.reason);
+        }
+        other => panic!("expected unsupported, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_web_checkpoint_brings_back_cookies_storage_and_url() {
+    let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let cancel = CancellationToken::new();
+    let temp = TempDir::new("checkpoint");
+    let saved = temp.path().join("state");
+
+    let driver = WebDriver::new(checkpoint_config(&server));
+    signed_in(&driver, &profile).await;
+    assert_eq!(
+        driver.checkpoint_scope(&cancel).await.unwrap().as_deref(),
+        Some("web:Chrome/1.2.3.4:@abc")
+    );
+    driver
+        .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap();
+    // The run that created the checkpoint continues on the restored state.
+    driver
+        .launch_app(CHECKPOINT_APP, &relaunch(), &cancel)
+        .await
+        .unwrap();
+    assert_signed_in(&profile);
+
+    let file = saved.join("storage-state.json");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(SECRET));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&saved), 0o700);
+    }
+
+    // Another process, another browser.
+    let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let driver = WebDriver::new(checkpoint_config(&server));
+    driver.ensure_session(&cancel).await.unwrap();
+    driver
+        .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap();
+    driver
+        .launch_app(CHECKPOINT_APP, &relaunch(), &cancel)
+        .await
+        .unwrap();
+    assert_signed_in(&profile);
+    let calls = server.calls();
+    let position = |method: &str| calls.iter().rposition(|c| c.method == method).unwrap();
+    assert!(position("Fetch.disable") < position("Page.navigate"));
+    assert!(position("Page.navigate") < position("Page.resetNavigationHistory"));
+
+    // Only the first launch continues on the saved page.
+    driver
+        .launch_app(CHECKPOINT_APP, &relaunch(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(profile.lock().unwrap().url, CHECKPOINT_APP);
+}
+
+#[tokio::test]
+async fn a_web_app_with_other_data_is_refused_before_it_is_touched() {
+    let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let cancel = CancellationToken::new();
+    let temp = TempDir::new("checkpoint-refused");
+    let saved = temp.path().join("state");
+    let driver = WebDriver::new(checkpoint_config(&server));
+    signed_in(&driver, &profile).await;
+    let loads = |calls: Vec<RecordedCdpCall>| {
+        let changes = [
+            "Page.navigate",
+            "Target.createBrowserContext",
+            "Fetch.enable",
+        ];
+        let changing = |c: &&RecordedCdpCall| changes.contains(&c.method.as_str());
+        calls.iter().filter(changing).count()
+    };
+    let before = loads(server.calls());
+    let refuse = async |reason: &str| {
+        let err = driver
+            .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+            .await
+            .unwrap_err();
+        assert_unsupported(&err, reason);
+        assert!(!saved.exists());
+    };
+
+    profile.lock().unwrap().unsaved = vec!["IndexedDB"];
+    refuse("IndexedDB").await;
+    profile.lock().unwrap().unsaved.clear();
+
+    let usage = BTreeMap::from([(CHECKPOINT_OTHER.to_string(), 512.0)]);
+    profile.lock().unwrap().usage = usage;
+    refuse(CHECKPOINT_OTHER).await;
+    profile.lock().unwrap().usage.clear();
+
+    let url = std::mem::replace(
+        &mut profile.lock().unwrap().url,
+        "https://login.example.com/".to_string(),
+    );
+    refuse("not on this computer").await;
+    profile.lock().unwrap().url = url;
+
+    let session = server
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|c| c.session_id.clone());
+    let frame = |url: &str| {
+        json!({
+            "method": "Network.requestWillBeSent", "sessionId": session, "params": {
+                "requestId": "frame", "type": "Document", "frameId": "f2",
+                "request": { "url": url }
+            }
+        })
+    };
+    let popup = |kind: &str| {
+        let calls = server.calls();
+        let context = calls
+            .iter()
+            .rev()
+            .find(|c| c.method == "Target.createTarget")
+            .unwrap();
+        json!({ "method": "Target.targetCreated", "params": { "targetInfo": {
+            "targetId": format!("extra-{kind}"), "type": kind,
+            "browserContextId": context.params["browserContextId"]
+        } } })
+    };
+    // A worker is no window, and a frame of the same site shares the storage of the page.
+    server.push_event(popup("service_worker"));
+    server.push_event(frame("http://127.0.0.1:4999/frame"));
+    server.push_event(frame("https://widget.example.com/"));
+    refuse("a frame of another site").await;
+    server.push_event(popup("page"));
+    refuse("another tab or window").await;
+
+    assert_eq!(loads(server.calls()), before);
+    assert_signed_in_page(&profile);
+}
+
+fn assert_signed_in_page(profile: &StdMutex<FakeProfile>) {
+    let state = profile.lock().unwrap();
+    assert!(state.url.ends_with("#tab"));
+    assert_eq!(state.cookies.len(), 2);
+}
+
+#[tokio::test]
+async fn a_web_checkpoint_that_cannot_be_restored_leaves_a_clean_browser() {
+    let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let cancel = CancellationToken::new();
+    let temp = TempDir::new("checkpoint-damaged");
+    let saved = temp.path().join("state");
+    let driver = WebDriver::new(checkpoint_config(&server));
+    signed_in(&driver, &profile).await;
+    driver
+        .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap();
+    let file = saved.join("storage-state.json");
+    let text = fs::read_to_string(&file).unwrap();
+
+    // A bad file is noticed before the browser is touched.
+    let calls = server.calls().len();
+    for damaged in [
+        text[..text.len() / 2].to_string(),
+        text.replace("\"version\":1", "\"version\":9"),
+        text.replace("\"url\":\"http://127.0.0.1", "\"url\":\"http://example.com"),
+        text.replace(
+            "\"origin\":\"http://127.0.0.1:5000\"",
+            "\"origin\":\"javascript:x\"",
+        ),
+        text.replace("\"cookies\":[", &format!("\"cookies\":[\"{SECRET}\",")),
+    ] {
+        assert_ne!(damaged, text);
+        fs::write(&file, damaged).unwrap();
+        let err = driver
+            .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?} {err}").contains(SECRET), "{err}");
+    }
+    assert_eq!(server.calls().len(), calls);
+
+    // The browser refuses a cookie after the others are in place.
+    fs::write(&file, &text).unwrap();
+    profile.lock().unwrap().refused_cookie = Some("theme".to_string());
+    let err = driver
+        .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("did not accept"), "{err}");
+    assert!(profile.lock().unwrap().cookies.is_empty());
+
+    // The cold replay starts on the first page of the app, not on the saved one.
+    driver
+        .launch_app(CHECKPOINT_APP, &clean_launch(), &cancel)
+        .await
+        .unwrap();
+    let state = profile.lock().unwrap();
+    assert_eq!(state.url, CHECKPOINT_APP);
+    assert!(state.cookies.is_empty() && state.storage.is_empty());
+}

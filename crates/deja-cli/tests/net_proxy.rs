@@ -715,20 +715,18 @@ fn checkpoints_can_be_listed_and_pruned() {
     assert_eq!(json(&["list"])["checkpoints"], serde_json::json!([]));
     assert!(!store.exists(), "listing must not create anything");
 
-    let publish = |digit: &str, days: u64| {
+    let publish_for = |platform: &str, digit: &str, days: u64| {
         let entry = store.join(digit.repeat(64));
         fs::create_dir_all(entry.join("state")).unwrap();
         fs::write(entry.join("state/db"), vec![0; 1000]).unwrap();
         let manifest = entry.join("manifest.json");
-        fs::write(
-            &manifest,
-            r#"{"version":1,"status":"ready","appId":"com.example.shop","screenHash":"x","createdAtMs":1}"#,
-        )
-        .unwrap();
+        let text = r#"{"version":1,"status":"ready",PLATFORM"appId":"com.example.shop","screenHash":"x","createdAtMs":1}"#;
+        fs::write(&manifest, text.replace("PLATFORM", platform)).unwrap();
         let used = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
         let file = fs::File::open(&manifest).unwrap();
         file.set_modified(used).unwrap();
     };
+    let publish = |digit: &str, days: u64| publish_for(r#""platform":"web","#, digit, days);
     for (digit, days) in [("a", 0), ("b", 2), ("c", 30)] {
         publish(digit, days);
     }
@@ -742,6 +740,7 @@ fn checkpoints_can_be_listed_and_pruned() {
     assert_eq!(keys, ["a", "b", "c"]);
     assert_eq!(entries[0]["appId"], "com.example.shop");
     assert_eq!(entries[0]["status"], "ready");
+    assert_eq!(entries[0]["platform"], "web");
 
     let removed = |report: Value| report["removed"].as_array().unwrap().len();
     assert_eq!(removed(json(&["prune"])), 1, "the default TTL is 7 days");
@@ -752,11 +751,39 @@ fn checkpoints_can_be_listed_and_pruned() {
         .output()
         .unwrap();
     assert_eq!(removed(serde_json::from_slice(&small.stdout).unwrap()), 1);
-    publish("d", 0);
-    let out = run(&dir.0, &["checkpoints", "list"]);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("dddddddddddd  ready"), "{text}");
-    assert_eq!(removed(json(&["prune", "--all"])), 1);
+    // Checkpoints of 0.5.0 and older do not name their platform, which was always iOS.
+    publish_for("", "d", 0);
+    publish_for(r#""platform":"android","#, "e", 0);
+    publish("f", 0);
+    fs::create_dir_all(store.join("0".repeat(64))).unwrap();
+    let text = |args: &[&str]| {
+        let out = run(&dir.0, &[&["checkpoints"], args].concat());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let list = text(&["list"]);
+    let removed_all = text(&["prune", "--all"]);
+    for (digit, status, platform, size) in [
+        ("d", "ready", "ios", "1.1 KiB"),
+        ("e", "ready", "android", "1.1 KiB"),
+        ("f", "ready", "web", "1.1 KiB"),
+        ("0", "corrupt", "-", "0 B"),
+    ] {
+        let words = |text: &str| -> Vec<String> {
+            let line = text.lines().find(|line| line.contains(&digit.repeat(12)));
+            let words = line.unwrap().split_whitespace();
+            words.map(ToString::to_string).collect()
+        };
+        let key = digit.repeat(12);
+        let shown = format!("{key} {status} {platform} {size} used");
+        assert!(words(&list).join(" ").starts_with(&shown), "{list}");
+        let shown = format!("removed {key} {platform} {size}");
+        let line = words(&removed_all).join(" ");
+        assert!(line.starts_with(&shown), "{removed_all}");
+    }
+    assert!(
+        removed_all.contains("Removed 4 checkpoint(s)"),
+        "{removed_all}"
+    );
     assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
 
     let bad = deja(&dir.0)

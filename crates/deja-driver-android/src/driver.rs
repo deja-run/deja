@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
@@ -31,6 +31,7 @@ use crate::adb::{
     ensure_forwards_are_reachable, is_wireless_or_tcp_serial, server_scoped_serial,
     validate_package_id,
 };
+use crate::app_state::AppStateDevice;
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
     ActKind, ActRequest, AgentClient, CLIPBOARD_ENDPOINT, HierarchyNode, HierarchyRequest,
@@ -315,6 +316,19 @@ impl AndroidDriver {
         };
         drop(guard);
         Ok(driver)
+    }
+
+    /// A driver without a session, which locks devices in `locks_dir`.
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_app_state_tests(
+        config: AndroidDriverConfig,
+        adb: Adb,
+        locks_dir: PathBuf,
+    ) -> Self {
+        let mut driver = Self::new(config).unwrap();
+        driver.device_locks_dir = Some(locks_dir);
+        *driver.adb.lock().unwrap() = Some(adb);
+        driver
     }
 
     #[must_use]
@@ -992,6 +1006,26 @@ impl AndroidDriver {
         })
     }
 
+    /// `adb`, the key of the locked device, and the right to change that device.
+    async fn app_state_access(
+        &self,
+        operation: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(Adb, String, DeviceOwnershipLease<'_>), DriverError> {
+        let adb = self
+            .resolve_adb()
+            .map_err(|err| map_android_err(operation, err))?;
+        let lease = self.acquire_device_ownership(operation, cancel).await?;
+        let lock_key = self
+            .device_lock_slot()
+            .as_ref()
+            .map(|lock| lock.serial().to_string())
+            .ok_or_else(|| {
+                DriverError::SessionClosed("the Android device is not locked".to_string())
+            })?;
+        Ok((adb, lock_key, lease))
+    }
+
     async fn call_agent<T, Fut>(
         &self,
         handle: &SessionHandle,
@@ -1590,6 +1624,53 @@ impl PlatformDriver for AndroidDriver {
             adb.clear_state(&self.serial, app_id, cancel)
                 .await
                 .map_err(|err| map_android_err("clear_state", err))
+        })
+    }
+
+    fn checkpoint_scope<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            const OP: &str = "checkpoint_scope";
+            let (adb, lock_key, _lease) = self.app_state_access(OP, cancel).await?;
+            AppStateDevice::new(&adb, &self.serial, &lock_key)
+                .scope(cancel)
+                .await
+                .map(Some)
+                .map_err(|err| map_android_err(OP, err))
+        })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            const OP: &str = "snapshot_app_state";
+            let (adb, lock_key, _lease) = self.app_state_access(OP, cancel).await?;
+            AppStateDevice::new(&adb, &self.serial, &lock_key)
+                .snapshot(app_id, dest, cancel)
+                .await
+                .map_err(|err| map_setting_err(OP, DriverCapability::StateCheckpoints, err))
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            const OP: &str = "restore_app_state";
+            let (adb, lock_key, _lease) = self.app_state_access(OP, cancel).await?;
+            AppStateDevice::new(&adb, &self.serial, &lock_key)
+                .restore(app_id, src, cancel)
+                .await
+                .map_err(|err| map_android_err(OP, err))
         })
     }
 
