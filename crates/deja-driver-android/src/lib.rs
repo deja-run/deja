@@ -5,6 +5,7 @@ pub mod apk;
 pub mod cache;
 pub mod client;
 pub mod crash;
+mod device_state;
 pub mod driver;
 pub mod embed;
 pub mod error;
@@ -31,9 +32,9 @@ pub use cache::{
 };
 pub use client::{
     AGENT_TOKEN_HEADER, ActKind, ActRequest, ActResponse, AgentClient, AppStateRequest,
-    AppStateResponse, DisplayBounds, ElementFrame, HealthResponse, HierarchyNode, HierarchyRequest,
-    HierarchyResponse, InFlightRpcGuard, TextMatchMode, WaitForSelectorRequest,
-    WaitForSelectorResponse, compute_hierarchy_hash, token_digest,
+    AppStateResponse, ClipboardResponse, DisplayBounds, ElementFrame, HealthResponse,
+    HierarchyNode, HierarchyRequest, HierarchyResponse, InFlightRpcGuard, TextMatchMode,
+    WaitForSelectorRequest, WaitForSelectorResponse, compute_hierarchy_hash, token_digest,
 };
 pub use crash::{find_android_crash_with_grace, parse_crash_logcat};
 pub use driver::{

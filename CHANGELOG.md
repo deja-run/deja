@@ -4,6 +4,18 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- Android: `setLocation`, `travel`, `setOrientation`, `setAirplaneMode` and `toggleAirplaneMode`. Rotation, airplane mode and test locations are put back when the session ends.
+- Android: `setClipboard`, `copyTextFrom` and `pasteText` use the clipboard of the device.
+- Android: `clearKeychain` is accepted and does nothing, as in Maestro. `clearState` deletes an app's credentials.
+- `scripts/verify-android-apk.sh` checks that the embedded agent APK was built from the sources in the repository. `scripts/verify-android-live.sh` runs the Android tests on a live emulator without a JDK or Maestro.
+
+### Fixed
+
+- Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.
+- Android: `copyTextFrom` copies the text of an element that also has a content description or a hint. Before, it copied one of those.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

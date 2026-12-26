@@ -1102,6 +1102,38 @@ impl Adb {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// [`Self::shell`] for `Drop`: whether `command` succeeded, or `None` if it did not finish in time.
+    pub(crate) fn shell_blocking(&self, serial: &str, command: &str) -> Option<bool> {
+        let mut cmd = std::process::Command::new(&self.path);
+        cmd.args(["-s", serial, "shell", command]);
+        apply_adb_env_std(&mut cmd, &self.env);
+        run_sync_command_bounded(cmd, DROP_ADB_TIMEOUT).map(|status| status.success())
+    }
+
+    /// Runs a console command of the emulator `serial`. `adb` exits with 0 even if the console refuses
+    /// it, so only its answer counts.
+    pub(crate) async fn emu(
+        &self,
+        serial: &str,
+        console_args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let canonical = validate_serial(serial)?;
+        let mut args = vec!["-s", &canonical, "emu"];
+        args.extend_from_slice(console_args);
+        let out = self.run_ok(&args, cancel).await?;
+        let answer = String::from_utf8_lossy(&out.stdout);
+        if answer.lines().any(|line| line.trim() == "OK") {
+            return Ok(());
+        }
+        Err(AndroidDriverError::CommandFailed {
+            program: "adb".to_string(),
+            args: args.join(" "),
+            status: out.status.code(),
+            stderr: answer.trim().to_string(),
+        })
+    }
+
     /// Queries `getprop <key>` on `serial`.
     pub async fn getprop(
         &self,
@@ -2313,6 +2345,13 @@ mod tests {
             assert_ne!(key(local), key("[::1]:"));
         }
         drop(v4);
+        // A program that another test starts meanwhile can keep the closed socket open for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         for local in ["", "localhost:"] {
             assert_eq!(key(local), key("[::1]:"));
             assert_ne!(key(local), key("127.0.0.1:"));

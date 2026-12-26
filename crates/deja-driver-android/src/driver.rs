@@ -16,11 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deja_core::provider_key_redactor;
 use deja_flow::{
-    ActAction, ActOutcome, ActPayload, DriverCapabilities, DriverCapability, DriverCrashSignal,
-    DriverError, DriverFuture, KeyPress, LaunchOptions, ObservationSource, OpenLinkOptions,
-    PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize,
-    UnsupportedCapability, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest,
-    build_visible_context, wait_local,
+    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
+    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
+    ObservationSource, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiNode, UiPoint,
+    UiRect, UiSize, UnsupportedCapability, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest, build_visible_context, wait_local,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -32,10 +32,11 @@ use crate::adb::{
 };
 use crate::cache::{resolve_deja_home, resolve_or_build_agent_apk};
 use crate::client::{
-    ActKind, ActRequest, AgentClient, HierarchyNode, HierarchyRequest, HierarchyResponse,
-    InFlightRpcGuard, TextMatchMode, WaitForSelectorRequest,
+    ActKind, ActRequest, AgentClient, CLIPBOARD_ENDPOINT, HierarchyNode, HierarchyRequest,
+    HierarchyResponse, InFlightRpcGuard, TextMatchMode, WaitForSelectorRequest,
 };
 use crate::crash::{find_android_crash_with_grace, parse_crash_logcat};
+use crate::device_state::DeviceState;
 use crate::error::{AndroidDriverError, Result};
 #[cfg(test)]
 use crate::process::acquire_device_lock_in_dir;
@@ -239,6 +240,7 @@ pub struct AndroidDriver {
     installed_agent_sha: StdMutex<Option<String>>,
     resolved_lock_key: StdMutex<Option<String>>,
     device_clock_offset_ms: StdMutex<Option<i64>>,
+    device_state: DeviceState,
     #[cfg(test)]
     device_locks_dir: Option<PathBuf>,
 }
@@ -267,6 +269,7 @@ impl AndroidDriver {
             installed_agent_sha: StdMutex::new(None),
             resolved_lock_key: StdMutex::new(None),
             device_clock_offset_ms: StdMutex::new(None),
+            device_state: DeviceState::default(),
             #[cfg(test)]
             device_locks_dir: None,
         })
@@ -790,6 +793,11 @@ impl AndroidDriver {
         };
         teardown_session(previous).await;
 
+        if let Err(err) = self.device_state.reapply(&adb, &self.serial, cancel).await {
+            self.invalidate_session_locked(handle.client.base_url())
+                .await;
+            return Err(map_android_err("restore_device_settings", err));
+        }
         Ok(handle)
     }
 
@@ -830,8 +838,33 @@ impl AndroidDriver {
             let _reset_guard = ResetStoppingGuard {
                 session: &self.session,
             };
+            self.restore_device_state().await;
             teardown_session(old).await;
         }
+    }
+
+    /// Must run before the session ends, because the session holds the lock of the device.
+    async fn restore_device_state(&self) {
+        if self.device_state.needs_restore()
+            && let Ok(adb) = self.resolve_adb()
+        {
+            self.device_state.restore(&adb, &self.serial).await;
+        }
+    }
+
+    /// `adb` and the right to change a device setting. The session is started first, because it is what
+    /// puts the setting back.
+    async fn device_setting_access(
+        &self,
+        operation: &str,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(Adb, DeviceOwnershipLease<'_>), DriverError> {
+        self.get_handle_or_start(cancel).await?;
+        let adb = self
+            .resolve_adb()
+            .map_err(|err| map_android_err(operation, err))?;
+        let lease = self.acquire_device_ownership(operation, cancel).await?;
+        Ok((adb, lease))
     }
 
     async fn acquire_device_ownership(
@@ -1189,6 +1222,11 @@ impl AndroidDriver {
 
 impl Drop for AndroidDriver {
     fn drop(&mut self) {
+        if self.device_state.needs_restore()
+            && let Ok(adb) = self.resolve_adb()
+        {
+            self.device_state.restore_blocking(&adb, &self.serial);
+        }
         // Synchronously drop any live session so instrumentation `-pgid`, `adb forward --remove`,
         // `AnimationScaleGuard` restoration, and `DeviceLockGuard` release always execute.
         let mut guard = self
@@ -1225,9 +1263,7 @@ impl PlatformDriver for AndroidDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            if opts.clear_keychain {
-                return Err(unsupported_clear_keychain());
-            }
+            // `opts.clear_keychain` needs nothing here, see `clear_keychain`.
             let pkg = validate_package_id(app_id)
                 .map_err(|err| DriverError::InvalidArgument(err.to_string()))?;
 
@@ -1479,8 +1515,97 @@ impl PlatformDriver for AndroidDriver {
         })
     }
 
-    fn clear_keychain<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
-        Box::pin(async { Err(unsupported_clear_keychain()) })
+    /// Does nothing, as in Maestro. Android has no keychain that apps share or that outlives their data:
+    /// an app's Keystore keys and saved logins belong to its data, which `clear_state` deletes.
+    fn clear_keychain<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        Box::pin(async {
+            if cancel.is_cancelled() {
+                return Err(DriverError::Cancelled);
+            }
+            debug!(
+                "clearKeychain does nothing on Android; clearState deletes an app's credentials"
+            );
+            Ok(())
+        })
+    }
+
+    fn get_clipboard<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let handle = self.get_handle_or_start(cancel).await?;
+            let read = handle.client.clipboard(None);
+            let resp = self
+                .call_agent(&handle, "get_clipboard", read, cancel)
+                .await?;
+            Ok(resp.text.filter(|text| !text.is_empty()))
+        })
+    }
+
+    fn set_clipboard<'a>(
+        &'a self,
+        text: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let handle = self.get_handle_or_start(cancel).await?;
+            let write = handle.client.clipboard(Some(text));
+            self.call_agent(&handle, "set_clipboard", write, cancel)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn set_location<'a>(
+        &'a self,
+        point: GeoPoint,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let (adb, _lease) = self.device_setting_access("set_location", cancel).await?;
+            self.device_state
+                .set_location(&adb, &self.serial, point, cancel)
+                .await
+                .map_err(|err| map_setting_err("set_location", DriverCapability::Location, err))
+        })
+    }
+
+    fn set_orientation<'a>(
+        &'a self,
+        _app_id: &'a str,
+        orientation: DeviceOrientation,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let (adb, _lease) = self
+                .device_setting_access("set_orientation", cancel)
+                .await?;
+            self.device_state
+                .set_orientation(&adb, &self.serial, orientation, cancel)
+                .await
+                .map_err(|err| {
+                    map_setting_err("set_orientation", DriverCapability::Orientation, err)
+                })
+        })
+    }
+
+    fn set_airplane_mode<'a>(
+        &'a self,
+        enabled: Option<bool>,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let (adb, _lease) = self
+                .device_setting_access("set_airplane_mode", cancel)
+                .await?;
+            self.device_state
+                .set_airplane_mode(&adb, &self.serial, enabled, cancel)
+                .await
+                .map_err(|err| {
+                    map_setting_err("set_airplane_mode", DriverCapability::AirplaneMode, err)
+                })
+        })
     }
 
     fn open_link<'a>(
@@ -1853,6 +1978,8 @@ impl PlatformDriver for AndroidDriver {
             let _reset_guard = ResetStoppingGuard {
                 session: &self.session,
             };
+            self.restore_device_state().await;
+            self.device_state.forget_wanted();
             teardown_session(taken).await;
             Ok(())
         })
@@ -2182,11 +2309,16 @@ fn android_capabilities(disable_animations: bool) -> DriverCapabilities {
         DriverCapability::SystemBack,
         DriverCapability::AppInventory,
         DriverCapability::ClearState,
+        DriverCapability::ClearKeychain,
         DriverCapability::CompoundAct,
         DriverCapability::ServerSideWait,
         DriverCapability::HierarchyHashShortCircuit,
         DriverCapability::HoldScroll,
         DriverCapability::AppCrashReports,
+        DriverCapability::Clipboard,
+        DriverCapability::Location,
+        DriverCapability::Orientation,
+        DriverCapability::AirplaneMode,
     ];
     if disable_animations {
         caps.push(DriverCapability::DisableAnimations);
@@ -2194,12 +2326,23 @@ fn android_capabilities(disable_animations: bool) -> DriverCapabilities {
     DriverCapabilities::with(caps)
 }
 
-fn unsupported_clear_keychain() -> DriverError {
+fn unsupported(capability: DriverCapability, reason: String) -> DriverError {
     DriverError::Unsupported(UnsupportedCapability {
         platform: "android".to_string(),
-        capability: DriverCapability::ClearKeychain,
-        reason: "Android has no global Keychain reset equivalent; use `clearState` to clear app Keystore/SharedPreferences".to_string(),
+        capability,
+        reason,
     })
+}
+
+fn map_setting_err(
+    operation: &str,
+    capability: DriverCapability,
+    err: AndroidDriverError,
+) -> DriverError {
+    match err {
+        AndroidDriverError::Unsupported(reason) => unsupported(capability, reason),
+        other => map_android_err(operation, other),
+    }
 }
 
 /// Converts a `deja-android-agent` [`HierarchyNode`] into a platform-neutral [`UiNode`].
@@ -2325,6 +2468,15 @@ fn map_agent_err(operation: &str, elapsed_ms: u64, err: AndroidDriverError) -> D
         } => DriverError::InvalidArgument(format!(
             "Android agent rejected `{endpoint}` (HTTP 400): {body}"
         )),
+        // 404 comes from an older agent APK that was set by hand.
+        AndroidDriverError::AgentHttpStatus {
+            status: status @ (404 | 501),
+            endpoint,
+            body,
+        } if endpoint == CLIPBOARD_ENDPOINT => unsupported(
+            DriverCapability::Clipboard,
+            format!("the Android agent cannot do this (HTTP {status}): {body}"),
+        ),
         AndroidDriverError::Http { endpoint, source } if source.is_timeout() => {
             DriverError::Timeout {
                 operation: operation.to_string(),
@@ -2405,8 +2557,8 @@ mod tests {
     use crate::client::{AgentClient, token_digest};
     use deja_core::{create_redactor, provider_key_redactor};
     use deja_flow::{
-        ActAction, ActPayload, DriverCapability, DriverError, LaunchOptions, PlatformDriver,
-        Selector, UiPoint, WaitSelectorRequest,
+        ActAction, ActPayload, DeviceOrientation, DriverCapability, DriverError, LaunchOptions,
+        PlatformDriver, Selector, UiPoint, WaitSelectorRequest,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2486,7 +2638,7 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_reflect_disable_animations_opt_out_and_omit_clear_keychain() {
+    fn capabilities_reflect_disable_animations_opt_out() {
         let default_drv =
             AndroidDriver::new(AndroidDriverConfig::new("emulator-5554")).expect("driver");
         assert_eq!(default_drv.platform(), "android");
@@ -2501,7 +2653,11 @@ mod tests {
         assert!(caps.supports(DriverCapability::HoldScroll));
         assert!(caps.supports(DriverCapability::AppCrashReports));
         assert!(caps.supports(DriverCapability::DisableAnimations));
-        assert!(!caps.supports(DriverCapability::ClearKeychain));
+        assert!(caps.supports(DriverCapability::ClearKeychain));
+        assert!(caps.supports(DriverCapability::Clipboard));
+        assert!(caps.supports(DriverCapability::Location));
+        assert!(caps.supports(DriverCapability::Orientation));
+        assert!(caps.supports(DriverCapability::AirplaneMode));
 
         let opt_out = AndroidDriver::new(
             AndroidDriverConfig::new("emulator-5554").with_disable_animations(false),
@@ -2515,31 +2671,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_keychain_and_launch_with_clear_keychain_fail_closed_unsupported() {
+    async fn clear_keychain_has_nothing_to_do() {
         let drv = AndroidDriver::new(AndroidDriverConfig::new("emulator-5554")).unwrap();
         let cancel = CancellationToken::new();
-
-        let err = drv
-            .clear_keychain(&cancel)
-            .await
-            .expect_err("clear_keychain must fail closed on Android");
+        drv.clear_keychain(&cancel).await.expect("does nothing");
+        assert!(drv.is_detached(), "it must not even start a session");
+        cancel.cancel();
         assert!(matches!(
-            err,
-            DriverError::Unsupported(u) if u.capability == DriverCapability::ClearKeychain
+            drv.clear_keychain(&cancel).await,
+            Err(DriverError::Cancelled)
         ));
+    }
 
-        let opts = LaunchOptions {
-            clear_keychain: true,
-            ..LaunchOptions::default()
-        };
-        let err2 = drv
-            .launch_app("com.example.app", &opts, &cancel)
+    #[tokio::test]
+    async fn the_clipboard_goes_through_the_agent() {
+        let clipboard = Arc::new(std::sync::Mutex::new(Some("from the device".to_string())));
+        let on_device = Arc::clone(&clipboard);
+        let (port, server) = spawn_mock_agent(move |_method, path, body| {
+            assert_eq!(path, "/clipboard");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let mut on_device = on_device.lock().unwrap();
+            match body.get("text") {
+                Some(text) => {
+                    *on_device = Some(text.as_str().unwrap().to_string());
+                    (200, json!({"ok": true}).to_string())
+                }
+                None => (200, json!({"ok": true, "text": *on_device}).to_string()),
+            }
+        })
+        .await;
+        let drv = clipboard_driver(port);
+        let cancel = CancellationToken::new();
+        let read = || drv.get_clipboard(&cancel);
+        assert_eq!(read().await.unwrap().as_deref(), Some("from the device"));
+        let text = "Größe \"5\" $HOME\n🙂";
+        drv.set_clipboard(text, &cancel).await.unwrap();
+        assert_eq!(read().await.unwrap().as_deref(), Some(text));
+        drv.set_clipboard("", &cancel).await.unwrap();
+        assert_eq!(read().await.unwrap(), None);
+        *clipboard.lock().unwrap() = None;
+        assert_eq!(read().await.unwrap(), None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_clipboard_is_unsupported_and_other_errors_are_not() {
+        for (status, is_unsupported) in [(404, true), (501, true), (500, false)] {
+            let (port, server) =
+                spawn_mock_agent(move |_, _, _| (status, json!({"error": "no"}).to_string())).await;
+            let drv = clipboard_driver(port);
+            let err = drv
+                .set_clipboard("s3cret-text", &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(&err, DriverError::Unsupported(u) if u.capability == DriverCapability::Clipboard),
+                is_unsupported,
+                "HTTP {status}: {err}"
+            );
+            assert!(!err.to_string().contains("s3cret-text"), "{err}");
+            server.abort();
+        }
+    }
+
+    fn clipboard_driver(port: u16) -> AndroidDriver {
+        let client = AgentClient::new(port, "token".to_string(), Duration::from_secs(5)).unwrap();
+        let config = AndroidDriverConfig::new("emulator-5554");
+        AndroidDriver::with_mock_client_for_tests(config, client, None, None).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn device_settings_are_restored_on_shutdown_and_on_drop() {
+        for shuts_down in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "deja-android-settings-{shuts_down}-{}-{}",
+                std::process::id(),
+                super::now_epoch_ms()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("adb");
+            let log = dir.join("log");
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *\" get system \"*) echo 1 ;; esac\n",
+                log.display()
+            );
+            std::fs::write(&bin, script).unwrap();
+            crate::test_executable::make_executable(&bin);
+            let client = AgentClient::new(9, "token".to_string(), Duration::from_secs(1)).unwrap();
+            let drv = AndroidDriver::with_mock_client_for_tests(
+                AndroidDriverConfig::new("emulator-5554"),
+                client,
+                Some(Adb::from_path(bin, BTreeMap::new())),
+                None,
+            )
+            .unwrap();
+            drv.set_orientation(
+                "com.example.app",
+                DeviceOrientation::LandscapeLeft,
+                &CancellationToken::new(),
+            )
             .await
-            .expect_err("launch_app with clear_keychain=true must fail closed");
-        assert!(matches!(
-            err2,
-            DriverError::Unsupported(u) if u.capability == DriverCapability::ClearKeychain
-        ));
+            .unwrap();
+            let restored = [
+                "-s emulator-5554 shell settings put system user_rotation 1",
+                "-s emulator-5554 shell settings put system accelerometer_rotation 1",
+            ];
+            let calls = || std::fs::read_to_string(&log).unwrap();
+            assert!(!calls().contains(restored[1]));
+            if shuts_down {
+                drv.shutdown().await.unwrap();
+                assert!(
+                    calls().trim_end().ends_with(&restored.join("\n")),
+                    "{}",
+                    calls()
+                );
+            }
+            drop(drv);
+            assert!(
+                calls().trim_end().ends_with(&restored.join("\n")),
+                "{}",
+                calls()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

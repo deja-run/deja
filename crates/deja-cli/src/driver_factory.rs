@@ -2327,7 +2327,7 @@ esac
         assert_eq!(drv.platform(), "android");
         assert!(drv.capabilities().supports(DriverCapability::SystemBack));
         assert!(drv.capabilities().supports(DriverCapability::HoldScroll));
-        assert!(!drv.capabilities().supports(DriverCapability::ClearKeychain));
+        assert!(drv.capabilities().supports(DriverCapability::AirplaneMode));
 
         // 3. Mismatched appId fails closed with exit-2 UnsupportedOrConfig in both create and install_app.
         let mut wrong_pkg = ctx.clone();

@@ -53,6 +53,8 @@ alongside their fixtures and spike evidence:
 - Native iOS Simulator (`DEJA-60`): [`SPIKE_EVIDENCE.md`](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)
   (and historical Maestro 2.12 baseline [`walk011-warm.txt`](../spikes/003-ios-deja/evidence/walk011-warm.txt)
   / [`walk011-remember.txt`](../spikes/003-ios-deja/evidence/walk011-remember.txt)).
+- Android: `scripts/verify-android-live.sh` runs the live tests on a connected emulator, and
+  `scripts/verify-android-apk.sh` compares the embedded agent APK with its sources. Neither runs in CI.
 - Android baseline: [`walk010-android-warm.txt`](../spikes/001-android-deja/evidence/walk010-android-warm.txt),
   [`walk012-readme-review.txt`](../spikes/001-android-deja/evidence/walk012-readme-review.txt), and
   [`SUBFLOW_COMPOSITION.md`](design/SUBFLOW_COMPOSITION.md).

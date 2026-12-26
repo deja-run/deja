@@ -21,6 +21,7 @@ const HEADER: &str = "appId: dev.deja.checkout\n---\n";
 
 /// Records what a flow does. Its screen shows `nodes`.
 struct Device {
+    platform: &'static str,
     caps: DriverCapabilities,
     events: Mutex<Vec<String>>,
     clipboard: Mutex<Option<String>>,
@@ -40,6 +41,7 @@ impl Device {
             nodes: vec![node("home", "Home", None, None)],
             nodes_after_move: None,
             extended: true,
+            platform: "ios",
         }
     }
 
@@ -91,7 +93,7 @@ fn node(id: &str, label: &str, value: Option<&str>, placeholder: Option<&str>) -
 
 impl PlatformDriver for Device {
     fn platform(&self) -> &'static str {
-        "ios"
+        self.platform
     }
     fn capabilities(&self) -> &DriverCapabilities {
         &self.caps
@@ -635,6 +637,20 @@ async fn clipboard_commands_share_the_copied_text() {
     assert_eq!(kind, StepFailureKind::SelectorNotFound);
     let (_, message) = run_err(&basic, "- pasteText\n").await;
     assert!(message.contains("nothing to paste"), "{message}");
+
+    // Android reports the typed text as the label, and the accessibility label as the title.
+    let android = Device {
+        platform: "android",
+        ..Device::showing(vec![UiNode {
+            title: "Email".to_string(),
+            ..node("field", "ann@example.com", None, Some("Your email"))
+        }])
+    };
+    let steps = "- copyTextFrom: { id: field }\n- pasteText\n";
+    assert_eq!(
+        run_ok(&android, steps).await,
+        ["clipboard ann@example.com", "type ann@example.com"]
+    );
 
     let device = Device::new();
     *device.clipboard.lock().unwrap() = Some("from the device".to_string());

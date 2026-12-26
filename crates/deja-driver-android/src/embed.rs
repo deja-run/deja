@@ -23,7 +23,7 @@ pub const PREBUILT_AGENT_APK: &[u8] =
 
 /// Pinned lowercase SHA-256 hex digest of [`PREBUILT_AGENT_APK`].
 pub const PREBUILT_AGENT_APK_SHA256: &str =
-    "61c2dd114324bf79ccbf194668972d34bbd2cfea64122fd0add80f29a60c247b";
+    "cc1846bee5abf195c7b4bf445d906828ad1dd5453a978d38ea29a5b77a0b832b";
 
 /// All files required to compile `deja-android-agent.apk`, in deterministic lexicographical order.
 pub const EMBEDDED_FILES: &[EmbeddedFile] = &[

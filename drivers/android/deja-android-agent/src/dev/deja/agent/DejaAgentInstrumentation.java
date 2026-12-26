@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
@@ -25,6 +27,7 @@ public final class DejaAgentInstrumentation extends Instrumentation {
 
     private String authToken;
     private int requestedPort = DEFAULT_PORT;
+    private ClipboardManager clipboard;
     private volatile HttpServer server;
 
     @Override
@@ -58,6 +61,8 @@ public final class DejaAgentInstrumentation extends Instrumentation {
             }
         }
 
+        // Old Android versions create it only on a thread with a looper, such as this one.
+        this.clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
         start();
     }
 
@@ -85,7 +90,7 @@ public final class DejaAgentInstrumentation extends Instrumentation {
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             uiAutomation.setServiceInfo(info);
 
-            httpServer = new HttpServer(getContext(), uiAutomation, authToken, requestedPort);
+            httpServer = new HttpServer(getContext(), uiAutomation, clipboard, authToken, requestedPort);
             this.server = httpServer;
             int boundPort = httpServer.start();
 

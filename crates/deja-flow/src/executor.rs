@@ -3769,7 +3769,11 @@ impl FlowExecutor {
             return Err(failed);
         };
         // The same order as Maestro: visible text, then the placeholder, then the accessibility label.
+        // The Android agent puts the visible text into `label`, or the accessibility label if there is
+        // none, and calls the accessibility label `title` if there are both.
+        let is_android = driver.platform() == "android";
         let text = [
+            is_android.then_some(node.label.as_str()),
             Some(node.title.as_str()),
             node.value.as_deref(),
             node.placeholder_value.as_deref(),

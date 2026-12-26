@@ -587,6 +587,7 @@ impl CompiledSelector {
     fn matches_local_attributes(&self, node: &UiNode) -> bool {
         if let Some(ref pat) = self.id_pattern
             && !pat.is_match(&node.identifier)
+            && !android_id_name(&node.identifier).is_some_and(|name| pat.is_match(name))
         {
             return false;
         }
@@ -1017,6 +1018,11 @@ impl<'a> Scrubber<'a> {
             .map(|raw| self.scrub(raw))
             .collect()
     }
+}
+
+/// `save` for the Android resource ID `com.example:id/save`. Flows may use either, as in Maestro.
+fn android_id_name(id: &str) -> Option<&str> {
+    id.split_once(":id/").map(|(_, name)| name)
 }
 
 /// Selector-visible text fields of `node`, in display order.
@@ -1565,9 +1571,39 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::build_visible_context;
+    use super::{CompiledSelector, Selector, build_visible_context};
     use crate::driver::UiNode;
     use deja_core::{create_redactor, provider_key_redactor};
+
+    #[test]
+    fn an_android_id_matches_with_and_without_its_package() {
+        let id = "com.example:id/save_button";
+        let node = |identifier: &str| UiNode {
+            identifier: identifier.to_string(),
+            ..UiNode::default()
+        };
+        for (pattern, identifier, expected) in [
+            ("save_button", id, true),
+            ("save_.*", id, true),
+            ("com.example:id/save_button", id, true),
+            ("button", id, false),
+            ("id/save_button", id, false),
+            ("save_button", "com.example:id/other", false),
+            ("save_button", "save_button", true),
+            ("save_button", "screen/save_button", false),
+        ] {
+            let selector = Selector {
+                id: Some(pattern.to_string()),
+                ..Selector::default()
+            };
+            let compiled = CompiledSelector::compile(&selector).unwrap();
+            assert_eq!(
+                compiled.matches_local_attributes(&node(identifier)),
+                expected,
+                "{pattern} on {identifier}"
+            );
+        }
+    }
 
     #[test]
     fn build_visible_context_redacts_raw_whitespace_and_newline_secrets_before_normalizing() {
