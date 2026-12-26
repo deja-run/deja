@@ -21,6 +21,7 @@ const HEADER: &str = "appId: dev.deja.checkout\n---\n";
 
 /// Records what a flow does. Its screen shows `nodes`.
 struct Device {
+    platform: &'static str,
     caps: DriverCapabilities,
     events: Mutex<Vec<String>>,
     clipboard: Mutex<Option<String>>,
@@ -40,6 +41,7 @@ impl Device {
             nodes: vec![node("home", "Home", None, None)],
             nodes_after_move: None,
             extended: true,
+            platform: "ios",
         }
     }
 
@@ -91,7 +93,7 @@ fn node(id: &str, label: &str, value: Option<&str>, placeholder: Option<&str>) -
 
 impl PlatformDriver for Device {
     fn platform(&self) -> &'static str {
-        "ios"
+        self.platform
     }
     fn capabilities(&self) -> &DriverCapabilities {
         &self.caps
@@ -635,6 +637,35 @@ async fn clipboard_commands_share_the_copied_text() {
     assert_eq!(kind, StepFailureKind::SelectorNotFound);
     let (_, message) = run_err(&basic, "- pasteText\n").await;
     assert!(message.contains("nothing to paste"), "{message}");
+
+    // Android reports the visible text as the label and the accessibility label as the title, or the
+    // accessibility label as both.
+    for (label, title, value, hint, copied) in [
+        (
+            "ann@example.com",
+            "Email",
+            None,
+            Some("Your email"),
+            "ann@example.com",
+        ),
+        ("Email", "Email", None, Some("Your email"), "Your email"),
+        ("Email", "Email", None, None, "Email"),
+        ("Email", "", None, Some("Your email"), "Email"),
+        ("Wi-Fi", "Wi-Fi", Some("On"), None, "Wi-Fi"),
+    ] {
+        let android = Device {
+            platform: "android",
+            ..Device::showing(vec![UiNode {
+                title: title.to_string(),
+                ..node("field", label, value, hint)
+            }])
+        };
+        assert_eq!(
+            run_ok(&android, "- copyTextFrom: { id: field }\n").await,
+            [format!("clipboard {copied}")],
+            "{label} {title}"
+        );
+    }
 
     let device = Device::new();
     *device.clipboard.lock().unwrap() = Some("from the device".to_string());

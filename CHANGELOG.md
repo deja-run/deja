@@ -6,11 +6,20 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- Android: `setLocation`, `travel`, `setOrientation`, `setAirplaneMode` and `toggleAirplaneMode`. Rotation, airplane mode and test locations are put back when the session ends.
+- Android: `setClipboard`, `copyTextFrom` and `pasteText` use the clipboard of the device.
+- Android: `clearKeychain` is accepted and does nothing, as in Maestro. `clearState` deletes an app's credentials.
+- `scripts/verify-android-apk.sh` checks that the embedded agent APK was built from the sources in the repository. `scripts/verify-android-live.sh` runs the Android tests on a live emulator without a JDK or Maestro.
 - `--https` for `deja test`, `deja run` and `deja net proxy` reads HTTPS with a local CA, so that `--record-net`, `--replay-net` and `--net-fault` work with single HTTPS requests, with the same redaction. Without it, nothing changes. Chromium trusts this CA by its key (`--ignore-certificate-errors-spki-list`) and still checks all other certificates.
 - `deja net ca init`, `path`, `info` and `trust` manage that CA. Its private key stays in `.deja/ca`, readable only by you. `--trust-ca` installs the CA on the iOS simulators of a run.
 - Android devices reach the network proxy as `127.0.0.1` through `adb reverse`, for the time of the run. `--auto-proxy` also sets the proxy of the whole device, and restores the old one at the end. No other run gets the device in between.
 - Fault rules can name a server: `--net-fault 'POST:https://api.example.com/checkout=503'`.
 - Apps and flows also get the address of the proxy as `DEJA_NET_PROXY_URL`.
+
+### Fixed
+
+- Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.
+- Android: `copyTextFrom` copies the text of an element that also has a content description or a hint. Before, it copied one of those.
 
 ## [0.5.0] - 2026-12-26
 

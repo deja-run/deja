@@ -91,18 +91,15 @@ fn first_unsupported<'a>(
 /// The clipboard commands work everywhere, because the flow itself remembers what it copied.
 fn is_supported(step: &FlowStep, platform: &str) -> bool {
     match step {
-        FlowStep::AirplaneMode(_) => false,
+        FlowStep::AirplaneMode(_) => platform == "android",
         FlowStep::Back => platform != "ios",
         FlowStep::PressKey(step) => {
             platform != "ios"
                 || step.modifiers.is_empty() && !step.key.trim().eq_ignore_ascii_case("back")
         }
         FlowStep::OpenLink(step) => platform != "ios" || step.auto_verify != Some(true),
-        FlowStep::ClearKeychain => platform == "ios",
-        FlowStep::LaunchApp(step) => platform == "ios" || !step.clear_keychain,
-        FlowStep::SetLocation(_) | FlowStep::Travel(_) | FlowStep::SetOrientation(_) => {
-            platform != "android"
-        }
+        FlowStep::ClearKeychain => platform != "web",
+        FlowStep::LaunchApp(step) => platform != "web" || !step.clear_keychain,
         FlowStep::AddMedia(_) => platform != "web",
         _ => true,
     }
@@ -156,10 +153,30 @@ mod tests {
             (
                 "- setOrientation: PORTRAIT",
                 "setOrientation",
-                &["ios", "web"],
+                &["ios", "android", "web"],
             ),
-            ("- clearKeychain", "clearKeychain", &["ios"]),
-            ("- setAirplaneMode: enabled", "setAirplaneMode", &[]),
+            (
+                "- setLocation:\n    latitude: 1\n    longitude: 2",
+                "setLocation",
+                &["ios", "android", "web"],
+            ),
+            (
+                "- travel:\n    points: [\"1,2\", \"1,3\"]",
+                "travel",
+                &["ios", "android", "web"],
+            ),
+            ("- clearKeychain", "clearKeychain", &["ios", "android"]),
+            (
+                "- launchApp:\n    clearKeychain: true",
+                "launchApp",
+                &["ios", "android"],
+            ),
+            (
+                "- setAirplaneMode: enabled",
+                "setAirplaneMode",
+                &["android"],
+            ),
+            ("- toggleAirplaneMode", "toggleAirplaneMode", &["android"]),
             ("- setClipboard: x", "", &["ios", "android", "web"]),
             ("- tapOn: x", "", &["ios", "android", "web"]),
         ] {

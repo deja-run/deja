@@ -292,7 +292,7 @@ fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
         (".maestro/a.yaml", &flow("com.acme.shop", "back")),
         (
             ".maestro/b.yaml",
-            &flow("com.acme.shop", "setOrientation: PORTRAIT"),
+            &flow("com.acme.shop", "toggleAirplaneMode"),
         ),
         (
             ".maestro/c.yaml",
@@ -303,8 +303,8 @@ fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
         ),
     ]);
     for (platform, ready) in [
-        ("ios", [false, true, true]),
-        ("android", [true, false, true]),
+        ("ios", [false, false, true]),
+        ("android", [true, true, true]),
     ] {
         let report = project.init(&["--dry-run", "--platform", platform]);
         for (flow, ready) in report["flows"].as_array().unwrap().iter().zip(ready) {

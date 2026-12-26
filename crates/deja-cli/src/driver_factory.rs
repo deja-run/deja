@@ -2434,7 +2434,7 @@ esac
         assert_eq!(drv.platform(), "android");
         assert!(drv.capabilities().supports(DriverCapability::SystemBack));
         assert!(drv.capabilities().supports(DriverCapability::HoldScroll));
-        assert!(!drv.capabilities().supports(DriverCapability::ClearKeychain));
+        assert!(drv.capabilities().supports(DriverCapability::AirplaneMode));
 
         // 3. Mismatched appId fails closed with exit-2 UnsupportedOrConfig in both create and install_app.
         let mut wrong_pkg = ctx.clone();
@@ -2548,6 +2548,7 @@ esac
         let dir = temp_dir("lease");
         let log = dir.join("adb.log");
         fs::create_dir(dir.join(".android")).unwrap();
+        fs::write(dir.join(".emulator_console_auth_token"), "console-token").unwrap();
         let env = BTreeMap::from([
             (
                 "DEJA_ADB".to_string(),
@@ -2611,6 +2612,9 @@ esac
         }
         assert!(logged().contains("force-stop"), "{}", logged());
         assert!(locks_dir.join("leased/.android").is_dir());
+        // Without it, the console of an emulator refuses the location of `setLocation`.
+        let console_token = locks_dir.join("leased/.emulator_console_auth_token");
+        assert_eq!(fs::read_to_string(console_token).unwrap(), "console-token");
         guard.as_mut().unwrap().detach().unwrap();
         assert!(lock().is_err(), "detaching can still fail and be repeated");
         drop(guard);

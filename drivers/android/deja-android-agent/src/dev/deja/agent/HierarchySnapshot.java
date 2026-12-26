@@ -568,18 +568,10 @@ public final class HierarchySnapshot {
         String text = charSeqToString(node.getText());
         String contentDesc = charSeqToString(node.getContentDescription());
 
-        String label;
-        String title;
-        if (!text.isEmpty()) {
-            label = text;
-            title = (!contentDesc.isEmpty() && !contentDesc.equals(text)) ? contentDesc : "";
-        } else if (!contentDesc.isEmpty()) {
-            label = contentDesc;
-            title = "";
-        } else {
-            label = "";
-            title = "";
-        }
+        // If there is no visible text, both are the content description. `copyTextFrom` in executor.rs tells
+        // by that whether `label` can be seen on screen.
+        String label = text.isEmpty() ? contentDesc : text;
+        String title = contentDesc.equals(text) ? "" : contentDesc;
 
         String value = null;
         if (Build.VERSION.SDK_INT >= 30) {

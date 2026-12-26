@@ -144,7 +144,7 @@ Or give each server its own `--config` with a different `device`, and still pass
 
 - **iOS Simulator:** available. Needs macOS and Xcode. No physical devices.
 - **Web (Chromium):** available, for loopback URLs only.
-- **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Clipboard, location and orientation commands fail.
+- **Android:** preview, for emulators and devices over `adb`. Set `device` to the exact `adb devices` serial. Airplane mode needs Android 11 or later. Locations need an emulator, or Android 12 or later.
 - **Repair:** `deja heal` looks for a renamed or moved element. It never changes an assertion, and it clears the app's data before each run.
 - **Exploration:** `deja explore` works without a model. Set `DEJA_MODEL_BASE_URL`, `DEJA_MODEL_NAME` and `DEJA_MODEL_API_KEY` to let a model pick the steps. It taps real buttons, so use a test account.
 
