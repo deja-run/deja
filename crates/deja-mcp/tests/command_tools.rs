@@ -857,6 +857,49 @@ async fn net_hides_the_secret_variables_of_the_configuration() {
 }
 
 #[tokio::test]
+async fn net_reads_a_plus_in_a_query_as_a_space_or_a_plus() {
+    let mut ws = Ws::new();
+    ws.config.env = BTreeMap::from([
+        ("DB_PASSWORD".to_string(), "my secret key".to_string()),
+        ("API_TOKEN".to_string(), "one+two/three four".to_string()),
+    ]);
+    let query = [
+        "my+secret+key=1",
+        "x[my+secret%20key]=1",
+        // Encoded twice, in the ways that a proxy or a script can do it.
+        "my%2Bsecret%2Bkey=1",
+        "my%2520secret+key=1",
+        "my%252Bsecret%252Bkey=1",
+        // This secret has both characters.
+        "one%2Btwo%2Fthree+four=1",
+        "one+two%2Fthree%20four=1",
+        // No secrets.
+        "a+b=1",
+        "c%2Bd=1",
+        "my+secret=1",
+    ];
+    let paths = ["/my+secret+key", "/my%20secret%20key"];
+    let mut found = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let name = format!("net/{index}.json");
+        let url = format!("https://example.com{path}?{}", query.join("&"));
+        ws.write(&name, &cassette(&url));
+        let arguments = json!({"action": "inspect", "cassette": name});
+        let (report, is_error) = ws.call("deja_net", arguments).await;
+        assert!(!is_error, "{report}");
+        let names = &report["entries"][0]["queryParameters"];
+        assert_eq!(
+            *names,
+            json!(["<redacted>", "a+b", "c%2Bd", "my+secret"]),
+            "{report}"
+        );
+        found.push(report["entries"][0]["path"].clone());
+    }
+    // In a path, a `+` is only a `+`.
+    assert_eq!(found, ["/my+secret+key", "/<redacted>"]);
+}
+
+#[tokio::test]
 async fn cancel_request_stops_running_and_queued_commands() {
     let ws = Ws::new();
     let is_cancelled = |answer: &Value, id: u64| {

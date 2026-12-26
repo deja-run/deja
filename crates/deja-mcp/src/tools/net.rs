@@ -130,6 +130,15 @@ pub(super) async fn handle_net(
     respond(&redaction, result.map(Some))
 }
 
+/// How a part of a URL is encoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// `%20` is a space, and `+` is a `+`.
+    Percent,
+    /// In a query, where `+` can also be a space.
+    Form,
+}
+
 struct Reader {
     root: PathBuf,
     redaction: RedactionContext,
@@ -270,41 +279,51 @@ impl Reader {
         let (head, query) = url.split_once('?').unwrap_or((&url, ""));
         let rest = head.split_once("://").map_or(head, |(_, rest)| rest);
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let part = |part: &str| match self.is_encoded_secret(part) {
+        let part = |part: &str, encoding| match self.is_encoded_secret(part, encoding) {
             true => REDACTED.to_string(),
             false => without_token(part),
         };
-        let mut path = path.split('/').map(part).collect::<Vec<_>>().join("/");
+        let segment = |segment| part(segment, Encoding::Percent);
+        let mut path = path.split('/').map(segment).collect::<Vec<_>>().join("/");
         // A secret can have a `/` that is not encoded.
-        if self.is_encoded_secret(&path) {
+        if self.is_encoded_secret(&path, Encoding::Percent) {
             path = format!("/{REDACTED}");
         }
         let names = query
             .split('&')
             .map(|parameter| parameter.split('=').next().unwrap_or_default())
             .filter(|name| !name.is_empty())
-            .map(part);
-        let host = match self.is_encoded_secret(host) {
+            .map(|name| part(name, Encoding::Form));
+        let host = match self.is_encoded_secret(host, Encoding::Percent) {
             true => REDACTED.to_string(),
             false => shown(host),
         };
         (host, path, names.collect())
     }
 
-    /// Whether `text` holds a known secret once its percent-encoding is undone.
-    fn is_encoded_secret(&self, text: &str) -> bool {
+    /// Whether `text` holds a known secret once its encoding is undone.
+    fn is_encoded_secret(&self, text: &str, encoding: Encoding) -> bool {
         /// More layers of encoding than this have no honest use.
         const MAX_LAYERS: usize = 4;
-        let mut text = text.to_string();
+        // Nobody can tell whether a `+` in a query is a space or a `+`, so each layer is read both ways.
+        let mut layer = BTreeSet::from([text.to_string()]);
         for _ in 0..MAX_LAYERS {
-            let decoded = percent_decode(&text);
-            if decoded == text {
+            let mut next = BTreeSet::new();
+            for text in &layer {
+                next.insert(percent_decode(text));
+                if encoding == Encoding::Form {
+                    next.insert(percent_decode(&text.replace('+', " ")));
+                }
+            }
+            next.retain(|text| !layer.contains(text));
+            if next.is_empty() {
                 return false;
             }
-            if self.redaction.redact_str(&decoded) != decoded {
+            let is_secret = |text: &String| self.redaction.redact_str(text) != *text;
+            if next.iter().any(is_secret) {
                 return true;
             }
-            text = decoded;
+            layer = next;
         }
         true
     }
