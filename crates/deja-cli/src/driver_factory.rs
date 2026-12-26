@@ -35,9 +35,10 @@ use deja_flow::{PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::android_proxy::{AdbDevice, AndroidProxy};
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
-use crate::net_proxy::NET_PROXY_ENV;
+use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV};
 
 const MAX_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
 static BUNDLE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -214,6 +215,26 @@ impl SimulatorScreen for ScreenSetup {
     }
 }
 
+/// How one device is to reach the network proxy of a run.
+#[derive(Debug, Clone)]
+pub struct ProxyWiring {
+    pub platform: String,
+    pub device: String,
+    pub env: BTreeMap<String, String>,
+    /// Port of the proxy on `127.0.0.1` of this computer.
+    pub port: u16,
+    /// Android only: point the HTTP proxy setting of the whole device there.
+    pub system_proxy: bool,
+    /// iOS only: a CA certificate that the simulator is to trust from now on.
+    pub trusted_ca: Option<PathBuf>,
+}
+
+/// Changes on a device that end with the run. Dropping it undoes them too, but cannot report errors.
+/// Blocking, like [`SimulatorScreen`].
+pub trait ProxyGuard: Send {
+    fn detach(&mut self) -> Result<(), String>;
+}
+
 /// Abstract factory for constructing concrete [`PlatformDriver`] instances.
 pub trait DriverFactory: Send + Sync {
     /// Resolve the normalized OS runtime identifier for the target device (for example `"ios-27.2"`).
@@ -266,6 +287,15 @@ pub trait DriverFactory: Send + Sync {
         _ctx: &DriverContext,
     ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
         Ok(None)
+    }
+
+    /// Lets a device reach the network proxy of a run. `None` if there is nothing to undo later.
+    fn attach_proxy<'a>(
+        &'a self,
+        _wiring: &'a ProxyWiring,
+        _cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Box<dyn ProxyGuard>>, DriverFactoryError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Return the wrapped direct [`DriverFactory`] when this factory proxies through a daemon,
@@ -435,6 +465,19 @@ pub(crate) fn simctl_env_from_map(env: &BTreeMap<String, String>) -> SimctlEnv {
     }
 }
 
+/// The browser of a run. With a network flag, it sends everything to the proxy of the run, and with
+/// `--https` it also trusts the CA of that proxy, but no other unknown one.
+fn web_driver_config(ctx: &DriverContext, screen_size: ScreenSize) -> WebDriverConfig {
+    WebDriverConfig::new()
+        .with_headless(ctx.headless.unwrap_or(true))
+        .with_screen_size(screen_size)
+        .with_disable_animations(ctx.disable_animations)
+        .with_proxy_server(ctx.env.get(NET_PROXY_ENV).cloned())
+        .with_trusted_spki(ctx.env.get(NET_CA_SPKI_ENV).cloned())
+        .with_temp_dir(ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from))
+        .with_env(ctx.env.clone())
+}
+
 impl DriverFactory for RealDriverFactory {
     fn simulator_screen(
         &self,
@@ -446,6 +489,61 @@ impl DriverFactory for RealDriverFactory {
         let screen = ScreenSetup::new(simctl_env_from_map(&ctx.env), &ctx.device)
             .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
         Ok(Some(Arc::new(screen)))
+    }
+
+    fn attach_proxy<'a>(
+        &'a self,
+        wiring: &'a ProxyWiring,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Box<dyn ProxyGuard>>, DriverFactoryError>> {
+        Box::pin(async move {
+            match (wiring.platform.as_str(), &wiring.trusted_ca) {
+                ("ios", Some(cert)) => {
+                    let simctl = Simctl::with_env(simctl_env_from_map(&wiring.env));
+                    let trust = async {
+                        // The keychain is only there once the simulator runs. The driver boots it anyway.
+                        simctl.ensure_booted(&wiring.device).await?;
+                        simctl.add_root_cert(&wiring.device, cert).await
+                    };
+                    tokio::select! {
+                        () = cancel.cancelled() => Err(DriverFactoryError::Cancelled),
+                        trusted = trust => trusted
+                            .map(|()| None)
+                            .map_err(|err| DriverFactoryError::Runtime(err.to_string())),
+                    }
+                }
+                ("android", _) => {
+                    if wiring.system_proxy {
+                        // Another run on this device must not lose its network.
+                        crate::sim_lock::preflight_android_lock(
+                            &wiring.device,
+                            &wiring.env,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    let adb = Adb::discover(wiring.env.clone()).map_err(map_android_factory_err)?;
+                    adb.resolve_target_device(&wiring.device, cancel)
+                        .await
+                        .map_err(map_android_factory_err)?;
+                    let device = AdbDevice {
+                        adb: adb.path().to_path_buf(),
+                        env: wiring.env.clone(),
+                        serial: wiring.device.clone(),
+                    };
+                    let (port, system_proxy) = (wiring.port, wiring.system_proxy);
+                    let attached = tokio::task::spawn_blocking(move || {
+                        AndroidProxy::attach(device, port, system_proxy)
+                    });
+                    let proxy = attached
+                        .await
+                        .map_err(|err| DriverFactoryError::Runtime(err.to_string()))?
+                        .map_err(DriverFactoryError::Runtime)?;
+                    Ok(Some(Box::new(proxy) as Box<dyn ProxyGuard>))
+                }
+                _ => Ok(None),
+            }
+        })
     }
 
     fn resolve_runtime<'a>(
@@ -653,13 +751,7 @@ impl DriverFactory for RealDriverFactory {
                         })?,
                         None => ScreenSize::default(),
                     };
-                    let mut cfg = WebDriverConfig::new()
-                        .with_headless(ctx.headless.unwrap_or(true))
-                        .with_screen_size(screen_size)
-                        .with_disable_animations(ctx.disable_animations)
-                        .with_proxy_server(ctx.env.get(NET_PROXY_ENV).cloned())
-                        .with_temp_dir(ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from))
-                        .with_env(ctx.env.clone());
+                    let mut cfg = web_driver_config(ctx, screen_size);
                     let timeout_cap = Duration::from_millis(ctx.timeout_ms.max(1_000));
                     cfg.startup_timeout = cfg.startup_timeout.min(timeout_cap);
                     cfg.request_timeout = cfg.request_timeout.min(timeout_cap);
@@ -2788,5 +2880,103 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_browser_trusts_only_the_ca_of_its_proxy() {
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let ctx = DriverContext {
+                platform: "web".to_string(),
+                app_id: "http://127.0.0.1:9".to_string(),
+                device: "chromium".to_string(),
+                build_path: PathBuf::new(),
+                installed_app: false,
+                expected_build_fingerprint: None,
+                workspace_root: PathBuf::new(),
+                staged_build: None,
+                disable_animations: true,
+                crash_report_grace_ms: 0,
+                crash_report_dir: None,
+                deja_home: None,
+                headless: None,
+                screen_size: None,
+                timeout_ms: 30_000,
+                env: pairs.collect(),
+                resolved_runtime: None,
+            };
+            let config = web_driver_config(&ctx, ScreenSize::default());
+            (config.proxy_server, config.trusted_spki)
+        };
+        assert_eq!(env(&[("HTTPS_PROXY", "http://x")]), (None, None));
+        let proxy = (NET_PROXY_ENV, "http://127.0.0.1:4567");
+        let url = Some("http://127.0.0.1:4567".to_string());
+        assert_eq!(env(&[proxy]), (url.clone(), None));
+        assert_eq!(
+            env(&[proxy, (NET_CA_SPKI_ENV, "c3BraQ==")]),
+            (url, Some("c3BraQ==".to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_real_factory_wires_devices_with_their_own_tools() {
+        const UDID: &str = "00000000-0000-4000-8000-000000000001";
+        let root = crate::net_ca::TempCaDir::new("wiring");
+        let log = root.0.join("log");
+        for (name, body) in [
+            (
+                "adb",
+                "case \"$*\" in *devices*) echo 'List of devices attached'; echo 'emulator-5554 device transport_id:1' ;; esac",
+            ),
+            ("xcrun", ""),
+        ] {
+            let tool = root.0.join(name);
+            let script = format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}\n",
+                log.display()
+            );
+            fs::write(&tool, script).unwrap();
+            crate::test_executable::make_executable(&tool);
+        }
+        let path = |name: &str| root.0.join(name).display().to_string();
+        let mut wiring = ProxyWiring {
+            platform: "android".to_string(),
+            device: "emulator-5554".to_string(),
+            env: BTreeMap::from([
+                ("PATH".to_string(), root.0.display().to_string()),
+                ("DEJA_ADB".to_string(), path("adb")),
+            ]),
+            port: 4567,
+            system_proxy: false,
+            trusted_ca: None,
+        };
+        let cancel = CancellationToken::new();
+        let guard = RealDriverFactory
+            .attach_proxy(&wiring, &cancel)
+            .await
+            .unwrap();
+        drop(guard.expect("the port has to be closed again"));
+        let logged = fs::read_to_string(&log).unwrap();
+        let end = "adb -s emulator-5554 reverse tcp:4567 tcp:4567\nadb -s emulator-5554 reverse --remove tcp:4567\n";
+        assert!(logged.ends_with(end), "{logged}");
+
+        fs::remove_file(&log).unwrap();
+        wiring.platform = "ios".to_string();
+        wiring.device = UDID.to_string();
+        for (trusted_ca, expected) in [
+            (None, String::new()),
+            (
+                Some(PathBuf::from("/work/ca.pem")),
+                format!(
+                    "xcrun simctl bootstatus {UDID} -b\nxcrun simctl keychain {UDID} add-root-cert /work/ca.pem\n"
+                ),
+            ),
+        ] {
+            wiring.trusted_ca = trusted_ca;
+            let guard = RealDriverFactory.attach_proxy(&wiring, &cancel).await;
+            assert!(guard.unwrap().is_none());
+            assert_eq!(fs::read_to_string(&log).unwrap_or_default(), expected);
+        }
     }
 }

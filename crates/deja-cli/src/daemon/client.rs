@@ -33,8 +33,8 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::{ALLOWED_DAEMON_SPAWN_ENV_KEYS, DEFAULT_IDLE_TIMEOUT_SECS, is_no_daemon_env};
 use crate::driver_factory::{
-    DriverContext, DriverFactory, DriverFactoryError, FactoryFuture, SharedStagedBuild,
-    SimulatorScreen,
+    DriverContext, DriverFactory, DriverFactoryError, FactoryFuture, ProxyGuard, ProxyWiring,
+    SharedStagedBuild, SimulatorScreen,
 };
 
 const AUTO_START_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1895,6 +1895,15 @@ impl DriverFactory for DaemonDriverFactory {
         ctx: &DriverContext,
     ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
         self.inner.simulator_screen(ctx)
+    }
+
+    fn attach_proxy<'a>(
+        &'a self,
+        wiring: &'a ProxyWiring,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Box<dyn ProxyGuard>>, DriverFactoryError>> {
+        // Belongs to this command, not to the daemon.
+        self.inner.attach_proxy(wiring, cancel)
     }
 
     fn unwrapped_without_daemon(&self) -> Option<Arc<dyn DriverFactory>> {

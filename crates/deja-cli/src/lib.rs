@@ -1,5 +1,6 @@
 //! Internal library exports and testable CLI entrypoint for `deja-cli`.
 
+pub mod android_proxy;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod exit_codes;
 pub mod fs_safe;
 pub mod glob;
 pub mod markdown_summary;
+pub mod net_ca;
 pub mod net_proxy;
 pub mod output;
 pub mod private_files;
@@ -141,10 +143,13 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 flags: &args.net,
                 explicit_config,
                 capability: CommandCapability::Execute,
-                device: args
+                devices: args
                     .device
-                    .as_deref()
-                    .or(args.devices.first().map(String::as_str)),
+                    .iter()
+                    .chain(&args.devices)
+                    .map(String::as_str)
+                    .collect(),
+                shards: None,
                 env: &args.env,
                 junit: args.junit.as_deref(),
                 outputs: vec![args.report.as_deref()],
@@ -171,7 +176,8 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 capability: CommandCapability::Test {
                     installed_app: args.installed_app,
                 },
-                device: args.devices.first().map(String::as_str),
+                devices: args.devices.iter().map(String::as_str).collect(),
+                shards: args.shards,
                 env: &args.env,
                 junit: args.junit.as_deref(),
                 outputs: vec![args.report.as_deref(), args.markdown_summary.as_deref()],

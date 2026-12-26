@@ -100,7 +100,7 @@ Commands that work with an app read `deja.config.json` in the current directory,
 
 `--shards <n>` needs at least `n` different `--devices`. Déjà never picks a simulator for you. A run boots the simulator you selected if it is shut down.
 
-On Web, all traffic of the browser goes through the network proxy, so `--offline` also blocks the page itself: break only its API with `--net-fault` instead. On iOS and Android, the app has to use the address in `DEJA_NET_PROXY` itself. Encrypted connections cannot be recorded or broken by path. A `502` with the header `X-Deja-Net: cassette-miss` means that the request is not in the cassette: record again. Runs with a network flag never count for `deja gate`.
+On Web, all traffic of the browser goes through the network proxy, so `--offline` also blocks the page itself: break only its API with `--net-fault` instead. On iOS and Android, the app has to use the address in `DEJA_NET_PROXY` itself; on Android, `--auto-proxy` sets it for the whole device. Add `--https` to record HTTPS or break it by path. Chromium then works at once, but mobile apps have to trust the local CA first: see `deja net ca trust`. A `502` with the header `X-Deja-Net: cassette-miss` means that the request is not in the cassette: record again. Runs with a network flag never count for `deja gate`.
 
 ## When a Run Fails
 

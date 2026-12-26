@@ -42,7 +42,7 @@ use crate::fs_safe::{
     lexical_normalize, path_inside, read_to_string_nofollow_bounded, resolve_with_nearest_ancestor,
     write_atomic_confined, write_atomic_nofollow_excl,
 };
-use crate::net_proxy::NET_PROXY_ENV;
+use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV, NET_PROXY_URL_ENV};
 use crate::output::{
     CliRunReport, RedactionContext, emit_summary, failure_category_wire, format_cli_summary_line,
     format_error_summary_line, native_engine_report, print_human_run_report,
@@ -656,9 +656,14 @@ pub fn checkpoint_settings_for(
     settings.limits = limits;
     settings.execution = checkpoint_execution_settings(config, deps);
     if let Some(net) = &config.net {
-        settings.volatile_env = [NET_PROXY_ENV, "HTTP_PROXY", "HTTPS_PROXY"]
-            .map(|name| (name.to_string(), net.proxy_url.clone()))
-            .into();
+        settings.volatile_env = [
+            NET_PROXY_ENV,
+            NET_PROXY_URL_ENV,
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+        ]
+        .map(|name| (name.to_string(), net.proxy_url.clone()))
+        .into();
     }
     Some(settings)
 }
@@ -735,10 +740,12 @@ fn checkpoint_execution_settings(
     settings
 }
 
-/// Removes an inherited proxy address. Only a network flag of this command may set one.
+/// Removes an inherited proxy address and CA. Only a network flag of this command may set them.
 #[must_use]
 pub fn without_net_proxy(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    env.remove(NET_PROXY_ENV);
+    for name in [NET_PROXY_ENV, NET_PROXY_URL_ENV, NET_CA_SPKI_ENV] {
+        env.remove(name);
+    }
     env
 }
 
@@ -791,6 +798,9 @@ pub fn build_driver_context(
     let mut env = without_net_proxy(deps.env.clone());
     if let Some(net) = &config.net {
         env.insert(NET_PROXY_ENV.to_string(), net.proxy_url.clone());
+        if let Some(ca) = net.ca.as_ref().filter(|_| config.platform == "web") {
+            env.insert(NET_CA_SPKI_ENV.to_string(), ca.spki_sha256.clone());
+        }
     }
     DriverContext {
         platform: config.platform.clone(),
@@ -986,6 +996,11 @@ pub fn flow_execution_config(
     exec_cfg.checkpoints = config.checkpoints.clone();
     exec_cfg.script_http = Arc::new(ReqwestScriptHttpClient::new(
         config.net.as_ref().map(|net| net.proxy_url.clone()),
+        config
+            .net
+            .as_ref()
+            .and_then(|net| net.ca.as_ref())
+            .map(|ca| ca.cert_der.clone()),
     ));
     exec_cfg
 }
@@ -1721,6 +1736,8 @@ mod tests {
             ("SIMCTL_CHILD_FLAG".to_string(), "on".to_string()),
             ("OTHER".to_string(), "x".to_string()),
             (NET_PROXY_ENV.to_string(), "http://stale".to_string()),
+            (NET_PROXY_URL_ENV.to_string(), "http://stale".to_string()),
+            (NET_CA_SPKI_ENV.to_string(), "stale".to_string()),
         ]);
         deps.output = crate::output::OutputSink::captured().0;
         let config = load_config(&LoadConfigOptions {
@@ -1738,6 +1755,7 @@ mod tests {
                 proxy_url: format!("http://127.0.0.1:{port}"),
                 signature: signature.to_string(),
                 allows_checkpoints,
+                ca: None,
                 failure: None,
             })));
             config
@@ -1765,11 +1783,24 @@ mod tests {
 
         // An inherited address never reaches a driver.
         let env = |config: &LoadedConfig| build_driver_context(config, &deps, 1, None).env;
-        assert!(!env(&config).contains_key(NET_PROXY_ENV));
+        for name in [NET_PROXY_ENV, NET_PROXY_URL_ENV, NET_CA_SPKI_ENV] {
+            assert!(!env(&config).contains_key(name), "{name}");
+        }
         assert_eq!(
             env(&with_net(1, "live", true))[NET_PROXY_ENV],
             "http://127.0.0.1:1"
         );
+        // Only a browser gets the CA this way.
+        let mut https = with_net(1, "live", true);
+        let mut net = NetSession::clone(https.net.as_ref().unwrap());
+        net.ca = Some(crate::commands::net::NetCa {
+            spki_sha256: "c3BraQ==".to_string(),
+            cert_der: vec![1],
+        });
+        https.net = Some(Arc::new(net));
+        assert!(!env(&https).contains_key(NET_CA_SPKI_ENV));
+        https.platform = "web".to_string();
+        assert_eq!(env(&https)[NET_CA_SPKI_ENV], "c3BraQ==");
 
         deps.env
             .insert("DEJA_CHECKPOINTS_MAX_BYTES".to_string(), "5".to_string());

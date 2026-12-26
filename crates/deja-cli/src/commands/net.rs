@@ -1,23 +1,32 @@
-//! `deja net proxy` and `deja net inspect`, and the network flags of `deja run` and `deja test`.
+//! `deja net proxy`, `inspect` and `ca`, and the network flags of `deja run` and `deja test`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deja_core::{FaultRule, NetworkCassette};
+use deja_core::NetworkCassette;
+use deja_driver_android::validate_serial;
+use deja_driver_ios::{Simctl, validate_udid};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::CliDeps;
-use crate::cli::{NetArgs, NetCommand, NetFlags, NetInspectArgs, NetProxyArgs};
+use crate::cli::{
+    NetArgs, NetCaArgs, NetCaCommand, NetCaTrustArgs, NetCommand, NetFlags, NetInspectArgs,
+    NetProxyArgs,
+};
 use crate::commands::exec_common::{
     emit_early_exec_error, parse_env_args, validate_explicit_output_path,
 };
+use crate::commands::manifest::posix_single_quote;
 use crate::config::{CommandCapability, LoadConfigOptions, load_config};
+use crate::driver_factory::{ProxyGuard, ProxyWiring, simctl_env_from_map};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
+use crate::net_ca::{CertAuthority, DEFAULT_CA_DIR};
 use crate::net_proxy::{
-    NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette, save_cassette,
+    NetFault, NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette,
+    save_cassette,
 };
 use crate::output::RedactionContext;
 
@@ -29,15 +38,25 @@ pub struct NetSession {
     pub signature: String,
     /// Whether restoring a checkpoint, which skips requests, leaves later answers as they are.
     pub allows_checkpoints: bool,
+    /// The CA of the proxy, with `--https`.
+    pub ca: Option<NetCa>,
     /// Why there is no proxy. The command then reports this like its own errors, also in its JUnit file,
     /// and runs nothing.
     pub failure: Option<String>,
 }
 
+/// The public part of the CA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetCa {
+    /// See [`CertAuthority::spki_sha256`].
+    pub spki_sha256: String,
+    pub cert_der: Vec<u8>,
+}
+
 /// How the proxy was asked to work, after all checks.
 struct Plan {
     mode: NetMode,
-    faults: Vec<FaultRule>,
+    faults: Vec<NetFault>,
     record_to: Option<Recording>,
     signature: String,
     allows_checkpoints: bool,
@@ -60,10 +79,10 @@ fn plan(
     // `--offline` comes first, so that no other rule can make an exception.
     let mut faults = Vec::new();
     if flags.offline {
-        faults.push(FaultRule::offline());
+        faults.push(NetFault::offline());
     }
     for raw in &flags.net_fault {
-        faults.push(FaultRule::parse(raw).map_err(|err| err.to_string())?);
+        faults.push(NetFault::parse(raw)?);
     }
     let absolute = |path: &Path| lexical_normalize(&cwd.join(path));
     let mut record_to = None;
@@ -81,6 +100,10 @@ fn plan(
     };
     for rule in &faults {
         let _ = write!(signature, "\n{rule}");
+    }
+    if flags.https {
+        // Rules and cassettes then also apply to HTTPS.
+        signature.push_str("\nhttps");
     }
     Ok(Plan {
         mode,
@@ -127,7 +150,10 @@ pub struct NetRequest<'a> {
     pub flags: &'a NetFlags,
     pub explicit_config: Option<&'a Path>,
     pub capability: CommandCapability,
-    pub device: Option<&'a str>,
+    /// The devices given on the command line. Without any, the configured one is used.
+    pub devices: Vec<&'a str>,
+    /// `--shards`: only this many different devices are used.
+    pub shards: Option<u32>,
     /// The `-e KEY=VAL` values.
     pub env: &'a [String],
     /// `--junit`. Without it, the command writes to the config's `junit`.
@@ -143,8 +169,74 @@ pub struct ActiveNet {
     /// `None` when it could not be started.
     proxy: Option<NetProxy>,
     record: Option<(PathBuf, Recording)>,
+    /// What to undo on devices. This happens before the proxy stops, so that no device is left with a
+    /// closed port.
+    guards: Vec<Box<dyn ProxyGuard>>,
     redaction: RedactionContext,
     deps: CliDeps,
+}
+
+/// Opens or creates the CA for `--https`. `root` is where the default directory is.
+fn open_ca(
+    https: bool,
+    ca_dir: Option<&Path>,
+    root: &Path,
+    deps: &CliDeps,
+) -> Result<Option<Arc<CertAuthority>>, String> {
+    if !https {
+        return Ok(None);
+    }
+    let dir = ca_dir_or_default(ca_dir, root, deps);
+    let (ca, created) = CertAuthority::load_or_create(&dir)?;
+    if created {
+        deps.output.writeln_stderr(&format!(
+            "deja note: created a local CA for `--https`, SHA-256 {}",
+            ca.fingerprint()
+        ));
+    }
+    Ok(Some(Arc::new(ca)))
+}
+
+fn ca_dir_or_default(ca_dir: Option<&Path>, root: &Path, deps: &CliDeps) -> PathBuf {
+    match ca_dir {
+        Some(dir) => lexical_normalize(&deps.cwd.join(dir)),
+        None => root.join(DEFAULT_CA_DIR),
+    }
+}
+
+/// Says what goes through the proxy where Déjà cannot decide that.
+fn note_app_traffic(platform: &str, flags: &NetFlags, deps: &CliDeps) {
+    let say = |line: &str| deps.output.writeln_stderr(&format!("deja note: {line}"));
+    if platform == "android" && flags.auto_proxy {
+        say(
+            "apps on the device use the proxy until the run ends, unless they ignore the system's proxy setting",
+        );
+    } else if platform != "web" {
+        say(&format!(
+            "on {platform}, only requests that the app itself sends through DEJA_NET_PROXY are recorded, replayed or faulted"
+        ));
+    }
+    if platform == "ios" {
+        say(
+            "`URLSession` ignores HTTP_PROXY and HTTPS_PROXY; a debug build has to set its `connectionProxyDictionary`",
+        );
+    }
+    if flags.auto_proxy && platform != "android" {
+        say(&format!("`--auto-proxy` changes nothing on {platform}"));
+    }
+    if flags.https && platform == "ios" && !flags.trust_ca {
+        say(
+            "the simulator has to trust the CA for HTTPS; add `--trust-ca` once, or run `deja net ca trust`",
+        );
+    }
+    if flags.https && platform == "android" {
+        say(
+            "the app has to trust the CA for HTTPS; `deja net ca trust --android-serial <serial>` shows how",
+        );
+    }
+    if flags.trust_ca && platform != "ios" {
+        say(&format!("`--trust-ca` changes nothing on {platform}"));
+    }
 }
 
 /// Starts the proxy when a network flag was given. If that fails, the command still has to run: it finds
@@ -156,7 +248,8 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         flags,
         explicit_config,
         capability,
-        device,
+        devices,
+        shards,
         env,
         junit,
         outputs,
@@ -210,11 +303,13 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             proxy_url: String::new(),
             signature: String::new(),
             allows_checkpoints: false,
+            ca: None,
             failure: Some(redaction.redact_str(message)),
         }));
         Ok(Some(ActiveNet {
             proxy: None,
             record: None,
+            guards: Vec::new(),
             redaction,
             deps: run_deps,
         }))
@@ -227,7 +322,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         cwd: &deps.cwd,
         explicit_config,
         capability,
-        device_override: device.map(str::trim),
+        device_override: devices.first().map(|device| device.trim()),
         build_override: None,
         env: &deps.env,
     }) {
@@ -254,12 +349,18 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         Ok(plan) => plan,
         Err(err) => return failed(redaction, &err),
     };
+    let ca = match open_ca(flags.https, flags.ca_dir.as_deref(), &root, deps) {
+        Ok(ca) => ca,
+        Err(err) => return failed(redaction, &err),
+    };
 
     let started = NetProxy::start(NetProxyOptions {
         mode: plan.mode,
         faults: plan.faults,
         port: 0,
         redaction: redaction.clone(),
+        ca: ca.clone(),
+        server_roots: Vec::new(),
     })
     .await;
     let proxy = match started {
@@ -269,17 +370,58 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         }
     };
 
-    if config.platform != "web" {
-        deps.output.writeln_stderr(&format!(
-            "deja note: on {}, only requests that the app itself sends through DEJA_NET_PROXY are recorded, replayed or faulted",
-            config.platform
-        ));
+    note_app_traffic(&config.platform, flags, deps);
+    let mut targets: Vec<&str> = Vec::new();
+    for device in devices {
+        if !targets.contains(&device.trim()) {
+            targets.push(device.trim());
+        }
+    }
+    if targets.is_empty() {
+        targets.extend(config.device.as_deref());
+    }
+    targets.truncate(shards.map_or(usize::MAX, |shards| shards as usize));
+    let mut guards = Vec::new();
+    for device in targets {
+        let wiring = ProxyWiring {
+            platform: config.platform.clone(),
+            device: device.to_string(),
+            env: deps.env.clone(),
+            port: proxy.port(),
+            system_proxy: flags.auto_proxy,
+            trusted_ca: ca
+                .as_ref()
+                .filter(|_| flags.trust_ca)
+                .map(|ca| ca.cert_path().to_path_buf()),
+        };
+        match deps
+            .driver_factory
+            .attach_proxy(&wiring, &deps.cancel)
+            .await
+        {
+            Ok(guard) => guards.extend(guard),
+            Err(err) => {
+                let err = format!("cannot set up the network proxy for {device}: {err}");
+                if flags.auto_proxy || flags.trust_ca {
+                    // Before the proxy ends.
+                    drop(guards);
+                    return failed(redaction, &err);
+                }
+                // The app may reach the proxy in another way, and a missing device fails the run anyway.
+                deps.output
+                    .writeln_stderr(&redaction.redact_str(&format!("deja warning: {err}")));
+            }
+        }
     }
     let mut run_deps = deps.clone();
     run_deps.net = Some(Arc::new(NetSession {
         proxy_url: proxy.url(),
         signature: plan.signature,
         allows_checkpoints: plan.allows_checkpoints,
+        ca: ca.map(|ca| NetCa {
+            spki_sha256: ca.spki_sha256(),
+            cert_der: ca.cert_der().to_vec(),
+        }),
         failure: None,
     }));
     if config.platform == "web" {
@@ -289,6 +431,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
     Ok(Some(ActiveNet {
         proxy: Some(proxy),
         record: plan.record_to.map(|recording| (root, recording)),
+        guards,
         redaction,
         deps: run_deps,
     }))
@@ -311,6 +454,16 @@ impl ActiveNet {
                 exit_code
             };
         };
+        let guards = self.guards;
+        let undone = tokio::task::spawn_blocking(move || {
+            let undo = |mut guard: Box<dyn ProxyGuard>| guard.detach().err();
+            guards.into_iter().filter_map(undo).collect::<Vec<_>>()
+        });
+        for err in undone.await.unwrap_or_default() {
+            self.deps
+                .output
+                .writeln_stderr(&self.redaction.redact_str(&format!("deja warning: {err}")));
+        }
         let outcome = proxy.stop().await;
         let record = self
             .record
@@ -351,8 +504,20 @@ fn report(
     }
     if stats.tunnelled > 0 {
         say(&format!(
-            "deja warning: {} encrypted connection(s) went to the network without being recorded or faulted",
-            stats.tunnelled
+            "deja warning: {} encrypted connection(s) went to the network without being recorded or faulted{}",
+            stats.tunnelled,
+            if outcome.reads_https {
+                ""
+            } else {
+                "; `--https` can read HTTPS"
+            }
+        ));
+    }
+    if stats.tls_failed > 0 {
+        say(&format!(
+            "deja warning: {} HTTPS connection(s) failed because the app gave up, mostly because it does not trust the CA (`deja net ca trust`): {}",
+            stats.tls_failed,
+            outcome.untrusted_hosts.join(", ").escape_debug()
         ));
     }
     if stats.encoded > 0 {
@@ -402,6 +567,7 @@ pub async fn run(args: &NetArgs, json_mode: bool, deps: &CliDeps) -> u8 {
     let result = match &args.command {
         NetCommand::Proxy(args) => proxy(args, json_mode, &redaction, deps).await,
         NetCommand::Inspect(args) => inspect(args, json_mode, &redaction, deps),
+        NetCommand::Ca(args) => ca(args, json_mode, &redaction, deps).await,
     };
     result.unwrap_or_else(|message| {
         emit_early_exec_error(
@@ -431,12 +597,16 @@ async fn proxy(
         replay_net: args.replay.clone(),
         net_fault: args.fault.clone(),
         offline: args.offline,
+        https: args.https,
+        ca_dir: args.ca_dir.clone(),
+        ..NetFlags::default()
     };
     let root = deps
         .cwd
         .canonicalize()
         .map_err(|err| format!("cannot resolve the current directory: {err}"))?;
     let plan = plan(&flags, &deps.cwd, |path| check_record_path(&root, path))?;
+    let ca = open_ca(flags.https, flags.ca_dir.as_deref(), &root, deps)?;
     let mode = match plan.mode {
         NetMode::Passthrough => "passthrough",
         NetMode::Record => "record",
@@ -447,15 +617,20 @@ async fn proxy(
         faults: plan.faults,
         port: args.port,
         redaction: redaction.clone(),
+        ca: ca.clone(),
+        server_roots: Vec::new(),
     })
     .await
     .map_err(|err| format!("cannot listen on 127.0.0.1:{}: {err}", args.port))?;
     let url = proxy.url();
-    deps.output.writeln_stdout(&if json_mode {
-        json!({ "event": "listening", "proxyUrl": url, "mode": mode }).to_string()
-    } else {
-        format!("deja net {mode} proxy on {url} (stop with Ctrl-C)")
-    });
+    let mut started = json!({ "event": "listening", "proxyUrl": url, "mode": mode });
+    let mut text = format!("deja net {mode} proxy on {url} (stop with Ctrl-C)");
+    if let Some(ca) = &ca {
+        started["ca"] = ca_json(ca);
+        let _ = write!(text, "\n{}", ca_text(ca));
+    }
+    deps.output
+        .writeln_stdout(&if json_mode { started.to_string() } else { text });
 
     deps.cancel.cancelled().await;
     let outcome = proxy.stop().await;
@@ -470,6 +645,138 @@ async fn proxy(
         );
     }
     Ok(if saved { EXIT_OK } else { EXIT_FAILURE })
+}
+
+/// The paths here are not redacted: other tools need them as they are.
+fn ca_json(ca: &CertAuthority) -> serde_json::Value {
+    json!({
+        "certificate": ca.cert_path(),
+        "sha256": ca.fingerprint(),
+        "spkiSha256": ca.spki_sha256(),
+    })
+}
+
+fn ca_text(ca: &CertAuthority) -> String {
+    format!(
+        "CA certificate: {}\nSHA-256:        {}\nSPKI SHA-256:   {}",
+        ca.cert_path().display(),
+        ca.fingerprint(),
+        ca.spki_sha256()
+    )
+}
+
+async fn ca(
+    args: &NetCaArgs,
+    json_mode: bool,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) -> Result<u8, String> {
+    let dir = ca_dir_or_default(args.ca_dir.as_deref(), &deps.cwd, deps);
+    let print = |value: serde_json::Value, text: String| {
+        deps.output
+            .writeln_stdout(&if json_mode { value.to_string() } else { text });
+        Ok(EXIT_OK)
+    };
+    match &args.command {
+        NetCaCommand::Init => {
+            let (ca, created) = CertAuthority::load_or_create(&dir)?;
+            let mut value = ca_json(&ca);
+            value["created"] = created.into();
+            let what = if created {
+                "Created a local CA. Its private key never leaves this directory; do not share it."
+            } else {
+                "This CA already exists."
+            };
+            print(value, format!("{what}\n{}", ca_text(&ca)))
+        }
+        NetCaCommand::Path => {
+            let ca = CertAuthority::load(&dir)?;
+            let path = ca.cert_path();
+            print(json!({ "certificate": path }), path.display().to_string())
+        }
+        NetCaCommand::Info => {
+            let ca = CertAuthority::load(&dir)?;
+            print(ca_json(&ca), ca_text(&ca))
+        }
+        NetCaCommand::Trust(NetCaTrustArgs {
+            ios_udid: Some(udid),
+            ..
+        }) => {
+            let udid = validate_udid(udid).map_err(|err| err.to_string())?;
+            let ca = CertAuthority::load(&dir)?;
+            let simctl = Simctl::with_env(simctl_env_from_map(&deps.env));
+            let trusted = tokio::select! {
+                () = deps.cancel.cancelled() => Err("cancelled".to_string()),
+                trusted = simctl.add_root_cert(&udid, ca.cert_path()) => {
+                    trusted.map_err(|err| err.to_string())
+                }
+            };
+            if let Err(err) = trusted {
+                return Ok(emit_early_exec_error(
+                    deps,
+                    "net",
+                    "net",
+                    None,
+                    json_mode,
+                    false,
+                    redaction,
+                    "NET_ERROR",
+                    &format!("cannot install the CA; is the simulator booted? {err}"),
+                    EXIT_FAILURE,
+                ));
+            }
+            let mut value = ca_json(&ca);
+            value["trustedBy"] = udid.clone().into();
+            let text = format!(
+                "Simulator {udid} now trusts the CA with SHA-256 {}.\nOnly erasing the simulator removes it for sure.",
+                ca.fingerprint()
+            );
+            print(value, text)
+        }
+        NetCaCommand::Trust(NetCaTrustArgs { android_serial, .. }) => {
+            let serial = validate_serial(android_serial.as_deref().unwrap_or_default())
+                .map_err(|err| err.to_string())?;
+            let ca = CertAuthority::load(&dir)?;
+            let mut value = ca_json(&ca);
+            value["networkSecurityConfig"] = ANDROID_NETWORK_SECURITY_CONFIG.into();
+            print(value, android_instructions(&ca, &serial))
+        }
+    }
+}
+
+const ANDROID_NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/deja_ca" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>"#;
+
+fn android_instructions(ca: &CertAuthority, serial: &str) -> String {
+    let cert = posix_single_quote(&ca.cert_path().display().to_string());
+    format!(
+        r#"Nothing was changed on {serial}. Android apps only trust a CA that they name themselves, so change the
+debug build of your app:
+
+1. Copy the certificate into the app. Keep it out of version control, as every computer has its own CA:
+   mkdir -p app/src/debug/res/raw app/src/debug/res/xml
+   cp {cert} app/src/debug/res/raw/deja_ca.pem
+
+2. Write app/src/debug/res/xml/network_security_config.xml. Release builds ignore `debug-overrides`:
+{ANDROID_NETWORK_SECURITY_CONFIG}
+
+3. Name it in app/src/debug/AndroidManifest.xml:
+   <application android:networkSecurityConfig="@xml/network_security_config" />
+
+Then build the app again and run, for example:
+   deja test .maestro --device {serial} --record-net net/app.json --https --auto-proxy
+
+To use a browser or another app that trusts certificates of the user, install it by hand instead:
+   adb -s {serial} push {cert} /sdcard/Download/deja-ca.pem
+   Settings > Security > Encryption & credentials > Install a certificate > CA certificate"#
+    )
 }
 
 /// Shows what a cassette holds, without the bodies.

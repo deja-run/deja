@@ -418,6 +418,9 @@ pub(crate) struct BrowserLaunchOptions {
     pub env: BTreeMap<String, String>,
     /// Cuts the browser itself off from the network. Only contexts with their own proxy get through.
     pub isolate_network: bool,
+    /// Accepts certificates whose chain has a key with this SHA-256 (base64). All others are checked as
+    /// usual.
+    pub trusted_spki: Option<String>,
     /// Used instead of `$TMPDIR`.
     pub temp_dir: Option<PathBuf>,
 }
@@ -493,6 +496,10 @@ impl ManagedBrowser {
                 "--proxy-server=127.0.0.1:1",
                 "--proxy-bypass-list=<-loopback>",
             ]);
+        }
+        if let Some(ref spki) = opts.trusted_spki {
+            // Only works together with `--user-data-dir`, so no other browser of the user is affected.
+            cmd.arg(format!("--ignore-certificate-errors-spki-list={spki}"));
         }
         cmd.arg("about:blank");
 

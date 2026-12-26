@@ -66,6 +66,10 @@ pub struct WebDriverConfig {
     /// Proxy for every request of the app, also to loopback addresses. The browser's own background
     /// requests, such as update checks, then go nowhere.
     pub proxy_server: Option<String>,
+    /// The CA of `proxy_server`, as the base64 SHA-256 of its public key. The browser then accepts the
+    /// certificates that it signed, and still refuses all others that it does not trust. Ignored without a
+    /// proxy.
+    pub trusted_spki: Option<String>,
     /// Where the browser puts its profile and other temporary files, instead of `$TMPDIR`. Chromium
     /// binds a Unix socket in there, so on Linux it can be at most 61 bytes long.
     pub temp_dir: Option<PathBuf>,
@@ -97,6 +101,7 @@ impl WebDriverConfig {
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             env: BTreeMap::new(),
             proxy_server: None,
+            trusted_spki: None,
             temp_dir: None,
             #[cfg(test)]
             cdp_ws_url_override: None,
@@ -134,6 +139,12 @@ impl WebDriverConfig {
     #[must_use]
     pub fn with_proxy_server(mut self, proxy_server: Option<String>) -> Self {
         self.proxy_server = proxy_server;
+        self
+    }
+
+    #[must_use]
+    pub fn with_trusted_spki(mut self, trusted_spki: Option<String>) -> Self {
+        self.trusted_spki = trusted_spki;
         self
     }
 
@@ -641,6 +652,11 @@ impl WebDriver {
             startup_timeout: self.config.startup_timeout,
             env: self.config.env.clone(),
             isolate_network: self.config.proxy_server.is_some(),
+            trusted_spki: self
+                .config
+                .trusted_spki
+                .clone()
+                .filter(|_| self.config.proxy_server.is_some()),
             temp_dir: self.config.temp_dir.clone(),
         };
         let browser = ManagedBrowser::launch(&launch_opts, cancel).await?;

@@ -1191,26 +1191,29 @@ deja run checkout --replay-net net/shop.json --net-fault 'GET:/api/*=delay:400'
 | `--replay-net <cassette>` | Answer from the cassette and never contact a server. Cannot be combined with `--record-net`. |
 | `--net-fault <rule>` | Break matching requests. Repeatable; the first matching rule wins. |
 | `--offline` | Fail every request with `503`. Wins over all rules. |
+| `--https` | Also read HTTPS, with a local CA. See [HTTPS](#https). |
+| `--ca-dir <dir>` | Directory of that CA. Default: `.deja/ca` in the workspace. |
+| `--trust-ca` | Install the CA on the iOS simulators of the run. It stays there. |
+| `--auto-proxy` | Android: use the proxy for the whole device until the run ends. |
+
+The last four need one of the others.
 
 **Which traffic goes through the proxy**
 
 - **Web:** everything the app requests, also the page itself, but almost none of Chrome's own background
   requests, which are blocked. A few can still show up as tunnels to `www.google.com`. So `--offline` blocks the page too; use
   `--net-fault` to break only its API. These runs start their own browser instead of using the daemon's.
-- **iOS and Android:** only what the app sends there. Déjà cannot redirect an app's traffic. Flows get the
-  address as `${DEJA_NET_PROXY}`, and iOS apps also as the launch environment variables `DEJA_NET_PROXY`,
-  `HTTP_PROXY` and `HTTPS_PROXY`. `URLSession` ignores these, so a debug build has to set the proxy in its
-  `connectionProxyDictionary`. For Android, pass the address as a launch argument; an emulator reaches the
-  host's `127.0.0.1` as `10.0.2.2`.
-- **Scripts:** `http.*` calls in flows.
+- **iOS:** only what the app sends there. Déjà cannot redirect an app's traffic. The app gets the address in
+  the launch environment variables `DEJA_NET_PROXY`, `DEJA_NET_PROXY_URL` (the same), `HTTP_PROXY` and
+  `HTTPS_PROXY`. `URLSession` ignores these, so a debug build has to set the proxy in its
+  `connectionProxyDictionary`.
+- **Android:** for each device of the run, Déjà opens the port of the proxy with `adb reverse`, so the address is
+  the same on the device, `http://127.0.0.1:<port>`, and closes it at the end. The app can use it directly: pass
+  `${DEJA_NET_PROXY}` as a launch argument. Or add `--auto-proxy`, see [below](#android-proxy-setting).
+- **Scripts:** `http.*` calls in flows. Flows have the address as `${DEJA_NET_PROXY}`.
 
 At the end, stderr shows how many requests were recorded, replayed, faulted and missed, and warns when no
 request reached the proxy.
-
-**HTTPS** goes through the proxy as an encrypted tunnel that it cannot read. A recording passes tunnels on
-and warns that they are not in the cassette. A replay refuses them. Rules with a path do not apply to them;
-`*=offline`, `*=503` and `*=delay:<ms>` do. To record such an API, let the test build use `http`, or
-send `https` URLs in absolute form to the proxy.
 
 **Rules** have the form `METHOD:PATH_GLOB=ACTION`:
 
@@ -1218,6 +1221,8 @@ send `https` URLs in absolute form to the proxy.
 - `*` in the path matches any characters, also `/`. The query only counts if the rule has a `?`.
 - The action is a status from `200` to `599`, `delay:<ms>` (up to 120000), or `offline`.
 - `*=offline` is short for `*:*=offline`.
+- A rule for one server has its address before the path: `POST:https://api.example.com/checkout=503`. Scheme, host
+  and port must be equal, and the host cannot have a `*`.
 
 **Matching** in a replay is strict: method, URL and request body must all be equal. Values that were
 redacted count as equal, so another token still matches. If the same request was recorded more than once,
@@ -1242,8 +1247,63 @@ refuses link-local addresses, where cloud machines keep credentials.
 A run with a network flag is ad hoc, like one with `-e`: it is not recorded as a validation and cannot open
 or close `deja gate`.
 
+#### HTTPS
+
+Without `--https`, HTTPS goes through the proxy as an encrypted tunnel that it cannot read. A recording passes
+tunnels on and warns that they are not in the cassette. A replay refuses them. Rules with a path do not apply to
+them; `*=offline`, `*=503`, `*=delay:<ms>` and `*:https://<host>/*=<action>` do.
+
+With `--https`, the proxy ends the encryption itself, and requests are recorded, replayed and broken by path like
+all others, with the same redaction:
+
+```sh
+deja test .maestro --record-net net/shop.json --https
+deja test .maestro --replay-net net/shop.json --https
+deja test .maestro --https --net-fault 'POST:https://api.example.com/checkout=503'
+```
+
+For this, Déjà has its own certificate authority (CA). `--https` creates it on first use in `.deja/ca`, and signs a
+certificate with it for every host the app asks for. An app that does not trust the CA refuses these connections,
+and Déjà then prints the hosts. The proxy itself checks the certificates of servers as this computer does, and
+answers `502` if one is not trusted.
+
+- **Web:** nothing to do. Déjà starts Chromium with `--ignore-certificate-errors-spki-list=<hash of the CA key>`,
+  so this browser accepts certificates from this CA, and all others are still checked as usual. A few of Chrome's
+  own background requests to `www.google.com` are now readable, and so end up in the cassette.
+- **iOS:** add `--trust-ca`, or run `deja net ca trust --ios-udid <udid>` once on a booted simulator. Erase the
+  simulator to remove the CA. Resetting its keychain, as `clearKeychain` does, is not enough.
+- **Android:** apps only trust a CA that they name in their network security config.
+  `deja net ca trust --android-serial <serial>` prints what to add to a debug build, and changes nothing.
+- **Scripts:** `http.*` calls trust the CA by themselves.
+
+| Command | Meaning |
+| --- | --- |
+| `deja net ca init` | Create the CA, or keep the one that is there, and print its path and hashes |
+| `deja net ca path` | Print the path of the certificate, `ca.pem` |
+| `deja net ca info` | Print its path, its SHA-256 fingerprint and the SHA-256 of its public key for Chromium |
+| `deja net ca trust` | See above. Takes `--ios-udid` or `--android-serial` |
+
+They use `.deja/ca` in the current directory, or `--ca-dir <dir>`, and take `--json`. `ca-key.pem` holds the private
+key. Whoever has it can read the HTTPS traffic of every device that trusts the CA, so it is readable only by you
+(`0600`), is never written to a cassette, report or log, and Déjà refuses it if others can read it. The new
+directory has a `.gitignore` for everything in it. Do not share a CA between computers. It is valid for 10 years;
+to replace it, delete the directory.
+
+Apps with certificate pinning refuse the proxy in any case. HTTP/2 becomes HTTP/1.1, so gRPC does not work.
+WebSockets are passed on, but not recorded.
+
+#### Android proxy setting
+
+`--auto-proxy` sets the global setting `http_proxy` of the device to the proxy, and puts the old value back at the
+end. Meanwhile, other apps on the device use the proxy too, and their requests can end up in a recording. Apps can
+ignore the setting. If Déjà is killed, the device stays without a working proxy: the next run with `--auto-proxy`
+restores the old value, or run `adb -s <serial> shell settings put global http_proxy :0`.
+
+#### `deja net proxy`
+
 `deja net proxy` runs the proxy without a test, for example for a local app or script. It takes `--record <file>`,
-`--replay <file>`, `--fault <rule>`, `--offline` and `--port <port>`, and prints its address. Stop it with
+`--replay <file>`, `--fault <rule>`, `--offline`, `--https`, `--ca-dir <dir>` and `--port <port>`, and prints its
+address, with `--https` also the CA. It changes nothing on devices. Stop it with
 Ctrl-C or `SIGTERM`; it then writes the cassette, which must be inside the current directory. `deja net inspect
 <cassette>` lists the requests. Both take `--json`.
 
