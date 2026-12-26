@@ -97,6 +97,7 @@ fn may_hold(condition: Option<&Condition>, platform: &str) -> bool {
 fn skipped_by_platform(step: &FlowStep, platform: &str) -> bool {
     match step {
         FlowStep::RunFlow(run) => !may_hold(run.when.as_ref(), platform),
+        FlowStep::RunScript(run) => !may_hold(run.when.as_ref(), platform),
         FlowStep::Repeat(repeat) => {
             repeat.times == Some(0) || !may_hold(repeat.while_cond.as_ref(), platform)
         }
@@ -192,6 +193,21 @@ mod tests {
             ),
             (
                 "- runFlow:\n    when:\n      platform: Web\n      visible:\n        css: form\n    commands:\n      - tapOn: x",
+                "",
+                &["ios", "android", "web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      visible:\n        css: form",
+                "runScript",
+                &["web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      notVisible:\n        css: form",
+                "runScript",
+                &["web"],
+            ),
+            (
+                "- runScript:\n    file: a.js\n    when:\n      platform: Web\n      visible:\n        css: form",
                 "",
                 &["ios", "android", "web"],
             ),

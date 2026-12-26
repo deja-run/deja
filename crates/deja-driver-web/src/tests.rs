@@ -31,7 +31,8 @@ use crate::browser::{
     BrowserLaunchOptions, ManagedBrowser, TempProfileDir, discover_chromium_with_cwd_and_fallbacks,
     discover_chromium_with_fallbacks, discover_working_chromium_with_cwd_and_fallbacks,
     extract_devtools_ws_url_from_line, kill_group_args, launch_first_working_with_fallbacks,
-    parse_chromium_version_output, probe_chromium_version, safe_pgid,
+    parse_chromium_version_output, probe_chromium_version, resolve_browser_version_with_fallbacks,
+    safe_pgid,
 };
 use crate::cdp::{CdpClient, RecordedCrash, now_epoch_ms};
 use crate::dom::{
@@ -2779,15 +2780,33 @@ async fn a_browser_that_does_not_start_is_skipped_unless_it_was_chosen() {
     };
     let cancel = CancellationToken::new();
     let mut env = BTreeMap::from([("PATH".to_string(), bin.to_string_lossy().into_owned())]);
-    let mut browser = launch_first_working_with_fallbacks(&env, &[], options(), &cancel)
-        .await
-        .expect("the second browser starts");
+    let (mut browser, version) =
+        launch_first_working_with_fallbacks(&env, &[], None, options(), &cancel)
+            .await
+            .expect("the second browser starts");
     assert_eq!(browser.ws_url(), "ws://127.0.0.1:45555/devtools/browser/x");
+    assert_eq!(version, "121.0.0.1");
     browser.terminate_now().await;
+
+    // The runtime of the run is the version of the browser that runs, and no other one starts then.
+    let resolved = resolve_browser_version_with_fallbacks(&env, &[], options(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(resolved, "121.0.0.1");
+    let launch = async |version| {
+        launch_first_working_with_fallbacks(&env, &[], Some(version), options(), &cancel).await
+    };
+    let (mut browser, version) = launch("121.0.0.1").await.unwrap();
+    assert_eq!(version, "121.0.0.1");
+    browser.terminate_now().await;
+    let err = launch("120.0.0.1").await.expect_err("it does not start");
+    assert!(err.to_string().contains("No usable sandbox"), "{err}");
+    let err = launch("119.0.0.1").await.expect_err("not installed");
+    assert!(err.to_string().contains("119.0.0.1"), "{err}");
 
     let chosen = bin.join("chromium").to_string_lossy().into_owned();
     env.insert("DEJA_CHROME".to_string(), chosen);
-    let err = launch_first_working_with_fallbacks(&env, &[], options(), &cancel)
+    let err = launch_first_working_with_fallbacks(&env, &[], None, options(), &cancel)
         .await
         .expect_err("a chosen browser is never replaced");
     assert!(err.to_string().contains("No usable sandbox"), "{err}");
@@ -2797,6 +2816,7 @@ async fn a_browser_that_does_not_start_is_skipped_unless_it_was_chosen() {
 async fn an_emulated_device_and_css_queries_reach_the_page() {
     let mut snapshot = sample_dom_snapshot(false);
     snapshot["nodes"][0]["cssMatches"] = json!(["#login"]);
+    snapshot["nodes"][0]["cssOnly"] = json!(true);
     let snapshot = Arc::new(StdMutex::new(snapshot));
     let server = MockCdpServer::start(standard_mock_handler(
         Arc::clone(&snapshot),
@@ -2849,6 +2869,7 @@ async fn an_emulated_device_and_css_queries_reach_the_page() {
     let css = ["#login".to_string(), "a[href=\"x\"]".to_string()];
     let found = driver.hierarchy_with_css(app, &css, &cancel).await.unwrap();
     assert_eq!(found.nodes[0].css_matches, ["#login"]);
+    assert!(found.nodes[0].css_only && !found.nodes[1].css_only);
     let evaluated = last("Runtime.evaluate");
     let script = evaluated["expression"].as_str().unwrap();
     assert!(script.contains(r##"CSS_QUERIES = ["#login","a[href=\"x\"]"];"##));

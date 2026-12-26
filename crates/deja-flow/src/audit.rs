@@ -1,5 +1,6 @@
 //! Feeds the screens that a flow captured anyway to the rules in [`deja_core::audit`].
 
+use std::collections::HashMap;
 use std::fmt;
 
 use deja_core::audit::{AuditNode, AuditRect, AuditSnapshot, SnapshotAudit, SnapshotAuditor};
@@ -65,11 +66,7 @@ impl ScreenAudit {
             platform: self.platform,
             viewport: screen.viewport.map(|size| (size.width, size.height)),
             density: screen.density,
-            nodes: screen
-                .nodes
-                .iter()
-                .map(|node| audit_node(node, app_id))
-                .collect(),
+            nodes: audit_nodes(&screen.nodes, app_id),
         };
         self.auditor.observe(step_index, &snapshot);
     }
@@ -84,6 +81,33 @@ impl ScreenAudit {
         }
         audit
     }
+}
+
+/// The nodes as they are on a screen that was read without a CSS query.
+fn audit_nodes<'a>(nodes: &'a [UiNode], app_id: Option<&str>) -> Vec<AuditNode<'a>> {
+    let css_only: HashMap<usize, Option<usize>> = nodes
+        .iter()
+        .filter(|node| node.css_only)
+        .map(|node| (node.index, node.parent_index))
+        .collect();
+    nodes
+        .iter()
+        .filter(|node| !node.css_only)
+        .map(|node| {
+            let mut audited = audit_node(node, app_id);
+            // A broken tree must not loop.
+            for _ in 0..css_only.len() {
+                match audited
+                    .parent_index
+                    .and_then(|parent| css_only.get(&parent))
+                {
+                    Some(outer) => audited.parent_index = *outer,
+                    None => break,
+                }
+            }
+            audited
+        })
+        .collect()
 }
 
 fn audit_node<'a>(node: &'a UiNode, app_id: Option<&str>) -> AuditNode<'a> {

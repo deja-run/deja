@@ -181,6 +181,10 @@ pub struct UiNode {
     /// [`PlatformDriver::hierarchy_with_css`] was asked about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub css_matches: Vec<String>,
+    /// The node is only here because of [`Self::css_matches`]: [`PlatformDriver::hierarchy`] leaves it
+    /// out. Selectors without `css` do not match it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub css_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +228,8 @@ struct UiNodeWire {
     visible_frame: Option<UiRect>,
     #[serde(default)]
     css_matches: Vec<String>,
+    #[serde(default)]
+    css_only: bool,
 }
 
 impl From<UiNodeWire> for UiNode {
@@ -252,6 +258,7 @@ impl From<UiNodeWire> for UiNode {
             frame: wire.frame,
             visible_frame: wire.visible_frame,
             css_matches: wire.css_matches,
+            css_only: wire.css_only,
         }
     }
 }
@@ -279,6 +286,7 @@ impl Default for UiNode {
             frame: UiRect::default(),
             visible_frame: None,
             css_matches: Vec::new(),
+            css_only: false,
         }
     }
 }

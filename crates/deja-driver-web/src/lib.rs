@@ -11,7 +11,9 @@ pub mod input;
 #[path = "../../deja-core/tests/support/executable.rs"]
 mod test_executable;
 
-pub use browser::{discover_chromium, discover_working_chromium, probe_chromium_version};
+pub use browser::{
+    discover_chromium, discover_working_chromium, probe_chromium_version, resolve_browser_version,
+};
 pub use driver::{WebDriver, WebDriverConfig};
 pub use emulation::{WebEmulation, WebViewport};
 pub use error::{Result, WebDriverError, map_web_err};

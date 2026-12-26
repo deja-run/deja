@@ -69,6 +69,9 @@ pub struct WebDriverConfig {
     pub navigation_timeout: Duration,
     /// Environment map used for Chromium binary discovery (`DEJA_CHROME`, `CHROME_PATH`, `PATH`).
     pub env: BTreeMap<String, String>,
+    /// Only start a browser of this version, which the run is recorded with. See
+    /// [`crate::resolve_browser_version`].
+    pub browser_version: Option<String>,
     /// Proxy for every request of the app, also to loopback addresses. The browser's own background
     /// requests, such as update checks, then go nowhere.
     pub proxy_server: Option<String>,
@@ -108,6 +111,7 @@ impl WebDriverConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             env: BTreeMap::new(),
+            browser_version: None,
             proxy_server: None,
             trusted_spki: None,
             temp_dir: None,
@@ -137,6 +141,12 @@ impl WebDriverConfig {
         self.screen_size = viewport.screen_size;
         self.emulation = viewport.emulation;
         self.allow_remote_url = viewport.allow_remote_url;
+        self
+    }
+
+    #[must_use]
+    pub fn with_browser_version(mut self, version: Option<String>) -> Self {
+        self.browser_version = version;
         self
     }
 
@@ -725,7 +735,9 @@ impl WebDriver {
                 .filter(|_| self.config.proxy_server.is_some()),
             temp_dir: self.config.temp_dir.clone(),
         };
-        let browser = launch_first_working(&self.config.env, launch_opts, cancel).await?;
+        let version = self.config.browser_version.as_deref();
+        let (browser, _version) =
+            launch_first_working(&self.config.env, version, launch_opts, cancel).await?;
         let ws_url = browser.ws_url().to_string();
         Ok((Some(browser), ws_url))
     }

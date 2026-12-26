@@ -50,6 +50,8 @@ const BACK_SWIPE_MS: u64 = 250;
 const LINK_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const LINK_VERIFY_POLL: Duration = Duration::from_millis(250);
 const SPRINGBOARD_BUNDLE_ID: &str = "com.apple.springboard";
+/// [`UiNode::source`] of what the system shows. The app has `app`.
+const SPRINGBOARD_SOURCE: &str = "springboard";
 const MAX_KEY_BATCH: u32 = 100;
 const MAX_SERVER_WARMUP_MS: u64 = 60_000;
 const DEFAULT_LONG_PRESS_MS: u64 = 1_000;
@@ -2867,6 +2869,7 @@ pub fn hierarchy_node_to_ui_node(node: &HierarchyNode) -> UiNode {
         ),
         visible_frame: None,
         css_matches: Vec::new(),
+        css_only: false,
     }
 }
 
@@ -3036,19 +3039,30 @@ fn find_keyboard_dismiss_target(nodes: &[UiNode]) -> Option<UiPoint> {
 }
 
 /// Whether `node` or an element around it has the type `element_type`.
-fn is_inside(nodes: &[UiNode], node: &UiNode, element_type: &str) -> bool {
-    let mut current = Some(node);
+/// The node and everything around it, from the inside out.
+fn with_ancestors<'a>(nodes: &'a [UiNode], node: &'a UiNode) -> impl Iterator<Item = &'a UiNode> {
+    std::iter::successors(Some(node), |node| {
+        let parent = node.parent_index?;
+        nodes.iter().find(|other| other.index == parent)
+    })
     // A broken tree must not loop.
-    for _ in 0..nodes.len() {
-        let Some(node) = current else { return false };
-        if node.element_type.eq_ignore_ascii_case(element_type) {
-            return true;
-        }
-        current = node
-            .parent_index
-            .and_then(|parent| nodes.iter().find(|other| other.index == parent));
-    }
-    false
+    .take(nodes.len())
+}
+
+fn is_inside(nodes: &[UiNode], node: &UiNode, element_type: &str) -> bool {
+    with_ancestors(nodes, node).any(|node| node.element_type.eq_ignore_ascii_case(element_type))
+}
+
+fn alert_around<'a>(nodes: &'a [UiNode], node: &'a UiNode) -> Option<&'a UiNode> {
+    with_ancestors(nodes, node).find(|node| node.element_type.eq_ignore_ascii_case("Alert"))
+}
+
+/// Whether the alert, or a text in it, is the question `Open in "Shop"?`.
+fn asks_to_open_an_app(nodes: &[UiNode], alert: &UiNode) -> bool {
+    nodes
+        .iter()
+        .filter(|node| node.label.starts_with("Open in ") && node.label.ends_with('?'))
+        .any(|node| with_ancestors(nodes, node).any(|outer| outer.index == alert.index))
 }
 
 fn is_tappable_button(node: &UiNode) -> bool {
@@ -3071,12 +3085,16 @@ fn find_back_button(nodes: &[UiNode]) -> Option<UiPoint> {
 }
 
 /// The confirming button of the alert "Open in <App>?", which iOS shows for links with a scheme of an
-/// app. It is only known in English.
+/// app. It is only known in English. An alert of the app itself, or another one of the system, can have a
+/// button "Open" too, and is left alone.
 fn find_open_in_app_button(nodes: &[UiNode]) -> Option<UiPoint> {
     nodes
         .iter()
         .find(|node| {
-            is_tappable_button(node) && node.label == "Open" && is_inside(nodes, node, "Alert")
+            is_tappable_button(node)
+                && node.label == "Open"
+                && node.source == SPRINGBOARD_SOURCE
+                && alert_around(nodes, node).is_some_and(|alert| asks_to_open_an_app(nodes, alert))
         })
         .map(|node| node.frame.center())
 }
@@ -3745,11 +3763,10 @@ mod tests {
         .await;
         assert_eq!(in_front.len(), 2, "{in_front:?}");
 
-        let asked = run(
-            "running_background",
-            vec![
+        let alert = |source: &str, title: &str| -> Vec<HierarchyNode> {
+            let mut nodes = vec![
                 sample_hierarchy_node(0, "Application", "", ""),
-                sample_hierarchy_node(1, "Alert", "", "Open in \u{201c}Shop\u{201d}?"),
+                sample_hierarchy_node(1, "Alert", "", ""),
                 placed(
                     sample_hierarchy_node(2, "Button", "", "Cancel"),
                     1,
@@ -3762,9 +3779,37 @@ mod tests {
                     100.0,
                     100.0,
                 ),
-            ],
-        )
-        .await;
+                placed(
+                    sample_hierarchy_node(4, "StaticText", "", title),
+                    1,
+                    0.0,
+                    200.0,
+                ),
+            ];
+            for node in &mut nodes {
+                node.source = source.to_string();
+            }
+            nodes
+        };
+        let question = "Open in \u{201c}Shop\u{201d}?";
+        // The app itself can ask the same, and the system can ask something else.
+        for (state, source, title) in [
+            ("running_foreground", "app", question),
+            ("running_background", "app", question),
+            ("running_background", "springboard", "Open the settings?"),
+        ] {
+            let requests = run(state, alert(source, title)).await;
+            assert!(requests.len() >= 2, "{requests:?}");
+            assert!(
+                requests.iter().all(|request| request
+                    .body
+                    .as_ref()
+                    .is_none_or(|body| body.get("x").is_none())),
+                "{requests:?}"
+            );
+        }
+
+        let asked = run("running_background", alert("springboard", question)).await;
         let tap: serde_json::Value = asked[1].body.clone().unwrap();
         assert_eq!(tap["appId"], super::SPRINGBOARD_BUNDLE_ID);
         assert_eq!(tap["x"], 150.0);

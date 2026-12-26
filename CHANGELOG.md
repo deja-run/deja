@@ -31,7 +31,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
-- Web: if the first Chromium that Déjà finds does not start, it tries the next one. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
+- Web: if the first Chromium that Déjà finds does not start, it tries the next one, and records the version of the one that runs. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
 - Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.
 - Android: `copyTextFrom` copies the text of an element that also has a content description or a hint. Before, it copied one of those.
 

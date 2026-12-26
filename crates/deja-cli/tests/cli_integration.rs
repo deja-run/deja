@@ -8110,7 +8110,8 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
     .unwrap();
     fs::write(
         &working_chrome,
-        "#!/bin/sh\necho 'Google Chrome 147.0.1.2'\n",
+        // Starts too: with other browsers on the computer, the version alone is not enough.
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Google Chrome 147.0.1.2' && exit 0\necho 'DevTools listening on ws://127.0.0.1:45555/devtools/browser/x' >&2\nexec /bin/sleep 60\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -8169,6 +8170,22 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
         .await
         .expect("resolve_runtime must skip broken PATH candidate");
     assert_eq!(rt.as_deref(), Some("chromium-147.0.1.2@1280x800"));
+
+    // It also skips a browser that has a version but does not start: the runtime is that of the one that runs.
+    #[cfg(unix)]
+    {
+        fs::write(
+            &broken_chromium,
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Chromium 146.0.0.1' && exit 0\necho 'No usable sandbox!' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let rt = RealDriverFactory
+            .resolve_runtime(&ctx, &cancel)
+            .await
+            .expect("resolve_runtime must skip a browser that does not start");
+        assert_eq!(rt.as_deref(), Some("chromium-147.0.1.2@1280x800"));
+        fs::write(&broken_chromium, "#!/bin/sh\necho 'broken' >&2\nexit 1\n").unwrap();
+    }
 
     // 3. Explicit broken `DEJA_CHROME` fails closed in BOTH doctor and `resolve_runtime`.
     env.insert(

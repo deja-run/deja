@@ -708,10 +708,10 @@ impl CompiledSelector {
                 return false;
             }
         }
-        if let Some(ref css) = self.css
-            && !node.css_matches.contains(css)
-        {
-            return false;
+        match &self.css {
+            Some(css) if !node.css_matches.contains(css) => return false,
+            None if node.css_only => return false,
+            _ => {}
         }
         // Flows give whole numbers, but bounds can lie between them.
         let is_size = |expected: Option<u32>, actual: f64| {
@@ -978,6 +978,8 @@ fn min_directional_distance(
 struct TreeIndex {
     parent_by_id: HashMap<usize, Option<usize>>,
     children_by_id: HashMap<usize, Vec<usize>>,
+    /// See [`UiNode::css_only`].
+    css_only: HashSet<usize>,
 }
 
 impl TreeIndex {
@@ -993,6 +995,11 @@ impl TreeIndex {
         Self {
             parent_by_id,
             children_by_id,
+            css_only: nodes
+                .iter()
+                .filter(|node| node.css_only)
+                .map(|node| node.index)
+                .collect(),
         }
     }
 
@@ -1038,9 +1045,20 @@ impl TreeIndex {
         if targets.is_empty() {
             return false;
         }
-        self.children_by_id
-            .get(&node_id)
-            .is_some_and(|children| children.iter().any(|c| targets.contains(c)))
+        // Without the CSS query, the children of a CSS-only node would be those of its parent.
+        let mut visited = HashSet::from([node_id]);
+        let mut pending = vec![node_id];
+        while let Some(parent) = pending.pop() {
+            for child in self.children_by_id.get(&parent).into_iter().flatten() {
+                if targets.contains(child) {
+                    return true;
+                }
+                if self.css_only.contains(child) && visited.insert(*child) {
+                    pending.push(*child);
+                }
+            }
+        }
+        false
     }
 
     fn has_descendant_in(&self, node_id: usize, targets: &HashSet<usize>) -> bool {
@@ -1832,6 +1850,49 @@ mod tests {
             CompiledSelector::compile(&traits("buton")),
             Err(SelectorError::InvalidTraits(_))
         ));
+    }
+
+    #[test]
+    fn only_css_finds_the_nodes_that_are_there_for_css() {
+        let node = |index: usize, parent_index, identifier: &str, css: &[&str]| UiNode {
+            index,
+            parent_index,
+            identifier: identifier.to_string(),
+            css_matches: css.iter().map(ToString::to_string).collect(),
+            css_only: !css.is_empty(),
+            ..UiNode::default()
+        };
+        let nodes = [
+            node(0, None, "page", &[]),
+            node(1, Some(0), "decoration", &["#decoration"]),
+            node(2, Some(1), "save", &[]),
+        ];
+        let found = |selector: &Selector| -> Vec<usize> {
+            let compiled = CompiledSelector::compile_for(selector, "web").unwrap();
+            compiled.match_all(&nodes).iter().map(|n| n.index).collect()
+        };
+        let css = Selector {
+            css: Some("#decoration".to_string()),
+            ..Selector::default()
+        };
+        assert_eq!(found(&css), [1]);
+        assert!(found(&Selector::by_id("decoration")).is_empty());
+        let both = Selector {
+            css: css.css.clone(),
+            ..Selector::by_id("decoration")
+        };
+        assert_eq!(found(&both), [1]);
+        // It does not come between a parent and its child either.
+        let parent = Selector {
+            contains_child: Some(Box::new(Selector::by_id("save"))),
+            ..Selector::default()
+        };
+        assert_eq!(found(&parent), [0]);
+        let inside = Selector {
+            child_of: Some(Box::new(css)),
+            ..Selector::default()
+        };
+        assert_eq!(found(&inside), [2]);
     }
 
     #[test]

@@ -437,24 +437,28 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     return Array.from(el.children);
   }
 
+  const root = document.body || document.documentElement;
+
   // With `cssOnly`, only what a CSS query matches is listed.
   function walk(el, parentIdx, depth, inheritedClip, ancestorOpaque, cssOnly) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
     if (seen.has(el)) return;
     seen.add(el);
 
+    // `<html>` is only walked for CSS queries, and changes nothing about what is found inside of it.
+    const isDocument = el === document.documentElement && el !== root;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
     if (SKIP_TAGS.has(tag)) return;
 
     // Early subtree pruning for hidden / aria-hidden / inert / display:none.
     // CSS queries are about the page, so they still find what is only hidden from assistive technology.
-    if (el.hasAttribute('hidden')) return;
-    if (el.getAttribute('aria-hidden') === 'true' || el.inert) {
+    if (!isDocument && el.hasAttribute('hidden')) return;
+    if (!isDocument && (el.getAttribute('aria-hidden') === 'true' || el.inert)) {
       if (CSS_QUERIES.length === 0) return;
       cssOnly = true;
     }
     const style = window.getComputedStyle(el);
-    if (style.display === 'none') {
+    if (!isDocument && style.display === 'none') {
       return;
     }
 
@@ -463,7 +467,10 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     const effectiveOpaque = ancestorOpaque && selfOpaque;
 
     const effectiveClip = style.position === 'fixed' ? vpClip : inheritedClip;
-    const rect = el.getBoundingClientRect();
+    // The document fills the window, also if its content is shorter.
+    const rect = isDocument && style.display !== 'none'
+      ? new DOMRect(0, 0, vw, vh)
+      : el.getBoundingClientRect();
     const role = (el.getAttribute('role') || '').trim().toLowerCase();
     const interactive = isInteractive(el, tag, role);
     const isSlot = tag === 'SLOT';
@@ -484,7 +491,7 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       : titleAttr;
 
     const cssMatches = CSS_QUERIES.filter((query) => el.matches(query));
-    const hasMeaning = !isSlot && (cssMatches.length > 0 || !cssOnly && (
+    const hasMeaning = !isSlot && !cssOnly && !isDocument && (
       tag === 'BODY' ||
       interactive ||
       identifier !== '' ||
@@ -494,12 +501,12 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       placeholderValue !== null ||
       role !== '' ||
       (LANDMARK_OR_SEMANTIC_TAGS.has(tag) && (rect.width > 0 || rect.height > 0))
-    ));
+    );
 
     let nextParent = parentIdx;
     let nextDepth = depth;
 
-    if (hasMeaning) {
+    if (hasMeaning || (!isSlot && cssMatches.length > 0)) {
       if (nodes.length >= MAX_NODES) {
         truncated = true;
         return;
@@ -570,6 +577,7 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
         hittable: hittable,
         isOnScreen: isOnScreen,
         cssMatches: cssMatches,
+        cssOnly: !hasMeaning,
         frame: {
           x: Number.isFinite(rect.left) ? rect.left : 0,
           y: Number.isFinite(rect.top) ? rect.top : 0,
@@ -587,6 +595,11 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
       });
       nextParent = idx;
       nextDepth = depth + 1;
+    }
+
+    if (isDocument) {
+      walk(root, nextParent, nextDepth, vpClip, true, false);
+      return;
     }
 
     const ox = style.overflowX || '';
@@ -615,9 +628,8 @@ pub const AX_DOM_SCRIPT: &str = r#"(() => {
     }
   }
 
-  const root = document.body || document.documentElement;
   if (root) {
-    walk(root, null, 0, vpClip, true, false);
+    walk(CSS_QUERIES.length > 0 ? document.documentElement : root, null, 0, vpClip, true, false);
   }
 
   return {
@@ -696,6 +708,8 @@ struct RawDomNode {
     #[serde(default)]
     css_matches: Vec<String>,
     #[serde(default)]
+    css_only: bool,
+    #[serde(default)]
     frame: RawRect,
     #[serde(default)]
     visible_frame: Option<RawRect>,
@@ -762,6 +776,7 @@ pub(crate) fn dom_snapshot_to_hierarchy(
             hittable: n.hittable,
             is_on_screen: n.is_on_screen,
             css_matches: n.css_matches,
+            css_only: n.css_only,
             frame: UiRect::new(n.frame.x, n.frame.y, n.frame.width, n.frame.height),
             visible_frame: n
                 .visible_frame

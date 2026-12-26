@@ -1194,12 +1194,12 @@ fn live_web_selectors_and_mobile_emulation() {
     fs::create_dir_all(&public).unwrap();
     let page = |head: &str| {
         format!(
-            r#"<!doctype html><meta charset="utf-8">{head}<title>Phone</title><link rel="stylesheet" href="app.css">
+            r#"<!doctype html><html id="doc" data-theme="dark"><meta charset="utf-8">{head}<title>Phone</title><link rel="stylesheet" href="app.css">
 <h1>Account</h1><p id="device"></p>
 <form><button type="button" class="buy">Buy</button>
 <button type="button" class="buy big">Buy</button></form>
 <div class="plain"></div>
-<i class="icon" aria-hidden="true"></i>
+<i class="icon" id="decoration" aria-hidden="true"></i>
 <p id="bought">Nothing bought</p><input id="field" aria-label="Field"><script src="app.js"></script>"#
         )
     };
@@ -1263,6 +1263,19 @@ for (const button of document.querySelectorAll('.buy')) {
 - assertVisible:
     css: i.icon
     width: 24
+- assertVisible:
+    css: html[data-theme=dark]
+- assertNotVisible:
+    css: html[data-theme=light]
+- runFlow:
+    when:
+      visible:
+        css: "#decoration"
+      notVisible:
+        id: decoration
+    commands:
+      - evalScript: ${{output.decorated = 'yes'}}
+- assertTrue: ${{output.decorated === 'yes'}}
 - assertVisible:
     text: Account
     traits: header

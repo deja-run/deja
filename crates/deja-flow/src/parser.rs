@@ -722,6 +722,7 @@ impl FlowStep {
             Self::ExtendedWaitUntil(s) => s.visible.iter().chain(&s.not_visible).collect(),
             Self::CopyTextFrom(s) => vec![&s.selector],
             Self::RunFlow(s) => of_condition(&s.when),
+            Self::RunScript(s) => of_condition(&s.when),
             Self::Repeat(s) => of_condition(&s.while_cond),
             _ => Vec::new(),
         }

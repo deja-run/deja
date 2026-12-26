@@ -1,8 +1,6 @@
 //! HTTP client behind `http.*` calls in flow scripts.
 
-use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -131,19 +129,23 @@ fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, String> {
 
 /// The `Content-Type` and the bytes of a `multipart/form-data` body.
 fn encode_form(form: &[ScriptFormField]) -> Result<(HeaderValue, Vec<u8>), String> {
-    let mut boundary = new_boundary();
-    // Must not occur in the values. A file could even hold an old request.
-    while form.iter().any(|field| {
-        let bytes = match &field.value {
-            ScriptFormValue::Text(text) => text.as_bytes(),
-            ScriptFormValue::File { bytes, .. } => bytes,
-        };
-        bytes
-            .windows(boundary.len())
-            .any(|part| part == boundary.as_bytes())
-    }) {
-        boundary = new_boundary();
-    }
+    // The same form has to give the same body, or a replayed run does not find its recorded response. The
+    // recording hashes the body without its secrets, so the boundary must not depend on the values either.
+    // It only changes if it occurs in one of them: a file could even hold an old request.
+    let boundary = (0_u64..)
+        .map(|number| format!("deja-form-boundary-{number:016x}"))
+        .find(|boundary| {
+            !form.iter().any(|field| {
+                let bytes = match &field.value {
+                    ScriptFormValue::Text(text) => text.as_bytes(),
+                    ScriptFormValue::File { bytes, .. } => bytes,
+                };
+                bytes
+                    .windows(boundary.len())
+                    .any(|part| part == boundary.as_bytes())
+            })
+        })
+        .ok_or("the form is invalid")?;
 
     // As browsers do it.
     let quoted = |name: &str| {
@@ -187,12 +189,6 @@ fn encode_form(form: &[ScriptFormField]) -> Result<(HeaderValue, Vec<u8>), Strin
     let content_type = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
         .map_err(|_| "the form is invalid".to_string())?;
     Ok((content_type, body))
-}
-
-fn new_boundary() -> String {
-    // The standard library seeds each of these with random keys.
-    let random = || RandomState::new().build_hasher().finish();
-    format!("deja-form-{:016x}{:016x}", random(), random())
 }
 
 /// `type/subtype`, maybe with parameters. No control characters, which could start another header.
@@ -423,6 +419,36 @@ mod tests {
         assert!(sent.starts_with("PUT /a?b=c HTTP/1.1\r\n"), "{sent}");
         assert!(sent.contains("x-api-key: header-secret\r\n"), "{sent}");
         assert!(sent.ends_with("\r\n\r\n{}"), "{sent}");
+    }
+
+    #[test]
+    fn the_same_form_always_gives_the_same_body() {
+        let form = |text: &str, bytes: &[u8]| {
+            vec![
+                ScriptFormField {
+                    name: "token".to_string(),
+                    value: ScriptFormValue::Text(text.to_string()),
+                },
+                ScriptFormField {
+                    name: "file".to_string(),
+                    value: ScriptFormValue::File {
+                        file_name: "a.bin".to_string(),
+                        media_type: None,
+                        bytes: bytes.to_vec(),
+                    },
+                },
+            ]
+        };
+        let first = encode_form(&form("one", b"x")).unwrap();
+        assert_eq!(encode_form(&form("one", b"x")).unwrap(), first);
+        // Another secret, which a recording leaves out, does not change the rest.
+        let other = encode_form(&form("two", b"x")).unwrap();
+        assert_eq!(other.0, first.0);
+
+        // An old request in a file does not end the part.
+        let nested = encode_form(&form("one", &first.1)).unwrap();
+        assert_ne!(nested.0, first.0);
+        assert_eq!(encode_form(&form("one", &first.1)).unwrap(), nested);
     }
 
     #[test]

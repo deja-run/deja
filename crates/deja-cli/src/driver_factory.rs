@@ -31,6 +31,7 @@ use deja_driver_ios::{
 };
 use deja_driver_web::{
     WebDriver, WebDriverConfig, WebDriverError, WebViewport, discover_working_chromium,
+    resolve_browser_version,
 };
 use deja_flow::{PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
@@ -506,6 +507,13 @@ fn web_driver_config(ctx: &DriverContext, viewport: WebViewport) -> WebDriverCon
         .with_trusted_spki(ctx.env.get(NET_CA_SPKI_ENV).cloned())
         .with_temp_dir(ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from))
         .with_env(ctx.env.clone())
+        .with_browser_version(ctx.resolved_runtime.as_deref().and_then(browser_version))
+}
+
+/// The version in a runtime such as `chromium-158.0.8127.38@1280x800`.
+fn browser_version(runtime: &str) -> Option<String> {
+    let (version, _) = runtime.strip_prefix("chromium-")?.split_once('@')?;
+    Some(version.to_string())
 }
 
 impl DriverFactory for RealDriverFactory {
@@ -652,15 +660,20 @@ impl DriverFactory for RealDriverFactory {
                         )));
                     }
                     let suffix = web_viewport(ctx)?.runtime_suffix(ctx.headless.unwrap_or(true));
-                    let (_binary, version) = discover_working_chromium(&ctx.env, cancel)
-                        .await
-                        .map_err(|err| match err {
-                            WebDriverError::Cancelled => DriverFactoryError::Cancelled,
-                            WebDriverError::InvalidChromiumPath { .. } => {
-                                DriverFactoryError::UnsupportedOrConfig(err.to_string())
-                            }
-                            other => DriverFactoryError::Runtime(other.to_string()),
-                        })?;
+                    let startup_timeout = WebDriverConfig::new()
+                        .startup_timeout
+                        .min(Duration::from_millis(ctx.timeout_ms.max(1_000)));
+                    let temp_dir = ctx.env.get(BROWSER_TEMP_DIR_ENV).map(PathBuf::from);
+                    let version =
+                        resolve_browser_version(&ctx.env, startup_timeout, temp_dir, cancel)
+                            .await
+                            .map_err(|err| match err {
+                                WebDriverError::Cancelled => DriverFactoryError::Cancelled,
+                                WebDriverError::InvalidChromiumPath { .. } => {
+                                    DriverFactoryError::UnsupportedOrConfig(err.to_string())
+                                }
+                                other => DriverFactoryError::Runtime(other.to_string()),
+                            })?;
                     Ok(Some(format!("chromium-{version}{suffix}")))
                 }
                 other => Err(DriverFactoryError::UnsupportedOrConfig(format!(

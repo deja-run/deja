@@ -302,7 +302,7 @@ Besides `text`, `id`, `index`, the states (`enabled`, `checked`, `focused`, `sel
 
 | Key | Meaning |
 | --- | --- |
-| `css` | A CSS selector for elements of the page. Inside a shadow root it only sees that root, so it cannot reach across its border. It also finds elements without a text or a role, and those with `aria-hidden`. iOS and Android apps have no DOM: the step fails there with `unsupported_capability`. |
+| `css` | A CSS selector for elements of the page. Inside a shadow root it only sees that root, so it cannot reach across its border. It also finds `<html>`, elements without a text or a role, and those with `aria-hidden`. Selectors without `css` do not find these. iOS and Android apps have no DOM: the step fails there with `unsupported_capability`. |
 | `width`, `height` | The size of the element as a whole number: points on iOS, pixels on Android, CSS pixels on Web. `tolerance` is how far it may be off (default `0`, after rounding). |
 | `traits` | Names separated by commas or spaces. The element must have all of them. An unknown name is an error. |
 
@@ -588,8 +588,9 @@ that a flow opens. It does not stop a page from loading or linking to other serv
 also set `DEJA_DEVICE_PROFILE` and `DEJA_ALLOW_REMOTE_URL=1`.
 
 **Browser.** Déjà uses the first Chromium or Chrome that it finds on `PATH` or in the usual places. If that one does
-not start, it tries the next one and prints a warning. The runtime in the report then still has the version of the
-first one. Set `DEJA_CHROME` to choose a browser; Déjà then uses no other.
+not start, it tries the next one and prints a warning. If browsers of different versions are installed, Déjà starts
+one briefly before the run to find out which one works, so that the runtime in the report is right. Set `DEJA_CHROME`
+to choose a browser; Déjà then uses no other and skips this check.
 
 ### Build the iOS runner ahead of time
 
