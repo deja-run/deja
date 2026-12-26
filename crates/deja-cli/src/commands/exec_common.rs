@@ -637,6 +637,13 @@ pub fn checkpoint_settings_for(
         );
         return None;
     }
+    // The app can have changed its URL without a request, so the cassette may not have that page.
+    if config.platform == "web" && config.net.as_ref().is_some_and(|net| net.is_replay) {
+        deps.output.writeln_stderr(
+            "deja note: checkpoints are off, because on Web they load the saved page by its URL, which this cassette may not have",
+        );
+        return None;
+    }
     let dir = checkpoints_dir(deps).ok()?;
     let limits = checkpoint_limits(deps).unwrap_or_else(|err| {
         deps.output
@@ -1739,7 +1746,8 @@ mod tests {
             (NET_PROXY_URL_ENV.to_string(), "http://stale".to_string()),
             (NET_CA_SPKI_ENV.to_string(), "stale".to_string()),
         ]);
-        deps.output = crate::output::OutputSink::captured().0;
+        let (output, printed) = crate::output::OutputSink::captured();
+        deps.output = output;
         let config = load_config(&LoadConfigOptions {
             cwd: &dir,
             explicit_config: None,
@@ -1755,6 +1763,7 @@ mod tests {
                 proxy_url: format!("http://127.0.0.1:{port}"),
                 signature: signature.to_string(),
                 allows_checkpoints,
+                is_replay: signature.starts_with("replay:"),
                 ca: None,
                 failure: None,
             })));
@@ -1776,6 +1785,16 @@ mod tests {
         assert_eq!(first.execution, second.execution);
         assert_eq!(first.volatile_env["HTTP_PROXY"], "http://127.0.0.1:1");
         assert!(settings(&with_net(1, "live", false)).is_none());
+
+        // A browser would ask the cassette for the page of the checkpoint.
+        for (signature, is_on) in [("replay:aa", false), ("live", true)] {
+            let mut web = with_net(1, signature, true);
+            web.platform = "web".to_string();
+            printed.lock().unwrap().stderr.clear();
+            assert_eq!(settings(&web).is_some(), is_on);
+            let note = "checkpoints are off, because on Web";
+            assert_eq!(printed.lock().unwrap().stderr.contains(note), !is_on);
+        }
 
         let mut calm = config.clone();
         calm.disable_animations = !config.disable_animations;

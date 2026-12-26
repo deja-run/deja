@@ -6,6 +6,14 @@
 //! - `launchApp: {clearState: true, clearKeychain: true}` followed by `runFlow: <file>`, or
 //! - `runFlow: <file>` whose own first step is that clean launch.
 //!
+//! On Android and Web, `clearState` alone is a clean launch, because it also deletes the credentials
+//! of the app; see [`clear_state_covers_credentials`].
+//!
+//! The `onFlowStart` steps of the flow run first, so with them the clean launch has to be the first of
+//! those, and the prefix is all of them. If the clean launch is the only one, the prefix also has the
+//! `runFlow: <file>` that the flow starts with. All of these steps, and all flows that they run, must
+//! be unconditional; see [`find_conditional_step`].
+//!
 //! The first qualifying run replays the prefix, stops the app, snapshots its persistent state,
 //! relaunches it with the same `launchApp` options (without `clearState`), and keeps the
 //! snapshot only when the relaunched screen matches the screen the prefix ended on. Later runs
@@ -38,7 +46,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::driver::{UiHierarchy, UiNode};
-use crate::parser::{Condition, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget};
+use crate::parser::{
+    Condition, FlowHeader, FlowStep, LaunchAppStep, ParsedFlow, RunFlowStep, RunFlowTarget,
+};
 use crate::template::has_expression;
 
 /// Opt-in checkpoint configuration supplied by the composition root.
@@ -116,7 +126,8 @@ pub(crate) enum AttemptMode {
     Off,
 }
 
-/// Why an attempt stopped before any step of the flow ran, so that a cold replay repeats nothing.
+/// Why an attempt stopped before any step of the flow ran, so that a cold replay repeats nothing. It
+/// follows after all of these but [`Self::DeviceChanged`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttemptAbort {
     /// The restored app did not land on the recorded screen.
@@ -127,6 +138,9 @@ pub(crate) enum AttemptAbort {
     OutOfTime,
     /// The screen could not be read to verify; replay cold and keep the checkpoint.
     Inconclusive,
+    /// The restore failed because the device is no longer in the state that the run was planned for. The
+    /// run fails, since a cold replay could change the data of another user.
+    DeviceChanged(String),
 }
 
 impl AttemptAbort {
@@ -140,7 +154,7 @@ impl AttemptAbort {
             Self::VerifyMismatch => {
                 "the restored app did not land on the recorded screen".to_string()
             }
-            Self::RestoreRelaunchFailed(reason) => reason,
+            Self::RestoreRelaunchFailed(reason) | Self::DeviceChanged(reason) => reason,
             Self::OutOfTime => "checkpoint work ran into the flow timeout".to_string(),
             Self::Inconclusive => {
                 "the screen could not be read to verify the checkpoint".to_string()
@@ -157,7 +171,8 @@ pub(crate) struct AttemptInfo {
     pub reason: Option<String>,
     /// The attempt removed the checkpoint and went on cold.
     pub invalidated: bool,
-    /// Set only while no step of the flow has run. The caller then discards the attempt.
+    /// Set only while no step of the flow has run. The caller then discards the attempt,
+    /// or fails the run for [`AttemptAbort::DeviceChanged`].
     pub abort: Option<AttemptAbort>,
     /// See [`Self::used_checkpoint`].
     pub verified: bool,
@@ -185,7 +200,7 @@ pub(crate) enum ActivePhase {
     Create { relaunch_steps: Vec<FlowStep> },
 }
 
-/// Checkpoint work scheduled to run right after root step `after_root_step`.
+/// Checkpoint work scheduled to run right after step `after_root_step` of the steps that the attempt runs.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveCheckpoint {
     pub key: String,
@@ -200,66 +215,110 @@ pub(crate) struct ActiveCheckpoint {
 /// Structural match of a qualifying prefix, before keys and app ids are resolved.
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixShape<'a> {
-    /// Number of root steps the prefix spans (`1` or `2`).
-    pub prefix_len: usize,
+    /// The `onFlowStart` steps of the flow. All of them belong to the prefix.
+    pub hooks: &'a [FlowStep],
+    /// The main steps that belong to the prefix, at most two.
+    pub main: &'a [FlowStep],
     /// The clean `launchApp` step.
     pub launch: &'a LaunchAppStep,
-    /// The root `runFlow` step and its static file path.
-    pub run_flow: &'a RunFlowStep,
-    pub file: &'a str,
-    /// `true` when the clean launch is the subflow's first step rather than a root step.
-    pub launch_in_subflow: bool,
+    /// The root step that runs the subflow whose first step is the clean launch. `None` when the clean
+    /// launch is a root step itself.
+    pub launch_run_flow: Option<&'a RunFlowStep>,
+}
+
+impl PrefixShape<'_> {
+    /// Number of steps, of `onFlowStart` and the main steps together.
+    pub fn len(&self) -> usize {
+        self.hooks.len() + self.main.len()
+    }
+}
+
+/// Whether `clearState` on `platform` also deletes the credentials of the app, so that a clean launch
+/// does not have to clear a keychain. Android deletes the Keystore keys of an app with its data, and
+/// everything that a web app keeps is in its browser context. On any other platform a clean launch must
+/// also set `clearKeychain`.
+pub(crate) fn clear_state_covers_credentials(platform: &str) -> bool {
+    matches!(platform, "android" | "web")
+}
+
+fn static_file(target: &RunFlowTarget) -> Option<&str> {
+    match target {
+        RunFlowTarget::File(path) if !path.contains('$') && !path.contains('{') => Some(path),
+        _ => None,
+    }
 }
 
 fn plain_file_run_flow(step: &FlowStep) -> Option<(&RunFlowStep, &str)> {
     match step {
-        FlowStep::RunFlow(rf) if rf.when.is_none() && !rf.optional => match &rf.target {
-            RunFlowTarget::File(path) if !path.contains('$') && !path.contains('{') => {
-                Some((rf, path.as_str()))
-            }
-            _ => None,
-        },
+        FlowStep::RunFlow(rf) if rf.when.is_none() && !rf.optional => {
+            static_file(&rf.target).map(|path| (rf, path))
+        }
         _ => None,
     }
 }
 
-fn clean_launch(step: &FlowStep) -> Option<&LaunchAppStep> {
+fn clean_launch<'a>(step: &'a FlowStep, platform: &str) -> Option<&'a LaunchAppStep> {
     match step {
-        // The clean launch must also clear the keychain. Snapshots do not include the
+        // Where there is a keychain, the clean launch must also clear it. Snapshots do not include the
         // simulator-wide keychain, so every relaunch on saved state clears it first; requiring
         // `clearKeychain` means checkpoints only ever do a reset the flow itself performs, and a
         // session left by another run can never stand in for the saved one.
-        FlowStep::LaunchApp(launch) if launch.clear_state && launch.clear_keychain => Some(launch),
+        FlowStep::LaunchApp(launch)
+            if launch.clear_state
+                && (launch.clear_keychain || clear_state_covers_credentials(platform)) =>
+        {
+            Some(launch)
+        }
         _ => None,
     }
 }
 
-/// Matches the root-level shape. For the subflow shape, `load_subflow` parses the referenced
-/// file; it is only called when the root starts with a plain `runFlow` file step.
+/// The subflow that [`match_prefix`] needs: the file that the first step of `root` runs, if it is a plain
+/// `runFlow` file step.
+pub(crate) fn launch_subflow_path(root: &ParsedFlow) -> Option<&str> {
+    let first = root.header.on_flow_start.first().or(root.steps.first())?;
+    plain_file_run_flow(first).map(|(_, path)| path)
+}
+
+/// Matches the shape of the root flow. `subflow` is the parsed file of [`launch_subflow_path`].
 pub(crate) fn match_prefix<'a>(
     root: &'a ParsedFlow,
     subflow: Option<&'a ParsedFlow>,
+    platform: &str,
 ) -> Result<PrefixShape<'a>, &'static str> {
-    if !root.header.on_flow_start.is_empty() {
-        return Err("the flow has onFlowStart hooks");
+    let hooks = root.header.on_flow_start.as_slice();
+    if find_conditional_step(hooks) {
+        return Err("onFlowStart has optional or conditional steps");
     }
-    let first = root.steps.first().ok_or("the flow has no steps")?;
-    if let Some(launch) = clean_launch(first) {
-        let (run_flow, file) = root
-            .steps
-            .get(1)
-            .and_then(plain_file_run_flow)
-            .ok_or("the clean launch is not followed by a plain runFlow file step")?;
+    let first = hooks
+        .first()
+        .or(root.steps.first())
+        .ok_or("the flow has no steps")?;
+    if let Some(launch) = clean_launch(first, platform) {
+        // Saving the state right after the launch would skip nothing, so a step has to follow. More
+        // `onFlowStart` steps are enough, and flows that share them can then share the checkpoint.
+        let main_len = if hooks.len() > 1 {
+            0
+        } else {
+            let next = 1 - hooks.len();
+            root.steps
+                .get(next)
+                .and_then(plain_file_run_flow)
+                .ok_or("the clean launch is not followed by a plain runFlow file step")?;
+            next + 1
+        };
         return Ok(PrefixShape {
-            prefix_len: 2,
+            hooks,
+            main: &root.steps[..main_len],
             launch,
-            run_flow,
-            file,
-            launch_in_subflow: false,
+            launch_run_flow: None,
         });
     }
-    let (run_flow, file) = plain_file_run_flow(first)
-        .ok_or("the flow does not start with a clean launch or a plain runFlow file step")?;
+    let (run_flow, _) = plain_file_run_flow(first).ok_or(if hooks.is_empty() {
+        "the flow does not start with a clean launch or a plain runFlow file step"
+    } else {
+        "onFlowStart does not start with a clean launch or a plain runFlow file step"
+    })?;
     let sub = subflow.ok_or("the subflow could not be loaded")?;
     if !sub.header.on_flow_start.is_empty() || !sub.header.on_flow_complete.is_empty() {
         return Err("the subflow has onFlowStart or onFlowComplete hooks");
@@ -267,21 +326,80 @@ pub(crate) fn match_prefix<'a>(
     let launch = sub
         .steps
         .first()
-        .and_then(clean_launch)
+        .and_then(|step| clean_launch(step, platform))
         .ok_or("the subflow does not start with launchApp clearState")?;
     Ok(PrefixShape {
-        prefix_len: 1,
+        hooks,
+        main: &root.steps[..usize::from(hooks.is_empty())],
         launch,
-        run_flow,
-        file,
-        launch_in_subflow: true,
+        launch_run_flow: Some(run_flow),
     })
+}
+
+/// Whether one of `steps`, or of the steps in their inline commands, may be skipped, may fail without
+/// failing the flow, or runs as often as the app needs it. What such a step did can differ on every run,
+/// and a restored checkpoint would hide that. Files that the steps run are not read.
+pub(crate) fn find_conditional_step(steps: &[FlowStep]) -> bool {
+    let in_target = |target: &RunFlowTarget| match target {
+        RunFlowTarget::Commands(commands) => find_conditional_step(commands),
+        RunFlowTarget::File(_) => false,
+    };
+    steps.iter().any(|step| {
+        step.is_optional()
+            || match step {
+                FlowStep::TapOn(s) | FlowStep::LongPressOn(s) | FlowStep::DoubleTapOn(s) => {
+                    s.selector.optional
+                }
+                FlowStep::AssertVisible(s) => s.selector.optional,
+                FlowStep::AssertNotVisible(s) => s.selector.optional,
+                FlowStep::Swipe(s) => s.from.as_ref().is_some_and(|from| from.optional),
+                FlowStep::ExtendedWaitUntil(s) => [&s.visible, &s.not_visible]
+                    .into_iter()
+                    .flatten()
+                    .any(|selector| selector.optional),
+                FlowStep::RunScript(s) => s.when.is_some(),
+                FlowStep::RunFlow(s) => s.optional || s.when.is_some() || in_target(&s.target),
+                FlowStep::Repeat(s) => s.while_cond.is_some() || find_conditional_step(&s.commands),
+                FlowStep::Retry(_) => true,
+                _ => false,
+            }
+    })
+}
+
+/// Adds the files that `steps` run, also from inline commands, relative to the file of the steps. Fails
+/// for a path that is only known when the step runs.
+pub(crate) fn collect_subflow_paths<'a>(
+    steps: &'a [FlowStep],
+    paths: &mut BTreeSet<&'a str>,
+) -> Result<(), &'static str> {
+    for step in steps {
+        let target = match step {
+            FlowStep::RunFlow(step) => &step.target,
+            FlowStep::Retry(step) => &step.target,
+            FlowStep::Repeat(step) => {
+                collect_subflow_paths(&step.commands, paths)?;
+                continue;
+            }
+            _ => continue,
+        };
+        if let RunFlowTarget::Commands(commands) = target {
+            collect_subflow_paths(commands, paths)?;
+        } else {
+            paths.insert(static_file(target).ok_or("the prefix runs a file with a variable path")?);
+        }
+    }
+    Ok(())
+}
+
+/// The app id, or for Web the URL, that the header of a flow gives to its steps.
+pub(crate) fn header_target(header: &FlowHeader) -> Option<&String> {
+    header.app_id.as_ref().or(header.url.as_ref())
 }
 
 /// Steps that relaunch the app on restored state with the prefix's own launch options.
 ///
 /// For the subflow shape, the launch runs in the same scope it has during a cold replay: the
-/// root `runFlow.env` frame, then the subflow header `env`, with the subflow header `appId`.
+/// root `runFlow.env` frame, then the subflow header `env`, with the subflow header `appId` or `url`.
 pub(crate) fn relaunch_steps(
     shape: &PrefixShape<'_>,
     subflow: Option<&ParsedFlow>,
@@ -290,12 +408,12 @@ pub(crate) fn relaunch_steps(
     // The executor clears the keychain itself right before this relaunch.
     launch.clear_state = false;
     launch.clear_keychain = false;
-    if !shape.launch_in_subflow {
+    let Some(run_flow) = shape.launch_run_flow else {
         return vec![FlowStep::LaunchApp(launch)];
-    }
+    };
     let header = subflow.map(|s| &s.header);
     if launch.app_id.is_none() {
-        launch.app_id = header.and_then(|h| h.app_id.clone());
+        launch.app_id = header.and_then(header_target).cloned();
     }
     let inner = FlowStep::RunFlow(RunFlowStep {
         target: RunFlowTarget::Commands(vec![FlowStep::LaunchApp(launch)]),
@@ -306,7 +424,7 @@ pub(crate) fn relaunch_steps(
     });
     vec![FlowStep::RunFlow(RunFlowStep {
         target: RunFlowTarget::Commands(vec![inner]),
-        env: shape.run_flow.env.clone(),
+        env: run_flow.env.clone(),
         when: None,
         optional: false,
         label: None,
@@ -324,7 +442,7 @@ pub(crate) struct PrefixAudit {
     pub keychain_clears: usize,
     /// A hit would skip the screenshots and their artifacts.
     pub screenshots: bool,
-    /// `addMedia` changes the simulator-wide media library, which snapshots do not include.
+    /// `addMedia` changes the device-wide media library, which snapshots do not include.
     pub adds_media: bool,
     /// Scripts keep state in `output`, and expressions can give another value on every run.
     pub scripts: bool,
@@ -409,7 +527,7 @@ impl PrefixAudit {
         } else if self.screenshots {
             Some("the prefix takes screenshots, which every run must produce")
         } else if self.adds_media {
-            Some("the prefix adds media to the simulator, which checkpoints do not save")
+            Some("the prefix adds media to the device, which checkpoints do not save")
         } else if self.scripts {
             Some("the prefix runs JavaScript, which can do something else on every run")
         } else if self.other_state {
@@ -437,8 +555,10 @@ pub(crate) struct KeyInputs<'a> {
     pub salt: &'a str,
     pub scope: &'a str,
     pub app_id: &'a str,
+    /// The `onFlowStart` steps of the prefix.
+    pub hook_steps: &'a [FlowStep],
     pub prefix_steps: &'a [FlowStep],
-    /// Workspace-relative `/` path to sha256 of every file the prefix subflow references.
+    /// Workspace-relative `/` path to sha256 of every file the prefix references.
     pub files: &'a BTreeMap<String, String>,
     pub env: &'a BTreeMap<String, String>,
     /// See [`CheckpointSettings::execution`].
@@ -449,8 +569,11 @@ pub(crate) struct KeyInputs<'a> {
 
 /// Deterministic 64-hex checkpoint key. Environment values are hashed, never stored.
 pub(crate) fn checkpoint_key(inputs: &KeyInputs<'_>) -> Result<String, String> {
-    let steps = serde_json::to_string(inputs.prefix_steps)
-        .map_err(|err| format!("cannot serialize prefix steps: {err}"))?;
+    let serialize = |steps: &[FlowStep]| {
+        serde_json::to_string(steps).map_err(|err| format!("cannot serialize prefix steps: {err}"))
+    };
+    let steps = serialize(inputs.prefix_steps)?;
+    let hook_steps = serialize(inputs.hook_steps)?;
     let mut hasher = Sha256::new();
     let mut field = |name: &str, value: &str| {
         hasher.update(name.as_bytes());
@@ -463,6 +586,9 @@ pub(crate) fn checkpoint_key(inputs: &KeyInputs<'_>) -> Result<String, String> {
     field("scope", inputs.scope);
     field("app", inputs.app_id);
     field("steps", &steps);
+    if !inputs.hook_steps.is_empty() {
+        field("onFlowStart", &hook_steps);
+    }
     for (path, sha) in inputs.files {
         field("file", path);
         field("sha", sha);
@@ -729,6 +855,10 @@ fn normalize_rel(path: &Path) -> Option<String> {
 pub(crate) struct Manifest {
     pub version: u32,
     pub status: ManifestStatus,
+    /// Absent in entries from when only iOS had checkpoints.
+    #[serde(default = "legacy_platform")]
+    pub platform: String,
+    /// Only for display; see [`display_app_id`].
     pub app_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_hash: Option<String>,
@@ -744,6 +874,22 @@ pub(crate) enum ManifestStatus {
     Ready,
     /// This key cannot be checkpointed (relaunch lands elsewhere, or snapshot failed); replay cold.
     Unverifiable,
+}
+
+fn legacy_platform() -> String {
+    "ios".to_string()
+}
+
+/// `app_id` without anything that can be a secret. The app of a Web flow is a URL, whose user info, path,
+/// query and fragment can have a token, so only its scheme and host are left. Other ids have none of these.
+pub(crate) fn display_app_id(app_id: &str) -> String {
+    let (scheme, rest) = match app_id.find("://") {
+        Some(at) => app_id.split_at(at + 3),
+        None => ("", app_id),
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    format!("{scheme}{host}")
 }
 
 const MANIFEST_VERSION: u32 = 1;
@@ -847,7 +993,7 @@ impl CheckpointStore {
     pub fn commit(&self, key: &str, staging: &Path, manifest: &Manifest) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(manifest)
             .map_err(|err| format!("cannot encode manifest: {err}"))?;
-        fs::write(staging.join(MANIFEST_FILE), bytes)
+        write_private_file(&staging.join(MANIFEST_FILE), &bytes)
             .map_err(|err| format!("cannot write manifest: {err}"))?;
         if fs::rename(staging, self.entry(key)).is_ok() {
             return Ok(());
@@ -866,14 +1012,15 @@ impl CheckpointStore {
     }
 
     /// Records that `key` cannot be checkpointed, so later runs replay cold without retrying.
-    pub fn mark_unverifiable(&self, key: &str, app_id: &str, reason: &str) {
+    pub fn mark_unverifiable(&self, key: &str, platform: &str, app_id: &str, reason: &str) {
         let Ok(staging) = self.staging(key) else {
             return;
         };
         let manifest = Manifest {
             version: MANIFEST_VERSION,
             status: ManifestStatus::Unverifiable,
-            app_id: app_id.to_string(),
+            platform: platform.to_string(),
+            app_id: display_app_id(app_id),
             screen_hash: None,
             reason: Some(reason.to_string()),
             created_at_ms: now_ms(),
@@ -922,6 +1069,9 @@ pub enum CheckpointEntryStatus {
 pub struct CheckpointEntry {
     pub key: String,
     pub status: CheckpointEntryStatus,
+    /// `ios`, `android` or `web`. Unknown for a damaged entry, like the app id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     pub size_bytes: u64,
@@ -944,6 +1094,8 @@ pub enum PruneScope {
 pub struct PruneReport {
     /// Keys of the removed entries.
     pub removed: Vec<String>,
+    /// The removed entries, in the order of `removed`.
+    pub removed_entries: Vec<CheckpointEntry>,
     /// Number of removed leftovers of interrupted runs.
     pub removed_leftovers: usize,
     pub freed_bytes: u64,
@@ -1045,7 +1197,9 @@ fn describe_entry(
             .as_ref()
             .map_or_else(|| epoch_ms(modified), |m| m.created_at_ms),
         last_used_at_ms: epoch_ms(last_used),
-        app_id: manifest.map(|m| m.app_id),
+        platform: manifest.as_ref().map(|m| m.platform.clone()),
+        // Older entries have the whole URL.
+        app_id: manifest.map(|m| display_app_id(&m.app_id)),
         key,
         status,
     }
@@ -1130,7 +1284,8 @@ fn prune_store(
             match removed.and_then(|()| remove_no_follow(&trash)) {
                 Ok(()) => {
                     report.freed_bytes = report.freed_bytes.saturating_add(entry.size_bytes);
-                    report.removed.push(entry.key);
+                    report.removed.push(entry.key.clone());
+                    report.removed_entries.push(entry);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => report.failed += 1,
@@ -1151,6 +1306,19 @@ fn private_dir_builder() -> fs::DirBuilder {
         builder.mode(0o700);
     }
     builder
+}
+
+/// Writes a new file that only its owner can read, whatever the directory allows.
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
@@ -1186,11 +1354,12 @@ fn ensure_owner_only(_dir: &Path, _meta: &fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn ready_manifest(app_id: &str, screen_hash: &str) -> Manifest {
+pub(crate) fn ready_manifest(platform: &str, app_id: &str, screen_hash: &str) -> Manifest {
     Manifest {
         version: MANIFEST_VERSION,
         status: ManifestStatus::Ready,
-        app_id: app_id.to_string(),
+        platform: platform.to_string(),
+        app_id: display_app_id(app_id),
         screen_hash: Some(screen_hash.to_string()),
         reason: None,
         created_at_ms: now_ms(),
@@ -1229,10 +1398,10 @@ mod tests {
         let root = parse(
             "appId: a.b\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- tapOn: Go\n",
         );
-        let shape = match_prefix(&root, None).expect("match");
-        assert_eq!(shape.prefix_len, 2);
-        assert_eq!(shape.file, "login.yaml");
-        assert!(!shape.launch_in_subflow);
+        let shape = match_prefix(&root, None, "ios").expect("match");
+        assert_eq!((shape.hooks.len(), shape.main.len()), (0, 2));
+        assert_eq!(launch_subflow_path(&root), None);
+        assert!(shape.launch_run_flow.is_none());
         let relaunch = relaunch_steps(&shape, None);
         match &relaunch[..] {
             [FlowStep::LaunchApp(l)] => assert!(!l.clear_state),
@@ -1248,9 +1417,10 @@ mod tests {
         let sub = parse(
             "appId: c.d\nenv:\n  PASS: x\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n    arguments:\n      flag: on\n- tapOn: Sign in\n",
         );
-        let shape = match_prefix(&root, Some(&sub)).expect("match");
-        assert_eq!(shape.prefix_len, 1);
-        assert!(shape.launch_in_subflow);
+        let shape = match_prefix(&root, Some(&sub), "ios").expect("match");
+        assert_eq!((shape.hooks.len(), shape.main.len()), (0, 1));
+        assert_eq!(launch_subflow_path(&root), Some("login.yaml"));
+        assert!(shape.launch_run_flow.is_some());
         let relaunch = relaunch_steps(&shape, Some(&sub));
         let FlowStep::RunFlow(outer) = &relaunch[0] else {
             panic!("outer runFlow expected");
@@ -1285,13 +1455,13 @@ mod tests {
             "appId: a\nonFlowStart:\n  - tapOn: X\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: l.yaml\n",
         ] {
             assert!(
-                match_prefix(&parse(yaml), None).is_err(),
+                match_prefix(&parse(yaml), None, "ios").is_err(),
                 "should reject: {yaml}"
             );
         }
         let root = parse("appId: a\n---\n- runFlow: l.yaml\n");
         let sub = parse("appId: a\n---\n- tapOn: X\n");
-        assert!(match_prefix(&root, Some(&sub)).is_err());
+        assert!(match_prefix(&root, Some(&sub), "ios").is_err());
     }
 
     #[test]
@@ -1345,6 +1515,7 @@ mod tests {
             salt: "s",
             scope: "ios:u:r",
             app_id: "a",
+            hook_steps: &[],
             prefix_steps: &steps,
             files: &files,
             env: &env,
@@ -1369,6 +1540,19 @@ mod tests {
                 ..base
             },
             KeyInputs {
+                hook_steps: &steps,
+                ..base
+            },
+            KeyInputs {
+                hook_steps: &other_steps,
+                ..base
+            },
+            KeyInputs {
+                hook_steps: &steps,
+                prefix_steps: &[],
+                ..base
+            },
+            KeyInputs {
                 files: &other_files,
                 ..base
             },
@@ -1385,9 +1569,12 @@ mod tests {
                 ..base
             },
         ];
-        for v in &variants {
-            assert_ne!(checkpoint_key(v).expect("key"), k);
-        }
+        let keys: BTreeSet<String> = variants
+            .iter()
+            .map(|v| checkpoint_key(v).expect("key"))
+            .collect();
+        assert_eq!(keys.len(), variants.len(), "every input counts on its own");
+        assert!(!keys.contains(&k));
 
         // A new proxy port on every run must not change the key, but the user's own value must.
         let with_env = |env: &BTreeMap<String, String>, volatile: &BTreeMap<String, String>| {
@@ -1416,6 +1603,7 @@ mod tests {
                 salt: "s",
                 scope: "ios:u:r",
                 app_id: "a",
+                hook_steps: &[],
                 prefix_steps: steps,
                 files: &empty,
                 env: &empty,
@@ -1597,7 +1785,7 @@ mod tests {
         let staging = store.staging("k1").expect("staging");
         fs::create_dir(staging.join(STATE_DIR)).expect("state");
         store
-            .commit("k1", &staging, &ready_manifest("a", "h1"))
+            .commit("k1", &staging, &ready_manifest("ios", "a", "h1"))
             .expect("commit");
         match store.lookup("k1") {
             Lookup::Ready { screen_hash, .. } => assert_eq!(screen_hash, "h1"),
@@ -1607,7 +1795,7 @@ mod tests {
         let staging2 = store.staging("k1").expect("staging2");
         fs::create_dir(staging2.join(STATE_DIR)).expect("state2");
         store
-            .commit("k1", &staging2, &ready_manifest("a", "h2"))
+            .commit("k1", &staging2, &ready_manifest("ios", "a", "h2"))
             .expect("commit2");
         assert!(!staging2.exists());
         assert!(store.invalidate("k1"));
@@ -1619,11 +1807,11 @@ mod tests {
         let staging3 = store.staging("k3").expect("staging3");
         fs::create_dir(staging3.join(STATE_DIR)).expect("state3");
         store
-            .commit("k3", &staging3, &ready_manifest("a", "h3"))
+            .commit("k3", &staging3, &ready_manifest("ios", "a", "h3"))
             .expect("commit over corrupt entry");
         assert!(matches!(store.lookup("k3"), Lookup::Ready { .. }));
         assert!(store.invalidate("k3"));
-        store.mark_unverifiable("k2", "a", "relaunch differs");
+        store.mark_unverifiable("k2", "web", "a", "relaunch differs");
         assert_eq!(store.lookup("k2"), Lookup::Unverifiable);
         let leftovers: Vec<_> = fs::read_dir(&tmp)
             .expect("read")
@@ -1732,7 +1920,7 @@ mod tests {
             fs::create_dir(staging.join(STATE_DIR)).expect("state");
             fs::write(staging.join(STATE_DIR).join("db"), vec![0; size]).expect("db");
             self.store
-                .commit(key, &staging, &ready_manifest("a.b", "hash"))
+                .commit(key, &staging, &ready_manifest("ios", "a.b", "hash"))
                 .expect("commit");
             set_age(&self.dir().join(key).join(MANIFEST_FILE), age);
         }

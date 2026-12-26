@@ -50,7 +50,7 @@ The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Androi
 | `completions <shell>` | Print a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell` to stdout, for example `deja completions fish > ~/.config/fish/completions/deja.fish`. |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
-`-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--store <id>` keeps this run's history in its own store (see
+`-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints). `--store <id>` keeps this run's history in its own store (see
 [One store per device](#one-store-per-device)). `--flow` is valid only with `remember`. `--junit <file>` (`run`,
 `remember`) and `--summary` (those two and `inspect`) are described in
 [JUnit and summary output](#junit-and-summary-output-for-ci-hosts). Goals may contain multiple words; quote them
@@ -198,7 +198,7 @@ its repair is remembered with the flow's path as the goal.
 | `--shard <k/n>` | Run part `k` of `n`, for splitting one suite over CI jobs. The parts never overlap and together cover the suite. A part with no flows passes. |
 | `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
-| `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
+| `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--heal`, `--apply-heal` | Repair flows whose elements were renamed or moved, and with `--apply-heal` also write the repairs. See [Repair a flow](#repair-a-flow-deja-heal). |
 | `--record-net`, `--replay-net`, `--net-fault`, `--offline` | See [Network record, replay and faults](#network-record-replay-and-faults). Also for `deja run`. |
 | `--timeout <s>`, `--step-timeout <s>` | Seconds for one attempt at a flow, and for a step that sets no timeout of its own. |
@@ -1163,16 +1163,16 @@ remembers nothing and exits `3`.
 - **Use a test account.** Exploring taps real buttons in the app.
 - Read the flow before you commit it. A passing flow proves that it works, not that it checks what you meant.
 
-### App-state checkpoints (iOS, opt-in)
+### App-state checkpoints
 
 `deja run --checkpoints` (or `DEJA_CHECKPOINTS=1`) lets flows that share an expensive start, such as
-signing in, skip replaying it. It is off by default. A flow qualifies when it starts from a clean launch
-that clears both app state and the keychain, and then runs one subflow file, in either shape:
+signing in, skip replaying it. It is off by default and works on iOS simulators, Android and Web. A flow
+qualifies when it starts from a clean launch and then runs one subflow file, in either shape:
 
 ```yaml
 - launchApp:
     clearState: true
-    clearKeychain: true
+    clearKeychain: true    # only needed on iOS
 - runFlow: login.yaml      # the shared prefix
 - tapOn: Checkout          # the rest of the flow
 ```
@@ -1182,19 +1182,52 @@ that clears both app state and the keychain, and then runs one subflow file, in 
 - tapOn: Checkout
 ```
 
-The first qualifying run replays the prefix, stops the app, saves its data and App Group containers
-with APFS copy-on-write into `$DEJA_HOME/checkpoints`, relaunches the app with the prefix's own
-`launchApp` options (without `clearState`), and keeps the checkpoint only when the relaunched screen
+On Android and Web, `clearState` alone is a clean launch, because it also deletes saved logins.
+
+`onFlowStart` steps run first, so in a flow that has them, the clean launch must be the first of them
+(or the first step of the file that they start with). The prefix is then all of `onFlowStart`:
+
+```yaml
+appId: com.example.shop
+onFlowStart:
+  - runFlow: login.yaml    # starts with a clean launch
+  - tapOn: Skip tour
+---
+- tapOn: Checkout          # the rest of the flow
+```
+
+If the clean launch is the only `onFlowStart` step, the prefix also includes the `runFlow: <file>` that the
+flow itself starts with.
+
+The first qualifying run replays the prefix, stops the app, saves its state into
+`$DEJA_HOME/checkpoints`, relaunches the app with the prefix's own `launchApp` options (without
+`clearState`), and keeps the checkpoint only when the relaunched screen
 matches the screen the prefix ended on. Later runs restore it and relaunch instead of replaying the
 prefix, and continue only when the screen matches again.
+
+| Platform | What is saved | What is not |
+| --- | --- | --- |
+| iOS simulator | Data and App Group containers, with APFS copy-on-write | The keychain |
+| Android | Private data of a debuggable app, read with `run-as` | `cache`, `code_cache`, `no_backup`, Keystore keys, accounts and granted permissions |
+| Web | Cookies, `localStorage` and `sessionStorage` of all visited origins, and the URL | The history of the tab |
+
+Some apps have data that a checkpoint cannot hold. Déjà notices the following before it touches the app. The
+run then goes on without a checkpoint, and says why:
+
+- Android: the build is not debuggable, the app has files in shared storage (`/sdcard/Android/data` or
+  `media`, except its cache), its data has sockets, or another user than the first one is active.
+- Web: an origin uses IndexedDB, Cache Storage, a service worker or its private file system, the page has a frame of
+  another site, the app opened another tab or window, or the prefix ends on a page that is not on this
+  computer.
 
 Déjà never silently runs a step of the flow twice. What happens after a failure depends on when it occurs:
 
 | Failure | Result | Checkpoint |
 | --- | --- | --- |
 | The restore fails, the restored app does not launch, or it shows another screen | One cold replay decides the result. No step of the flow had run yet. | Removed |
+| The restore fails and the device is not the same any more, such as with another active Android user | The run fails with `checkpoint` as the failing step. No step or hook of the flow runs. | Kept |
 | Before the first step, the keychain cannot be cleared, the screen cannot be read, or the time runs out | One cold replay, as above | Kept |
-| After the prefix, the screen never settles or the checkpoint directory cannot be written | The run goes on. The app was not touched yet. | Not saved |
+| After the prefix, the screen never settles, the app has data that cannot be saved, or the checkpoint directory cannot be written | The run goes on. The app was not touched yet. | Not saved |
 | After the prefix, the app was stopped to save it, but saving, relaunching or comparing the screen fails, or the time runs out | The run fails with `checkpoint` as the failing step. The prefix is not replayed. | Not saved |
 | A later step fails after a restore or a save | The run fails at once. No step is repeated. | Removed |
 
@@ -1206,26 +1239,38 @@ Déjà never silently runs a step of the flow twice. What happens after a failur
 
 More rules:
 
-- The key covers the engine version, platform, app id, build fingerprint, simulator and runtime, the
-  prefix steps with their launch permissions, every file the prefix subflow references, the run's
+- The key covers the engine version, platform, app id, build fingerprint, the device and its system (on Web,
+  the browser version), the prefix steps with their launch permissions, all `onFlowStart` steps, every file the prefix subflow references, the run's
   environment, and settings that change what the app shows: `disableAnimations`, `headless`, screen
   size, language and time zone (`LANG`, `LC_*`, `TZ`), `SIMCTL_CHILD_*` variables, and the network
   cassette, fault rules and, with `--https`, the CA. Any change replays cold. Environment values are hashed, never stored.
 - With `--record-net`, checkpoints are off, because the cassette would miss the skipped requests. With
   `--replay-net`, they are off when the cassette has different answers to the same request, because
-  skipped requests would shift them.
+  skipped requests would shift them. On Web, they are always off with `--replay-net`: a restore loads the saved
+  page by its URL, and the cassette may not have it.
 - `takeScreenshot` works as in a cold run.
-- Snapshots never include the keychain. Every relaunch on saved state (when creating and when
+- On iOS, snapshots never include the keychain. Every relaunch on saved state (when creating and when
   restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
   session left by another run can never stand in for the saved one. That is why the clean launch
   must set `clearKeychain: true`: checkpoints never reset a keychain the flow keeps. An app that
   keeps its session in the keychain lands on a different screen and is never checkpointed.
+- On Android, every restore starts with `pm clear`. If it fails later, the app is cleared again, so the cold
+  replay never starts with a part of the saved data. `pm clear` also deletes the Keystore keys of the app, so
+  an app that encrypts its session with them (such as with `EncryptedSharedPreferences`) lands on a different
+  screen and is never checkpointed.
+  Saving and restoring only work while the first Android user is active. For any other user, the flow runs
+  cold. If the user switches during a restore, the first one still gets all of their data back, and the run fails.
+- On Web, every restore uses a new browser context. Saved cookies that have expired by then cause a cold replay.
+  The history of the tab starts with the restored page, so a flow that can run `back` or `pressKey: Back` after
+  its prefix, also in a subflow or in `onFlowComplete`, always runs cold. A button of the app that goes back in
+  the history is not noticed.
 - `--verify`, `deja verify`, `deja heal` and `deja remember` always replay cold.
 - A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
   checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change
   outside it, such as a sign-in backend that broke after the checkpoint was saved; replay cold
   (without `--checkpoints`) when the prefix itself is under test.
-- Checkpoints are stored owner-only (`0700`), since they hold real app data such as sessions.
+- Checkpoints hold real app data such as session cookies and tokens. Only you can read them (directories
+  `0700`, Android archives and Web files `0600`), and Déjà never prints what is in them.
 - Verification compares everything selectors can read on elements with any selector-visible text
   (types, identifiers, labels, titles, values, placeholders, states, rounded frames, and nesting),
   ignoring only subtrees with no such text, and waits
@@ -1234,11 +1279,12 @@ More rules:
   type, state, index among siblings of the same type, and position in steps of 8 points.
 
 A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
-app more than once, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
+app more than once, launches, stops or clears another app, takes screenshots, adds media, runs JavaScript, or uses a clipboard, random input or
 device command, since a hit could not reproduce those.
 
-Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart` (their own or the workspace's), and a `runFlow` with `when`
-or `optional`.
+Not covered yet: `deja mcp`, `onFlowStart` of the workspace, `onFlowStart` steps that do not start with a clean
+launch, and a `runFlow` with `when` or `optional`. No `onFlowStart` step of the prefix, and no step of the files that
+they run, may be `optional`, have a condition, or be a `retry`.
 
 **In reports.** With checkpoints on, JSON run reports, each entry of `attempts`, and the goals of batch and suite
 reports have a `checkpoint` object. With several attempts, the one of the run is
@@ -1255,7 +1301,7 @@ that of the first failure that a checkpoint may have caused, or else that of the
 | `createFailed` | The prefix ran, but no checkpoint could be made, and the run failed |
 | `replayed` | The flow ran cold |
 | `ineligible` | The flow has no prefix that qualifies |
-| `unsupported` | The driver cannot save app states |
+| `unsupported` | The flow ran cold, because the state of this app cannot be saved. `reason` says why. |
 
 `invalidated` is only present when it is `true`: the run removed the checkpoint. If it could not, for example because
 the directory is read-only, the field is absent and `reason` says so after a failed run. `reason` is redacted. Human output
@@ -1275,13 +1321,15 @@ interrupted runs that are older than an hour. The checkpoint that was just saved
 | `DEJA_CHECKPOINTS_MAX_BYTES` | Size limit for all checkpoints together, in bytes. Default `536870912`. |
 
 ```sh
-deja checkpoints list                      # key, state, size, last use and app
+deja checkpoints list                      # key, state, platform, size, last use and app
 deja checkpoints prune                     # apply the limits now
 deja checkpoints prune --max-age-days 1    # with another age
 deja checkpoints prune --all               # remove everything
 ```
 
-All of them take `--json`. They only touch entries that Déjà made in that directory and never follow
+The platform is `ios`, `android` or `web`. `prune` also prints a line for each checkpoint that it removes. All of
+them take `--json`, with a `platform` for each entry. For Web, the app is only the origin of its URL
+(`http://127.0.0.1:4174`), since the rest can have a token. They only touch entries that Déjà made in that directory and never follow
 symbolic links. A run that loses its checkpoint to `prune --all` replays the flow in full.
 
 ### Network record, replay and faults
