@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use deja_flow::{
-    ScriptFormField, ScriptFormValue, ScriptHttpClient, ScriptHttpRequest, ScriptHttpResponse,
+    MAX_HTTP_REQUEST_BODY_BYTES, ScriptFormField, ScriptFormValue, ScriptHttpClient,
+    ScriptHttpRequest, ScriptHttpResponse,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::{Client, Method, StatusCode, Url};
@@ -186,6 +187,12 @@ fn encode_form(form: &[ScriptFormField]) -> Result<(HeaderValue, Vec<u8>), Strin
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    if body.len() > MAX_HTTP_REQUEST_BODY_BYTES {
+        return Err(format!(
+            "multipartForm is larger than {} MiB",
+            MAX_HTTP_REQUEST_BODY_BYTES / (1024 * 1024)
+        ));
+    }
     let content_type = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
         .map_err(|_| "the form is invalid".to_string())?;
     Ok((content_type, body))
@@ -444,6 +451,14 @@ mod tests {
         // Another secret, which a recording leaves out, does not change the rest.
         let other = encode_form(&form("two", b"x")).unwrap();
         assert_eq!(other.0, first.0);
+
+        // The texts and what is around the files count for the limit, too.
+        let limit = MAX_HTTP_REQUEST_BODY_BYTES;
+        let around = first.1.len() - 1;
+        let largest = encode_form(&form("one", &vec![b'x'; limit - around])).unwrap();
+        assert_eq!(largest.1.len(), limit);
+        let err = encode_form(&form("one", &vec![b'x'; limit - around + 1])).unwrap_err();
+        assert!(err.contains("larger than 32 MiB"), "{err}");
 
         // An old request in a file does not end the part.
         let nested = encode_form(&form("one", &first.1)).unwrap();

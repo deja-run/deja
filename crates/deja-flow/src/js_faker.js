@@ -38,7 +38,14 @@
       throw new RangeError('faker: expected numbers with min <= max');
     }
     const value = min + nextRandom() * (max - min);
-    return fractionDigits === undefined ? value : +value.toFixed(fractionDigits);
+    if (fractionDigits === undefined) return value;
+    const isInside = (number) => number >= min && number <= max;
+    const rounded = +value.toFixed(fractionDigits);
+    if (isInside(rounded)) return rounded;
+    // The next one inside. If the range is too small for one, the value stays as it is.
+    const step = (rounded < min ? 1 : -1) * 10 ** -fractionDigits;
+    const next = +(rounded + step).toFixed(fractionDigits);
+    return isInside(next) ? next : value;
   };
   const pick = (list) => list[floor(nextRandom() * list.length)];
   // A length is a number, `{min, max}`, or an object that has one of these as `length` or `count`.

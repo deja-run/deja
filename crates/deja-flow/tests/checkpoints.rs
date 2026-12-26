@@ -1640,6 +1640,43 @@ async fn deep_subflows_after_a_web_prefix_are_not_followed_to_the_end() {
     }
 }
 
+#[tokio::test]
+async fn a_web_subflow_that_was_checked_before_is_no_problem_at_the_depth_limit() {
+    let limit = deja_flow::MAX_FLOW_DEPTH;
+    // `level<limit>` is as deep as it gets, so what it runs is one too deep.
+    for (is_known, expected) in [
+        (true, CheckpointStatus::Created),
+        (false, CheckpointStatus::Ineligible),
+    ] {
+        let condition = "- runFlow:\n    when:\n      visible: Never there\n    file:";
+        let known = if is_known { "leaf" } else { "other" };
+        let branches = format!("{condition} {known}.yaml\n{condition} level1.yaml\n");
+        let root = root_with(&branches).replace("    clearKeychain: true\n", "");
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        let write = |name: &str, step: &str| {
+            let text = format!("appId: app.test\n---\n{step}");
+            fs::write(fx.ws.0.join(format!("{name}.yaml")), text).unwrap();
+        };
+        for name in ["leaf", "other"] {
+            write(name, "- assertVisible: Home\n");
+        }
+        for level in 1..=limit {
+            let next = if level == limit {
+                "leaf".to_string()
+            } else {
+                format!("level{}", level + 1)
+            };
+            write(
+                &format!("level{level}"),
+                &format!("- runFlow: {next}.yaml\n"),
+            );
+        }
+        let outcome = fx.run(&AppModel::on("web"), true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+    }
+}
+
 /// A hit would skip what the prefix does to the other app.
 #[tokio::test]
 async fn a_prefix_that_changes_another_app_is_ineligible() {

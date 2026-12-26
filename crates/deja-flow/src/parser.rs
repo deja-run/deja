@@ -407,8 +407,7 @@ impl ScreenshotThreshold {
             .filter(|percent| (0.0..=100.0).contains(percent))
             .ok_or_else(|| format!("`{name}` must be a number from 0 to 100"))?;
         Ok(match self {
-            // Without the noise of `100.0 - 99.9`, which is a bit less than 0.1.
-            Self::Match(_) => ((100.0 - percent) * 1e9).round() / 1e9,
+            Self::Match(_) => crate::visual_diff::remaining_percent(percent),
             Self::MaxDiff(_) => percent,
         })
     }

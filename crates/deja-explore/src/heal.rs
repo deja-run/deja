@@ -315,14 +315,16 @@ impl Run {
                 .is_some_and(|step| step.crash_signal.is_some())
     }
 
-    /// Whether the step failed because the accessibility tree could not be read. A flow that ran out of
-    /// time and an app that crashed are something else.
+    /// Whether the step failed because the accessibility tree could not be read, also if that looks like a
+    /// missing element. A flow that ran out of time and an app that crashed are something else.
     fn is_tree_unreadable(&self) -> bool {
         self.outcome.tree_was_unreadable
             && !self.has_crashed()
             && matches!(
                 self.category(),
-                Some(FailureCategory::Runner | FailureCategory::Timeout)
+                Some(
+                    FailureCategory::Runner | FailureCategory::Timeout | FailureCategory::Selector
+                )
             )
     }
 
@@ -587,10 +589,9 @@ impl Healer<'_> {
                 }
                 self.notes.push(format!("{name}: {}", run.message()));
                 let reached = run.outcome.failed_step.as_ref().map_or(0, |s| s.step_index);
-                if next.is_none()
-                    && run.category() == Some(FailureCategory::Selector)
-                    && reached > failed_at
-                {
+                let can_go_on = run.category() == Some(FailureCategory::Selector)
+                    || (self.request.ocr.is_some() && run.is_tree_unreadable());
+                if next.is_none() && can_go_on && reached > failed_at {
                     // This step works now, and a later one has drifted too.
                     next = Some((repair.closure, run, pick));
                     break;

@@ -13,6 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -179,6 +181,48 @@ fn touched(err: AndroidDriverError) -> AndroidDriverError {
 /// Stopped apps do not get broadcasts, so nothing starts the app while its data comes back.
 fn clear_command(pkg: &str) -> String {
     format!("pm clear --user 0 {pkg} && am force-stop --user 0 {pkg}")
+}
+
+/// A [`clear_command`] whose start can be checked later, by a name that only this one uses.
+struct TrackedClear {
+    /// This directory exists on the device from right before `pm clear` until its success.
+    marker: String,
+}
+
+impl TrackedClear {
+    fn new() -> Self {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
+        let marker = format!(
+            "/data/local/tmp/deja-clear-{}-{}-{}",
+            std::process::id(),
+            since_epoch.map_or(0, |time| time.as_nanos()),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self { marker }
+    }
+
+    /// Checks the user in the same command, because the user can switch at any time.
+    fn command(&self, pkg: &str) -> String {
+        let marker = &self.marker;
+        as_first_user(&format!(
+            "mkdir {marker} || exit 1\n\
+             answer=$(pm clear --user 0 {pkg}); status=$?; echo \"$answer\"\n\
+             case \"$answer\" in *Success*) am force-stop --user 0 {pkg} && rmdir {marker} ;; \
+             *) exit $status ;; esac"
+        ))
+    }
+
+    /// Clears the app again if [`Self::command`] may have deleted only a part, whoever is active now: that
+    /// part belonged to the first user. If it has not come that far, it never will, since only one of both
+    /// can create the marker.
+    fn cleanup(&self, pkg: &str) -> String {
+        let marker = &self.marker;
+        format!(
+            "mkdir {marker} 2>/dev/null && exit 0\n[ -d {marker} ] || exit 1\n{} && rmdir {marker}",
+            clear_command(pkg)
+        )
+    }
 }
 
 /// Runs `script` as the app of the first user, in its data directory, no matter who is active.
@@ -373,15 +417,15 @@ done
     }
 
     /// Deletes the data of the first user's `pkg` and unpacks `files` instead. After a failure, the app is
-    /// cleared once more, but only if the first `pm clear` may have run.
+    /// cleared once more, but only if the first `pm clear` has started.
     async fn replace_data(
         &self,
         pkg: &str,
         files: Vec<(Area, File)>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        // `pm clear` checks the user in the same command, because the user can switch at any time.
-        let clear = as_first_user(&clear_command(pkg));
+        let tracked = TrackedClear::new();
+        let clear = tracked.command(pkg);
         // From here on, `cancel` counts only once `adb` was started: the first poll of the command starts
         // it. So "cancelled" below never means that nothing was sent.
         if cancel.is_cancelled() {
@@ -410,8 +454,8 @@ done
                 | AndroidDriverError::InvalidSerial(_)),
             ) => Err(err),
             Err(err) => {
-                // Nobody knows how far it got. If the user has switched, it may have been refused.
-                let _ = self.clear(&clear, &uncancelled).await;
+                // Only the device knows how far it got.
+                let _ = self.shell(&tracked.cleanup(pkg), &uncancelled).await;
                 Err(err)
             }
         }
@@ -485,7 +529,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     use deja_flow::{DriverCapability, DriverError, PlatformDriver};
 
@@ -498,7 +542,8 @@ mod tests {
 
     /// A phone whose commands run on this computer: `ce` and `de` have the data of the app. These files
     /// change what it does: `not-debuggable`, `fail-extract` (stops half-way), `fail-clear`,
-    /// `hang-clear` (deletes a part and stops, once), `switch-after-clear` (another user becomes active right after `pm clear`), `truncate` (loses the end
+    /// `hang-clear` (deletes a part and stops, once), `lose-clear` (the connection ends before the command
+    /// starts, once), `switch-after-clear` (another user becomes active right after `pm clear`), `truncate` (loses the end
     /// of an archive), and `hang-extract`.
     struct Phone {
         dir: PathBuf,
@@ -518,7 +563,8 @@ mod tests {
                 (
                     "adb",
                     r#"[ "$1 $3" = "-s shell" ] || exit 9
-command=$(printf '%s' "$4" | sed "s#/data/user_de/0/com.example.shop#$D/de#g; s#/sdcard/#$D/sdcard/#g")
+case "$4" in *"mkdir "*) [ -e "$D/lose-clear" ] && { rm "$D/lose-clear"; exit 1; } ;; esac
+command=$(printf '%s' "$4" | sed "s#/data/user_de/0/com.example.shop#$D/de#g; s#/sdcard/#$D/sdcard/#g; s#/data/local/tmp/#$D/tmp/#g")
 export COPYFILE_DISABLE=1 PATH="$D/bin:$PATH"
 exec sh -c "$command""#,
                 ),
@@ -568,7 +614,7 @@ esac
 exec /usr/bin/tar "$@""#,
                 ),
             ];
-            for sub in ["bin", "ce", "de", "sdcard/Android/data"] {
+            for sub in ["bin", "ce", "de", "sdcard/Android/data", "tmp"] {
                 fs::create_dir_all(dir.join(sub)).unwrap();
             }
             for (name, body) in tools {
@@ -992,6 +1038,48 @@ exec /usr/bin/tar "$@""#,
         assert!(phone.data().is_empty());
         let clears = |log: &[String]| log.iter().filter(|line| line.starts_with("pm")).count();
         assert_eq!(clears(&phone.log()), clears(&log) + 2);
+    }
+
+    #[tokio::test]
+    async fn a_started_clear_is_finished_for_the_first_user_even_if_another_one_is_active_by_then()
+    {
+        let phone = Phone::new("switched");
+        phone.save().await;
+        let device = phone.device();
+        let saved = phone.saved();
+        phone.flag("hang-clear", true);
+        let cancel = CancellationToken::new();
+        let switch = async {
+            while phone.dir.join("hang-clear").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            phone.write("user", "10");
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(device.restore(PKG, &saved, &cancel), switch);
+        assert!(matches!(result, Err(AndroidDriverError::Cancelled)));
+        assert!(phone.data().is_empty(), "no part of the data is left");
+        let markers = || fs::read_dir(phone.dir.join("tmp")).unwrap().count();
+        assert_eq!(markers(), 0);
+
+        // A command that never reached `pm clear` leaves nothing to clean up, and cannot start later.
+        phone.write("user", "0");
+        phone.sign_in();
+        let (data, log) = (phone.data(), phone.log());
+        phone.flag("lose-clear", true);
+        phone.restore().await.unwrap_err();
+        assert_eq!(phone.data(), data);
+        assert_eq!(phone.log(), log);
+        assert_eq!(markers(), 1);
+        let tracked = TrackedClear::new();
+        let uncancelled = CancellationToken::new();
+        device
+            .shell(&tracked.cleanup(PKG), &uncancelled)
+            .await
+            .unwrap();
+        let late = device.clear(&tracked.command(PKG), &uncancelled).await;
+        assert!(late.is_err());
+        assert_eq!(phone.data(), data);
     }
 
     #[tokio::test]

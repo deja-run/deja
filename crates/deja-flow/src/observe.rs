@@ -340,6 +340,14 @@ fn is_control(element_type: &str) -> bool {
         || ALSO.iter().any(|kind| leaf.eq_ignore_ascii_case(kind))
 }
 
+/// Where a text from pixels is. Nothing else tells two of them apart.
+fn pixel_place(node: &UiNode) -> Option<(i64, i64)> {
+    node.observation_source.is_pixels().then(|| {
+        let center = node.frame.center();
+        (center.x.round() as i64, center.y.round() as i64)
+    })
+}
+
 /// [`is_control`] for a node. Pixels do not tell what can be tapped, so all text from them can.
 fn is_control_node(node: &UiNode) -> bool {
     node.observation_source.is_pixels() || is_control(&node.element_type)
@@ -607,14 +615,21 @@ fn target_element(
 /// with its unredacted node.
 ///
 /// Keys leave out numbers, so `Order 1234` and `Order 5678` share one. Here `element_key` is a handle
-/// for this moment instead: such controls get `@1`, `@2`, and so on after their key.
+/// for this moment instead: such controls get `@1`, `@2`, and so on after their key. So do texts from pixels
+/// that say the same in different places, since a flow taps their place and not their name.
 #[must_use]
 pub fn live_controls<'a>(
     hierarchy: &'a UiHierarchy,
     redact: RedactText<'_>,
 ) -> Vec<(ObservedElement, &'a UiNode)> {
     let screen = Screen::of(hierarchy);
-    let name = |node: &'a UiNode| (node.identifier.trim(), screen.label(node));
+    let name = |node: &'a UiNode| {
+        (
+            node.identifier.trim(),
+            screen.label(node),
+            pixel_place(node),
+        )
+    };
     let mut named = HashSet::new();
     let mut controls: Vec<(ObservedElement, &UiNode)> = screen
         .nodes
@@ -669,7 +684,9 @@ pub fn find_element<'a>(
         .filter(|node| screen.element(node, redact).element_key == key);
     let first = found.next()?;
     let is_same = |node: &UiNode| {
-        node.identifier == first.identifier && screen.label(node) == screen.label(first)
+        node.identifier == first.identifier
+            && screen.label(node) == screen.label(first)
+            && pixel_place(node) == pixel_place(first)
     };
     (!is_control_node(first) && found.all(is_same)).then_some(first)
 }

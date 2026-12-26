@@ -203,16 +203,32 @@ pub struct CassetteRequest<'a> {
     pub url: Option<&'a str>,
     pub path_and_query: &'a str,
     pub body_sha256: &'a str,
+    /// [`CassetteRedactor::legacy_request_body_sha256`], for entries of older recordings.
+    pub legacy_body_sha256: Option<&'a str>,
 }
 
 /// Finds the entry that answers `request`, and marks it as used.
 ///
 /// Repeated requests get the recorded answers one after the other, and then the last one again and
-/// again. The method, URL and body must all be equal: anything else is a miss, never a guess.
+/// again. The method, URL and body must all be equal: anything else is a miss, never a guess. The legacy hash
+/// of the body only counts if no entry has the current one.
 pub fn match_cassette_entry(
     entries: &[CassetteEntry],
     used: &mut BTreeSet<usize>,
     request: &CassetteRequest<'_>,
+) -> Option<usize> {
+    let hashes = [Some(request.body_sha256), request.legacy_body_sha256];
+    hashes
+        .into_iter()
+        .flatten()
+        .find_map(|body_sha256| match_body(entries, used, request, body_sha256))
+}
+
+fn match_body(
+    entries: &[CassetteEntry],
+    used: &mut BTreeSet<usize>,
+    request: &CassetteRequest<'_>,
+    body_sha256: &str,
 ) -> Option<usize> {
     let mut last = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -220,9 +236,7 @@ pub fn match_cassette_entry(
             Some(url) => entry.url == url,
             None => entry.path_and_query == request.path_and_query,
         };
-        if same_target
-            && entry.method == request.method
-            && entry.request_body_sha256 == request.body_sha256
+        if same_target && entry.method == request.method && entry.request_body_sha256 == body_sha256
         {
             if used.insert(index) {
                 return Some(index);
@@ -510,10 +524,33 @@ impl CassetteRedactor<'_> {
     }
 
     /// The value for `requestBodySha256`. Known secrets are hidden first, because a short password
-    /// could be guessed from the hash of the body it is in.
+    /// could be guessed from the hash of the body it is in. A file in a form must not keep the texts next to
+    /// it from being redacted, or another password would not match either.
     #[must_use]
     pub fn request_body_sha256(&self, body: &[u8]) -> String {
-        hex::encode(Sha256::digest(self.body(body)))
+        let has_file = std::str::from_utf8(body).is_err();
+        match has_file.then(|| multipart_pieces(body)).flatten() {
+            Some(pieces) => {
+                let mut hash = Sha256::new();
+                for piece in pieces {
+                    hash.update(self.body(piece));
+                }
+                hex::encode(hash.finalize())
+            }
+            None => hex::encode(Sha256::digest(self.body(body))),
+        }
+    }
+
+    /// What older versions recorded for a form with a binary file: the hash of the body as it was sent, with its
+    /// secrets. Only to find such entries, never to record it. `None` if [`Self::request_body_sha256`] gives
+    /// the same.
+    #[must_use]
+    pub fn legacy_request_body_sha256(&self, body: &[u8]) -> Option<String> {
+        if std::str::from_utf8(body).is_ok() {
+            return None;
+        }
+        let legacy = hex::encode(Sha256::digest(body));
+        (legacy != self.request_body_sha256(body)).then_some(legacy)
     }
 
     /// Builds the redacted entry for one exchange.
@@ -562,6 +599,38 @@ pub fn is_sensitive_header(name: &str) -> bool {
         .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
         || is_key_like_name(name)
         || is_json_secret_key(name)
+}
+
+/// A `multipart` body in pieces, in order and without gaps: the head of each part, with the boundary, and its
+/// content. `None` if it is no complete one.
+fn multipart_pieces(body: &[u8]) -> Option<Vec<&[u8]>> {
+    const LINE_END: &[u8] = b"\r\n";
+    const HEAD_END: &[u8] = b"\r\n\r\n";
+    let find = |text: &[u8], what: &[u8]| text.windows(what.len()).position(|part| part == what);
+    // `--` and at most 70 characters.
+    let first_line = find(&body[..body.len().min(74)], LINE_END)?;
+    let boundary = &body[..first_line];
+    if boundary.len() < 3 || !boundary.starts_with(b"--") {
+        return None;
+    }
+    let part_end = [LINE_END, boundary].concat();
+    let mut pieces = Vec::new();
+    let mut rest = body;
+    loop {
+        let content = find(rest, HEAD_END)? + HEAD_END.len();
+        // The end of the head can also start the next boundary, if the content is empty.
+        let length =
+            find(&rest[content - LINE_END.len()..], &part_end)?.saturating_sub(LINE_END.len());
+        let (head, after) = rest.split_at(content);
+        let (text, after) = after.split_at(length);
+        pieces.extend([head, text]);
+        let next = after.strip_prefix(LINE_END).unwrap_or(after);
+        if next.get(boundary.len()..)?.starts_with(b"--") {
+            pieces.push(after);
+            return Some(pieces);
+        }
+        rest = after;
+    }
 }
 
 /// Hides the values of secret-like parameters in `a=1&b=2`.
@@ -749,12 +818,18 @@ mod tests {
         url: &str,
         body: &[u8],
     ) -> Option<usize> {
-        let body_sha256 = with_redactor(|redactor| redactor.request_body_sha256(body));
+        let (body_sha256, legacy) = with_redactor(|redactor| {
+            (
+                redactor.request_body_sha256(body),
+                redactor.legacy_request_body_sha256(body),
+            )
+        });
         let request = CassetteRequest {
             method,
             url: Some(url),
             path_and_query: path_and_query(url),
             body_sha256: &body_sha256,
+            legacy_body_sha256: legacy.as_deref(),
         };
         match_cassette_entry(entries, used, &request)
     }
@@ -789,6 +864,90 @@ mod tests {
                 let once = redactor.url(raw);
                 assert_eq!(once, expected);
                 assert_eq!(redactor.url(&once), once, "must not change again");
+            }
+        });
+    }
+
+    #[test]
+    fn forms_in_old_recordings_with_the_hash_of_the_whole_body_are_still_found() {
+        let form = |password: &str| {
+            let text =
+                format!("--b0\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n{password}");
+            let file =
+                b"\r\n--b0\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n\xff\r\n--b0--\r\n";
+            [text.as_bytes(), file].concat()
+        };
+        let url = "http://h/upload";
+        let body = form("fixture-pass");
+        let raw = hex::encode(Sha256::digest(&body));
+        let new = entry("POST", url, &body, b"new");
+        assert_ne!(
+            new.request_body_sha256, raw,
+            "the secret is never recorded again"
+        );
+        let old = CassetteEntry {
+            request_body_sha256: raw,
+            ..new.clone()
+        };
+
+        let mut used = BTreeSet::new();
+        let only_old = [old.clone()];
+        for _ in 0..2 {
+            assert_eq!(find(&only_old, &mut used, "POST", url, &body), Some(0));
+        }
+        assert_eq!(
+            find(&only_old, &mut used, "POST", url, &form("other")),
+            None
+        );
+        // A current entry comes first, wherever it is.
+        let mut used = BTreeSet::new();
+        assert_eq!(find(&[old, new], &mut used, "POST", url, &body), Some(1));
+
+        with_redactor(|redactor| {
+            for same in [&b"password=fixture-pass"[..], b"\xff", &form("other")] {
+                assert_eq!(redactor.legacy_request_body_sha256(same), None);
+            }
+        });
+    }
+
+    #[test]
+    fn a_form_with_a_file_matches_whatever_its_password_is() {
+        let form = |password: &str, file: &[u8]| {
+            let head = "--b0\r\nContent-Disposition: form-data; name=";
+            let text =
+                format!("{head}\"password\"\r\n\r\n{password}\r\n{head}\"empty\"\r\n\r\n\r\n");
+            let file_head = format!("{head}\"f\"; filename=\"a.png\"\r\n\r\n");
+            [
+                text.as_bytes(),
+                file_head.as_bytes(),
+                file,
+                b"\r\n--b0--\r\n",
+            ]
+            .concat()
+        };
+        let picture = b"\x89PNG\xff\r\n\r\n--b";
+        let body = form("fixture-pass", picture);
+        assert_eq!(multipart_pieces(&body).unwrap().concat(), body);
+        with_redactor(|redactor| {
+            let hash = |body: &[u8]| redactor.request_body_sha256(body);
+            // As if the redacted text had been sent, so an old recording without secrets still matches.
+            for secret in ["fixture-pass", "live-secret-value"] {
+                let expected = form(&redactor.text(secret), picture);
+                assert!(
+                    !expected
+                        .windows(secret.len())
+                        .any(|at| at == secret.as_bytes())
+                );
+                assert_eq!(
+                    hash(&form(secret, picture)),
+                    hex::encode(Sha256::digest(&expected))
+                );
+            }
+            assert_ne!(hash(&body), hash(&form("other", picture)));
+            assert_ne!(hash(&body), hash(&form("fixture-pass", b"\x89PNG\xfe")));
+            // Something else that is binary stays as it is.
+            for other in [&body[..body.len() - 8], b"\xff--b0\r\n", b"--\xff\r\n\r\n"] {
+                assert_eq!(hash(other), hex::encode(Sha256::digest(other)));
             }
         });
     }

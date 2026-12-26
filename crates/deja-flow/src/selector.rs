@@ -1462,6 +1462,42 @@ pub(crate) fn observe<'a, D: PlatformDriver + ?Sized>(
     }
 }
 
+/// Looks for the selector of `req` in the hierarchy of a wait that ended without a match, and completes
+/// `outcome` if the condition is met there. An agent that needed longer than its time for the last capture
+/// reports a miss, although that capture can show what was waited for.
+///
+/// On iOS, this never confirms that something is gone. The agent compares texts like Swift does, where `é` equals
+/// `e` with an accent after it, so a text that it still sees can look like another one here.
+pub fn recheck_last_capture(
+    req: &WaitSelectorRequest,
+    platform: &str,
+    outcome: &mut WaitSelectorOutcome,
+) {
+    // One capture does not show that a screen is stable.
+    if outcome.matched || req.wait_stable || (req.not_visible && platform == "ios") {
+        return;
+    }
+    let Some(hierarchy) = outcome.hierarchy.as_ref().filter(|h| !h.unchanged) else {
+        return;
+    };
+    let Ok(compiled) = CompiledSelector::compile_for(&req.selector, platform) else {
+        return;
+    };
+    let found = compiled
+        .match_one(&hierarchy.nodes)
+        .filter(|node| !req.require_hittable || node.hittable)
+        .cloned();
+    outcome.matched = if req.not_visible {
+        found.is_none() && !hierarchy.truncated && !hierarchy.has_pixel_nodes()
+    } else {
+        found.is_some()
+    };
+    if outcome.matched {
+        outcome.matched_node = found;
+        outcome.visible_context = VisibleContext::default();
+    }
+}
+
 /// Adaptive local selector polling loop using [`PollSchedule`], [`SettleTracker`],
 /// [`CancellationToken`], and `knownHash` cached-node reuse.
 pub async fn wait_local<D: PlatformDriver + ?Sized>(

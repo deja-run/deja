@@ -256,6 +256,7 @@ fn init(
     let config = render_config(
         platform,
         &app_id,
+        allow_remote_url,
         deps.env.get(DEVICE_PROFILE_ENV).map(String::as_str),
         &flows_dir,
         found.as_ref().map(|found| &found.env),
@@ -871,6 +872,7 @@ fn quoted(text: &str) -> String {
 fn render_config(
     platform: Platform,
     app_id: &str,
+    allow_remote_url: bool,
     device_profile: Option<&str>,
     flows_dir: &str,
     env: Option<&BTreeMap<String, String>>,
@@ -892,7 +894,10 @@ fn render_config(
         .into_iter()
         .map(|(key, value)| format!("  {}: {}", quoted(key), quoted(value)))
         .collect();
-    if platform == Platform::Web && validate_loopback_http_url(app_id).is_err() {
+    // Also for an app on this computer, whose flows may open other sites.
+    if platform == Platform::Web
+        && (allow_remote_url || validate_loopback_http_url(app_id).is_err())
+    {
         lines.push("  \"allowRemoteUrl\": true".to_string());
     }
     if let Some(env) = env.filter(|env| !env.is_empty()) {

@@ -2754,6 +2754,34 @@ async fn codex_r3_f3_discover_working_chromium_skips_broken_path_candidate_and_f
     );
 }
 
+/// The version must be the one of the browser that the run starts, which can depend on the window.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_browser_version_is_resolved_with_or_without_a_window_like_the_run() {
+    let dir = TempDir::new("headed-version");
+    let bin = dir.path().join("bin");
+    let browser = |version: &str, refused: &str| {
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Chromium {version}' && exit 0\n\
+             case \"$*\" in *--headless*) headless=1 ;; *) headless=0 ;; esac\n\
+             [ $headless = {refused} ] && exit 1\n\
+             echo \"DevTools listening on ws://127.0.0.1:45555/devtools/browser/x\" >&2\nexec /bin/sleep 60\n"
+        )
+    };
+    // The first one only starts with a window.
+    write_executable(&bin.join("chromium"), &browser("120.0.0.1", "1"));
+    write_executable(&bin.join("google-chrome"), &browser("121.0.0.1", "2"));
+    let env = BTreeMap::from([("PATH".to_string(), bin.to_string_lossy().into_owned())]);
+    let cancel = CancellationToken::new();
+    for (headless, expected) in [(true, "121.0.0.1"), (false, "120.0.0.1")] {
+        let version =
+            crate::resolve_browser_version(&env, headless, Duration::from_secs(5), None, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(version, expected, "headless: {headless}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_browser_that_does_not_start_is_skipped_unless_it_was_chosen() {
@@ -3610,6 +3638,26 @@ async fn sessions_of_remote_sites_never_get_into_a_web_checkpoint() {
         assert_unsupported(&err, "cookies of a site that is not on this computer");
         profile.lock().unwrap().cookies.pop();
     }
+    let partitioned = |key: Value| {
+        let mut cookie = remote_cookie("localhost");
+        cookie["partitionKey"] = key;
+        cookie
+    };
+    let site = |site: &str| json!({ "topLevelSite": site, "hasCrossSiteAncestor": true });
+    for key in [
+        site("https://example.com"),
+        site(""),
+        json!({}),
+        json!("https://example.com"),
+    ] {
+        profile.lock().unwrap().cookies.push(partitioned(key));
+        let err = driver
+            .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+            .await
+            .unwrap_err();
+        assert_unsupported(&err, "cookies of a site that is not on this computer");
+        profile.lock().unwrap().cookies.pop();
+    }
     let session = server
         .calls()
         .iter()
@@ -3628,7 +3676,7 @@ async fn sessions_of_remote_sites_never_get_into_a_web_checkpoint() {
     assert_unsupported(&err, "visited a site that is not on this computer");
     assert!(!saved.exists());
 
-    // A file with such a cookie is not used.
+    // Files with such cookies are not used.
     let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
     let driver = WebDriver::new(checkpoint_config(&server));
     signed_in(&driver, &profile).await;
@@ -3637,17 +3685,25 @@ async fn sessions_of_remote_sites_never_get_into_a_web_checkpoint() {
         .await
         .unwrap();
     let file = saved.join("storage-state.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    let cookies = state["cookies"].as_array_mut().unwrap();
-    cookies.push(remote_cookie(".example.com"));
-    fs::write(&file, state.to_string()).unwrap();
-    let err = driver
-        .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("not on this computer"), "{err}");
-    assert!(!err.contains(SECRET), "{err}");
+    let clean: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (cookie, is_refused) in [
+        (remote_cookie(".example.com"), true),
+        (partitioned(site("https://example.com")), true),
+        (partitioned(site("http://localhost")), false),
+    ] {
+        let mut state = clean.clone();
+        state["cookies"].as_array_mut().unwrap().push(cookie);
+        fs::write(&file, state.to_string()).unwrap();
+        let restored = driver
+            .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+            .await;
+        let err = restored
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert_eq!(err.contains("not on this computer"), is_refused, "{err}");
+        assert!(!err.contains(SECRET), "{err}");
+    }
 }
 
 fn assert_signed_in_page(profile: &StdMutex<FakeProfile>) {

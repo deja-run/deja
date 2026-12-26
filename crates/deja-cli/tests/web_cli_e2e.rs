@@ -1235,6 +1235,24 @@ fn live_web_selectors_and_mobile_emulation() {
 .plain { width: 20px; height: 20px } .icon { display: block; width: 24px; height: 24px }",
     )
     .unwrap();
+    fs::write(
+        public.join("short.html"),
+        r#"<!doctype html><html><title>Short</title><link rel="stylesheet" href="short.css">
+<p class="line">Text</p><div id="host"></div><script src="shadow.js"></script>"#,
+    )
+    .unwrap();
+    fs::write(
+        public.join("short.css"),
+        "html { height: 120px } body { margin: 0 }",
+    )
+    .unwrap();
+    fs::write(
+        public.join("shadow.js"),
+        r#"document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
+  '<section><b class="deep">Deep</b></section>';
+"#,
+    )
+    .unwrap();
     // Phones show such a page zoomed out.
     fs::write(public.join("wide.html"), page("")).unwrap();
     fs::write(
@@ -1313,6 +1331,16 @@ for (const button of document.querySelectorAll('.buy')) {
 - scrollUntilVisible:
     element:
       css: "#field"
+- openLink: {origin}/short.html
+- assertVisible:
+    css: html
+    height: 120
+- assertVisible:
+    css: ":scope > body > .line"
+- assertVisible:
+    css: section > .deep
+- assertNotVisible:
+    css: ".line:scope"
 - openLink: {origin}/wide.html
 - tapOn:
     css: .buy.big

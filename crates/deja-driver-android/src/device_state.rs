@@ -115,7 +115,10 @@ impl DeviceState {
 
     /// Runs the undo commands, the latest first. One that fails is tried again the next time.
     pub(crate) async fn restore(&self, adb: &Adb, serial: &str) {
-        let adb = adb.clone().with_timeouts(RESTORE_TIMEOUT, RESTORE_TIMEOUT);
+        // The commands check the device themselves, so they also work after a wireless one has reconnected.
+        let adb = adb
+            .unpinned()
+            .with_timeouts(RESTORE_TIMEOUT, RESTORE_TIMEOUT);
         let cancel = CancellationToken::new();
         let undo = self.lock().undo.clone();
         for undo in undo.iter().rev() {
@@ -139,6 +142,7 @@ impl DeviceState {
 
     /// [`Self::restore`] for `Drop`.
     pub(crate) fn restore_blocking(&self, adb: &Adb, serial: &str) {
+        let adb = adb.unpinned();
         let undo = self.lock().undo.clone();
         for undo in undo.iter().rev() {
             let Some(command) = self.undo_command(undo) else {

@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use crate::adb::ADB_SOCKET_FILE_PREFIX;
+use crate::adb::{ADB_SOCKET_FILE_PREFIX, Adb};
 use crate::error::{AndroidDriverError, Result};
 
 /// Package identifier of the on-device Déjà UiAutomator2 HTTP instrumentation APK.
@@ -449,7 +449,8 @@ pub struct ManagedInstrumentation {
     child: Child,
     pgid: Option<u32>,
     adb_path: PathBuf,
-    serial: String,
+    /// [`Adb::target`] when it was started.
+    target: [String; 2],
     env: BTreeMap<String, String>,
     output_tail: Arc<StdMutex<VecDeque<u8>>>,
     stdout_task: Option<JoinHandle<()>>,
@@ -460,35 +461,30 @@ pub struct ManagedInstrumentation {
 
 impl ManagedInstrumentation {
     /// Spawns `adb -s <serial> shell am instrument -w -r -e dejaToken <token> -e dejaPort <port> dev.deja.agent/.DejaAgentInstrumentation`.
-    pub fn spawn(
-        adb_path: PathBuf,
-        serial: String,
-        token: &str,
-        device_port: u16,
-        env: BTreeMap<String, String>,
-    ) -> Result<Self> {
-        let validated_serial = validate_serial(&serial)?;
+    pub fn spawn(adb: &Adb, serial: &str, token: &str, device_port: u16) -> Result<Self> {
+        let validated_serial = validate_serial(serial)?;
+        let (adb_path, env) = (adb.path().to_path_buf(), adb.env().clone());
+        let target = adb.target(&validated_serial);
         let mut cmd = Command::new(&adb_path);
-        cmd.args([
-            "-s",
-            &validated_serial,
-            "shell",
-            "am",
-            "instrument",
-            "-w",
-            "-r",
-            "-e",
-            "dejaToken",
-            token,
-            "-e",
-            "dejaPort",
-            &device_port.to_string(),
-            AGENT_INSTRUMENTATION_COMPONENT,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        cmd.args(&target)
+            .args([
+                "shell",
+                "am",
+                "instrument",
+                "-w",
+                "-r",
+                "-e",
+                "dejaToken",
+                token,
+                "-e",
+                "dejaPort",
+                &device_port.to_string(),
+                AGENT_INSTRUMENTATION_COMPONENT,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         apply_adb_env(&mut cmd, &env);
         configure_process_group(&mut cmd);
@@ -528,7 +524,7 @@ impl ManagedInstrumentation {
             child,
             pgid,
             adb_path,
-            serial: validated_serial,
+            target,
             env,
             output_tail,
             stdout_task,
@@ -596,14 +592,8 @@ impl ManagedInstrumentation {
         // Best-effort stop on device so no orphan instrumentation stays bound to port 7007.
         let mut stop_cmd = Command::new(&self.adb_path);
         stop_cmd
-            .args([
-                "-s",
-                &self.serial,
-                "shell",
-                "am",
-                "force-stop",
-                AGENT_PACKAGE_ID,
-            ])
+            .args(&self.target)
+            .args(["shell", "am", "force-stop", AGENT_PACKAGE_ID])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -630,14 +620,9 @@ impl Drop for ManagedInstrumentation {
         terminate_child_group_sync(&mut self.child, self.pgid);
 
         let mut stop_cmd = std::process::Command::new(&self.adb_path);
-        stop_cmd.args([
-            "-s",
-            &self.serial,
-            "shell",
-            "am",
-            "force-stop",
-            AGENT_PACKAGE_ID,
-        ]);
+        stop_cmd
+            .args(&self.target)
+            .args(["shell", "am", "force-stop", AGENT_PACKAGE_ID]);
         apply_adb_env_std(&mut stop_cmd, &self.env);
         let _ = run_sync_command_bounded(stop_cmd, DROP_ADB_TIMEOUT);
     }

@@ -304,6 +304,20 @@ fn a_remote_site_needs_the_flag_which_the_config_then_keeps() {
 }
 
 #[test]
+fn the_flag_for_remote_sites_is_kept_for_an_app_on_this_computer_too() {
+    for (args, expected) in [
+        (&["--allow-remote-url"][..], true),
+        (&["--platform", "web"], false),
+    ] {
+        let local = flow("http://127.0.0.1:3000", "tapOn: A");
+        let project = Project::new(&[(".maestro/a.yaml", &local)]);
+        let report = project.init(args);
+        assert_eq!(report["appId"], "http://127.0.0.1:3000");
+        assert_eq!(project.config().allow_remote_url, expected, "{args:?}");
+    }
+}
+
+#[test]
 fn flows_that_the_platform_cannot_run_are_not_listed_as_ready() {
     let project = Project::new(&[
         (".maestro/a.yaml", &flow("com.acme.shop", "back")),

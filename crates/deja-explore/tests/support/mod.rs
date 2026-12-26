@@ -33,6 +33,10 @@ pub struct App {
     pub canvas: Option<(usize, Vec<u8>)>,
     /// What reading the tree of the `canvas` screen fails with. `None` gives an empty tree.
     pub canvas_error: Option<fn() -> DriverError>,
+    /// Another screen whose tree cannot be read either.
+    pub second_canvas: Option<usize>,
+    /// Reading the tree of these screens takes longer than any wait.
+    pub canvas_hangs: bool,
     /// The tree of the `canvas` screen has one button without an id and a name.
     pub canvas_has_unnamed_control: bool,
     /// The size of the screen that the driver knows from launching the app.
@@ -65,6 +69,8 @@ impl App {
             crash: None,
             canvas: None,
             canvas_error: None,
+            second_canvas: None,
+            canvas_hangs: false,
             canvas_has_unnamed_control: false,
             launch_viewport: None,
             saved_states: None,
@@ -172,7 +178,11 @@ impl PlatformDriver for App {
     ) -> DriverFuture<'a, UiHierarchy> {
         Box::pin(async move {
             let screen = *self.screen.lock().unwrap();
-            let is_canvas = self.canvas.as_ref().is_some_and(|(at, _)| *at == screen);
+            let is_canvas = self.canvas.as_ref().is_some_and(|(at, _)| *at == screen)
+                || self.second_canvas == Some(screen);
+            if is_canvas && self.canvas_hangs {
+                std::future::pending::<()>().await;
+            }
             if is_canvas && let Some(error) = self.canvas_error {
                 return Err(error());
             }

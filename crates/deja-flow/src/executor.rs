@@ -771,8 +771,14 @@ struct RuntimeState {
     call_stack: Vec<PathBuf>,
     last_hierarchy: Option<UiHierarchy>,
     last_hierarchy_is_fresh: bool,
-    /// `step_counter` when the last look at the tree failed with [`DriverError::is_unreadable_tree`].
+    /// An action was not followed by a look at the tree, so the screen can have been rotated since
+    /// `last_hierarchy`.
+    viewport_may_have_changed: bool,
+    /// `step_counter` when the last look at the tree failed with [`DriverError::is_unreadable_tree`], unless
+    /// the step went on without it.
     unreadable_tree_at: Option<usize>,
+    /// `step_counter` of the last look that could read the tree.
+    readable_tree_at: Option<usize>,
     screenshots: Vec<PathBuf>,
     created_strict_screenshot_dir: bool,
     hook_errors: Vec<String>,
@@ -809,6 +815,21 @@ impl RuntimeState {
     fn note_capture<T>(&mut self, captured: &Result<T, DriverError>) {
         let is_unreadable = matches!(captured, Err(err) if err.is_unreadable_tree());
         self.unreadable_tree_at = is_unreadable.then_some(self.step_counter);
+        if captured.is_ok() {
+            self.readable_tree_at = Some(self.step_counter);
+        }
+    }
+
+    /// [`Self::note_capture`] for a wait, which can also end without any capture and without an error.
+    fn note_wait(&mut self, waited: &Result<crate::driver::WaitSelectorOutcome, DriverError>) {
+        match waited {
+            // A look earlier in this step could read the tree, so it was only too late for another one.
+            Ok(outcome) if !outcome.obtained_fresh_observation => {
+                let was_readable = self.readable_tree_at == Some(self.step_counter);
+                self.unreadable_tree_at = (!was_readable).then_some(self.step_counter);
+            }
+            _ => self.note_capture(waited),
+        }
     }
 
     fn record_action_start(&mut self) {
@@ -1208,7 +1229,9 @@ impl FlowExecutor {
             call_stack: root_file.into_iter().collect(),
             last_hierarchy: None,
             last_hierarchy_is_fresh: false,
+            viewport_may_have_changed: false,
             unreadable_tree_at: None,
+            readable_tree_at: None,
             screenshots: Vec::new(),
             created_strict_screenshot_dir: false,
             hook_errors: Vec::new(),
@@ -2300,15 +2323,17 @@ impl FlowExecutor {
                 }
                 RunFlowTarget::File(path) => path,
             };
-            if depth >= MAX_FLOW_DEPTH {
-                return Some(TOO_DEEP);
-            }
             let Ok((key, _)) = self.locate_checkpoint_subflow(path, flow_dir, state) else {
                 return Some(UNKNOWN);
             };
-            if !seen.insert(key) {
+            // First, because a file that was looked at needs no further look, however deep it is used.
+            if seen.contains(&key) {
                 return None;
             }
+            if depth >= MAX_FLOW_DEPTH {
+                return Some(TOO_DEEP);
+            }
+            seen.insert(key);
             let Ok((flow, _, file)) = self.load_checkpoint_subflow(path, flow_dir, state) else {
                 return Some(UNKNOWN);
             };
@@ -4797,18 +4822,20 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<(), DriverError> {
-        self.dispatch_action_observed(driver, app_id, action, state, cancel)
+        self.dispatch_action_observed(driver, app_id, action, true, state, cancel)
             .await
             .map(|_| ())
     }
 
     /// Dispatches an action primitive (or compound `act_and_observe`), returning `true` when
-    /// `CompoundAct` updated `state.last_hierarchy` with a fresh, non-truncated observation.
+    /// `CompoundAct` updated `state.last_hierarchy` with a fresh, non-truncated observation. Without
+    /// `look_after`, it does not ask for one.
     async fn dispatch_action_observed<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
         app_id: &str,
         action: ActAction,
+        look_after: bool,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<bool, DriverError> {
@@ -4819,6 +4846,8 @@ impl FlowExecutor {
             Box::pin(self.trace_before_gesture(driver, app_id, &action, state, cancel)).await;
         }
         state.record_action_start();
+        // The step goes on without a look that failed, so an error from here on has another reason.
+        state.unreadable_tree_at = None;
         if driver
             .capabilities()
             .supports(DriverCapability::CompoundAct)
@@ -4842,9 +4871,10 @@ impl FlowExecutor {
                 app_id: app_id.to_string(),
                 action,
                 post_action_delay_ms: None,
-                return_hierarchy: driver
-                    .capabilities()
-                    .supports(DriverCapability::AccessibilityTree),
+                return_hierarchy: look_after
+                    && driver
+                        .capabilities()
+                        .supports(DriverCapability::AccessibilityTree),
                 include_system_ui: self.config.include_system_ui,
                 known_hash,
             };
@@ -4876,6 +4906,7 @@ impl FlowExecutor {
             } else if outcome.hierarchy_error.is_some() {
                 state.last_hierarchy = None;
             }
+            state.viewport_may_have_changed |= !look_after;
             state.last_hierarchy_is_fresh = got_complete_hierarchy;
             return Ok(got_complete_hierarchy);
         }
@@ -5007,7 +5038,7 @@ impl FlowExecutor {
         } else {
             selector::wait_local(driver, &req, cancel).await
         };
-        state.note_capture(&waited);
+        state.note_wait(&waited);
         let outcome = waited?;
 
         if let Some(ref h) = outcome.hierarchy
@@ -5272,26 +5303,8 @@ impl FlowExecutor {
             state.recorder.set_target(&node);
             tap_dispatch_point(&selector, &node)
         } else if let Some(pt_spec) = selector.point {
-            let viewport = if !pt_spec.uses_percent() {
-                UiSize::new(
-                    crate::driver::DEFAULT_VIEWPORT_WIDTH,
-                    crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-                )
-            } else if let Some(ref h) = state.last_hierarchy {
-                h.effective_viewport()
-            } else if driver
-                .capabilities()
-                .supports(DriverCapability::AccessibilityTree)
-            {
-                self.fetch_fresh_hierarchy(driver, &app_id, state, cancel)
-                    .await
-                    .map(|h| h.effective_viewport())
-                    .unwrap_or_else(|_| {
-                        UiSize::new(
-                            crate::driver::DEFAULT_VIEWPORT_WIDTH,
-                            crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-                        )
-                    })
+            let viewport = if pt_spec.uses_percent() {
+                self.current_viewport(driver, &app_id, state, cancel).await
             } else {
                 UiSize::new(
                     crate::driver::DEFAULT_VIEWPORT_WIDTH,
@@ -5335,18 +5348,23 @@ impl FlowExecutor {
                 .capabilities()
                 .supports(DriverCapability::AccessibilityTree);
 
+        // A place is mostly tapped where the tree says nothing, and reading it there can take very long. The
+        // next step that needs the tree reads it anyway.
+        let look_after =
+            selector.has_element_criteria() || retry_if_no_change || state.audit.is_some();
+
         for rep in 0..repeats {
             let pre_tap_hash = if retry_if_no_change {
                 if state.last_hierarchy_is_fresh
                     && let Some(h) = state.last_hierarchy.as_ref().filter(|h| !h.truncated)
                 {
-                    Some(h.hierarchy_hash_u64())
+                    Some(h.hash_without_css_only())
                 } else {
                     match self
                         .fetch_fresh_hierarchy(driver, &app_id, state, cancel)
                         .await
                     {
-                        Ok(h) if !h.truncated => Some(h.hierarchy_hash_u64()),
+                        Ok(h) if !h.truncated => Some(h.hash_without_css_only()),
                         Ok(_) => None,
                         Err(err) => {
                             return Err(
@@ -5375,7 +5393,14 @@ impl FlowExecutor {
                 },
             };
             let got_complete_post = self
-                .dispatch_action_observed(driver, &app_id, action.clone(), state, cancel)
+                .dispatch_action_observed(
+                    driver,
+                    &app_id,
+                    action.clone(),
+                    look_after,
+                    state,
+                    cancel,
+                )
                 .await
                 .map_err(|err| {
                     self.driver_err_to_failed_step(step_index, command, label.clone(), err)
@@ -5388,13 +5413,13 @@ impl FlowExecutor {
                     && let Some(ref h) = state.last_hierarchy
                     && !h.truncated
                 {
-                    Some(h.hierarchy_hash_u64())
+                    Some(h.hash_without_css_only())
                 } else {
                     match self
                         .fetch_fresh_hierarchy(driver, &app_id, state, cancel)
                         .await
                     {
-                        Ok(h) if !h.truncated => Some(h.hierarchy_hash_u64()),
+                        Ok(h) if !h.truncated => Some(h.hash_without_css_only()),
                         Ok(_) => None,
                         Err(err) => {
                             return Err(
@@ -7356,8 +7381,14 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> UiSize {
-        if let Some(ref h) = state.last_hierarchy {
-            return h.effective_viewport();
+        let known = state
+            .last_hierarchy
+            .as_ref()
+            .map(UiHierarchy::effective_viewport);
+        if let Some(known) = known
+            && (state.last_hierarchy_is_fresh || !state.viewport_may_have_changed)
+        {
+            return known;
         }
         if driver
             .capabilities()
@@ -7366,12 +7397,14 @@ impl FlowExecutor {
                 .fetch_fresh_hierarchy(driver, app_id, state, cancel)
                 .await
         {
+            state.viewport_may_have_changed = false;
             return h.effective_viewport();
         }
-        UiSize::new(
+        // The last known size is a better guess than any other.
+        known.unwrap_or(UiSize::new(
             crate::driver::DEFAULT_VIEWPORT_WIDTH,
             crate::driver::DEFAULT_VIEWPORT_HEIGHT,
-        )
+        ))
     }
 }
 

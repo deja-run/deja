@@ -52,7 +52,7 @@ pub const NET_CA_SPKI_ENV: &str = "DEJA_NET_CA_SPKI";
 pub const DIAGNOSTIC_HEADER: &str = "X-Deja-Net";
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
-const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = deja_flow::MAX_HTTP_REQUEST_BODY_BYTES;
 /// All response bodies of one recording together.
 const MAX_RECORDED_BYTES: usize = 64 * 1024 * 1024;
 /// Base64 of [`MAX_RECORDED_BYTES`], with room for the headers.
@@ -1044,6 +1044,7 @@ impl Shared {
         let url = url.map(|url| redactor.url(url.as_str()));
         let path = redactor.url(path);
         let body_sha256 = redactor.request_body_sha256(&request.body);
+        let legacy_body_sha256 = redactor.legacy_request_body_sha256(&request.body);
         let mut state = self.state();
         let found = match_cassette_entry(
             &cassette.entries,
@@ -1053,6 +1054,7 @@ impl Shared {
                 url: url.as_deref(),
                 path_and_query: &path,
                 body_sha256: &body_sha256,
+                legacy_body_sha256: legacy_body_sha256.as_deref(),
             },
         );
         let recorded = found.and_then(|index| {

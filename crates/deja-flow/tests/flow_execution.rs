@@ -162,6 +162,8 @@ struct MockState {
     tap_calls: usize,
     /// Optional scripted outcomes returned by overridden `act_and_observe`.
     scripted_act_outcomes: VecDeque<ActOutcome>,
+    /// `return_hierarchy` of every compound action.
+    asked_for_tree: Vec<bool>,
     /// What the screen looks like, instead of a few bytes that are no picture.
     screenshot: Option<Vec<u8>>,
 }
@@ -447,6 +449,29 @@ impl PlatformDriver for MockDriver {
         })
     }
 
+    /// The screen in a container that only CSS finds.
+    fn hierarchy_with_css<'a>(
+        &'a self,
+        app_id: &'a str,
+        css: &'a [String],
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, UiHierarchy> {
+        Box::pin(async move {
+            let mut tree = self.hierarchy(app_id, false, None, cancel).await?;
+            for node in &mut tree.nodes {
+                node.index += 1;
+                node.depth += 1;
+                node.parent_index = Some(node.parent_index.map_or(0, |parent| parent + 1));
+            }
+            let mut card = node(0, None, "", "", UiRect::new(0.0, 0.0, 390.0, 844.0));
+            card.css_only = true;
+            card.css_matches = css.to_vec();
+            tree.nodes.insert(0, card);
+            tree.hierarchy_hash = tree.hierarchy_hash_hex();
+            Ok(tree)
+        })
+    }
+
     fn tap_point<'a>(
         &'a self,
         _app_id: &'a str,
@@ -655,7 +680,11 @@ impl PlatformDriver for MockDriver {
         req: &'a ActPayload,
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ActOutcome> {
-        if let Some(scripted) = self.state.lock().unwrap().scripted_act_outcomes.pop_front() {
+        let mut state = self.state.lock().unwrap();
+        state.asked_for_tree.push(req.return_hierarchy);
+        let scripted = state.scripted_act_outcomes.pop_front();
+        drop(state);
+        if let Some(scripted) = scripted {
             return Box::pin(async move { Ok(scripted) });
         }
         Box::pin(async move {
@@ -6584,6 +6613,176 @@ fn controls_with_the_same_key_get_handles_of_their_own() {
     let screen = deja_flow::observe_screen(&rows, &redact);
     assert_eq!(screen.elements[1].element_key, "text=order #");
     assert_eq!(screen.elements[2].element_key, "text=order #");
+}
+
+#[test]
+fn the_same_text_at_two_places_on_a_picture_gets_two_handles() {
+    let redact = |text: &str| text.to_string();
+    let mut screen = graph_screen("Levels", &[("", "Play"), ("", "Play"), ("", "Back")]);
+    for node in &mut screen.nodes {
+        node.observation_source = ObservationSource::Pixels;
+        node.element_type = "StaticText".to_string();
+    }
+    let handles: Vec<String> = deja_flow::live_controls(&screen, &redact)
+        .into_iter()
+        .map(|(element, _)| element.element_key)
+        .collect();
+    assert_eq!(
+        handles,
+        ["text=levels", "text=play@1", "text=play@2", "text=back"]
+    );
+    for (handle, index) in [("text=play@1", 1), ("text=play@2", 2)] {
+        let found = deja_flow::find_element(&screen, handle, &redact).unwrap();
+        assert_eq!(found.index, index);
+    }
+    assert!(deja_flow::find_element(&screen, "text=play", &redact).is_none());
+}
+
+/// Runs one step with a short timeout.
+async fn run_step(driver: &MockDriver, step: &str) -> deja_flow::FlowExecutionOutcome {
+    let ws = TempDir::new("one-step");
+    let mut config = FlowExecutionConfig::new(ws.path().to_path_buf());
+    config.default_step_timeout = Duration::from_millis(60);
+    let yaml = format!("appId: dev.deja.checkout\n---\n{step}\n");
+    FlowExecutor::new(config)
+        .execute_yaml(driver, &yaml, &CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn only_the_error_that_fails_a_step_makes_its_tree_unreadable() {
+    // The captures after the wait fail, which the step ignores. Then the tap itself fails.
+    let driver = MockDriver::full();
+    let play = node(0, None, "", "Play", UiRect::new(20.0, 100.0, 200.0, 44.0));
+    driver.push_hierarchy(hierarchy_of(vec![play]));
+    {
+        let mut state = driver.state.lock().unwrap();
+        state.fail_all_hierarchies_transient = true;
+        state.fail_tap_count = usize::MAX;
+    }
+    let outcome = run_step(&driver, "- tapOn: Play").await;
+    let captures = driver.events().into_iter();
+    let captures = captures.filter(|event| matches!(event, DriverEvent::Hierarchy { .. }));
+    assert!(captures.count() > 1, "one of them failed");
+    let message = outcome.failed_step.unwrap().message;
+    assert!(message.contains("transient tap failure"), "{message}");
+    assert!(!outcome.tree_was_unreadable);
+
+    // Here the tree is the reason.
+    let driver = MockDriver::full();
+    driver.state.lock().unwrap().fail_all_hierarchies_transient = true;
+    let outcome = run_step(&driver, "- tapOn: Play").await;
+    assert!(!outcome.passed && outcome.tree_was_unreadable);
+}
+
+#[tokio::test]
+async fn a_wait_whose_capture_never_ended_is_no_miss_on_a_readable_screen() {
+    let driver = MockDriver::full();
+    driver.state.lock().unwrap().hierarchy_delay = Some(Duration::from_secs(30));
+    let outcome = run_step(&driver, "- tapOn: Play").await;
+    assert!(!outcome.passed && outcome.tree_was_unreadable);
+
+    // The first capture says that the element is missing, whatever happens to the second one.
+    driver.state.lock().unwrap().hierarchy_delays = VecDeque::from([Duration::ZERO]);
+    let outcome = run_step(&driver, "- tapOn: Play").await;
+    assert!(!outcome.passed && !outcome.tree_was_unreadable);
+}
+
+#[tokio::test]
+async fn a_tap_on_a_place_does_not_ask_for_the_tree_after_it() {
+    for (step, expected) in [
+        ("- tapOn:\n    point: 10,10", false),
+        ("- tapOn: Play", true),
+        (
+            "- tapOn:\n    point: 10,10\n    retryTapIfNoChange: true",
+            true,
+        ),
+    ] {
+        let driver = MockDriver::with_caps(
+            "ios",
+            DriverCapabilities::with([
+                DriverCapability::AccessibilityTree,
+                DriverCapability::CompoundAct,
+            ]),
+        );
+        let play = node(0, None, "", "Play", UiRect::new(20.0, 100.0, 200.0, 44.0));
+        driver.set_screen(hierarchy_of(vec![play]));
+        let outcome = run_step(&driver, step).await;
+        assert!(outcome.passed, "{step}: {:?}", outcome.failed_step);
+        let asked = driver.state.lock().unwrap().asked_for_tree.clone();
+        assert_eq!(asked[0], expected, "{step}");
+    }
+}
+
+/// The tap on the place turns the screen. Nobody has looked at it since.
+#[tokio::test]
+async fn a_percentage_after_a_tap_on_a_place_uses_the_size_of_the_turned_screen() {
+    let screen = |width, height| {
+        let mut screen = hierarchy_of(vec![node(
+            0,
+            None,
+            "",
+            "Play",
+            UiRect::new(20.0, 100.0, 200.0, 44.0),
+        )]);
+        screen.viewport = Some(UiSize::new(width, height));
+        screen
+    };
+    let steps = "- assertVisible: Play\n- tapOn:\n    point: 10,10\n- tapOn:\n    point: 50%,50%";
+    for (is_readable, expected) in [(true, (422.0, 195.0)), (false, (195.0, 422.0))] {
+        let driver = MockDriver::with_caps(
+            "ios",
+            DriverCapabilities::with([
+                DriverCapability::AccessibilityTree,
+                DriverCapability::CompoundAct,
+            ]),
+        );
+        driver.push_hierarchy(screen(390.0, 844.0));
+        driver.set_screen(screen(390.0, 844.0));
+        driver.push_tap_screen(screen(844.0, 390.0));
+        // Without a new size, the last known one is the best guess.
+        driver.state.lock().unwrap().fail_all_hierarchies_transient = !is_readable;
+        let outcome = run_step(&driver, steps).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        let taps: Vec<_> = driver
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::Tap(x, y) => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(taps, [(10.0, 10.0), expected]);
+        assert_eq!(driver.state.lock().unwrap().asked_for_tree, [false, false]);
+    }
+}
+
+#[tokio::test]
+async fn a_css_tap_that_changes_nothing_is_retried() {
+    for (changes, taps) in [(false, 2), (true, 1)] {
+        let driver = MockDriver::with_caps(
+            "web",
+            DriverCapabilities::with([
+                DriverCapability::AccessibilityTree,
+                DriverCapability::CssSelectors,
+            ]),
+        );
+        let screen = |label: &str| {
+            let frame = UiRect::new(20.0, 100.0, 200.0, 44.0);
+            hierarchy_of(vec![
+                node(0, None, "", label, frame),
+                node(1, Some(0), "", "Icon", frame),
+            ])
+        };
+        driver.set_screen(screen("Play"));
+        if changes {
+            driver.push_tap_screen(screen("Pause"));
+        }
+        let step = "- tapOn:\n    css: .card\n    retryTapIfNoChange: true";
+        let outcome = run_step(&driver, step).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(driver.state.lock().unwrap().tap_calls, taps);
+    }
 }
 
 /// The hard rule of replay: whatever OCR read never makes a step or an assertion pass.

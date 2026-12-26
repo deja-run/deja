@@ -8,9 +8,6 @@ use serde::{Deserialize, Serialize};
 const MAX_PIXELS: u64 = 40_000_000;
 /// Differences up to this in every channel are invisible, and come from dithering and rounding.
 pub const DEFAULT_PIXEL_TOLERANCE: u8 = 2;
-/// Rounding errors of a percentage, in pixels: far more than they can add up to with [`MAX_PIXELS`], and far
-/// less than a pixel.
-const ROUNDING_PIXELS: f64 = 1e-6;
 /// Changed pixels in [`Pixels::diff_overlay`].
 const HIGHLIGHT: [u8; 4] = [255, 0, 0, 255];
 
@@ -190,6 +187,26 @@ impl Pixels {
     }
 }
 
+/// A number from 0 to 100 as it is written, `digits / 10^decimals`. No float has the exact value of `0.1`, but
+/// the shortest text that gives a float is what was written, up to 15 digits.
+fn decimal(percent: f64) -> Option<(u64, u32)> {
+    let text = percent.abs().to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let digits = format!("{whole}{fraction}").parse().ok()?;
+    Some((digits, u32::try_from(fraction.len()).ok()?))
+}
+
+/// `100 - percent` without the noise of floats: `100.0 - 99.9` is a bit less than 0.1.
+pub(crate) fn remaining_percent(percent: f64) -> f64 {
+    let exact = || {
+        let (digits, decimals) = decimal(percent)?;
+        let whole = 10_u128.checked_pow(decimals)?.checked_mul(100)?;
+        let left = whole.checked_sub(u128::from(digits))?;
+        format!("{left}e-{decimals}").parse().ok()
+    };
+    exact().unwrap_or(100.0 - percent)
+}
+
 fn differs(a: &[u8; 4], b: &[u8; 4], tolerance: u8) -> bool {
     a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > tolerance)
 }
@@ -255,8 +272,22 @@ impl PixelDiff {
         else {
             return false;
         };
-        let max_pixels = max_changed_pct * total_pixels as f64 / 100.0;
-        changed_pixels as f64 <= max_pixels + ROUNDING_PIXELS
+        if max_changed_pct.is_nan() || max_changed_pct < 0.0 {
+            return false;
+        }
+        if max_changed_pct >= 100.0 {
+            return changed_pixels <= total_pixels;
+        }
+        let Some((digits, decimals)) = decimal(max_changed_pct) else {
+            return false;
+        };
+        // `changed / total <= digits / 10^decimals / 100`, without a division. The right side always fits: a
+        // number below 100 has at most 17 digits.
+        let allowed = u128::from(digits) * u128::from(total_pixels);
+        let changed = 10_u128
+            .checked_pow(decimals)
+            .and_then(|scale| scale.checked_mul(100 * u128::from(changed_pixels)));
+        changed.map_or(changed_pixels == 0, |changed| changed <= allowed)
     }
 
     #[must_use]
@@ -386,7 +417,7 @@ mod tests {
             for tenths in 0..1_000 {
                 let limit = tenths as f64 / 10.0;
                 let most = total * tenths / 1_000;
-                for limit in [limit, 100.0 - (100.0 - limit)] {
+                for limit in [limit, remaining_percent(remaining_percent(limit))] {
                     assert!(diff(most, total).is_within(limit), "{most}/{total} {limit}");
                     assert!(!diff(most + 1, total).is_within(limit), "{total} {limit}");
                 }
@@ -394,6 +425,69 @@ mod tests {
         }
         assert!(diff(7, 100).is_within(7.0) && !diff(8, 100).is_within(7.0));
         assert!(!diff(1, MAX_PIXELS).is_unchanged());
+    }
+
+    #[test]
+    fn a_limit_just_below_the_difference_fails() {
+        let diff = |changed_pixels, total_pixels| PixelDiff::Compared {
+            changed_pct: changed_pixels as f64 / total_pixels as f64 * 100.0,
+            changed_pixels,
+            total_pixels,
+        };
+        for (changed, total) in [(1, 100), (10, 1_000), (400_000, MAX_PIXELS)] {
+            assert!(diff(changed, total).is_within(1.0));
+            for below in [
+                0.9999999,
+                0.999999999,
+                0.99999999999999,
+                1.0_f64.next_down(),
+            ] {
+                assert!(!diff(changed, total).is_within(below), "{total} {below}");
+            }
+        }
+        // 1 of 3 is 33.333...%, which no limit with an end can match.
+        assert!(!diff(1, 3).is_within(33.33333333333333));
+        assert!(diff(1, 3).is_within(33.33333333333334));
+        // 0.0000025% of the largest picture is one pixel.
+        assert!(diff(1, MAX_PIXELS).is_within(0.0000025));
+        assert!(!diff(1, MAX_PIXELS).is_within(0.0000024999999));
+    }
+
+    #[test]
+    fn unusual_limits_are_compared_too() {
+        let diff = |changed_pixels| PixelDiff::Compared {
+            changed_pct: changed_pixels as f64,
+            changed_pixels,
+            total_pixels: 100,
+        };
+        for tiny in [f64::MIN_POSITIVE, 1e-60, 0.0, -0.0] {
+            assert!(diff(0).is_within(tiny) && !diff(1).is_within(tiny));
+        }
+        for all in [100.0, 1e300, f64::INFINITY] {
+            assert!(diff(100).is_within(all));
+        }
+        for never in [f64::NAN, -1.0, f64::NEG_INFINITY] {
+            assert!(!diff(0).is_within(never));
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_percentage_is_exact() {
+        for (percent, rest) in [
+            (99.9, 0.1),
+            (93.1, 6.9),
+            (95.0, 5.0),
+            (0.0, 100.0),
+            (100.0, 0.0),
+            (99.00000000001, 0.99999999999),
+            // Too small to matter, and too long for whole numbers.
+            (1e-36, 100.0),
+            (1e-37, 100.0),
+            (1e-38, 100.0),
+            (1e-300, 100.0),
+        ] {
+            assert_eq!(remaining_percent(percent), rest);
+        }
     }
 
     #[test]
