@@ -8,7 +8,7 @@ Long reference material moved from the README.
 | --- | --- | --- |
 | iOS Simulator | Available, through the native `DejaXCTestRunner` ([evidence](../drivers/ios/DejaXCTestRunner/SPIKE_EVIDENCE.md)) | No physical devices |
 | Web (Chromium) | Available, over the Chrome DevTools Protocol | Loopback URLs only. No Firefox or Safari |
-| Android | Preview, not in 0.4.0. Runs over `adb` with an embedded UiAutomator agent. Tested against a simulated `adb`; no live-device evidence is published yet | No clipboard, location, orientation or airplane mode commands, and no `clearKeychain` |
+| Android | Preview. Runs over `adb` with an embedded UiAutomator agent. Tested against a simulated `adb`; no live-device evidence is published yet | No clipboard, location, orientation or airplane mode commands, and no `clearKeychain` |
 
 `deja explore` and [`deja heal`](#repair-a-flow-deja-heal) work on the platforms that have a driver. A flow that works on
 one platform is not proof that it works on another. For timings against plain Maestro, see
@@ -19,8 +19,8 @@ The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Androi
 
 ## CLI
 
-`deja --help` lists the commands by group. This reference describes `main`; the [README](../README.md#cli) says which
-commands the released `v0.4.0` binaries have. IDs such as `WALK-016` or `DEJA-36` name the ticket that added a feature.
+`deja --help` lists the commands by group. This reference describes the current CLI; the
+[README](../README.md#cli) lists when each command was added. IDs such as `WALK-016` or `DEJA-36` name the ticket that added a feature.
 
 | Command | Behavior |
 | --- | --- |
@@ -102,15 +102,15 @@ permissions. If one write fails, the others are undone. A link anywhere in an ou
 ### GitHub Action: `setup-deja`
 
 ```yaml
-- uses: deja-run/deja/.github/actions/setup-deja@main
+- uses: deja-run/deja/.github/actions/setup-deja@v0.5.0
   with:
-    version: v0.4.0
+    version: v0.5.0
 - run: deja --version
 ```
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `version` | `latest` | A release such as `v0.4.0`, or `latest` |
+| `version` | `latest` | A release such as `v0.5.0`, or `latest` |
 | `github-token` | `${{ github.token }}` | Used only to look up `latest` without hitting GitHub's rate limit |
 | `cache-runner` | `true` | On macOS with Xcode, cache the iOS runner under `deja runner cache-key` |
 

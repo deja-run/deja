@@ -12,7 +12,7 @@ body:
     attributes:
       label: Déjà version
       description: Output of `deja --version`
-      placeholder: deja 0.4.0
+      placeholder: deja 0.5.0
     validations:
       required: true
   - type: dropdown
