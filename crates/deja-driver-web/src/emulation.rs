@@ -173,7 +173,8 @@ impl WebViewport {
 
     /// What is appended to the runtime identifier of a run, for example `@1280x800`,
     /// `@1280x800-headed` or `@393x852-mobile-3x-touch-ua1f2e3d4c`. An app can look and work differently
-    /// with each of these, so a walk is only proven for its own.
+    /// with each of these, so a walk is only proven for its own. `-remote` is there if flows may open sites
+    /// that are not on this computer: a flow can pass only because of that.
     #[must_use]
     pub fn runtime_suffix(&self, headless: bool) -> String {
         let emulation = &self.emulation;
@@ -189,6 +190,9 @@ impl WebViewport {
         }
         if let Some(user_agent) = &emulation.user_agent {
             suffix.push_str(&format!("-ua{:08x}", fnv1a(user_agent)));
+        }
+        if self.allow_remote_url {
+            suffix.push_str("-remote");
         }
         if !headless {
             suffix.push_str("-headed");
@@ -273,6 +277,27 @@ mod tests {
             assert!(viewport.emulation.page_calls().is_empty());
         }
         assert_eq!(WebViewport::parse(None).unwrap(), WebViewport::default());
+    }
+
+    #[test]
+    fn a_run_that_may_open_remote_sites_has_a_runtime_of_its_own() {
+        let local = WebViewport::default();
+        let remote = WebViewport {
+            allow_remote_url: true,
+            ..WebViewport::default()
+        };
+        for (headless, expected) in [
+            (true, "@1280x720-remote"),
+            (false, "@1280x720-remote-headed"),
+        ] {
+            assert_eq!(remote.runtime_suffix(headless), expected);
+            // The gate compares the end of the runtime.
+            let (local, runtime) = (
+                local.runtime_suffix(headless),
+                format!("chromium-1{expected}"),
+            );
+            assert!(!runtime.ends_with(&local), "{runtime} {local}");
+        }
     }
 
     #[test]

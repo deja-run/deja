@@ -578,6 +578,7 @@ Each one also sets a mobile layout, a touch screen and the user agent of the dev
 
 The browser is still Chromium, so this does not find bugs that only Safari has. A remembered walk is only valid for
 the device it ran on: the device is part of its runtime, for example `chromium-<version>@393x852-mobile-3x-touch-ua<hash>`.
+With `allowRemoteUrl`, `-remote` is added, so `deja gate` only accepts such a run if it gets the same setting.
 
 **Remote sites.** Flows may only open `127.0.0.1`, `localhost` and `[::1]`, so that a test does not change real data by
 accident. To test a staging server, set `allowRemoteUrl: true` or pass `--allow-remote-url`. Then `appId`, `openLink`
@@ -1386,8 +1387,8 @@ run then goes on without a checkpoint, and says why:
 - Android: the build is not debuggable, the app has files in shared storage (`/sdcard/Android/data` or
   `media`, except its cache), its data has sockets, or another user than the first one is active.
 - Web: an origin uses IndexedDB, Cache Storage, a service worker or its private file system, the page has a frame of
-  another site, the app opened another tab or window, or the app or the end of the prefix is not on this
-  computer.
+  another site, the app opened another tab or window, it visited a site that is not on this computer or has
+  a cookie of one, or the run allows [remote sites](#web-emulated-devices-and-remote-sites).
 
 Déjà never silently runs a step of the flow twice. What happens after a failure depends on when it occurs:
 

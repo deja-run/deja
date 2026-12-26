@@ -1747,7 +1747,7 @@ fn parse_erase_text(value: &YamlValue) -> Result<EraseTextStep, FlowParseError> 
 
 /// Splits a chord such as `cmd+shift+z` into its modifiers and its key. Anything else is a key as it
 /// is, for example `Volume Up` or `+`.
-fn split_key_chord(raw: &str) -> (Vec<String>, String) {
+pub(crate) fn split_key_chord(raw: &str) -> (Vec<String>, String) {
     const MODIFIERS: &[&str] = &[
         "cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "shift",
     ];

@@ -569,7 +569,11 @@ impl PlatformDriver for MockDriver {
                 .lock()
                 .unwrap()
                 .events
-                .push(DriverEvent::PressKey(key.key.clone()));
+                .push(DriverEvent::PressKey(
+                    [key.modifiers.as_slice(), std::slice::from_ref(&key.key)]
+                        .concat()
+                        .join("+"),
+                ));
             Ok(())
         })
     }
@@ -2936,6 +2940,44 @@ fn round1_junit_multibyte_utf8_scans_without_panicking() {
 
     let redacted = redact_junit(utf8_pass, |s| s.replace("café", "espresso"));
     assert!(redacted.contains("Déjà — espresso 🎉"));
+}
+
+#[tokio::test]
+async fn a_key_chord_from_a_variable_works_like_a_literal_one() {
+    let ws = TempDir::new("key-chord-variable");
+    let pressed = async |step: &str| {
+        let driver = MockDriver::full();
+        let yaml = format!(
+            "appId: dev.deja.app\nenv:\n  CHORD: cmd+a\n  MODIFIER: cmd\n  PLUS: cmd++\n  KEY: Volume Up\n---\n- {step}\n"
+        );
+        let out = FlowExecutor::new(FlowExecutionConfig::new(ws.path().to_path_buf()))
+            .execute_yaml(&driver, &yaml, &CancellationToken::new())
+            .await;
+        assert!(out.passed, "{step}: {:#?}", out.failed_step);
+        let keys: Vec<String> = driver
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                DriverEvent::PressKey(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+        keys.join(" ")
+    };
+    for (variable, literal, expected) in [
+        ("pressKey: ${CHORD}", "pressKey: cmd+a", "cmd+a"),
+        ("pressKey: ${MODIFIER}+a", "pressKey: cmd+a", "cmd+a"),
+        ("pressKey: ${PLUS}", "pressKey: cmd++", "cmd++"),
+        ("pressKey: ${KEY}", "pressKey: Volume Up", "Volume Up"),
+        (
+            "pressKey: {key: '${CHORD}', modifiers: [shift]}",
+            "pressKey: {key: cmd+a, modifiers: [shift]}",
+            "cmd+shift+a",
+        ),
+    ] {
+        assert_eq!(pressed(variable).await, expected, "{variable}");
+        assert_eq!(pressed(literal).await, expected, "{literal}");
+    }
 }
 
 #[tokio::test]

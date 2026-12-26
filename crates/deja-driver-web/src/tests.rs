@@ -3545,25 +3545,109 @@ async fn a_web_app_with_other_data_is_refused_before_it_is_touched() {
 
     assert_eq!(loads(server.calls()), before);
     assert_signed_in_page(&profile);
+}
 
-    // Flows may use a remote site if the user allows it, but its sessions are never saved.
-    let remote = "https://staging.example.com/";
-    for allow_remote_url in [true, false] {
-        let config = WebDriverConfig {
-            allow_remote_url,
-            ..checkpoint_config(&server)
-        };
-        let err = WebDriver::new(config)
-            .snapshot_app_state(remote, &saved, &cancel)
+fn remote_cookie(domain: &str) -> Value {
+    json!({
+        "name": "session", "value": SECRET, "domain": domain, "path": "/", "expires": -1,
+        "httpOnly": true, "secure": true
+    })
+}
+
+#[tokio::test]
+async fn sessions_of_remote_sites_never_get_into_a_web_checkpoint() {
+    let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let cancel = CancellationToken::new();
+    let temp = TempDir::new("checkpoint-remote");
+    let saved = temp.path().join("state");
+
+    // The flow goes to a remote site and comes back to the app.
+    let driver = WebDriver::new(WebDriverConfig {
+        allow_remote_url: true,
+        ..checkpoint_config(&server)
+    });
+    signed_in(&driver, &profile).await;
+    for url in ["https://staging.example.com/login", CHECKPOINT_APP] {
+        let options = OpenLinkOptions::default();
+        driver
+            .open_link(Some(CHECKPOINT_APP), url, &options, &cancel)
+            .await
+            .unwrap();
+    }
+    profile
+        .lock()
+        .unwrap()
+        .cookies
+        .push(remote_cookie(".example.com"));
+    let calls = server.calls().len();
+    let err = driver
+        .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap_err();
+    assert_unsupported(&err, "may open sites that are not on this computer");
+    // Not even looked for, so that no prefix is planned as one either.
+    let err = driver.checkpoint_scope(&cancel).await.unwrap_err();
+    assert_unsupported(&err, "may open sites");
+    let err = driver
+        .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap_err();
+    assert_unsupported(&err, "may open sites");
+    assert_eq!(server.calls().len(), calls);
+    assert!(!saved.exists());
+
+    // Without the permission, a page can still lead there, or load something that sets a cookie.
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let driver = WebDriver::new(checkpoint_config(&server));
+    signed_in(&driver, &profile).await;
+    for domain in [".example.com", "localhost.example.com", ""] {
+        profile.lock().unwrap().cookies.push(remote_cookie(domain));
+        let err = driver
+            .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
             .await
             .unwrap_err();
-        if allow_remote_url {
-            assert_unsupported(&err, "not on this computer");
-        } else {
-            assert!(matches!(err, DriverError::InvalidArgument(_)), "{err:?}");
-        }
-        assert!(!saved.exists());
+        assert_unsupported(&err, "cookies of a site that is not on this computer");
+        profile.lock().unwrap().cookies.pop();
     }
+    let session = server
+        .calls()
+        .iter()
+        .rev()
+        .find_map(|call| call.session_id.clone());
+    server.push_event(json!({
+        "method": "Network.requestWillBeSent", "sessionId": session, "params": {
+            "requestId": "redirect", "type": "Document", "frameId": "f1",
+            "request": { "url": "https://login.example.com/" }
+        }
+    }));
+    let err = driver
+        .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap_err();
+    assert_unsupported(&err, "visited a site that is not on this computer");
+    assert!(!saved.exists());
+
+    // A file with such a cookie is not used.
+    let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+    let driver = WebDriver::new(checkpoint_config(&server));
+    signed_in(&driver, &profile).await;
+    driver
+        .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap();
+    let file = saved.join("storage-state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let cookies = state["cookies"].as_array_mut().unwrap();
+    cookies.push(remote_cookie(".example.com"));
+    fs::write(&file, state.to_string()).unwrap();
+    let err = driver
+        .restore_app_state(CHECKPOINT_APP, &saved, &cancel)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not on this computer"), "{err}");
+    assert!(!err.contains(SECRET), "{err}");
 }
 
 fn assert_signed_in_page(profile: &StdMutex<FakeProfile>) {

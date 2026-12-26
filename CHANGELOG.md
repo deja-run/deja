@@ -31,7 +31,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - Selectors: `css` (Web only), `width`, `height` and `tolerance`, and `traits` such as `button`, `header`, `search-field` or `disabled`.
 - Scripts: `faker` makes test data, the same each time after `faker.seed(n)`. `multipartForm` in `http.post`, `http.put` and `http.request` uploads fields and files from the workspace.
 - Web: `--device-profile iphone-15`, `pixel-8` or `ipad` emulates a phone or tablet. In the config, `deviceProfile`, `mobile`, `deviceScaleFactor`, `hasTouch` and `userAgent` do the same.
-- Web: `--allow-remote-url` or `allowRemoteUrl: true` lets flows open sites that are not on this computer, such as a staging server. Without it, only loopback URLs work, as before.
+- Web: `--allow-remote-url` or `allowRemoteUrl: true` lets flows open sites that are not on this computer, such as a staging server. Without it, only loopback URLs work, as before. Such runs use no checkpoints, and `deja gate` only accepts them with the same setting.
 - iOS: `back` and `pressKey: Back` tap the back button or swipe from the left edge. `openLink` accepts `autoVerify: true`, confirms the system's question and waits for the app.
 - Key shortcuts can be written as `pressKey: cmd+a`. Key modifiers now work on iOS too.
 - `deja doctor` lists connected iPhones and iPads. If you target one, Déjà explains what physical devices still need, instead of calling it an invalid simulator.

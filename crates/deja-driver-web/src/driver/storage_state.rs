@@ -200,7 +200,7 @@ fn invalid(detail: &str) -> WebDriverError {
     WebDriverError::InvalidArgument(format!("the saved browser state {detail}"))
 }
 
-pub(super) fn unsupported(reason: impl Into<String>) -> DriverError {
+fn unsupported(reason: impl Into<String>) -> DriverError {
     DriverError::Unsupported(UnsupportedCapability {
         platform: "web".to_string(),
         capability: DriverCapability::StateCheckpoints,
@@ -208,7 +208,19 @@ pub(super) fn unsupported(reason: impl Into<String>) -> DriverError {
     })
 }
 
+/// Whether a cookie belongs to a server on this computer. The domain can start with a dot.
+fn is_local_cookie(cookie: &Cookie) -> bool {
+    let host = cookie.domain.strip_prefix('.').unwrap_or(&cookie.domain);
+    ["127.0.0.1", "localhost", "[::1]", "::1"].contains(&host)
+}
+
 impl StorageState {
+    /// Whether everything is from this computer. Sessions of real sites do not belong in a file.
+    fn is_local(&self) -> bool {
+        let is_local = |entry: &OriginStorage| validate_loopback_http_url(&entry.origin).is_ok();
+        self.origins.iter().all(is_local) && self.cookies.iter().all(is_local_cookie)
+    }
+
     /// Writes the state into the new directory `dir`. Only the owner can read either of them.
     fn save(&self, dir: &Path) -> Result<()> {
         let io = |source| WebDriverError::Io {
@@ -263,11 +275,25 @@ impl StorageState {
         {
             return Err(invalid("has an invalid URL"));
         }
+        if !state.is_local() {
+            return Err(invalid("has data of a site that is not on this computer"));
+        }
         Ok(state)
     }
 }
 
 impl WebDriver {
+    /// Checkpoints are off while flows may open remote sites. Redirects and sign-in pages would make it
+    /// too easy to save a real session by accident.
+    pub(super) fn refuse_remote_checkpoints(&self) -> std::result::Result<(), DriverError> {
+        if self.config.allow_remote_url {
+            return Err(unsupported(
+                "the run may open sites that are not on this computer, whose sessions checkpoints never save",
+            ));
+        }
+        Ok(())
+    }
+
     fn set_resume(&self, resume: Option<Resume>) {
         *self.resume.lock().unwrap_or_else(|p| p.into_inner()) = resume;
     }
@@ -389,6 +415,15 @@ impl WebDriver {
             ));
         }
         let mut others: BTreeSet<String> = documents.origins;
+        // A page can also lead to a remote site by itself.
+        if others
+            .iter()
+            .any(|origin| validate_loopback_http_url(origin).is_err())
+        {
+            return Err(unsupported(
+                "the app visited a site that is not on this computer",
+            ));
+        }
         others.remove(&page.storage.origin);
         for origin in &others {
             if self
@@ -402,6 +437,11 @@ impl WebDriver {
             }
         }
         let cookies = self.read_cookies(handle, cancel).await.map_err(op)?;
+        if !cookies.iter().all(is_local_cookie) {
+            return Err(unsupported(
+                "the browser has cookies of a site that is not on this computer",
+            ));
+        }
 
         // 2. Leave the app for the storage of the other origins.
         self.mark_context_dirty();
@@ -429,6 +469,11 @@ impl WebDriver {
             cookies,
             origins,
         };
+        if !state.is_local() {
+            return Err(op(invalid(
+                "has data of a site that is not on this computer",
+            )));
+        }
         state.save(dir).map_err(op)?;
 
         // 3. The run goes on with what a later one will find.

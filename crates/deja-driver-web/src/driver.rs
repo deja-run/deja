@@ -36,7 +36,7 @@ use crate::input::{
 
 pub(crate) mod storage_state;
 
-use storage_state::{Resume, StorageState, unsupported};
+use storage_state::{Resume, StorageState};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1854,6 +1854,7 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Option<String>> {
         Box::pin(async move {
+            self.refuse_remote_checkpoints()?;
             let handle = self.require_active_handle(cancel).await?;
             self.browser_scope(&handle, cancel)
                 .await
@@ -1869,14 +1870,9 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
-            let url = match validate_loopback_http_url(app_id) {
-                Ok(url) => url,
-                // Its sessions are real ones, which do not belong in a file.
-                Err(_) if validate_http_url(app_id, self.config.allow_remote_url).is_ok() => {
-                    return Err(unsupported("the app is not on this computer"));
-                }
-                Err(err) => return Err(map_web_err("snapshot_app_state", err)),
-            };
+            self.refuse_remote_checkpoints()?;
+            let url = validate_loopback_http_url(app_id)
+                .map_err(|err| map_web_err("snapshot_app_state", err))?;
             let handle = self.require_active_handle(cancel).await?;
             let _lifecycle = tokio::select! {
                 biased;
@@ -1894,6 +1890,7 @@ impl PlatformDriver for WebDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            self.refuse_remote_checkpoints()?;
             let checked = validate_loopback_http_url(app_id)
                 .and_then(|url| Ok((url, StorageState::load(src)?)));
             let (url, state) = checked.map_err(|err| map_web_err("restore_app_state", err))?;

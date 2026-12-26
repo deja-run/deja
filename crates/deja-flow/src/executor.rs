@@ -55,7 +55,7 @@ use crate::parser::{
     OpenBrowserStep, OpenLinkStep, ParsedFlow, PressKeyStep, RepeatStep, RetryStep, RunFlowStep,
     RunFlowTarget, RunScriptStep, ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep,
     SetLocationStep, SetOrientationStep, StepLines, SwipeStep, TakeScreenshotStep, TapStep,
-    TravelStep, WaitForAnimationToEndStep, parse_flow,
+    TravelStep, WaitForAnimationToEndStep, parse_flow, split_key_chord,
 };
 use crate::random::Random;
 use crate::selector::{
@@ -5542,6 +5542,9 @@ impl FlowExecutor {
                 cancel,
             )
             .await?;
+        // A variable can hold a whole chord, which the parser did not see.
+        let (mut modifiers, key) = split_key_chord(&key);
+        modifiers.extend_from_slice(&step.modifiers);
         let label = format!("Press key \"{key}\"");
         if key.eq_ignore_ascii_case("back") {
             self.require_capability(
@@ -5558,7 +5561,7 @@ impl FlowExecutor {
             &app_id,
             ActAction::PressKey {
                 key,
-                modifiers: step.modifiers.clone(),
+                modifiers,
                 count: step.count,
             },
             state,
