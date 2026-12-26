@@ -122,6 +122,8 @@ struct Device {
     hierarchy_calls: Arc<AtomicUsize>,
     shutdowns: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
+    /// Returned instead of a PNG.
+    broken_screenshot: Option<&'static [u8]>,
     screen: Arc<Screen>,
     /// Every theme set in the browser, in order.
     schemes: Arc<Mutex<Vec<&'static str>>>,
@@ -200,6 +202,7 @@ impl Device {
             hierarchy_calls: Arc::default(),
             shutdowns: Arc::default(),
             stopped: Arc::default(),
+            broken_screenshot: None,
             schemes: Arc::default(),
             screen: Arc::new(Screen {
                 appearance: Mutex::new(Appearance::Dark),
@@ -216,7 +219,16 @@ fn screenshot(appearance: Appearance) -> Vec<u8> {
         Appearance::Light => 255,
         Appearance::Dark => 0,
     };
-    let mut pixels = [255, 0, 0].repeat(10);
+    png_with_line([255, 0, 0], shade)
+}
+
+/// What is there without the app.
+fn home_screen() -> Vec<u8> {
+    png_with_line([0, 0, 255], 128)
+}
+
+fn png_with_line(line: [u8; 3], shade: u8) -> Vec<u8> {
+    let mut pixels = line.repeat(10);
     pixels.extend([shade; 3].repeat(90));
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, 10, 10);
@@ -311,8 +323,10 @@ impl PlatformDriver for Device {
         _app_id: &'a str,
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
-        let png = if self.stopped.load(Ordering::SeqCst) {
-            b"home screen".to_vec()
+        let png = if let Some(broken) = self.broken_screenshot {
+            broken.to_vec()
+        } else if self.stopped.load(Ordering::SeqCst) {
+            home_screen()
         } else {
             screenshot(*self.screen.appearance.lock().unwrap())
         };
@@ -392,11 +406,13 @@ impl DriverFactory for Factory {
         Box::pin(async { Ok(()) })
     }
 
-    fn simulator_screen(
-        &self,
-        _ctx: &DriverContext,
-    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
-        Ok(Some(Arc::clone(&self.0.screen) as Arc<dyn SimulatorScreen>))
+    fn simulator_screen<'a>(
+        &'a self,
+        _ctx: &'a DriverContext,
+        _cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError>> {
+        let screen = Arc::clone(&self.0.screen) as Arc<dyn SimulatorScreen>;
+        Box::pin(async { Ok(Some(screen)) })
     }
 }
 
@@ -793,7 +809,7 @@ async fn shots_keeps_a_final_screenshot_that_a_hook_took() {
     assert_eq!(shots[0]["name"], "final");
     // Taken by the hook, after the app was closed.
     let png = fs::read(ws.0.join("out/default/flows-hook/final.png")).unwrap();
-    assert_eq!(png, b"home screen");
+    assert_eq!(png, home_screen());
 }
 
 #[tokio::test]
@@ -1315,6 +1331,34 @@ async fn final_screenshot_is_taken_before_completion_hooks() {
         let file = ws.0.join(shot["images"][0]["path"].as_str().unwrap());
         assert_eq!(fs::read(file).unwrap(), screenshot(Appearance::Dark));
     }
+}
+
+#[tokio::test]
+async fn two_copies_of_a_broken_screenshot_do_not_pass() {
+    let ws = Workspace::new("baseline-broken");
+    ws.flow("flows/a.yaml", "- launchApp\n");
+    let mut device = Device::new();
+    device.broken_screenshot = Some(b"\x89PNG\r\n\x1a\ncut off");
+    let old = ["shots", "flows/a.yaml", "--out", "old"];
+    let (code, report) = deja_json(&ws, &device, &old).await;
+    assert_eq!(code, 0, "{report}");
+    let new = [
+        "shots",
+        "flows/a.yaml",
+        "--out",
+        "new",
+        "--baseline",
+        "old",
+        "--fail-on-diff",
+        "--threshold",
+        "100",
+    ];
+    let (code, report) = deja_json(&ws, &device, &new).await;
+    assert_eq!(code, 1, "{report}");
+    let image = &report["shots"][0]["images"][0];
+    assert_eq!(image["baseline"]["status"], "unreadable", "{report}");
+    assert_eq!(image["baselinePassed"], false, "{report}");
+    assert_eq!(report["baseline"]["failed"], 1, "{report}");
 }
 
 #[tokio::test]

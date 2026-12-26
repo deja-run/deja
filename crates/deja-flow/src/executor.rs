@@ -1682,13 +1682,18 @@ impl FlowExecutor {
     }
 
     /// Combines a flow's result with that of its `onFlowComplete` steps. An earlier failure wins, and
-    /// the hook's error is then only recorded.
+    /// the hook's error is then only recorded. `primary_mismatch` is what `state` had before the hook.
     fn merge_complete_hook(
         &self,
         primary: StepResult,
+        primary_mismatch: Option<VisualMismatch>,
         complete: StepResult,
         state: &mut RuntimeState,
     ) -> StepResult {
+        if primary.is_err() {
+            // An `assertScreenshot` of the hook replaced or cleared it.
+            state.visual_mismatch = primary_mismatch;
+        }
         let Err(mut hook_err) = complete else {
             return primary;
         };
@@ -1748,6 +1753,7 @@ impl FlowExecutor {
         if cancel.is_cancelled() || state.checkpoint_info.abort.is_some() {
             return result;
         }
+        let mismatch = state.visual_mismatch.take();
         let complete = self
             .execute_workspace_hook(
                 driver,
@@ -1758,7 +1764,7 @@ impl FlowExecutor {
                 cancel,
             )
             .await;
-        self.merge_complete_hook(result, complete, state)
+        self.merge_complete_hook(result, mismatch, complete, state)
     }
 
     /// Runs hook steps with the workspace config on top of the call stack, so failures point at it.
@@ -1913,6 +1919,7 @@ impl FlowExecutor {
             {
                 // The hooks can leave the last screen of the flow.
                 state.audit_screen();
+                let mismatch = state.visual_mismatch.take();
                 let complete_result = self
                     .execute_steps(
                         driver,
@@ -1923,7 +1930,8 @@ impl FlowExecutor {
                         cancel,
                     )
                     .await;
-                primary_result = self.merge_complete_hook(primary_result, complete_result, state);
+                primary_result =
+                    self.merge_complete_hook(primary_result, mismatch, complete_result, state);
             }
 
             if is_child_flow {
@@ -3715,8 +3723,12 @@ impl FlowExecutor {
             let baseline = Pixels::decode(&baseline).ok_or("the baseline is not a readable PNG")?;
             let screen = Pixels::decode(&current)
                 .ok_or("the screenshot of the device is not a readable PNG")?;
-            let comparison =
-                Comparison::new(Some(&baseline), Some(&screen), DEFAULT_PIXEL_TOLERANCE);
+            let comparison = Comparison::allowing(
+                max_diff,
+                Some(&baseline),
+                Some(&screen),
+                DEFAULT_PIXEL_TOLERANCE,
+            );
             let overlay = comparison.overlay.and_then(|overlay| overlay.encode());
             Ok::<_, &str>((comparison.diff, overlay, current))
         })

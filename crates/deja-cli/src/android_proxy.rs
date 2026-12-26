@@ -95,12 +95,12 @@ impl AdbDevice {
         Err(format!("{shown} failed: {stderr}"))
     }
 
-    pub(crate) fn setting(&self, name: &str) -> Result<Option<String>, String> {
+    fn setting(&self, name: &str) -> Result<Option<String>, String> {
         let value = self.run(&["shell", "settings", "get", "global", name])?;
         Ok(Some(value).filter(|value| !value.is_empty() && value != "null"))
     }
 
-    pub(crate) fn put_setting(&self, name: &str, value: &str) -> Result<(), String> {
+    fn put_setting(&self, name: &str, value: &str) -> Result<(), String> {
         let value = shell_quote(value);
         self.run(&["shell", "settings", "put", "global", name, &value])
             .map(drop)
@@ -126,7 +126,7 @@ impl AdbDevice {
         }
     }
 
-    pub(crate) fn delete_setting(&self, name: &str) -> Result<(), String> {
+    fn delete_setting(&self, name: &str) -> Result<(), String> {
         self.run(&["shell", "settings", "delete", "global", name])
             .map(drop)
     }

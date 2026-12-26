@@ -899,7 +899,8 @@ async fn prepare_screen(
     }
     let screen = deps
         .driver_factory
-        .simulator_screen(context)
+        .simulator_screen(context, &deps.cancel)
+        .await
         .map_err(|err| ShotsError("SIMULATOR_ERROR", err.to_string(), err.exit_code()))?
         .ok_or_else(|| usage("this device cannot change its theme or status bar"))?;
     let mut guard = ScreenGuard {
@@ -1441,13 +1442,15 @@ fn compare_with_baseline(
     let Ok(old) = read_bounded(&path) else {
         return PixelDiff::Unreadable.into();
     };
-    if old == png {
-        // Also for files that cannot be decoded.
-        let size = pixels.map(Pixels::size);
+    // Only for a real picture: two copies of a broken file are not a passed comparison.
+    if let Some(pixels) = pixels
+        && old == png
+    {
+        let size = pixels.size();
         return PixelDiff::Compared {
             changed_pct: 0.0,
             changed_pixels: 0,
-            total_pixels: size.map_or(0, |size| u64::from(size.width) * u64::from(size.height)),
+            total_pixels: u64::from(size.width) * u64::from(size.height),
         }
         .into();
     }

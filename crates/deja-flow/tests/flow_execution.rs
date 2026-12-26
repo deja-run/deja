@@ -6648,6 +6648,10 @@ async fn assert_screenshot_compares_the_screen_with_its_baseline() {
             ("", 6, false),
             ("\n    thresholdPercentage: 90", 10, true),
             ("\n    thresholdPercentage: 90", 11, false),
+            // `7.0 / 100.0 * 100.0` is a bit more than 7.
+            ("\n    thresholdPercentage: 93", 7, true),
+            ("\n    thresholdPercentage: 93.1", 7, false),
+            ("\n    maxDiffPercent: 7", 7, true),
             ("\n    maxDiffPercent: 0", 1, false),
             ("\n    maxDiffPercent: ${LIMIT}", 10, true),
             ("\n    maxDiffPercent: ${LIMIT}", 11, false),
@@ -6701,6 +6705,94 @@ async fn pictures_of_an_ignored_mismatch_are_not_kept_for_a_later_failure() {
     let out = assert_screen(&ws, steps, picture(50), true).await;
     assert_eq!(out.failed_step.unwrap().command, "assertVisible");
     assert!(out.visual_mismatch.is_none());
+}
+
+#[tokio::test]
+async fn a_threshold_with_decimals_includes_its_limit() {
+    let ws = TempDir::new("assert-screenshot-decimals");
+    fs::create_dir_all(ws.path().join("flows")).unwrap();
+    // 1,000 pixels, the first ones black.
+    let screen = |changed: usize| {
+        let mut rgba = vec![255; 4_000];
+        rgba[..changed * 4].copy_from_slice(&[0, 0, 0, 255].repeat(changed));
+        let pixels = Pixels::from_rgba(100, 10, rgba).unwrap();
+        pixels.encode().unwrap()
+    };
+    fs::write(ws.path().join("flows/home.png"), screen(0)).unwrap();
+    for option in ["thresholdPercentage: 99.9", "maxDiffPercent: 0.1"] {
+        let steps = format!("- assertScreenshot:\n    path: home\n    {option}\n");
+        let out = assert_screen(&ws, &steps, screen(1), false).await;
+        assert!(out.passed, "{option}: {:?}", out.failed_step);
+        let out = assert_screen(&ws, &steps, screen(2), false).await;
+        let message = out.failed_step.unwrap().message;
+        assert!(message.ends_with("more than the allowed 0.1%"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn hooks_do_not_replace_the_pictures_of_the_failure() {
+    let ws = TempDir::new("assert-screenshot-hooks");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    fs::write(root.join("home.png"), picture(0)).unwrap();
+    fs::write(root.join("other.png"), picture(90)).unwrap();
+    let main = root.join("main.yaml");
+    // The screen has 50 changed pixels: 50 differ from `home`, and 40 from `other`.
+    let failing = "- assertScreenshot: home\n";
+    let passing = "- assertScreenshot:\n    path: home\n    maxDiffPercent: 50\n";
+    let hook = |percent: u32| {
+        format!(
+            "onFlowComplete:\n  - assertScreenshot:\n      path: other\n      maxDiffPercent: {percent}\n"
+        )
+    };
+    for is_workspace_hook in [false, true] {
+        for (steps, hook_limit, red) in [
+            (failing, 0, Some(50)),
+            (failing, 100, Some(50)),
+            (passing, 0, Some(40)),
+            (passing, 100, None),
+        ] {
+            let hook = hook(hook_limit);
+            let (suite_hook, flow_hook) = if is_workspace_hook {
+                (hook.as_str(), "")
+            } else {
+                ("", hook.as_str())
+            };
+            fs::write(
+                root.join("config.yaml"),
+                format!("{suite_hook}flows: ['*']\n"),
+            )
+            .unwrap();
+            let flow = format!("appId: dev.deja.checkout\n{flow_hook}---\n{steps}");
+            fs::write(&main, flow).unwrap();
+            let suite = deja_flow::Suite::plan(
+                &deja_flow::SuiteOptions {
+                    workspace_root: &root,
+                    path: &root,
+                    config_file: None,
+                },
+                &deja_flow::TagFilter::default(),
+            )
+            .unwrap();
+            let mut config = FlowExecutionConfig::new(root.clone());
+            assert_eq!(suite.hooks.is_some(), is_workspace_hook);
+            if let Some(hooks) = suite.hooks {
+                config = config.with_workspace_hooks(std::sync::Arc::new(hooks));
+            }
+            let driver = MockDriver::full();
+            driver.set_screen(hierarchy_of(vec![]));
+            driver.state.lock().unwrap().screenshot = Some(picture(50));
+            let out = FlowExecutor::new(config)
+                .execute_file(&driver, &main, &CancellationToken::new())
+                .await;
+            let shown = out.visual_mismatch.map(|mismatch| {
+                assert_eq!(mismatch.current, picture(50));
+                let diff = Pixels::decode(&mismatch.diff.unwrap()).unwrap();
+                let (pixels, _) = diff.rgba().as_chunks::<4>();
+                pixels.iter().filter(|p| **p == [255, 0, 0, 255]).count()
+            });
+            assert_eq!(shown, red, "{steps} {suite_hook} {flow_hook}");
+        }
+    }
 }
 
 #[tokio::test]

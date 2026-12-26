@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 const MAX_PIXELS: u64 = 40_000_000;
 /// Differences up to this in every channel are invisible, and come from dithering and rounding.
 pub const DEFAULT_PIXEL_TOLERANCE: u8 = 2;
+/// Rounding errors of a percentage, in pixels: far more than they can add up to with [`MAX_PIXELS`], and far
+/// less than a pixel.
+const ROUNDING_PIXELS: f64 = 1e-6;
 /// Changed pixels in [`Pixels::diff_overlay`].
 const HIGHLIGHT: [u8; 4] = [255, 0, 0, 255];
 
@@ -234,16 +237,26 @@ impl PixelDiff {
             .count();
         let total = current.pixels().len();
         Self::Compared {
-            changed_pct: changed as f64 / total.max(1) as f64 * 100.0,
+            changed_pct: changed as f64 * 100.0 / total.max(1) as f64,
             changed_pixels: changed as u64,
             total_pixels: total as u64,
         }
     }
 
-    /// Whether the pictures could be compared and at most `max_changed_pct` percent of the pixels differ.
+    /// Whether the pictures could be compared and at most `max_changed_pct` percent of the pixels differ. Counts
+    /// pixels, so that exactly the limit always passes.
     #[must_use]
     pub fn is_within(self, max_changed_pct: f64) -> bool {
-        matches!(self, Self::Compared { changed_pct, .. } if changed_pct <= max_changed_pct)
+        let Self::Compared {
+            changed_pixels,
+            total_pixels,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let max_pixels = max_changed_pct * total_pixels as f64 / 100.0;
+        changed_pixels as f64 <= max_pixels + ROUNDING_PIXELS
     }
 
     #[must_use]
@@ -273,18 +286,28 @@ impl PixelDiff {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
     pub diff: PixelDiff,
-    /// [`Pixels::diff_overlay`], if any pixel changed.
+    /// [`Pixels::diff_overlay`], if more pixels changed than allowed.
     pub overlay: Option<Pixels>,
 }
 
 impl Comparison {
+    /// With an overlay for every change.
     #[must_use]
     pub fn new(baseline: Option<&Pixels>, current: Option<&Pixels>, tolerance: u8) -> Self {
+        Self::allowing(0.0, baseline, current, tolerance)
+    }
+
+    /// Makes no overlay if the difference [`PixelDiff::is_within`] `max_changed_pct`.
+    #[must_use]
+    pub fn allowing(
+        max_changed_pct: f64,
+        baseline: Option<&Pixels>,
+        current: Option<&Pixels>,
+        tolerance: u8,
+    ) -> Self {
         let diff = PixelDiff::between(baseline, current, tolerance);
-        let overlay = match (diff, baseline, current) {
-            (PixelDiff::Compared { changed_pixels, .. }, Some(baseline), Some(current))
-                if changed_pixels > 0 =>
-            {
+        let overlay = match (baseline, current) {
+            (Some(baseline), Some(current)) if !diff.is_within(max_changed_pct) => {
                 Pixels::diff_overlay(baseline, current, tolerance)
             }
             _ => None,
@@ -349,6 +372,38 @@ mod tests {
         assert_eq!(diff.label(), "1.00% changed");
         assert!(!PixelDiff::Missing.is_within(100.0));
         assert!(!PixelDiff::Unreadable.is_within(100.0));
+    }
+
+    #[test]
+    fn exactly_the_limit_passes_and_one_pixel_more_fails() {
+        let diff = |changed_pixels, total_pixels| PixelDiff::Compared {
+            changed_pct: changed_pixels as f64 / total_pixels as f64 * 100.0,
+            changed_pixels,
+            total_pixels,
+        };
+        // Every limit with one decimal, on pictures of up to the largest size.
+        for total in [1_000, 1_179 * 2_556 * 10, MAX_PIXELS] {
+            for tenths in 0..1_000 {
+                let limit = tenths as f64 / 10.0;
+                let most = total * tenths / 1_000;
+                for limit in [limit, 100.0 - (100.0 - limit)] {
+                    assert!(diff(most, total).is_within(limit), "{most}/{total} {limit}");
+                    assert!(!diff(most + 1, total).is_within(limit), "{total} {limit}");
+                }
+            }
+        }
+        assert!(diff(7, 100).is_within(7.0) && !diff(8, 100).is_within(7.0));
+        assert!(!diff(1, MAX_PIXELS).is_unchanged());
+    }
+
+    #[test]
+    fn an_allowed_difference_gets_no_overlay() {
+        let white = picture(10, 10, [255; 4]);
+        let mut changed = white.clone();
+        changed.rgba[0] = 0;
+        let overlay = |max| Comparison::allowing(max, Some(&white), Some(&changed), 0).overlay;
+        assert!(overlay(1.0).is_none());
+        assert!(overlay(0.9).is_some());
     }
 
     #[test]
