@@ -2963,8 +2963,18 @@ struct FakeProfile {
     usage: BTreeMap<String, f64>,
     /// Cookies that the browser refuses, by name.
     refused_cookie: Option<String>,
+    /// Which of the two answers for an empty page comes later than the other one.
+    late: Option<LateAnswer>,
     /// The navigation that waits for its content.
     pending: Option<(u64, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateAnswer {
+    Navigate,
+    Fulfill,
+    /// The page is not intercepted, so only the navigation is answered.
+    NoInterception,
 }
 
 impl FakeProfile {
@@ -2998,6 +3008,7 @@ fn stateful_mock_handler(profile: Arc<StdMutex<FakeProfile>>) -> MockCdpHandler 
                 let refused_cookie = state.refused_cookie.take();
                 *state = FakeProfile {
                     refused_cookie,
+                    late: state.late,
                     ..FakeProfile::default()
                 };
                 return standard(call, out_tx.clone());
@@ -3030,7 +3041,7 @@ fn stateful_mock_handler(profile: Arc<StdMutex<FakeProfile>>) -> MockCdpHandler 
                 );
                 event("Network.loadingFinished", json!({ "requestId": "doc" }));
                 state.url.clone_from(&url);
-                if url.contains("__deja") {
+                if url.contains("__deja") && state.late != Some(LateAnswer::NoInterception) {
                     state.pending = Some((call.id, url.clone()));
                     event(
                         "Fetch.requestPaused",
@@ -3043,10 +3054,24 @@ fn stateful_mock_handler(profile: Arc<StdMutex<FakeProfile>>) -> MockCdpHandler 
             "Fetch.fulfillRequest" => {
                 let (id, _) = state.pending.take().unwrap();
                 event("Page.loadEventFired", json!({ "timestamp": 1.0 }));
-                let _ = out_tx.send(json!({
+                let navigated = json!({
                     "id": id, "result": { "frameId": "f1", "loaderId": "blank" }
-                }));
-                json!({})
+                });
+                let fulfilled = json!({ "id": call.id, "result": {} });
+                let (first, second) = match state.late {
+                    Some(LateAnswer::Navigate) => (fulfilled, navigated),
+                    _ => (navigated, fulfilled),
+                };
+                let _ = out_tx.send(first);
+                let is_late = state.late.is_some();
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    if is_late {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let _ = out_tx.send(second);
+                });
+                return None;
             }
             "Runtime.evaluate" if call.params.get("contextId").is_some() => {
                 let origin = state.origin();
@@ -3244,6 +3269,39 @@ async fn a_web_checkpoint_brings_back_cookies_storage_and_url() {
         .await
         .unwrap();
     assert_eq!(profile.lock().unwrap().url, CHECKPOINT_APP);
+}
+
+/// Chromium does not promise which of `Page.navigate` and `Fetch.fulfillRequest` it answers first.
+#[tokio::test]
+async fn storage_pages_open_with_the_answers_in_either_order() {
+    for late in [
+        LateAnswer::Navigate,
+        LateAnswer::Fulfill,
+        LateAnswer::NoInterception,
+    ] {
+        let profile = Arc::new(StdMutex::new(FakeProfile::default()));
+        let server = MockCdpServer::start(stateful_mock_handler(Arc::clone(&profile))).await;
+        let cancel = CancellationToken::new();
+        let temp = TempDir::new("checkpoint-order");
+        let saved = temp.path().join("state");
+        let driver = WebDriver::new(checkpoint_config(&server));
+        signed_in(&driver, &profile).await;
+        profile.lock().unwrap().late = Some(late);
+        let result = driver
+            .snapshot_app_state(CHECKPOINT_APP, &saved, &cancel)
+            .await;
+        if late == LateAnswer::NoInterception {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("was not intercepted"), "{err}");
+            continue;
+        }
+        result.unwrap_or_else(|err| panic!("{late:?}: {err}"));
+        driver
+            .launch_app(CHECKPOINT_APP, &relaunch(), &cancel)
+            .await
+            .unwrap();
+        assert_signed_in(&profile);
+    }
 }
 
 #[tokio::test]

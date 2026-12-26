@@ -774,6 +774,15 @@ impl CdpClient {
         }
     }
 
+    /// Whether [`Self::next_paused_request`] would return at once.
+    pub(crate) fn has_paused_request(&self, url: &str) -> bool {
+        let paused = self.inner.events.paused.lock();
+        paused
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(paused_url, _)| paused_url == url)
+    }
+
     pub(crate) fn nav_seq(&self) -> u64 {
         self.inner.events.nav_seq.load(Ordering::SeqCst)
     }

@@ -2222,16 +2222,19 @@ impl FlowExecutor {
     }
 
     /// Why `steps`, which run on the restored page of a Web app, may need the browser history of the
-    /// prefix. `None` if none of them can go back. `seen` has the files that were already looked at.
+    /// prefix. `None` if none of them can go back. `seen` has the files that were already looked at, and
+    /// `depth` is the number of files around `steps`.
     fn needs_history(
         &self,
         steps: &[FlowStep],
         flow_dir: &Path,
+        depth: usize,
         seen: &mut BTreeSet<String>,
         state: &RuntimeState,
     ) -> Option<&'static str> {
         const GOES_BACK: &str = "a step after the prefix can go back in the browser history, which checkpoints do not save";
         const UNKNOWN: &str = "a flow that runs after the prefix cannot be read, so it is not known whether it goes back in the browser history";
+        const TOO_DEEP: &str = "the flows that run after the prefix are nested too deeply to check whether they go back in the browser history";
         steps.iter().find_map(|step| {
             let target = match step {
                 FlowStep::Back => return Some(GOES_BACK),
@@ -2241,7 +2244,7 @@ impl FlowExecutor {
                     return (is_back || step.key.contains("${")).then_some(GOES_BACK);
                 }
                 FlowStep::Repeat(step) => {
-                    return self.needs_history(&step.commands, flow_dir, seen, state);
+                    return self.needs_history(&step.commands, flow_dir, depth, seen, state);
                 }
                 FlowStep::RunFlow(step) if !never_runs_on("web", step.when.as_ref()) => {
                     &step.target
@@ -2251,10 +2254,13 @@ impl FlowExecutor {
             };
             let path = match target {
                 RunFlowTarget::Commands(commands) => {
-                    return self.needs_history(commands, flow_dir, seen, state);
+                    return self.needs_history(commands, flow_dir, depth, seen, state);
                 }
                 RunFlowTarget::File(path) => path,
             };
+            if depth >= MAX_FLOW_DEPTH {
+                return Some(TOO_DEEP);
+            }
             let Ok((key, _)) = self.locate_checkpoint_subflow(path, flow_dir, state) else {
                 return Some(UNKNOWN);
             };
@@ -2268,7 +2274,7 @@ impl FlowExecutor {
             let header = &flow.header;
             [&header.on_flow_start, &flow.steps, &header.on_flow_complete]
                 .into_iter()
-                .find_map(|steps| self.needs_history(steps, dir, seen, state))
+                .find_map(|steps| self.needs_history(steps, dir, depth + 1, seen, state))
         })
     }
 
@@ -2334,11 +2340,11 @@ impl FlowExecutor {
             ];
             let mut reason = rest
                 .into_iter()
-                .find_map(|steps| self.needs_history(steps, flow_dir, &mut seen, state));
+                .find_map(|steps| self.needs_history(steps, flow_dir, 0, &mut seen, state));
             if let Some(hooks) = self.config.workspace_hooks.as_deref() {
                 let dir = hooks.source.parent().unwrap_or(&hooks.source);
                 let steps = &hooks.flow.header.on_flow_complete;
-                reason = reason.or_else(|| self.needs_history(steps, dir, &mut seen, state));
+                reason = reason.or_else(|| self.needs_history(steps, dir, 0, &mut seen, state));
             }
             if let Some(reason) = reason {
                 ineligible(state, reason.to_string());

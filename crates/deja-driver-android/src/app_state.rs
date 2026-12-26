@@ -365,26 +365,56 @@ done
         self.shell_as_first_user(&format!("run-as {pkg} --user 0 true"), cancel)
             .await?;
 
-        // `pm clear` checks the user in the same command, because the user can switch at any time.
-        let clear = as_first_user(&clear_command(&pkg));
-        let result = match self.clear(&clear, cancel).await {
-            // Nothing was deleted, so the data of the first user stays as it is.
-            Err(err @ AndroidDriverError::Unsupported(_)) => return Err(err),
-            Err(err) => Err(err),
-            Ok(()) => self.extract(&pkg, files, cancel).await,
-        };
-        if result.is_err() {
-            // The run may be cancelled, but this must still happen. `adb` has a time limit. It is also
-            // right for another active user: both commands are about the first one.
-            let _ = self
-                .clear(&clear_command(&pkg), &CancellationToken::new())
-                .await;
-            return result;
-        }
+        self.replace_data(&pkg, files, cancel).await?;
         self.shell_as_first_user("true", cancel)
             .await
             .map_err(touched)?;
         Ok(())
+    }
+
+    /// Deletes the data of the first user's `pkg` and unpacks `files` instead. After a failure, the app is
+    /// cleared once more, but only if the first `pm clear` may have run.
+    async fn replace_data(
+        &self,
+        pkg: &str,
+        files: Vec<(Area, File)>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        // `pm clear` checks the user in the same command, because the user can switch at any time.
+        let clear = as_first_user(&clear_command(pkg));
+        // From here on, `cancel` counts only once `adb` was started: the first poll of the command starts
+        // it. So "cancelled" below never means that nothing was sent.
+        if cancel.is_cancelled() {
+            return Err(AndroidDriverError::Cancelled);
+        }
+        let uncancelled = CancellationToken::new();
+        let cleared = tokio::select! {
+            biased;
+            cleared = self.clear(&clear, &uncancelled) => cleared,
+            () = cancel.cancelled() => Err(AndroidDriverError::Cancelled),
+        };
+        // The run may be cancelled, but the cleanup must still happen. `adb` has a time limit.
+        match cleared {
+            Ok(()) => {
+                let result = self.extract(pkg, files, cancel).await;
+                if result.is_err() {
+                    // Also right for another active user: the unpacked part belongs to the first one.
+                    let _ = self.clear(&clear_command(pkg), &uncancelled).await;
+                }
+                result
+            }
+            // Nothing was deleted, so the data of the first user stays as it is.
+            Err(
+                err @ (AndroidDriverError::Unsupported(_)
+                | AndroidDriverError::CommandSpawn { .. }
+                | AndroidDriverError::InvalidSerial(_)),
+            ) => Err(err),
+            Err(err) => {
+                // Nobody knows how far it got. If the user has switched, it may have been refused.
+                let _ = self.clear(&clear, &uncancelled).await;
+                Err(err)
+            }
+        }
     }
 
     async fn extract(
@@ -468,7 +498,7 @@ mod tests {
 
     /// A phone whose commands run on this computer: `ce` and `de` have the data of the app. These files
     /// change what it does: `not-debuggable`, `fail-extract` (stops half-way), `fail-clear`,
-    /// `switch-after-clear` (another user becomes active right after `pm clear`), `truncate` (loses the end
+    /// `hang-clear` (deletes a part and stops, once), `switch-after-clear` (another user becomes active right after `pm clear`), `truncate` (loses the end
     /// of an archive), and `hang-extract`.
     struct Phone {
         dir: PathBuf,
@@ -504,6 +534,7 @@ shift 3; cd "$D/ce" && exec "$@""#,
                     r#"[ "$1 $2 $3" = "clear --user 0" ] || exit 1
 echo "pm $*" >> "$D/log"
 [ -e "$D/fail-clear" ] && { echo Failed; exit 0; }
+[ -e "$D/hang-clear" ] && { rm -rf "$D/ce/files" "$D/hang-clear"; exec sleep 30; }
 rm -rf "$D/ce" "$D/de"; mkdir -p "$D/ce/cache" "$D/ce/code_cache" "$D/de/cache"; echo Success
 [ -e "$D/switch-after-clear" ] && echo 10 > "$D/user"
 exit 0"#,
@@ -913,6 +944,54 @@ exec /usr/bin/tar "$@""#,
         let (result, ()) = tokio::join!(device.restore(PKG, &saved, &cancel), stop);
         assert!(matches!(result, Err(AndroidDriverError::Cancelled)));
         assert!(phone.data().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_restore_only_clears_the_app_if_it_was_already_changed() {
+        let phone = Phone::new("cancelled");
+        phone.save().await;
+        phone.write("ce/files/new", "of a later run");
+        let (data, log) = (phone.data(), phone.log());
+        let device = phone.device();
+        let saved = phone.saved();
+        let is_cancelled =
+            |result: Result<()>| matches!(result, Err(AndroidDriverError::Cancelled));
+
+        // Before `pm clear`: at the start, and right after the last check.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(is_cancelled(device.restore(PKG, &saved, &cancel).await));
+        assert!(is_cancelled(
+            device.replace_data(PKG, Vec::new(), &cancel).await
+        ));
+        assert_eq!(phone.data(), data);
+        assert_eq!(phone.log(), log, "no `pm clear` and no `tar`");
+
+        // `adb` that cannot be started has not changed anything either.
+        let missing = Adb::from_path(phone.dir.join("no-adb"), BTreeMap::new());
+        let result = AppStateDevice::new(&missing, "192.0.2.1:5555", "hw-PHONE1")
+            .replace_data(PKG, Vec::new(), &CancellationToken::new())
+            .await;
+        assert!(matches!(
+            result,
+            Err(AndroidDriverError::CommandSpawn { .. })
+        ));
+        assert_eq!(phone.data(), data);
+
+        // While `pm clear` runs, the rest has to go too.
+        phone.flag("hang-clear", true);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while phone.dir.join("hang-clear").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(device.restore(PKG, &saved, &cancel), stop);
+        assert!(is_cancelled(result));
+        assert!(phone.data().is_empty());
+        let clears = |log: &[String]| log.iter().filter(|line| line.starts_with("pm")).count();
+        assert_eq!(clears(&phone.log()), clears(&log) + 2);
     }
 
     #[tokio::test]

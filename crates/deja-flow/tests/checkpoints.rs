@@ -1608,6 +1608,36 @@ async fn repeated_subflows_do_not_multiply_the_planning() {
     }
 }
 
+/// Nothing else has looked at a branch that does not run, so it can be of any depth.
+#[tokio::test]
+async fn deep_subflows_after_a_web_prefix_are_not_followed_to_the_end() {
+    let limit = deja_flow::MAX_FLOW_DEPTH;
+    for (levels, expected) in [
+        (limit, CheckpointStatus::Created),
+        (limit + 1, CheckpointStatus::Ineligible),
+        (3_000, CheckpointStatus::Ineligible),
+    ] {
+        let branch = "- runFlow:\n    when:\n      visible: Never there\n    file: level1.yaml\n";
+        let root = root_with(branch).replace("    clearKeychain: true\n", "");
+        let fx = Fixture::new(&root, LOGIN_PLAIN);
+        for level in 1..=levels {
+            let step = if level == levels {
+                "- assertVisible: Home\n".to_string()
+            } else {
+                format!("- runFlow: level{}.yaml\n", level + 1)
+            };
+            let text = format!("appId: app.test\n---\n{step}");
+            fs::write(fx.ws.0.join(format!("level{level}.yaml")), text).unwrap();
+        }
+        let outcome = fx.run(&AppModel::on("web"), true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected, "{:?}", outcome.checkpoint);
+        if expected == CheckpointStatus::Ineligible {
+            assert!(reason(&outcome).contains("nested too deeply"));
+        }
+    }
+}
+
 /// A hit would skip what the prefix does to the other app.
 #[tokio::test]
 async fn a_prefix_that_changes_another_app_is_ineligible() {

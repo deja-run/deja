@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use deja_flow::{DriverCapability, DriverError, UnsupportedCapability};
@@ -661,10 +662,13 @@ impl WebDriver {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + self.config.navigation_timeout;
         let loads_before = handle.cdp.load_seq();
-        // Chromium only answers after the page got its content, which it asks for in between.
+        // Chromium asks for the content in between. After it got that, its answers to the two calls can
+        // come in either order.
+        let is_intercepted = AtomicBool::new(false);
         let navigate = self.page_call(handle, "Page.navigate", json!({ "url": url }), cancel);
         let answer = async {
             let request = handle.cdp.next_paused_request(&url).await;
+            is_intercepted.store(true, Ordering::Relaxed);
             self.page_call(
                 handle,
                 "Fetch.fulfillRequest",
@@ -686,24 +690,39 @@ impl WebDriver {
             target: origin.to_string(),
             detail: detail.to_string(),
         };
-        let navigated = tokio::select! {
-            biased;
-            answered = &mut answer => {
-                answered?;
-                navigate.await?
+        let (mut has_answered, mut has_navigated) = (false, false);
+        while !(has_answered && has_navigated) {
+            tokio::select! {
+                biased;
+                answered = &mut answer, if !has_answered => {
+                    answered?;
+                    has_answered = true;
+                }
+                navigated = &mut navigate, if !has_navigated => {
+                    let navigated = navigated?;
+                    if let Some(error) = navigated
+                        .get("errorText")
+                        .and_then(Value::as_str)
+                        .filter(|error| !error.is_empty())
+                    {
+                        return Err(failed(error));
+                    }
+                    // The request comes before this answer, but it may not have been taken yet.
+                    if !is_intercepted.load(Ordering::Relaxed)
+                        && !handle.cdp.has_paused_request(&url)
+                    {
+                        return Err(failed("the empty page was not intercepted"));
+                    }
+                    has_navigated = true;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(WebDriverError::Timeout {
+                        operation: "open_blank_page".to_string(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        detail: format!("the empty page of {origin} did not open"),
+                    });
+                }
             }
-            navigated = &mut navigate => {
-                let navigated = navigated?;
-                let error = navigated.get("errorText").and_then(Value::as_str);
-                return Err(failed(error.unwrap_or("the empty page was not intercepted")));
-            }
-        };
-        if let Some(error) = navigated
-            .get("errorText")
-            .and_then(Value::as_str)
-            .filter(|error| !error.is_empty())
-        {
-            return Err(failed(error));
         }
         self.wait_for_load_event(handle, loads_before, deadline, started, cancel)
             .await
