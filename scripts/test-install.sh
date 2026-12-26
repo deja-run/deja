@@ -1,5 +1,6 @@
 #!/bin/sh
-# Offline self-test for scripts/install.sh and scripts/release-notes.sh.
+# Offline self-test for scripts/install.sh, scripts/release-notes.sh and
+# scripts/render-homebrew-formula.sh.
 #
 #   scripts/test-install.sh
 #
@@ -63,7 +64,7 @@ release() {
   dir="$site/download/v$1"
   mkdir -p "$dir"
   : >"$dir/SHA256SUMS"
-  for platform in darwin-arm64 linux-x64; do
+  for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
     printf '#!/bin/sh\necho "deja %s %s"\n' "$1" "$platform" >"$dir/deja-$1-$platform"
     echo "$(sha "$dir/deja-$1-$platform")  deja-$1-$platform" >>"$dir/SHA256SUMS"
   done
@@ -108,6 +109,21 @@ if grep -q /latest/ "$work/log"; then die "a pinned version asked for the latest
 install Darwin x86_64 STUB_TRANSLATED=1 DEJA_VERSION=v1.2.3 || die "Rosetta"
 reports "$default" "deja 1.2.3 darwin-arm64"
 
+# Every supported system gets its own binary.
+for system in \
+  "Darwin arm64 darwin-arm64" \
+  "Darwin x86_64 darwin-x64" \
+  "Linux x86_64 linux-x64" \
+  "Linux amd64 linux-x64" \
+  "Linux aarch64 linux-arm64" \
+  "Linux arm64 linux-arm64"; do
+  # shellcheck disable=SC2086 # split into system, machine and platform
+  set -- $system
+  install "$1" "$2" || die "install on $1 $2"
+  reports "$default" "deja 1.2.3 $3"
+done
+install Darwin arm64 || die "restore the first binary"
+
 # A directory override, with a space, already on PATH.
 custom="$work/custom dir/bin"
 install Linux x86_64 DEJA_INSTALL_DIR="$custom" PATH="$stubs:/usr/bin:/bin:$custom" || die "directory override"
@@ -115,8 +131,9 @@ reports "$custom/deja" "deja 1.2.3 linux-x64"
 if grep -q "Add it to your PATH" "$work/out"; then die "PATH hint for a directory on PATH"; fi
 
 # Every failure keeps the installed binary and leaves nothing else behind.
-refuses "no binary for Linux aarch64" Linux aarch64
-refuses "no binary for Darwin x86_64" Darwin x86_64
+refuses "no binary for Linux riscv64" Linux riscv64
+refuses "no binary for Linux armv7l" Linux armv7l
+refuses "no binary for MINGW64_NT-10.0 x86_64" MINGW64_NT-10.0 x86_64
 refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=../../evil
 refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=1.2/3
 refuses "must look like 0.3.0" Linux x86_64 DEJA_VERSION=v
@@ -188,5 +205,25 @@ $plain" ] || die "notes for the oldest version: $(notes 1.2.1)"
 for version in 1.2.2 9.9.9 1x2.3; do
   [ "$(notes "$version")" = "$plain" ] || die "notes fallback for $version"
 done
+
+# Homebrew formula: each platform block has the checksum of its own binary.
+render() { sh "$root/scripts/render-homebrew-formula.sh" "$@" >"$work/out" 2>&1; }
+sums="$site/download/v1.3.0-rc.1/SHA256SUMS"
+render 1.3.0-rc.1 "$sums" || die "render the formula"
+cp "$work/out" "$work/deja.rb"
+[ "$(grep -c 'sha256 "' "$work/deja.rb")" = 4 ] || die "the formula needs four checksums"
+if grep -q '@[A-Z0-9_]*@' "$work/deja.rb"; then die "the formula has a placeholder left"; fi
+for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+  sum="$(awk -v name="deja-1.3.0-rc.1-$platform" '$2 == name { print $1 }' "$sums")"
+  grep -A1 "/v1.3.0-rc.1/deja-1.3.0-rc.1-$platform\"" "$work/deja.rb" | grep -qF "sha256 \"$sum\"" ||
+    die "wrong checksum for $platform"
+done
+if command -v ruby >/dev/null 2>&1; then
+  ruby -c "$work/deja.rb" >/dev/null || die "the formula is not valid Ruby"
+fi
+if render 1.2.4 "$site/download/v1.2.4/SHA256SUMS"; then die "a formula without Linux checksums"; fi
+said "no valid checksum for deja-1.2.4-linux-arm64"
+if render '1.2.3"; evil' "$sums"; then die "a formula for a bad version"; fi
+said "must look like 0.5.0"
 
 echo "test-install: ok"
