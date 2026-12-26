@@ -1181,6 +1181,21 @@ async fn heals_the_first_step_of_an_ios_flow_on_a_screen_with_an_unreadable_tree
         assert_eq!(report.status, HealStatus::Refused, "{report:?}");
     }
 
+    // A crashed app has no tree either.
+    for error in [busy, || timed_out("hierarchy"), overrun] {
+        let mut crashed = app(error);
+        crashed.crash = Some(DriverCrashSignal {
+            source: deja_core::CrashSignalSource::CrashReport,
+            report_file: Some("Notes.ips".to_string()),
+            process: Some("Notes".to_string()),
+            detail: None,
+        });
+        let report = heal(&ws, &crashed, with_ocr()).await;
+        assert_eq!(report.status, HealStatus::Refused, "{report:?}");
+        assert!(report.detail.contains("crashed"), "{}", report.detail);
+        assert_eq!(crashed.count("screenshot"), 0);
+    }
+
     let mut unknown_size = app(busy);
     unknown_size.launch_viewport = None;
     let report = heal(&ws, &unknown_size, with_ocr()).await;

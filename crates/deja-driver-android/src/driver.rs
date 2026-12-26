@@ -1254,7 +1254,8 @@ impl AndroidDriver {
                     "server-side waitForSelector completed {} poll(s) without capturing a readable UI hierarchy snapshot",
                     resp.polls
                 ),
-                transient: false,
+                // Another try can read it, and OCR can stand in: see `is_unreadable_tree`.
+                transient: true,
             });
         }
         self.tree_busy.reset();
@@ -2318,22 +2319,31 @@ impl PlatformDriver for AndroidDriver {
                 )
                 .await?;
 
+            let mut hierarchy_error = resp.hierarchy_error;
             let hierarchy = match resp.hierarchy.as_ref() {
                 Some(raw) => {
-                    if !raw.unchanged && raw.nodes.is_empty() {
+                    let counted = if !raw.unchanged && raw.nodes.is_empty() {
                         self.record_tree_busy(
                             &handle,
                             TreeBusyKind::Refused,
                             "act_and_observe",
                             "post-action hierarchy returned zero nodes",
-                        )?;
+                        )
                     } else {
                         self.tree_busy.reset();
+                        Ok(())
+                    };
+                    match counted {
+                        Ok(()) => Some(
+                            self.enrich_viewport_if_needed(hierarchy_response_to_ui(raw), cancel)
+                                .await,
+                        ),
+                        // The action is done. An error here would call it failed, and could repeat it.
+                        Err(err) => {
+                            hierarchy_error.get_or_insert_with(|| err.to_string());
+                            None
+                        }
                     }
-                    Some(
-                        self.enrich_viewport_if_needed(hierarchy_response_to_ui(raw), cancel)
-                            .await,
-                    )
                 }
                 None => None,
             };
@@ -2346,7 +2356,7 @@ impl PlatformDriver for AndroidDriver {
                     started.elapsed().as_millis() as u64
                 },
                 hierarchy,
-                hierarchy_error: resp.hierarchy_error,
+                hierarchy_error,
             })
         })
     }
@@ -3583,6 +3593,91 @@ esac
         let look = || drv.hierarchy("com.example.app", false, None, &cancel);
         assert!(matches!(look().await, Err(DriverError::Transport { .. })));
         assert!(matches!(look().await, Err(DriverError::TreeBusy { .. })));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_action_counts_as_done_even_if_the_tree_after_it_opens_the_breaker() {
+        let taps = Arc::new(AtomicUsize::new(0));
+        let taps_in = Arc::clone(&taps);
+        let (port, server) = spawn_mock_agent(move |_method, path, _body| {
+            if path != "/act" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            taps_in.fetch_add(1, Ordering::SeqCst);
+            let tree = json!({
+                "appId": "com.example.app", "state": "running_foreground", "truncated": false,
+                "hierarchyHash": "", "unchanged": false, "nodes": [],
+            });
+            (
+                200,
+                json!({"ok": true, "elapsedMs": 5, "hierarchy": tree}).to_string(),
+            )
+        })
+        .await;
+        let mut cfg = AndroidDriverConfig::new("emulator-5554");
+        cfg.tree_busy.threshold = 2;
+        cfg.tree_busy.cooldown = Duration::from_secs(60);
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+        let cancel = CancellationToken::new();
+        // The first failure counts here, so the action opens the breaker.
+        let counted = drv.tree_busy.record_busy(super::TreeBusyKind::Refused);
+        assert_eq!(counted, None);
+        let tap = ActPayload {
+            app_id: "com.example.app".to_string(),
+            action: ActAction::Tap { x: 10.0, y: 10.0 },
+            post_action_delay_ms: None,
+            return_hierarchy: true,
+            include_system_ui: false,
+            known_hash: None,
+        };
+        let outcome = drv.act_and_observe(&tap, &cancel).await.expect("tapped");
+        assert!(outcome.action_ok);
+        assert_eq!(outcome.hierarchy, None);
+        let why = outcome.hierarchy_error.expect("why there is no tree");
+        assert!(why.contains("zero nodes"), "{why}");
+        assert_eq!(taps.load(Ordering::SeqCst), 1);
+        let err = drv
+            .hierarchy("com.example.app", false, None, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_side_wait_without_any_tree_is_an_unreadable_tree_and_not_a_miss() {
+        let has_tree = Arc::new(AtomicBool::new(false));
+        let has_tree_in = Arc::clone(&has_tree);
+        let (port, server) = spawn_mock_agent(move |_method, path, _body| {
+            if path != "/waitForSelector" {
+                return (200, json!({"status": "ok"}).to_string());
+            }
+            let is_readable = has_tree_in.load(Ordering::SeqCst);
+            let hash = if is_readable { "0123456789abcdef" } else { "" };
+            let answer = json!({
+                "matched": false, "elapsedMs": 5, "polls": 3,
+                "hierarchyHash": hash, "visibleSample": [],
+            });
+            (200, answer.to_string())
+        })
+        .await;
+        let cfg = AndroidDriverConfig::new("emulator-5554");
+        let client = AgentClient::new(port, "tok".to_string(), Duration::from_secs(5)).unwrap();
+        let drv = AndroidDriver::with_mock_client_for_tests(cfg, client, None, None).unwrap();
+        let cancel = CancellationToken::new();
+        let req = WaitSelectorRequest::visible(
+            "com.example.app",
+            Selector::by_text("Play"),
+            Duration::from_millis(100),
+        );
+        let err = drv.wait_for_selector(&req, &cancel).await.unwrap_err();
+        assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+        assert!(err.is_unreadable_tree(), "{err:?}");
+        has_tree.store(true, Ordering::SeqCst);
+        let miss = drv.wait_for_selector(&req, &cancel).await.expect("a miss");
+        assert!(!miss.matched && miss.obtained_fresh_observation);
         server.abort();
     }
 

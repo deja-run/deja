@@ -1125,9 +1125,13 @@ tree unreadable. With `--ocr-fallback`, or `"ocrFallback": true` in the config, 
 text of a screenshot instead. It is off by default, and no other command uses it, not even `deja test --heal`.
 
 - **It runs on your Mac.** Apple Vision reads the text through a small Swift program. Déjà compiles it once with
-  `xcrun swiftc` and keeps it in `$DEJA_HOME/ocr`. The screenshot is not saved or sent anywhere. The text
-  is redacted before anything uses it, and only then can it reach a model that you set up. A line with a configured secret
-  is hidden completely, also if a character was misread. On other systems the command exits `2` with `OCR_UNSUPPORTED`.
+  `xcrun swiftc` and keeps it in `$DEJA_HOME/ocr`. On other systems the command exits `2` with `OCR_UNSUPPORTED`.
+- **The screenshot stays on this computer.** The Swift program gets it through a pipe, and Android and Web screenshots are only
+  ever in memory. On iOS, `simctl` can only write a file, so the picture is for a moment in a temporary directory that only your
+  user can open. Déjà deletes it right after reading it, before the text is recognized.
+- **The text is redacted before anything uses it,** and only then can it reach a model that you set up. A line with a
+  configured secret is hidden completely, also if OCR split it or misread a character. This finds one wrong character in
+  secrets of 6 or more characters, and two from 12 characters on, so a very similar word can be hidden too.
 - **Every element says where it came from.** `source` is `tree` or `pixels`, also in the `steps` of `deja explore --json`.
   Data that was saved without a `source` counts as `tree`.
 - **Replay never uses pixels.** No selector and no assertion of a flow matches a `pixels` element, and such a screen does

@@ -347,22 +347,29 @@ impl std::fmt::Debug for ClearStateTestHook {
     }
 }
 
+/// A file in a directory of its own that only this user can open. Both are gone when this is dropped.
 struct TempFileGuard {
+    dir: PathBuf,
     path: PathBuf,
 }
 
 impl TempFileGuard {
-    fn new(prefix: &str, ext: &str) -> Self {
+    fn new(prefix: &str, ext: &str) -> std::io::Result<Self> {
         let nonce = SCREENSHOT_NONCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "deja-ios-{prefix}-{}-{nanos}-{nonce}.{ext}",
+        let dir = std::env::temp_dir().join(format!(
+            "deja-ios-{prefix}-{}-{nanos}-{nonce}",
             std::process::id()
         ));
-        Self { path }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let path = dir.join(format!("{prefix}.{ext}"));
+        Ok(Self { dir, path })
     }
 
     fn path(&self) -> &Path {
@@ -372,7 +379,7 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -1487,7 +1494,8 @@ impl IosDriver {
                     "server-side waitForSelector completed {} poll(s) without capturing a readable UI hierarchy snapshot",
                     resp.polls
                 ),
-                transient: false,
+                // Another try can read it, and OCR can stand in: see `is_unreadable_tree`.
+                transient: true,
             });
         }
         self.tree_busy.reset();
@@ -2469,7 +2477,9 @@ impl PlatformDriver for IosDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            let guard = TempFileGuard::new("screenshot", "png");
+            // `simctl` can only write a file: some versions take `-` for a file name, and refuse
+            // `/dev/stdout`.
+            let guard = TempFileGuard::new("screenshot", "png")?;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(DriverError::Cancelled),
@@ -4395,6 +4405,13 @@ exit 0
             .await
             .expect("screenshot");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let file = logged
+            .lines()
+            .find_map(|call| call.split_once("--type=png "))
+            .map(|(_, path)| std::path::Path::new(path))
+            .expect("simctl got a path");
+        assert!(!file.exists() && !file.parent().unwrap().exists());
 
         // 3. add_media, open_link success + open_link failure -> NavigationFailed.
         driver
@@ -4574,7 +4591,7 @@ exit 0
         assert!(matches!(
             driver.wait_for_selector(&req, &cancel).await,
             Err(DriverError::Transport {
-                transient: false,
+                transient: true,
                 ..
             })
         ));
@@ -5896,6 +5913,58 @@ exit 0
                 .unwrap_err();
             assert!(matches!(err, DriverError::TreeBusy { .. }), "{err:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_are_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let guard = super::TempFileGuard::new("private", "png").unwrap();
+        let dir = guard.path().parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::write(guard.path(), b"picture").unwrap();
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_side_wait_without_any_tree_is_an_unreadable_tree_and_not_a_miss() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let has_tree = Arc::new(AtomicBool::new(false));
+        let has_tree_in = Arc::clone(&has_tree);
+        let mock = MockAgent::start(Arc::new(move |req| {
+            if req.target != "/waitForSelector" {
+                return (200, r#"{"ok":true}"#.to_string());
+            }
+            let is_readable = has_tree_in.load(Ordering::SeqCst);
+            let hash = if is_readable { "0123456789abcdef" } else { "" };
+            let answer = json!({
+                "matched": false, "elapsedMs": 5, "polls": 3,
+                "hierarchyHash": hash, "visibleSample": [],
+            });
+            (200, answer.to_string())
+        }))
+        .await;
+        let cfg = IosDriverConfig::new(TEST_UDID);
+        let driver = IosDriver::with_mock_client_for_tests(cfg, mock.client()).expect("driver");
+        let cancel = CancellationToken::new();
+        let req = WaitSelectorRequest::visible(
+            "dev.deja.game",
+            Selector::by_text("Play"),
+            Duration::from_millis(100),
+        );
+        let err = driver.wait_for_selector(&req, &cancel).await.unwrap_err();
+        assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+        assert!(err.is_unreadable_tree(), "{err:?}");
+        has_tree.store(true, Ordering::SeqCst);
+        let miss = driver
+            .wait_for_selector(&req, &cancel)
+            .await
+            .expect("a miss");
+        assert!(!miss.matched && miss.obtained_fresh_observation);
     }
 
     #[tokio::test]

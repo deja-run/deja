@@ -7,9 +7,10 @@
 
 mod vision;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -93,8 +94,8 @@ pub trait OcrProvider: fmt::Debug + Send + Sync {
 #[derive(Clone)]
 pub struct OcrFallback {
     provider: Arc<dyn OcrProvider>,
-    /// Folded, see [`fold`].
-    secrets: BTreeSet<String>,
+    /// Folded, see [`fold`], with how many characters may differ, see [`allowed_errors`].
+    secrets: BTreeMap<String, usize>,
 }
 
 impl fmt::Debug for OcrFallback {
@@ -112,12 +113,21 @@ impl OcrFallback {
         provider: Arc<dyn OcrProvider>,
         secrets: impl IntoIterator<Item = S>,
     ) -> Self {
-        let secrets = secrets
-            .into_iter()
-            .map(|secret| secret.as_ref().chars().filter_map(fold).collect::<String>())
-            .filter(|secret| secret.chars().count() >= MIN_FOLDED_SECRET)
-            .collect();
-        Self { provider, secrets }
+        let mut folded_secrets = BTreeMap::new();
+        for secret in secrets {
+            let secret = secret.as_ref().trim();
+            let folded: String = secret.chars().filter_map(fold).collect();
+            let len = folded.chars().count();
+            if len >= MIN_FOLDED_SECRET {
+                let errors = allowed_errors(secret.chars().count(), len);
+                let known = folded_secrets.entry(folded).or_insert(errors);
+                *known = errors.max(*known);
+            }
+        }
+        Self {
+            provider,
+            secrets: folded_secrets,
+        }
     }
 
     /// Takes a screenshot and returns what it says as a hierarchy of [`ObservationSource::Pixels`]
@@ -325,9 +335,46 @@ fn fold(ch: char) -> Option<char> {
     }
 }
 
+/// How many characters OCR may have misread, added, or lost in a secret of `len` characters, of which
+/// `folded_len` are left by [`fold`]. A short one would look like half the words on a screen.
+const fn allowed_errors(len: usize, folded_len: usize) -> usize {
+    match (len, folded_len) {
+        (_, ..=4) | (..=5, _) => 0,
+        (..=11, _) => 1,
+        _ => 2,
+    }
+}
+
+/// The parts of `text` that are `secret` with at most `max_errors` characters replaced, added, or
+/// missing.
+fn near_matches(text: &[char], secret: &[char], max_errors: usize) -> Vec<Range<usize>> {
+    // One column of the edit distance for each character of `text` (Sellers' algorithm): the errors of the
+    // best match of `secret[..row]` that ends here, and where it starts. The earliest start wins a tie.
+    let mut column: Vec<(usize, usize)> = (0..=secret.len()).map(|row| (row, 0)).collect();
+    let mut found = Vec::new();
+    for (at, ch) in text.iter().enumerate() {
+        let errors_before = column[secret.len()].0;
+        let mut diagonal = column[0];
+        column[0] = (0, at + 1);
+        for (row, expected) in secret.iter().enumerate() {
+            let replaced = (diagonal.0 + usize::from(ch != expected), diagonal.1);
+            let added = (column[row + 1].0 + 1, column[row + 1].1);
+            let missing = (column[row].0 + 1, column[row].1);
+            diagonal = column[row + 1];
+            column[row + 1] = replaced.min(added).min(missing);
+        }
+        let (errors, start) = column[secret.len()];
+        // Where it only gets worse, the match has ended before, and this is what follows it.
+        if errors <= max_errors && errors <= errors_before {
+            found.push(start..at + 1);
+        }
+    }
+    found
+}
+
 /// Which of `texts`, in reading order, hold a part of a secret that OCR misread, spaced out, or split
 /// over several lines.
-fn lines_with_secrets(texts: &[&str], secrets: &BTreeSet<String>) -> Vec<bool> {
+fn lines_with_secrets(texts: &[&str], secrets: &BTreeMap<String, usize>) -> Vec<bool> {
     // Everything as one folded text, with the line of each character.
     let (folded, line_of): (Vec<char>, Vec<usize>) = texts
         .iter()
@@ -335,14 +382,10 @@ fn lines_with_secrets(texts: &[&str], secrets: &BTreeSet<String>) -> Vec<bool> {
         .flat_map(|(line, text)| text.chars().filter_map(fold).map(move |ch| (ch, line)))
         .unzip();
     let mut hides_secret = vec![false; texts.len()];
-    for secret in secrets {
+    for (secret, max_errors) in secrets {
         let secret: Vec<char> = secret.chars().collect();
-        for (at, _) in folded
-            .windows(secret.len())
-            .enumerate()
-            .filter(|(_, window)| **window == secret[..])
-        {
-            for line in &line_of[at..at + secret.len()] {
+        for part in near_matches(&folded, &secret, *max_errors) {
+            for line in &line_of[part] {
                 hides_secret[*line] = true;
             }
         }
@@ -552,6 +595,74 @@ mod tests {
         assert_eq!(texts.len(), MAX_LINES);
         assert_eq!(texts[MAX_LINES - 1], MASK);
         assert_eq!(texts[0], "row");
+    }
+
+    /// What is shown of `texts`, one below the other.
+    fn shown(secret: &str, texts: &[&str]) -> Vec<String> {
+        let fallback = OcrFallback::new(Arc::new(Nothing), [secret]);
+        let frame = OcrFrame {
+            width: 100,
+            height: 100,
+            lines: texts
+                .iter()
+                .enumerate()
+                .map(|(nth, text)| line(text, 0.1, 0.9 - nth as f64 * 0.1, 0.5, 0.05))
+                .collect(),
+        };
+        let nodes = fallback.nodes(&frame, UiSize::new(100.0, 100.0), &|text: &str| {
+            text.to_string()
+        });
+        nodes.into_iter().map(|node| node.label).collect()
+    }
+
+    #[test]
+    fn a_secret_with_misread_characters_stays_hidden() {
+        for (secret, misread) in [
+            ("mango-7429", "mango-742g"),
+            ("mango-7429", "rango-7429"),
+            ("mango-7429", "code: manqo-7429 (copy)"),
+            ("mango-7429", "man go - 7A29"),
+            // One lost, one added.
+            ("mango-7429", "mang-7429"),
+            ("mango-7429", "mango-74429"),
+            ("hunter", "hvnter"),
+            ("correct-horse-9", "corrcct-horse-g"),
+        ] {
+            assert_eq!(
+                shown(secret, &["Save", misread, "Next"]),
+                ["Save", MASK, "Next"]
+            );
+        }
+        // Misread and split.
+        assert_eq!(
+            shown("mango-7429", &["Save", "mango-", "742g", "Next"]),
+            ["Save", MASK, MASK, "Next"]
+        );
+    }
+
+    #[test]
+    fn other_words_are_not_mistaken_for_a_secret() {
+        let words = [
+            "Settings",
+            "Mango",
+            "Mango 7",
+            "Order 7429",
+            "Continue",
+            "Manage 7 items",
+            "Hunt",
+        ];
+        assert_eq!(shown("mango-7429", &words), words);
+        assert_eq!(
+            shown("correct-horse-9", &["Correct", "Answer 9"]),
+            ["Correct", "Answer 9"]
+        );
+        // Too short for a second guess.
+        assert_eq!(shown("tiger", &["Timer", "tiger"]), ["Timer", MASK]);
+        // Exact, so the lines around it are not part of it.
+        assert_eq!(
+            shown("mango-7429", &["Save", "mango-7429", "Next"]),
+            ["Save", MASK, "Next"]
+        );
     }
 
     #[test]

@@ -304,10 +304,22 @@ impl Run {
         !is_masked(text) && self.redact(text) == text
     }
 
+    /// Whether a crash report was found, whatever the failure was classified as: a dead app has no tree
+    /// either, and that comes first.
+    fn has_crashed(&self) -> bool {
+        self.category() == Some(FailureCategory::AppCrash)
+            || self
+                .outcome
+                .failed_step
+                .as_ref()
+                .is_some_and(|step| step.crash_signal.is_some())
+    }
+
     /// Whether the step failed because the accessibility tree could not be read. A flow that ran out of
     /// time and an app that crashed are something else.
     fn is_tree_unreadable(&self) -> bool {
         self.outcome.tree_was_unreadable
+            && !self.has_crashed()
             && matches!(
                 self.category(),
                 Some(FailureCategory::Runner | FailureCategory::Timeout)
@@ -361,13 +373,13 @@ impl Healer<'_> {
         }
         let category = baseline.category();
         let refusal = match category {
+            _ if baseline.has_crashed() => Some("the app crashed; fix the crash, not the flow"),
             Some(FailureCategory::Selector | FailureCategory::Navigation) => None,
             // The step may be fine but for a screen that only pixels can tell something about.
             _ if self.request.ocr.is_some() && baseline.is_tree_unreadable() => None,
             Some(FailureCategory::ProductAssertion) => {
                 Some("an assertion failed; fix the app, not the flow")
             }
-            Some(FailureCategory::AppCrash) => Some("the app crashed; fix the crash, not the flow"),
             Some(FailureCategory::Timeout) => {
                 Some("the flow ran out of time, which a repair of the flow would hide")
             }
@@ -431,6 +443,9 @@ impl Healer<'_> {
                 crash_signal: Some(&signal),
                 raw_artifact_path: None,
             });
+            if let Some(step) = &mut outcome.failed_step {
+                step.crash_signal = Some(signal);
+            }
         }
         Ok(Run {
             outcome,
