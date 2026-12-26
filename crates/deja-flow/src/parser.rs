@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::driver::{DeviceOrientation, GeoPoint};
-use crate::executor::{EnvSnapshot, EnvStack, screenshot_file_path};
+use deja_core::screenshot_file_path;
+
+use crate::executor::{EnvSnapshot, EnvStack};
 use crate::selector::{PointSpec, Selector, SelectorError};
 use crate::template::strip_wrapper;
 use crate::workspace_config::WorkspaceHooks;
@@ -50,12 +52,11 @@ pub const MAX_RANDOM_LENGTH: u32 = 4_096;
 /// Default speed of `travel`: 4 m/s, like Maestro.
 pub const DEFAULT_TRAVEL_SPEED_KMH: f64 = 14.4;
 
+/// Share of pixels, in percent, that may differ in `assertScreenshot`. Maestro's default is a match of 95%.
+pub const DEFAULT_MAX_DIFF_PERCENT: f64 = 5.0;
+
 /// Commands explicitly rejected by the native Rust interpreter (fail closed).
 const EXPLICIT_UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
-    (
-        "assertScreenshot",
-        "reference-image comparison via `assertScreenshot` is not supported",
-    ),
     (
         "assertWithAI",
         "AI assertions via `assertWithAI` are not supported",
@@ -375,6 +376,54 @@ pub struct RunScriptStep {
     pub options: StepOptions,
 }
 
+/// How much a screenshot may differ. The text is a number, or has `${...}` that becomes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenshotThreshold {
+    /// `thresholdPercentage`, as in Maestro: how much of the picture has to match.
+    Match(String),
+    /// `maxDiffPercent`: how much of it may differ.
+    MaxDiff(String),
+}
+
+impl ScreenshotThreshold {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Match(text) | Self::MaxDiff(text) => text,
+        }
+    }
+
+    /// The share of pixels that may differ, once `text` has no expressions left.
+    pub(crate) fn max_diff_percent(&self, text: &str) -> Result<f64, String> {
+        let name = match self {
+            Self::Match(_) => "thresholdPercentage",
+            Self::MaxDiff(_) => "maxDiffPercent",
+        };
+        let percent = text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|percent| (0.0..=100.0).contains(percent))
+            .ok_or_else(|| format!("`{name}` must be a number from 0 to 100"))?;
+        Ok(match self {
+            // Without the noise of `100.0 - 99.9`, which is a bit less than 0.1.
+            Self::Match(_) => ((100.0 - percent) * 1e9).round() / 1e9,
+            Self::MaxDiff(_) => percent,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssertScreenshotStep {
+    /// The baseline, relative to the flow file, with its `.png`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<ScreenshotThreshold>,
+    #[serde(default)]
+    pub options: StepOptions,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssertTrueStep {
@@ -556,6 +605,7 @@ pub enum FlowStep {
     AssertNotVisible(AssertNotVisibleStep),
     ExtendedWaitUntil(ExtendedWaitUntilStep),
     AssertTrue(AssertTrueStep),
+    AssertScreenshot(AssertScreenshotStep),
     // Scripts
     EvalScript(EvalScriptStep),
     RunScript(RunScriptStep),
@@ -604,6 +654,7 @@ impl FlowStep {
             Self::AssertNotVisible(_) => "assertNotVisible",
             Self::ExtendedWaitUntil(_) => "extendedWaitUntil",
             Self::AssertTrue(_) => "assertTrue",
+            Self::AssertScreenshot(_) => "assertScreenshot",
             Self::EvalScript(_) => "evalScript",
             Self::RunScript(_) => "runScript",
             Self::CopyTextFrom(_) => "copyTextFrom",
@@ -637,6 +688,7 @@ impl FlowStep {
             Self::ScrollUntilVisible(s) => s.optional || s.element.optional,
             Self::ExtendedWaitUntil(s) => s.optional,
             Self::AssertTrue(s) => s.options.optional,
+            Self::AssertScreenshot(s) => s.options.optional,
             Self::EvalScript(s) => s.options.optional,
             Self::RunScript(s) => s.options.optional,
             Self::CopyTextFrom(s) => s.selector.optional,
@@ -725,6 +777,9 @@ impl FlowStep {
             Self::AssertTrue(s) => s
                 .options
                 .label_or(|| format!("Assert that {} is true", shorten(&s.condition))),
+            Self::AssertScreenshot(s) => s
+                .options
+                .label_or(|| format!("Assert that the screen matches \"{}\"", s.path)),
             Self::EvalScript(s) => s.options.label_or(|| "Run inline script".to_string()),
             Self::RunScript(s) => s.options.label_or(|| format!("Run script \"{}\"", s.file)),
             Self::CopyTextFrom(s) => s
@@ -1047,6 +1102,7 @@ fn parse_step(value: &YamlValue, depth: usize) -> Result<FlowStep, FlowParseErro
                     Ok(FlowStep::ExtendedWaitUntil(parse_extended_wait(payload)?))
                 }
                 "assertTrue"
+                | "assertScreenshot"
                 | "evalScript"
                 | "runScript"
                 | "copyTextFrom"
@@ -2107,6 +2163,7 @@ fn parse_extended_command(command: &str, payload: &YamlValue) -> Result<FlowStep
     }
     let main = match command {
         "assertTrue" => Some("condition"),
+        "assertScreenshot" => Some("path"),
         "evalScript" => Some("script"),
         "runScript" => Some("file"),
         "setClipboard" => Some("text"),
@@ -2121,6 +2178,42 @@ fn parse_extended_command(command: &str, payload: &YamlValue) -> Result<FlowStep
             condition: strip_wrapper(&fields.take_text("condition")?).to_string(),
             options: fields.finish()?,
         }),
+        "assertScreenshot" => {
+            let Some(path) = fields.take("path") else {
+                return Err(fields.error("missing required `path`".to_string()));
+            };
+            let path = parse_reference_file_path(path, command)?;
+            let mut take_number = |name| {
+                fields
+                    .take(name)
+                    .map(|value| yaml_scalar_to_string(value, command))
+                    .transpose()
+            };
+            let threshold = match (
+                take_number("thresholdPercentage")?,
+                take_number("maxDiffPercent")?,
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(fields.error(
+                        "use either `thresholdPercentage` or `maxDiffPercent`, not both"
+                            .to_string(),
+                    ));
+                }
+                (Some(text), None) => Some(ScreenshotThreshold::Match(text)),
+                (None, Some(text)) => Some(ScreenshotThreshold::MaxDiff(text)),
+                (None, None) => None,
+            };
+            if let Some(threshold) = threshold.as_ref().filter(|t| !t.text().contains("${")) {
+                threshold
+                    .max_diff_percent(threshold.text())
+                    .map_err(|err| fields.error(err))?;
+            }
+            FlowStep::AssertScreenshot(AssertScreenshotStep {
+                path: screenshot_file_path(&path).into_owned(),
+                threshold,
+                options: fields.finish()?,
+            })
+        }
         "evalScript" => FlowStep::EvalScript(EvalScriptStep {
             script: strip_wrapper(&fields.take_text("script")?).to_string(),
             options: fields.finish()?,

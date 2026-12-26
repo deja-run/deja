@@ -35,7 +35,6 @@ deja-flow.workspace = true
 deja-mcp.workspace = true
 deja-store.workspace = true
 hex.workspace = true
-png.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -52,6 +51,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # Runs the script of the `deja serve` page in tests.
 boa_engine.workspace = true
+png.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

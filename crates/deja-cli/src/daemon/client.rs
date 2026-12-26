@@ -1916,11 +1916,12 @@ impl DriverFactory for DaemonDriverFactory {
         self.inner.validate_warm_context(ctx)
     }
 
-    fn simulator_screen(
-        &self,
-        ctx: &DriverContext,
-    ) -> Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError> {
-        self.inner.simulator_screen(ctx)
+    fn simulator_screen<'a>(
+        &'a self,
+        ctx: &'a DriverContext,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError>> {
+        self.inner.simulator_screen(ctx, cancel)
     }
 
     fn attach_proxy<'a>(

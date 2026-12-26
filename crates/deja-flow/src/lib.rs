@@ -21,6 +21,7 @@ mod template;
 pub mod timing;
 pub mod trace;
 pub mod tree_busy;
+mod visual_diff;
 pub mod workspace_config;
 
 /// Canonical crate identifier used by workspace smoke checks.
@@ -44,16 +45,18 @@ pub use classifier::{
     ClassificationInput, FailedStepContext, FailedStepReport, FailureClassifier, StepFailureKind,
     StepSource, count_assertions_in_closure, count_assertions_in_flow_yaml,
 };
+pub use deja_core::screenshot_file_path;
 pub use driver::{
-    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCrashSignal, DriverError,
-    DriverFuture, GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams,
-    UiHierarchy, UiNode, UiPoint, UiRect, UiSize, WaitSelectorOutcome, WaitSelectorRequest,
+    ActAction, ActOutcome, ActPayload, ColorScheme, DeviceOrientation, DriverCrashSignal,
+    DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions, OpenLinkOptions, PlatformDriver,
+    SwipeParams, UiHierarchy, UiNode, UiPoint, UiRect, UiSize, WaitSelectorOutcome,
+    WaitSelectorRequest,
 };
 pub use executor::{
     DEFAULT_ACTION_FAIL_FAST_MIN_WAIT, DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS,
     DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig, FlowExecutionError,
     FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
-    MAX_REPEAT_ITERATIONS, MAX_RETRIES, screenshot_file_path,
+    MAX_REPEAT_ITERATIONS, MAX_RETRIES, VisualMismatch,
 };
 pub use js::{
     DEFAULT_SCRIPT_TIMEOUT, NoScriptHttp, RuntimeSecrets, ScriptHttpClient, ScriptHttpRequest,
@@ -72,8 +75,8 @@ pub use observe::{
     live_controls, observe_screen, redacted_line, static_texts,
 };
 pub use parser::{
-    AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertTrueStep,
-    AssertVisibleStep, Condition, CopyTextFromStep, EraseTextStep, EvalScriptStep,
+    AddMediaStep, AirplaneModeStep, AppTargetStep, AssertNotVisibleStep, AssertScreenshotStep,
+    AssertTrueStep, AssertVisibleStep, Condition, CopyTextFromStep, EraseTextStep, EvalScriptStep,
     ExtendedWaitUntilStep, FlowHeader, FlowLines, FlowParseError, FlowStep, InputRandomStep,
     InputTextStep, LaunchAppStep, MAX_PREFLIGHT_VISITS, OpenBrowserStep, OpenLinkStep, ParsedFlow,
     PressKeyStep, RandomInput, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, RunScriptStep,
@@ -98,6 +101,7 @@ pub use trace::{
     summarize_hierarchy,
 };
 pub use tree_busy::{TreeAccess, TreeBusyBreaker, TreeBusyConfig, TreeBusyKind, TreeBusyOpen};
+pub use visual_diff::{Comparison, DEFAULT_PIXEL_TOLERANCE, PixelDiff, PixelSize, Pixels};
 pub use workspace_config::{
     ExecutionOrder, FlowFrontmatter, Suite, SuiteFlow, SuiteOptions, TagFilter, WorkspaceConfig,
     WorkspaceConfigError, WorkspaceHooks, matching_flow_files,

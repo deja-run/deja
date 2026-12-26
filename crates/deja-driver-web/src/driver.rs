@@ -4,14 +4,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use deja_core::CrashSignalSource;
 use deja_flow::{
-    ActAction, ActOutcome, ActPayload, DeviceOrientation, DriverCapabilities, DriverCapability,
-    DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress, LaunchOptions,
-    OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint, UnsupportedCapability,
+    ActAction, ActOutcome, ActPayload, ColorScheme, DeviceOrientation, DriverCapabilities,
+    DriverCapability, DriverCrashSignal, DriverError, DriverFuture, GeoPoint, KeyPress,
+    LaunchOptions, OpenLinkOptions, PlatformDriver, SwipeParams, UiHierarchy, UiPoint,
+    UnsupportedCapability,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -203,6 +204,8 @@ pub struct WebDriver {
     /// while keeping Chromium warm.
     context_dirty: AtomicBool,
     emulation: StdMutex<Emulation>,
+    /// Belongs to the caller and not to a flow, so it stays until it is changed or the driver shuts down.
+    color_scheme: StdMutex<Option<ColorScheme>>,
     /// `true` once an active session crashes, detaches, disconnects, or fails mid-rotation.
     /// While `true`, mid-flow operations fail closed instead of silently respawning `about:blank`;
     /// only an explicit [`PlatformDriver::ensure_session`] (or [`PlatformDriver::shutdown`]) clears it.
@@ -230,6 +233,7 @@ impl WebDriver {
             attach_count: AtomicU64::new(0),
             context_dirty: AtomicBool::new(false),
             emulation: StdMutex::new(Emulation::default()),
+            color_scheme: StdMutex::new(None),
             session_broken: AtomicBool::new(false),
             last_clipped_hash: StdMutex::new(None),
         }
@@ -261,12 +265,60 @@ impl WebDriver {
         update(&mut self.emulation.lock().unwrap_or_else(|p| p.into_inner()));
     }
 
-    /// Puts the flow's location and orientation on a new page.
+    fn color_scheme(&self) -> MutexGuard<'_, Option<ColorScheme>> {
+        self.color_scheme.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Reports the theme to the page as `prefers-color-scheme`.
+    async fn emulate_color_scheme(
+        &self,
+        cdp: &CdpClient,
+        session_id: &str,
+        scheme: Option<ColorScheme>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        // Each call replaces all features, and one that is missing goes back to its default.
+        let mut features = Vec::new();
+        if self.config.disable_animations {
+            features.push(json!({ "name": "prefers-reduced-motion", "value": "reduce" }));
+        }
+        if let Some(scheme) = scheme {
+            features.push(json!({ "name": "prefers-color-scheme", "value": scheme.as_str() }));
+        }
+        cdp.call_session(
+            session_id,
+            "Emulation.setEmulatedMedia",
+            json!({ "features": features }),
+            self.config.request_timeout,
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// [`Self::emulate_color_scheme`] for a new page, which starts without a theme.
+    async fn restore_color_scheme(
+        &self,
+        cdp: &CdpClient,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let scheme = *self.color_scheme();
+        if scheme.is_some() {
+            self.emulate_color_scheme(cdp, session_id, scheme, cancel)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Puts the theme and the flow's location and orientation on a new page.
     async fn restore_emulation(
         &self,
         handle: &ActiveHandle,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.restore_color_scheme(&handle.cdp, &handle.ids.session_id, cancel)
+            .await?;
         let emulation = *self.emulation.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(point) = emulation.location {
             self.emulate_location(handle, point, cancel).await?;
@@ -605,6 +657,8 @@ impl WebDriver {
                 cancel,
             )
             .await?;
+            self.restore_color_scheme(&cdp, &ids.session_id, cancel)
+                .await?;
             Ok::<_, WebDriverError>(ActiveHandle { cdp, ids })
         }
         .await;
@@ -1806,6 +1860,21 @@ impl PlatformDriver for WebDriver {
         })
     }
 
+    fn set_color_scheme<'a>(
+        &'a self,
+        scheme: Option<ColorScheme>,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            let handle = self.require_active_handle(cancel).await?;
+            // First, so that a page opened from here on has the new theme.
+            *self.color_scheme() = scheme;
+            self.emulate_color_scheme(&handle.cdp, &handle.ids.session_id, scheme, cancel)
+                .await
+                .map_err(|err| self.map_active_err(&handle, "set_color_scheme", err))
+        })
+    }
+
     fn add_media<'a>(
         &'a self,
         _paths: &'a [PathBuf],
@@ -2123,6 +2192,7 @@ impl PlatformDriver for WebDriver {
         Box::pin(async move {
             let _lifecycle = self.lifecycle.lock().await;
             self.teardown_locked().await;
+            *self.color_scheme() = None;
             Ok(())
         })
     }

@@ -249,6 +249,7 @@ const fn leaves_screen_alone(step: &FlowStep) -> bool {
         step,
         FlowStep::AssertVisible(_)
             | FlowStep::AssertNotVisible(_)
+            | FlowStep::AssertScreenshot(_)
             | FlowStep::AssertTrue(_)
             | FlowStep::ExtendedWaitUntil(_)
             | FlowStep::WaitForAnimationToEnd(_)

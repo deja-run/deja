@@ -148,6 +148,16 @@ impl FailureEvidence<'_> {
         {
             artifacts.extend(self.write(ArtifactKind::FailureScreenshot, ".png", &png));
         }
+        if let Some(mismatch) = outcome.visual_mismatch.take() {
+            artifacts.extend(self.write(
+                ArtifactKind::FailureScreenshot,
+                "-current.png",
+                &mismatch.current,
+            ));
+            if let Some(ref diff) = mismatch.diff {
+                artifacts.extend(self.write(ArtifactKind::Diff, "-diff.png", diff));
+            }
+        }
         if self.cancel.is_cancelled() {
             return artifacts;
         }
