@@ -4,6 +4,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 
 - `deja serve` shows the local results in a web dashboard: pass and flake rates, durations, the UI graph, traces with fix suggestions, and screenshots side by side. It is read-only, loads nothing from the internet and listens on `127.0.0.1:7788`. Any other address needs a token (`DEJA_SERVE_TOKEN` or `--token`).
@@ -32,12 +34,12 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 ### Changed
 
 - `deja --help` groups the commands and starts with the core loop: `init`, `test`, `fix`, `heal`, `verify`, `graph` and `trace`. The retired `engine` command is hidden. `deja guide` starts with the same loop in six steps.
-- Rewrote `docs/ARCHITECTURE.md` for the Rust workspace, and removed prototype behavior from the reference. The README says which commands `v0.4.0` has.
+- Rewrote `docs/ARCHITECTURE.md` for the Rust workspace, and removed prototype behavior from the reference. The README lists when each command was added.
 - Failed `deja_run` and `deja_remember` calls over MCP save the UI hierarchy and step trace in `.deja/reports/failures/`, as CLI runs do. They save no screenshot.
 - Saved checkpoints are now limited to 512 MiB and 7 days without use. `DEJA_CHECKPOINTS_MAX_BYTES` and `DEJA_CHECKPOINTS_TTL_DAYS` change the limits.
 - Checkpoints also depend on animation, display, language and network settings, and on screens with little text they compare elements without text too. Existing checkpoints are not reused.
 - The daemon keeps at most 4 idle browsers, and closes one that was idle for its `--idle-timeout` even while other sessions keep the daemon running.
-- `--checkpoints` never silently runs a step twice (DEJA-94). Only a restore that fails before the first step is replayed cold. If a checkpoint cannot be made after the prefix ran, or a later step fails, the run fails at once. With `--retries` or `--rerun-failed` the retry runs without checkpoints, so a failure caused by a checkpoint shows as `flaky`. JSON reports, JUnit failures and the text output of suites now say how a run used checkpoints.
+- `--checkpoints` never silently runs a step twice. Only a restore that fails before the first step is replayed cold. If a checkpoint cannot be made after the prefix ran, or a later step fails, the run fails at once. With `--retries` or `--rerun-failed` the retry runs without checkpoints, so a failure caused by a checkpoint shows as `flaky`. JSON reports, JUnit failures and the text output of suites now say how a run used checkpoints.
 - `clearState` on an iOS system app (`com.apple.*`) now fails before it changes anything. These apps share data containers.
 
 ### Fixed
@@ -144,7 +146,8 @@ First release as a standalone Rust binary for macOS (Apple silicon) and Linux (x
 - SQLite store with writer locks, and the committed `deja.walks.json` manifest.
 - `deja mcp`, a local MCP server over stdio.
 
-[Unreleased]: https://github.com/deja-run/deja/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/deja-run/deja/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/deja-run/deja/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/deja-run/deja/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/deja-run/deja/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/deja-run/deja/compare/v0.1.0...v0.2.0

@@ -30,7 +30,7 @@ Verification gates every saved test, and replay uses no model. `deja explore` le
 
 ## Operating Context
 
-- Released version: `0.4.0`, with pre-built binaries for `darwin-arm64` and `linux-x64` on GitHub Releases. It has `test`, `remember`, `run`, `gate`, `stats` and the MCP server, for iOS and Web. `init`, `heal`, `fix`, `verify`, `graph`, `explore`, `trace`, `net`, `shots`, `serve`, audits and the Android preview are on `main` and not released yet. Say so when you write about them.
+- Released version: `0.5.0`, with pre-built binaries for `darwin-arm64` and `linux-x64` on GitHub Releases. It has `init`, `test`, `fix`, `heal`, `verify`, `graph`, `explore`, `trace`, `net`, `shots`, `serve`, `remember`, `run`, `gate`, `stats`, `checkpoints`, audits and the MCP server, for iOS, Web and the Android preview.
 - Standalone pure-Rust Cargo workspace at repository root (`edition = "2024"`, MSRV `1.89`, `unsafe_code = "deny"`). The unpublished TypeScript/Bun prototype packages have been retired (`DEJA-75`).
 - Native platform drivers in priority order: iOS Simulator (available: `xcrun simctl` + embedded Swift `DejaXCTestRunner`), Android (preview: `adb` + bundled UiAutomator2 APK, zero host JDK), and Web (available: direct Chromium CDP over WebSocket, zero Node/Playwright).
 - Exploration (`deja explore`) follows the UI graph on its own, or asks any OpenAI-compatible model the user configures with `DEJA_MODEL_*`. `deja test`, remember, replay, repair, and gating work with zero model calls and no API key.

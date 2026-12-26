@@ -3,7 +3,7 @@ description: Install the deja CLI from a GitHub release, check its SHA-256, and 
 
 inputs:
   version:
-    description: Release to install, for example v0.4.0, or latest
+    description: Release to install, for example v0.5.0, or latest
     required: false
     default: latest
   github-token:
@@ -88,7 +88,7 @@ runs:
         fi
         version="${version#v}"
         semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-        [[ "$version" =~ $semver ]] || fail "The version must be latest, or look like v0.4.0"
+        [[ "$version" =~ $semver ]] || fail "The version must be latest, or look like v0.5.0"
 
         name="deja-$version-$platform"
         download "$releases/download/v$version/SHA256SUMS" "$scratch/SHA256SUMS" ||
