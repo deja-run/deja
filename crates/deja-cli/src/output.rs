@@ -202,6 +202,9 @@ pub struct BatchCounts {
     /// How many of `passed` only passed after `--heal` repaired the flow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed: Option<usize>,
+    /// How many of `failed` and `flaky` are quarantined, so that they do not fail the suite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined: Option<usize>,
 }
 
 /// One goal's deterministic result entry in a [`CliBatchRunReport`] (ordered by input index `0..N`).
@@ -234,6 +237,15 @@ pub struct BatchGoalResult {
     /// Same as `report.checkpoint`; absent when checkpoints are off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<CheckpointReport>,
+    /// The flow is in the quarantine of `deja test`: a failure does not fail the suite.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quarantined: bool,
+    /// Of a quarantined flow that passed: passed runs in a row, this one included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_passes: Option<usize>,
+    /// Why `--smart-retry` did not retry this flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_skipped: Option<String>,
 }
 
 /// Which suite a `deja test` report is about.
@@ -1024,13 +1036,18 @@ pub fn print_human_batch_report(
             .map(|r| format!(" selection={}", r.as_str()))
             .unwrap_or_default();
         out.writeln_stdout(&format!(
-            "  [{}] {}: outcome={} duration={}ms{}{}",
+            "  [{}] {}: outcome={} duration={}ms{}{}{}",
             entry.index + 1,
             goal,
             entry.outcome,
             entry.duration_ms,
             device_str,
             selection_str,
+            if entry.quarantined {
+                " (quarantined)"
+            } else {
+                ""
+            },
         ));
         if report.suite.is_some()
             && let Some(line) = entry
@@ -1040,6 +1057,18 @@ pub fn print_human_batch_report(
                 .and_then(|step| format_failed_step_location(step, redaction))
         {
             out.writeln_stdout(&format!("  {line}"));
+        }
+        for note in [
+            entry
+                .retry_skipped
+                .as_ref()
+                .map(|why| format!("not retried: {why}")),
+            quarantine_hint(entry),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.writeln_stdout(&format!("    {note}"));
         }
         if let Some(line) = healed_note(entry) {
             out.writeln_stdout(&format!("    {}", redaction.redact_str(&line)));
@@ -1058,9 +1087,35 @@ pub fn print_human_batch_report(
             out.writeln_stderr(&format!("    error: {}", redaction.redact_str(err)));
         }
     }
+    if let Some(count) = report.counts.quarantined {
+        out.writeln_stdout(&format!("  {}", quarantine_summary(count)));
+    }
     for err in &report.errors {
         out.writeln_stderr(&format!("  error: {}", redaction.redact_str(err)));
     }
+}
+
+/// Says that quarantined failures were left out of the result.
+#[must_use]
+pub fn quarantine_summary(count: usize) -> String {
+    format!(
+        "quarantine: {count} quarantined {} failed or flaky, which does not count towards the result",
+        if count == 1 { "flow was" } else { "flows were" }
+    )
+}
+
+/// Passed runs in a row after which a flow can leave the quarantine.
+const PASSES_TO_LEAVE_QUARANTINE: usize = 5;
+
+/// Suggests to end the quarantine of a flow that has become stable.
+#[must_use]
+pub fn quarantine_hint(entry: &BatchGoalResult) -> Option<String> {
+    let passes = entry
+        .consecutive_passes
+        .filter(|passes| entry.quarantined && *passes >= PASSES_TO_LEAVE_QUARANTINE)?;
+    Some(format!(
+        "ready to unquarantine: passed {passes} times in a row; remove it from the quarantine list"
+    ))
 }
 
 /// What `--heal` did to this flow, or `None` if it was not repaired.
@@ -1529,6 +1584,9 @@ mod tests {
                 report: Some(with),
                 errors: Vec::new(),
                 checkpoint: None,
+                quarantined: false,
+                consecutive_passes: None,
+                retry_skipped: None,
                 selection_reason: None,
             }],
             suite: None,

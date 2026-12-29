@@ -22,7 +22,8 @@ use deja_flow::{
 };
 
 use crate::CliDeps;
-use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs, WatchArgs};
+use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs, TestOrder, WatchArgs};
+use crate::commands::budgets::written_goal_key;
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
@@ -30,6 +31,7 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
+use crate::commands::quarantine::read_quarantine;
 use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
@@ -108,6 +110,8 @@ pub async fn run_once(
             args.report.as_deref(),
             args.markdown_summary.as_deref(),
             args.trace.as_ref().and_then(Option::as_deref),
+            // Only read, but a cassette must not replace it either.
+            args.quarantine.as_deref(),
         ],
         json_mode,
         summary: false,
@@ -139,16 +143,21 @@ async fn run(
     let absolute = |path: &PathBuf| lexical_normalize(&deps.cwd.join(path));
     let suite_path = absolute(&args.path);
     let config_yaml = args.config_yaml.as_ref().map(absolute);
+    let quarantine = args.quarantine.as_ref().map(absolute);
     let outputs = Outputs {
         junit: args.junit.as_ref().map(absolute),
         report: args.report.as_ref().map(absolute),
         markdown: args.markdown_summary.as_ref().map(absolute),
     };
 
-    let inputs: Vec<&Path> = [Some(suite_path.as_path()), config_yaml.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let inputs: Vec<&Path> = [
+        Some(suite_path.as_path()),
+        config_yaml.as_deref(),
+        quarantine.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if let Err((code, msg)) = check_outputs_early(&outputs, explicit_config, &inputs, deps) {
         return emit_early_exec_error(
             deps,
@@ -287,6 +296,11 @@ fn parse_flags(args: &TestArgs) -> Result<ParsedFlags, Refusal> {
         .map(parse_shard)
         .transpose()
         .map_err(usage)?;
+    if args.smart_retry && args.retries == Some(0) {
+        return Err(usage(
+            "`--smart-retry` needs at least one retry and cannot be used with `--retries 0`",
+        ));
+    }
     for device in &args.devices {
         if device.trim().is_empty() {
             return Err(usage("`--device` must not be empty"));
@@ -400,9 +414,14 @@ fn plan(
     config.attach_net(deps.net.clone());
 
     // Every flow counts here, also those that tags or `--shard` leave out below.
-    let inputs = SuiteInputs::collect(&suite, &config, |flow| {
+    let mut inputs = SuiteInputs::collect(&suite, &config, |flow| {
         collect_flow_closure(&config.workspace_root, flow)
     });
+    let quarantine_file = args
+        .quarantine
+        .as_ref()
+        .map(|path| lexical_normalize(&deps.cwd.join(path)));
+    inputs.protected.extend(quarantine_file.clone());
     let redaction = Arc::new(RedactionContext::with_flow_env(
         &config.workspace_root,
         deps.home_dir.as_deref(),
@@ -439,6 +458,10 @@ fn plan(
         deps.output
             .writeln_stderr(&redaction.redact_str(&format!("deja warning: {warning}")));
     }
+    let quarantined = quarantined_goals(&suite, &config, quarantine_file.as_deref(), |warning| {
+        deps.output.writeln_stderr(&redaction.redact_str(&warning));
+    })
+    .map_err(|msg| ("INVALID_QUARANTINE", msg))?;
     suite.select(&tags).map_err(suite_error)?;
 
     check_suite_app(&suite, &config).map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
@@ -462,6 +485,7 @@ fn plan(
             ));
         }
         flows.push(SuiteBatchFlow {
+            quarantined: written_goal_key(&name).is_ok_and(|key| quarantined.contains(&key)),
             name,
             path: flow.path.clone(),
         });
@@ -563,8 +587,42 @@ fn plan(
         markdown_handled: AtomicBool::new(false),
         report,
         heal,
+        order: args.order,
+        smart_retry: args.smart_retry,
+        quarantine_file,
     };
     Ok((Arc::new(batch), run_args))
+}
+
+/// The keys of the quarantined flows, from the config and `file`. Warns about an entry that names
+/// neither a flow of the suite nor another file, such as a flow that was renamed.
+fn quarantined_goals(
+    suite: &Suite,
+    config: &LoadedConfig,
+    file: Option<&Path>,
+    warn: impl Fn(String),
+) -> Result<BTreeSet<String>, String> {
+    let mut entries = config.quarantine.clone();
+    if let Some(file) = file {
+        entries.extend(read_quarantine(file)?);
+    }
+    let known: BTreeSet<String> = suite
+        .flows
+        .iter()
+        .map(|flow| workspace_relative_display(&config.workspace_root, &flow.path))
+        .filter_map(|name| written_goal_key(&name).ok())
+        .collect();
+    let mut keys = BTreeSet::new();
+    for entry in entries {
+        let key = written_goal_key(&entry)?;
+        if !known.contains(&key) && !config.workspace_root.join(entry.trim()).exists() {
+            warn(format!(
+                "deja warning: quarantine entry {entry:?} is not a flow of this suite; use the flow's path from the workspace root"
+            ));
+        }
+        keys.insert(key);
+    }
+    Ok(keys)
 }
 
 /// The arguments of `deja test <path>` without any flag.
@@ -585,6 +643,9 @@ pub(crate) fn new_test_args(path: PathBuf) -> TestArgs {
         fail_fast: false,
         rerun_failed: false,
         retries: None,
+        smart_retry: false,
+        order: TestOrder::Default,
+        quarantine: None,
         checkpoints: false,
         no_checkpoints: false,
         net: NetFlags::default(),
@@ -792,6 +853,7 @@ pub(crate) fn watched_suite(
 
         let mut shared = BTreeSet::from([config.config_path.clone()]);
         shared.extend(suite.config_path.clone());
+        shared.extend(args.quarantine.as_ref().map(absolute));
         if let Some(hooks) = &suite.hooks {
             shared.extend(files(&hooks.closure));
         }

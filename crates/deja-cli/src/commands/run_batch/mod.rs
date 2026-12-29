@@ -9,6 +9,7 @@ mod records;
 mod tests;
 mod worker;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -19,11 +20,11 @@ use deja_core::{
     normalize_goal,
 };
 use deja_explore::{ModelChooser, stored_closure, stored_walk};
-use deja_store::{ConsumerFlows, SqliteWalkStore, StoreError};
+use deja_store::{ConsumerFlows, GoalHistory, RunEventStatus, SqliteWalkStore, StoreError};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::CliDeps;
-use crate::cli::RunArgs;
+use crate::cli::{RunArgs, TestOrder};
 use crate::commands::run::{ExecMode, ExecutionPlan, RunPlan, plan_execution};
 use crate::config::LoadedConfig;
 use crate::output::{CliBatchRunReport, RedactionContext, SelectionReason, SuiteReport};
@@ -42,9 +43,28 @@ struct BatchGoal {
     /// Strict non-empty subset of shard indices eligible to execute this goal (`None` means all
     /// shards are eligible, or no shard is eligible so any shard may emit the refusal/error).
     eligible_shards: Option<BTreeSet<usize>>,
+    /// From `deja test --order`: lower starts first.
+    order_rank: u64,
+    /// How often to retry after a failure.
+    max_extra_retries: usize,
+    /// `--smart-retry` allows no retry, because the goal never passed.
+    never_passed: bool,
+    /// Its failures do not fail the suite.
+    quarantined: bool,
+    /// Passed runs in a row before this one. Only read for a quarantined goal.
+    earlier_passes: usize,
 }
 
 impl BatchGoal {
+    /// Goals start in this order: as `--order` ranks them, the longest first, then as in the input.
+    fn schedule_key(&self) -> impl Ord + use<> {
+        (
+            self.order_rank,
+            Reverse(self.historical_median_ms),
+            self.index,
+        )
+    }
+
     fn is_eligible_for(&self, shard_idx: usize) -> bool {
         self.eligible_shards
             .as_ref()
@@ -69,6 +89,36 @@ pub(crate) struct SuiteBatch {
     pub(crate) markdown_handled: AtomicBool,
     pub(crate) report: SuiteReport,
     pub(crate) heal: Option<SuiteHeal>,
+    pub(crate) order: TestOrder,
+    /// Retry only flows that have passed before.
+    pub(crate) smart_retry: bool,
+    /// `--quarantine`, which no output may overwrite.
+    pub(crate) quarantine_file: Option<PathBuf>,
+}
+
+impl SuiteBatch {
+    /// Whether anything depends on earlier runs.
+    fn needs_history(&self) -> bool {
+        self.order != TestOrder::Default
+            || self.smart_retry
+            || self.flows.iter().any(|flow| flow.quarantined)
+    }
+}
+
+/// See [`BatchGoal::order_rank`]. `history` is `None` for a goal without recorded runs.
+fn order_rank(order: TestOrder, history: Option<&GoalHistory>) -> u64 {
+    match order {
+        TestOrder::Default => 0,
+        TestOrder::FastestFirst => history
+            .and_then(|runs| runs.median_passed_ms)
+            .unwrap_or(u64::MAX),
+        TestOrder::FlakyFirst => u64::MAX - history.map_or(0, |runs| runs.recent_flaky as u64),
+        TestOrder::FailedFirst => match history.map(|runs| runs.last_status) {
+            Some(RunEventStatus::Failed) => 0,
+            Some(RunEventStatus::Flaky) => 1,
+            Some(RunEventStatus::Passed) | None => 2,
+        },
+    }
 }
 
 /// `deja test --heal`.
@@ -158,6 +208,8 @@ pub(crate) struct SuiteBatchFlow {
     /// Workspace-relative path with `/` separators; it also names the flow in reports and stats.
     pub(crate) name: String,
     pub(crate) path: PathBuf,
+    /// Runs as usual, but its failures do not fail the suite.
+    pub(crate) quarantined: bool,
 }
 
 impl SuiteBatchFlow {

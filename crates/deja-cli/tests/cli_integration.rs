@@ -15781,6 +15781,635 @@ async fn watch_refuses_flags_that_do_not_fit() {
 }
 
 // ===========================================================================
+// What earlier runs change: `--order`, `--smart-retry`, `--quarantine`, and time budgets
+// ===========================================================================
+
+/// Records runs of `goal` on the build of [`write_suite_config`], one per `(status, duration_ms)`, the
+/// newest a second ago.
+fn seed_runs(ws: &TempWs, store: Option<&str>, goal: &str, runs: &[(&str, u64)]) {
+    let fp = fingerprint_file(&ws.path, &ws.path.join("build/App.bin")).unwrap();
+    seed_runs_on(ws, store, goal, &fp, runs);
+}
+
+fn seed_runs_on(ws: &TempWs, store: Option<&str>, goal: &str, build: &str, runs: &[(&str, u64)]) {
+    use deja_store::RunEventStatus;
+
+    let mut options = SqliteStoreOptions::new(&ws.path);
+    if let Some(id) = store {
+        options = options.with_store_id(id);
+    }
+    let store = SqliteWalkStore::open_writable(options).unwrap();
+    for (status, duration_ms) in runs {
+        let event = deja_store::RunEvent {
+            status: match *status {
+                "passed" => RunEventStatus::Passed,
+                "flaky" => RunEventStatus::Flaky,
+                _ => RunEventStatus::Failed,
+            },
+            failure_category: None,
+            runtime: Some("ios-27.2".to_string()),
+            duration_ms: *duration_ms,
+            created_at: now_iso8601(),
+            failed_steps: Vec::new(),
+        };
+        store
+            .record_run_event(&seeded_identity(goal, build), &event)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    store.close();
+}
+
+fn seeded_identity(goal: &str, build: &str) -> WalkIdentity {
+    WalkIdentity {
+        goal: goal.to_string(),
+        app_id: TEST_APP_ID.to_string(),
+        platform: "ios".to_string(),
+        flow_schema_version: DEFAULT_FLOW_SCHEMA_VERSION.to_string(),
+        build_fingerprint: build.to_string(),
+        adapter: Some("maestro-ios/v1".to_string()),
+        browser: None,
+    }
+}
+
+/// `deja test suite --json --step-timeout 1` with `flags`.
+async fn test_json(
+    ws: &TempWs,
+    factory: &Arc<BatchMockFactory>,
+    flags: &[&str],
+) -> (u8, Value, String) {
+    let base = ["deja", "test", "suite", "--json", "--step-timeout", "1"];
+    let (code, out) = run_deja(ws, factory, &[&base, flags].concat()).await;
+    let report = serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}{}", out.stdout, out.stderr));
+    (code, report, out.stderr)
+}
+
+fn write_suite(ws: &TempWs, names: &[&str], config: Value) {
+    write_suite_config(ws, config);
+    for name in names {
+        write_suite_flow(ws, &format!("suite/{name}.yaml"), "", name);
+    }
+}
+
+#[tokio::test]
+async fn test_order_sorts_the_queue_after_the_shard_is_picked() {
+    let ws = TempWs::new("suite-order-history");
+    write_suite(&ws, &["a", "b", "c", "d", "e", "f"], json!({}));
+    let seed = || {
+        let _ = fs::remove_dir_all(ws.path.join(".deja"));
+        // `b` and `e` have no runs.
+        seed_runs(&ws, None, "suite/a.yaml", &[("passed", 900), ("flaky", 1)]);
+        seed_runs(&ws, None, "suite/c.yaml", &[("passed", 100), ("failed", 5)]);
+        seed_runs(
+            &ws,
+            None,
+            "suite/d.yaml",
+            &[("flaky", 1), ("flaky", 1), ("passed", 500)],
+        );
+        seed_runs(&ws, None, "suite/f.yaml", &[("failed", 9)]);
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (flags, expected) in [
+        (&[][..], "abcdef"),
+        (&["--order", "default"], "abcdef"),
+        (&["--order", "fastest-first"], "cdabef"),
+        (&["--order", "flaky-first"], "dabcef"),
+        (&["--order", "failed-first"], "cfabde"),
+        // A shard has the same flows in every order: `a c e` and `b d f`.
+        (&["--order", "fastest-first", "--shard", "1/2"], "cae"),
+        (&["--order", "fastest-first", "--shard", "2/2"], "dbf"),
+        (&["--order", "failed-first", "--shard", "2/2"], "fbd"),
+    ] {
+        seed();
+        let (code, report, stderr) = test_json(&ws, &factory, flags).await;
+        assert_eq!(code, 0, "{flags:?}: {report} {stderr}");
+        assert_eq!(typed(&factory).concat(), expected, "{flags:?}");
+        let started: Vec<String> = expected
+            .chars()
+            .map(|name| format!("suite/{name}.yaml"))
+            .collect();
+        assert_eq!(report["scheduledOrder"], json!(started), "{flags:?}");
+        // The report keeps the order of the suite.
+        let goals = report["goals"].as_array().unwrap();
+        let goals: Vec<&str> = goals.iter().map(|g| g["goal"].as_str().unwrap()).collect();
+        assert_eq!(goals, sorted(started), "{flags:?}");
+    }
+    let argv = ["deja", "test", "suite", "--order", "random"];
+    assert_eq!(run_deja(&ws, &factory, &argv).await.0, 2);
+}
+
+#[tokio::test]
+async fn test_order_holds_for_a_flow_that_a_lost_device_gives_back() {
+    let ws = TempWs::new("suite-order-requeue");
+    write_suite(&ws, &["a", "b", "c"], json!({}));
+    // The history is in the stores of both devices.
+    seed_runs(&ws, Some(TEST_UDID), "suite/a.yaml", &[("passed", 900)]);
+    seed_runs(&ws, Some(TEST_UDID_2), "suite/b.yaml", &[("passed", 500)]);
+    seed_runs(&ws, Some(TEST_UDID_2), "suite/c.yaml", &[("passed", 100)]);
+    let mut factory = BatchMockFactory::new(Some("ios-27.2"));
+    let lost = (TEST_UDID.to_string(), "no such device".to_string());
+    factory.fail_create_devices.extend([lost]);
+    let slow = (TEST_UDID_2.to_string(), Duration::from_millis(100));
+    factory.create_delay_by_device.extend([slow]);
+    let factory = Arc::new(factory);
+
+    let devices = format!("{TEST_UDID},{TEST_UDID_2}");
+    let flags = ["--devices", &devices, "--order", "fastest-first"];
+    let (code, report, stderr) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 0, "{report} {stderr}");
+    // The lost device took one of the two fastest, and it still runs before the slowest.
+    assert_eq!(typed(&factory).last().unwrap(), "a", "{report}");
+}
+
+#[tokio::test]
+async fn smart_retry_only_retries_flows_that_have_passed_before() {
+    let ws = TempWs::new("suite-smart-retry");
+    write_suite(&ws, &["known", "never", "new"], json!({}));
+    let passed_once = [("passed", 10), ("failed", 10)];
+    seed_runs(&ws, None, "suite/known.yaml", &passed_once);
+    seed_runs(&ws, None, "suite/never.yaml", &[("failed", 10)]);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_flaky_goal("known");
+    factory.add_failing_goal("never");
+    factory.add_failing_goal("new");
+
+    let flags = ["--smart-retry", "--junit", "out/junit.xml"];
+    let (code, report, _) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(typed(&factory), ["known", "known", "never", "new"]);
+    let goals = &report["goals"];
+    // A retry that passes is still reported as flaky.
+    assert_eq!(goals[0]["outcome"], "flaky");
+    assert_eq!(goals[0].get("retrySkipped"), None);
+    let reason = "no prior pass in history — skipped smart retry";
+    for index in [1, 2] {
+        assert_eq!(goals[index]["retrySkipped"], reason, "{report}");
+        assert_eq!(goals[index]["exitCode"], 1);
+    }
+    let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+    let property = format!("<property name=\"retry-skipped\" value=\"{reason}\"/>");
+    assert_eq!(junit.matches(&property).count(), 2, "{junit}");
+
+    // `--retries` is the most retries, and an earlier flaky run is enough to use them.
+    factory.fail_goals.lock().unwrap().insert("known".into());
+    let flags = ["--smart-retry", "--retries", "3"];
+    let (code, report, _) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 1, "{report}");
+    let runs = typed(&factory);
+    assert_eq!(runs.iter().filter(|name| *name == "known").count(), 4);
+    assert_eq!(runs.len(), 6, "{runs:?}");
+
+    // Without the flag, `--retries` retries every flow.
+    test_json(&ws, &factory, &["--retries", "1"]).await;
+    assert_eq!(typed(&factory).len(), 6);
+
+    let (code, report, _) = test_json(&ws, &factory, &["--smart-retry", "--retries", "0"]).await;
+    assert_eq!((code, &report["error"]["code"]), (2, &json!("USAGE_ERROR")));
+    assert!(typed(&factory).is_empty());
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--smart-retry",
+        "--step-timeout",
+        "1",
+    ];
+    let (_, out) = run_deja(&ws, &factory, &argv).await;
+    assert!(
+        out.stdout.contains(&format!("not retried: {reason}")),
+        "{}",
+        out.stdout
+    );
+}
+
+#[tokio::test]
+async fn quarantined_failures_are_reported_but_do_not_fail_the_suite() {
+    let ws = TempWs::new("suite-quarantine");
+    write_suite(
+        &ws,
+        &["a", "bad", "shaky", "z"],
+        json!({"quarantine": ["./suite/shaky.yaml"]}),
+    );
+    ws.write(
+        "quarantine.txt",
+        "# DEJA-1\nsuite/bad.yaml  # flaky login\n",
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("bad");
+    factory.add_flaky_goal("shaky");
+
+    // The config and the file add up, and neither failure stops the suite.
+    let flags = [
+        "--quarantine",
+        "quarantine.txt",
+        "--fail-fast",
+        "--retries",
+        "1",
+        "--junit",
+        "out/junit.xml",
+        "--markdown-summary",
+        "out/summary.md",
+    ];
+    let (code, report, stderr) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 0, "{report} {stderr}");
+    assert_eq!(typed(&factory), ["a", "bad", "bad", "shaky", "shaky", "z"]);
+    assert_eq!(
+        (&report["outcome"], &report["passed"]),
+        (&json!("passed"), &json!(true))
+    );
+    let counts = &report["counts"];
+    assert_eq!(
+        (&counts["failed"], &counts["flaky"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(counts["quarantined"], 2);
+    let goals = &report["goals"];
+    assert_eq!(goals[0].get("quarantined"), None);
+    assert_eq!(
+        (
+            &goals[1]["quarantined"],
+            &goals[1]["passed"],
+            &goals[1]["exitCode"]
+        ),
+        (&json!(true), &json!(false), &json!(1))
+    );
+    assert_eq!(goals[2]["exitCode"], 7);
+    let artifacts = goals[1]["report"]["artifacts"].as_array().unwrap();
+    assert!(
+        artifacts.iter().any(|artifact| artifact["attempt"] == 1),
+        "{report}"
+    );
+    let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
+    let property = "<property name=\"quarantined\" value=\"true\"/>";
+    assert_eq!(junit.matches(property).count(), 2, "{junit}");
+    let markdown = fs::read_to_string(ws.path.join("out/summary.md")).unwrap();
+    assert!(
+        markdown.contains("product-regression (quarantined)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("2 quarantined flows were failed or flaky"),
+        "{markdown}"
+    );
+    let (_, out) = run_deja(&ws, &factory, &["deja", "stats", "--json"]).await;
+    let stats: Value = serde_json::from_str(&out.stdout).unwrap();
+    let failed = |goal: &str| {
+        let goals = stats["goals"].as_array().unwrap();
+        goals.iter().find(|g| g["goal"] == goal).unwrap()["failed"].clone()
+    };
+    assert_eq!(failed("suite/bad.yaml"), 1, "{stats}");
+
+    // Other flows count as ever: flaky is 7 and failed is 1, and a failure stops the suite.
+    let quarantine = [
+        "--quarantine",
+        "quarantine.txt",
+        "--fail-fast",
+        "--retries",
+        "1",
+    ];
+    factory.add_flaky_goal("a");
+    assert_eq!(test_json(&ws, &factory, &quarantine).await.0, 7);
+    typed(&factory);
+    factory.add_failing_goal("a");
+    let (code, report, _) = test_json(&ws, &factory, &quarantine).await;
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(typed(&factory), ["a", "a"]);
+    assert_eq!(report["counts"].get("quarantined"), None);
+}
+
+#[tokio::test]
+async fn a_quarantined_flow_that_cannot_run_still_fails_the_suite() {
+    let ws = TempWs::new("suite-quarantine-error");
+    write_suite(&ws, &["a"], json!({"quarantine": ["suite/a.yaml"]}));
+    let mut factory = BatchMockFactory::new(Some("ios-27.2"));
+    let lost = (TEST_UDID.to_string(), "no such device".to_string());
+    factory.fail_create_devices.extend([lost]);
+    let (code, report, _) = test_json(&ws, &Arc::new(factory), &[]).await;
+    assert_ne!(code, 0, "{report}");
+    assert_eq!(report["goals"][0]["quarantined"], true);
+}
+
+#[tokio::test]
+async fn a_stable_quarantined_flow_is_ready_to_leave() {
+    let ws = TempWs::new("suite-quarantine-ready");
+    write_suite(&ws, &["a"], json!({"quarantine": ["suite/a.yaml"]}));
+    let runs = [
+        ("passed", 5),
+        ("flaky", 5),
+        ("passed", 5),
+        ("passed", 5),
+        ("passed", 5),
+    ];
+    seed_runs(&ws, None, "suite/a.yaml", &runs);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "suite"];
+    let hint = "ready to unquarantine: passed 5 times in a row";
+
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("(quarantined)"), "{}", out.stdout);
+    assert!(
+        !out.stdout.contains("ready to"),
+        "four passes: {}",
+        out.stdout
+    );
+    let (_, out) = run_deja(&ws, &factory, &argv).await;
+    assert!(out.stdout.contains(hint), "{}", out.stdout);
+    let (_, report, _) = test_json(&ws, &factory, &[]).await;
+    assert_eq!(report["goals"][0]["consecutivePasses"], 6);
+}
+
+#[tokio::test]
+async fn quarantine_files_are_checked_and_never_overwritten() {
+    let ws = TempWs::new("suite-quarantine-file");
+    write_suite(&ws, &["a"], json!({}));
+    ws.write("list.json", "[\"suite/a.yaml\", \"suite/gone.yaml\"]");
+    ws.write("bad.json", "[1]");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, report, stderr) = test_json(&ws, &factory, &["--quarantine", "list.json"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["goals"][0]["quarantined"], true);
+    assert!(
+        stderr.contains("\"suite/gone.yaml\" is not a flow of this suite"),
+        "{stderr}"
+    );
+    typed(&factory);
+
+    for flags in [
+        &["--quarantine", "missing.txt"][..],
+        &["--quarantine", "bad.json"],
+        &["--quarantine", "list.json", "--junit", "list.json"],
+        &["--quarantine", "list.json", "--report", "./list.json"],
+        &[
+            "--quarantine",
+            "list.json",
+            "--markdown-summary",
+            "list.json",
+        ],
+        &["--quarantine", "list.json", "--record-net", "list.json"],
+    ] {
+        let (code, report, _) = test_json(&ws, &factory, flags).await;
+        assert_eq!(code, 2, "{flags:?}: {report}");
+    }
+    assert!(typed(&factory).is_empty());
+    let list = fs::read_to_string(ws.path.join("list.json")).unwrap();
+    assert!(list.starts_with("[\"suite/a.yaml\""), "{list}");
+}
+
+#[tokio::test]
+async fn stats_regressions_use_the_budgets_of_the_config() {
+    let ws = TempWs::new("stats-regressions");
+    write_suite_config(&ws, json!({}));
+    seed_runs(&ws, None, "steady", &[("passed", 100); 4]);
+    let slower = |last| {
+        [
+            ("passed", 100),
+            ("passed", 80),
+            ("passed", 90),
+            ("failed", 1),
+            ("passed", last),
+        ]
+    };
+    seed_runs(&ws, None, "slower", &slower(130));
+    seed_runs(
+        &ws,
+        None,
+        "young",
+        &[("passed", 10), ("passed", 10), ("passed", 900)],
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let stats = async |flags: &[&str]| {
+        let argv = [&["deja", "stats", "--regressions"], flags].concat();
+        run_deja(&ws, &factory, &argv).await
+    };
+
+    let (code, out) = stats(&["--json"]).await;
+    assert_eq!(code, 10, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["budget"]["regressionPct"], 25.0);
+    let checks = report["budget"]["checks"].as_array().unwrap();
+    assert_eq!(
+        checks[0],
+        json!({
+            "goal": "slower", "goalKey": "slower", "status": "exceeded",
+            "latestDurationMs": 130, "baselineP95Ms": 100, "baselineMedianMs": 90,
+            "baselineRuns": 3, "changePct": 30.0, "maxDurationMs": null,
+            "maxRegressionPct": 25.0, "exceededMaxDuration": false, "exceededRegression": true,
+        })
+    );
+    let status = |goal: &str| checks.iter().find(|c| c["goal"] == goal).unwrap()["status"].clone();
+    assert_eq!(
+        (status("steady"), status("young")),
+        (json!("ok"), json!("no-baseline"))
+    );
+    let (code, out) = stats(&[]).await;
+    assert_eq!(code, 10);
+    let row = out
+        .stdout
+        .lines()
+        .find(|line| line.contains("EXCEEDED"))
+        .unwrap();
+    for cell in [
+        "130 ms", "100 ms", "90 ms", " 3 ", "+30.0%", "+25%", "slower",
+    ] {
+        assert!(row.contains(cell), "no {cell:?} in {row}");
+    }
+
+    // The flag wins over the default of the config, and a goal's own budget over both.
+    assert_eq!(stats(&["--budget-regression-pct", "30"]).await.0, 0);
+    write_suite_config(&ws, json!({"defaultMaxRegressionPct": 30}));
+    assert_eq!(stats(&[]).await.0, 0);
+    assert_eq!(stats(&["--budget-regression-pct", "29"]).await.0, 10);
+    write_suite_config(
+        &ws,
+        json!({"budgets": {"Slower": {"maxRegressionPct": 50}}}),
+    );
+    assert_eq!(stats(&["--budget-regression-pct", "29"]).await.0, 0);
+    write_suite_config(&ws, json!({"budgets": {"young": {"maxDurationMs": 899}}}));
+    assert_eq!(stats(&["--goal", "young"]).await.0, 10);
+    // Without `--regressions`, the config changes nothing.
+    assert_eq!(run_deja(&ws, &factory, &["deja", "stats"]).await.0, 0);
+
+    // Too few runs only warn.
+    write_suite_config(&ws, json!({}));
+    let (code, out) = stats(&["--goal", "young"]).await;
+    assert_eq!(code, 0, "{}", out.stdout);
+    assert!(
+        out.stderr
+            .contains("1 goal(s) have fewer than 3 earlier passed runs"),
+        "{}",
+        out.stderr
+    );
+
+    write_suite_config(&ws, json!({"budgets": {"young": {"maxDurationMs": 0}}}));
+    assert_eq!(stats(&[]).await.0, 2);
+}
+
+/// Validates `goal` on the current build, so that the gate is open for it.
+fn seed_validation(ws: &TempWs, goal: &str) {
+    let build = ws.path.join("build/App.bin");
+    let fp = fingerprint_file(&ws.path, &build).unwrap();
+    let flow = ws.write(
+        &format!("flows/{goal}.yaml"),
+        &format!("appId: {TEST_APP_ID}\n---\n- assertVisible: Done\n"),
+    );
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path)).unwrap();
+    store
+        .persist_verified_candidate(
+            &seeded_identity(goal, &fp),
+            &deja_store::PersistVerifiedCandidateOptions {
+                candidate_path: flow,
+                validation: RecordValidationInput::new(true, now_iso8601())
+                    .with_origin(WalkOrigin::Remember)
+                    .with_runtime("ios-27.2"),
+                expected_flow_sha256: None,
+                expected_closure_sha256: None,
+                exploration: None,
+                repair_history: None,
+            },
+        )
+        .unwrap();
+    store.close();
+}
+
+#[tokio::test]
+async fn gate_closes_for_a_slow_goal_only_when_asked() {
+    let ws = TempWs::new("gate-budgets");
+    write_suite_config(&ws, json!({}));
+    seed_validation(&ws, "checkout");
+    ws.write("goals.txt", "checkout\n");
+    let old_build = "a".repeat(64);
+    let baseline = [("passed", 100), ("passed", 80), ("passed", 90)];
+    seed_runs_on(&ws, None, "checkout", &old_build, &baseline);
+    seed_runs(&ws, None, "checkout", &[("passed", 130)]);
+    // A later run of another build says nothing about this one.
+    seed_runs_on(&ws, None, "checkout", &old_build, &[("passed", 100)]);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let gate = async |flags: &[&str]| {
+        let argv = [&["deja", "gate", "--goals", "goals.txt", "--json"], flags].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        let report: Value = serde_json::from_str(&out.stdout)
+            .unwrap_or_else(|err| panic!("{err}: {}{}", out.stdout, out.stderr));
+        (code, report, out.stderr)
+    };
+    let text = || fs::read_to_string(ws.path.join(".deja/gate/evidence.txt")).unwrap();
+
+    let (code, report, _) = gate(&[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["goals"][0].get("performance"), None);
+    assert!(!text().contains("BUDGET"), "{}", text());
+
+    let (code, report, _) = gate(&["--max-regression-pct", "25"]).await;
+    assert_eq!(
+        (code, &report["verdict"]),
+        (10, &json!("closed")),
+        "{report}"
+    );
+    let goal = &report["goals"][0];
+    assert_eq!(goal["outcome"], "passed");
+    let result = &goal["performance"];
+    for (field, expected) in [
+        ("status", json!("exceeded")),
+        ("latestDurationMs", json!(130)),
+        ("baselineP95Ms", json!(100)),
+        ("baselineMedianMs", json!(90)),
+        ("baselineRuns", json!(3)),
+        ("changePct", json!(30.0)),
+    ] {
+        assert_eq!(result[field], expected, "{field}: {report}");
+    }
+    assert!(text().contains("checkout\texceeded\t130 ms\t100 ms\t90 ms\t3\t+30%\t+25%\n"));
+    // Evidence with budgets is recognized and replaced by the next run.
+    assert_eq!(gate(&["--max-regression-pct", "30"]).await.0, 0);
+    assert_eq!(gate(&["--budget-ms", "130"]).await.0, 0);
+    assert_eq!(gate(&["--budget-ms", "129"]).await.0, 10);
+
+    // The budgets of the config need a flag.
+    assert_eq!(gate(&["--enforce-budgets"]).await.0, 2);
+    assert!(
+        !ws.path.join(".deja/gate/evidence.json").exists(),
+        "a stale pass"
+    );
+    write_suite_config(
+        &ws,
+        json!({"budgets": {"checkout": {"maxDurationMs": 120}}}),
+    );
+    assert_eq!(gate(&[]).await.0, 0);
+    assert_eq!(gate(&["--enforce-budgets"]).await.0, 10);
+    assert_eq!(gate(&["--max-regression-pct", "90"]).await.0, 10);
+    write_suite_config(&ws, json!({"defaultMaxRegressionPct": 20}));
+    assert_eq!(gate(&["--enforce-budgets"]).await.0, 10);
+
+    ws.write("goals.txt", "checkout\nnever ran\n");
+    let (code, report, _) = gate(&["--budget-ms", "1"]).await;
+    assert_eq!(code, 10);
+    assert_eq!(report["goals"][1]["performance"]["status"], "no-passed-run");
+}
+
+#[tokio::test]
+async fn gate_only_warns_about_too_few_runs() {
+    let ws = TempWs::new("gate-budgets-young");
+    write_suite_config(&ws, json!({}));
+    seed_validation(&ws, "checkout");
+    ws.write("goals.txt", "checkout\n");
+    let argv = [
+        "deja",
+        "gate",
+        "--goals",
+        "goals.txt",
+        "--max-regression-pct",
+        "5",
+    ];
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    // First without any recorded run, then with two before the latest.
+    for (runs, status) in [
+        (&[][..], "no-passed-run"),
+        (
+            &[("passed", 10), ("passed", 10), ("passed", 900)],
+            "no-baseline",
+        ),
+    ] {
+        seed_runs(&ws, None, "checkout", runs);
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(out.stdout.contains(status), "{}", out.stdout);
+        assert!(
+            out.stderr.contains("too few recorded runs"),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn gate_with_budgets_fails_closed_on_damaged_history() {
+    let ws = TempWs::new("gate-budgets-damaged");
+    write_suite_config(&ws, json!({}));
+    seed_validation(&ws, "checkout");
+    ws.write("goals.txt", "checkout\n");
+    seed_runs(&ws, None, "unmistakable", &[("passed", 900)]);
+    let db = ws.path.join(".deja/memory/walks.sqlite");
+    let mut bytes = fs::read(&db).unwrap();
+    let mut damaged = 0;
+    for at in 0..bytes.len() - 12 {
+        if &bytes[at..at + 12] == b"unmistakable" {
+            bytes[at] = b'U';
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0);
+    fs::write(&db, bytes).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let base = ["deja", "gate", "--goals", "goals.txt"];
+    assert_eq!(run_deja(&ws, &factory, &base).await.0, 0);
+    let argv = [&base[..], &["--budget-ms", "100"]].concat();
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 11, "{}{}", out.stdout, out.stderr);
+}
+
+// ===========================================================================
 // The tools of `deja mcp` that run commands
 // ===========================================================================
 

@@ -1,6 +1,5 @@
 //! One device of a batch: takes goals off the shared queue and runs them.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -68,7 +67,6 @@ pub(super) struct WorkerSharedContext {
     pub(super) build_fingerprint: Arc<String>,
     pub(super) build_fingerprint_ms: u64,
     pub(super) args_verify: bool,
-    pub(super) max_extra_retries: usize,
     pub(super) effective_junit: Option<PathBuf>,
     pub(super) explicit_report: Option<PathBuf>,
     pub(super) manifest_protected: Arc<BTreeSet<PathBuf>>,
@@ -116,10 +114,7 @@ async fn fail_attach_and_requeue(
     let insert_pos = state
         .queue
         .iter()
-        .position(|other| {
-            (Reverse(bg.historical_median_ms), bg.index)
-                < (Reverse(other.historical_median_ms), other.index)
-        })
+        .position(|other| bg.schedule_key() < other.schedule_key())
         .unwrap_or(state.queue.len());
     state.queue.insert(insert_pos, bg);
     ctx.queue_version_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -171,7 +166,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             {
                 break None;
             }
-            // Strictly pick the FIRST (longest-LPT) eligible goal in the queue — never prioritizing
+            // Strictly pick the FIRST (longest-LPT, or as `--order` says) eligible goal in the queue — never prioritizing
             // shorter constrained goals ahead of longer unconstrained goals.
             let pos = state
                 .queue
@@ -676,9 +671,9 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         attempts_raw.push(first_attempt);
 
         let mut cancelled_in_retry = false;
-        if !first_passed && ctx.max_extra_retries > 0 && !ctx.deps.cancel.is_cancelled() {
+        if !first_passed && bg.max_extra_retries > 0 && !ctx.deps.cancel.is_cancelled() {
             let first_sig = failure_signature(attempts_raw[0].failure.as_ref());
-            for attempt in (2u32..).take(ctx.max_extra_retries) {
+            for attempt in (2u32..).take(bg.max_extra_retries) {
                 if ctx.deps.cancel.is_cancelled() {
                     cancelled_in_retry = true;
                     break;

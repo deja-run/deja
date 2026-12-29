@@ -154,6 +154,7 @@ impl CliCommandRunner {
             stores: self.store.clone().into_iter().collect(),
             budget_ms: command.budget_ms,
             budget_regression_pct: command.budget_regression_pct,
+            regressions: false,
         };
         let (deps, config) = (deps.clone(), self.config_path.clone());
         blocking(move || stats::run(&args, Some(&config), true, &deps)).await

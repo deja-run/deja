@@ -41,7 +41,7 @@ The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Androi
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
-| `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...] [--budget-ms <n>] [--budget-regression-pct <n>]` | Read-only pass and flake rates, durations and the steps that fail most. Can fail on slow goals. See [Run statistics](#run-statistics). |
+| `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...] [--budget-ms <n>] [--budget-regression-pct <n>] [--regressions]` | Read-only pass and flake rates, durations and the steps that fail most. Can fail on slow goals. See [Run statistics](#run-statistics). |
 | `serve [--bind <ip:port>] [--open] [--token <secret>]` | Read-only web dashboard of runs, the UI graph, traces and screenshots. See [Dashboard](#dashboard-deja-serve). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
 | `net proxy`, `net inspect <cassette>` | Record, replay or break HTTP traffic with a local proxy, or show what a cassette holds. See [Network record, replay and faults](#network-record-replay-and-faults). |
@@ -198,6 +198,7 @@ its repair is remembered with the flow's path as the goal.
 | `--shard <k/n>` | Run part `k` of `n`, for splitting one suite over CI jobs. The parts never overlap and together cover the suite. A part with no flows passes. |
 | `--fail-fast`, `--continue-on-failure` | Override `continueOnFailure`. After a failure, `--fail-fast` starts no more flows and reports the rest as `skipped`. A flaky flow does not stop the run. |
 | `--rerun-failed`, `--retries <n>` | Rerun a failed flow. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
+| `--smart-retry`, `--order <order>`, `--quarantine <file>` | Use the recorded runs to retry, order and quarantine flows. See [Retries, order and quarantine](#retries-order-and-quarantine). |
 | `--checkpoints`, `--no-checkpoints` | See [App-state checkpoints](#app-state-checkpoints). `--no-checkpoints` also overrides `DEJA_CHECKPOINTS`. |
 | `--heal`, `--apply-heal` | Repair flows whose elements were renamed or moved, and with `--apply-heal` also write the repairs. See [Repair a flow](#repair-a-flow-deja-heal). |
 | `--record-net`, `--replay-net`, `--net-fault`, `--offline` | See [Network record, replay and faults](#network-record-replay-and-faults). Also for `deja run`. |
@@ -224,6 +225,43 @@ a new file outside the suite directory. Existing files outside the workspace, su
 
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
+
+#### Retries, order and quarantine
+
+Every run is recorded in the local store (see [Run statistics](#run-statistics)). These options use that history. In CI, keep
+`.deja/memory` between jobs, or there is none.
+
+```sh
+deja test .maestro --order failed-first --smart-retry
+deja test .maestro --quarantine .maestro/quarantine.txt --junit out/junit.xml
+```
+
+**`--smart-retry`** retries a failed flow only if it has passed or was flaky before on this target. A flow that never
+passed fails at once, and the report says so (`retrySkipped`). `--retries <n>` sets the most retries. Without it, that is `retries` of the
+config, or one. A retry that passes is still `flaky` (exit `7`). `--retries 0` with it is an error (exit `2`).
+
+**`--order`** sets which flows start first. Flows that are equal keep the order of the suite. It replaces `flowsOrder`, so do not use it if
+flows depend on each other.
+
+| Order | First |
+| --- | --- |
+| `default` | The order of the suite |
+| `fastest-first` | The shortest median duration of passed runs. Flows that never passed come last. |
+| `flaky-first` | The most flaky runs among the last 20 |
+| `failed-first` | Flows whose last run failed, then those whose last run was flaky |
+
+`--shard` picks its flows before this, so CI jobs with different histories still cover the suite exactly once. Reports list the flows in
+the order of the suite; `scheduledOrder` has the order they were queued in.
+
+**`--quarantine`** names flows whose failures do not fail the suite. The file has one flow path per line, from the workspace root and in any
+case, with `#` comments, or is a JSON array. `quarantine` in `deja.config.json` is an array of the same paths, and both add up.
+
+- Quarantined flows run, are retried, keep their failure evidence and are recorded like others.
+- Their failed and flaky results do not change the exit code and do not trigger `--fail-fast`. All other flows count as ever: `1` if one failed, `7` if one was flaky.
+- They stay visible: `quarantined` in the JSON report (also in `counts`), a `quarantined` property in JUnit, and a label in the text and Markdown. JUnit still has
+  their `<failure>`, so a CI step that reads the file may count it.
+- A quarantined flow that could not run at all still fails the suite, for example because its YAML is not valid or the device is gone.
+- After 5 passed runs in a row, the report suggests to remove the flow from the list.
 
 #### Watch mode
 
@@ -681,6 +719,8 @@ workspaces.
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
 | Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
+| Optional `quarantine` | Array of flow paths whose failures do not fail `deja test`. See [Retries, order and quarantine](#retries-order-and-quarantine). |
+| Optional `budgets`, `defaultMaxRegressionPct` | Time limits per goal or flow path, and the allowed slowdown for all others. Used by `stats --regressions` and `gate`: see [Time budgets](#time-budgets). |
 | Optional `affectedSources` | Object that maps a goal name, flow path glob or `tag:<name>` to an array of source globs. Used by `run --changed-from`: see [Run only affected goals](#run-only-affected-goals---changed-from). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where your flows live: `deja manifest check --untracked` looks for flows without a manifest entry here. |
 
@@ -1093,6 +1133,27 @@ Both look at the latest passed run of each goal. `--budget-regression-pct` compa
 before it, within `--days`, and needs at least 3 of those. The output gets a table with every goal (`budget` in
 the JSON), and the command exits `10` if a goal is over a budget. A goal with too few passed runs is shown but
 does not fail.
+
+#### Time budgets
+
+`deja stats --regressions` checks every goal without other options, and exits `10` if one got slower. The allowed slowdown is
+`--budget-regression-pct`, or else `defaultMaxRegressionPct` of the config, or else 25 percent. Goals and flows can have their own limits in
+`deja.config.json`, which win over these:
+
+```json
+{
+  "defaultMaxRegressionPct": 30,
+  "budgets": {
+    "checkout": { "maxDurationMs": 15000, "maxRegressionPct": 25 },
+    "flows/login.yaml": { "maxDurationMs": 8000 }
+  }
+}
+```
+
+- All limits must be greater than 0. An unknown field is an error (exit `2`).
+- The output has the latest duration, the p95 and median of the earlier passed runs, their number and the change.
+- With fewer than 3 earlier passed runs, a slowdown cannot be judged. That is a warning, not a failure. `maxDurationMs` always counts.
+- The config alone fails nothing: only `stats --regressions` and the [budget options of `deja gate`](#release-gate) use it.
 
 ### Benchmarks: `deja bench`
 
@@ -1823,6 +1884,8 @@ deja gate --goals goals.txt --build build/Dev.app --label "$(git rev-parse HEAD)
 | `--label <text>` | Recorded in the evidence as given, for example a commit SHA. The gate never checks it. Control characters, line breaks and format characters (bidi controls, zero-width characters) are refused (exit 2), as they are in goals, so the text table cannot be forged or reordered. |
 | `--evidence <file>` | Evidence JSON path (default `.deja/gate/evidence.json`). A text table is written beside it (`.txt`). An older file is deleted first, so a stale pass is never read as this run's. Only a previous gate evidence file is ever replaced (`"kind": "deja-gate-evidence"`; the text file only when the JSON beside it is valid evidence and the text is exactly its table). Files are written through a random temporary name created with O_EXCL, so a planted symlink is never followed, and a file that changed between the check and the delete (a different inode, a symlink) is not deleted. What remains: a local user who can write that folder could still swap a file inside the microseconds between the final check and the unlink or rename. Any other existing file, a symlink, the goals file, the manifest, or a path in `.deja/` outside `.deja/gate/` is refused with exit 2 and nothing is deleted. |
 | `--store <id>` | Read this store, as for other commands. |
+| `--budget-ms <ms>`, `--max-regression-pct <pct>` | Also close the gate if a goal is too slow. See below. |
+| `--enforce-budgets` | The same with only the `budgets` and `defaultMaxRegressionPct` of the config. An error (exit `2`) if it has none. |
 
 There is no option to allow a failure or skip a goal. To check fewer goals, edit the goals file.
 
@@ -1846,6 +1909,12 @@ build that cannot be fingerprinted never pass: exit 11 with `"verdict": "error"`
 rerun pass, so the store alone cannot tell it from `failed`. The gate reads `flaky` from the run
 report (outcome `flaky` whose first attempt ended at the failed validation's time, on this
 fingerprint). Without that report it reads `failed`. Both close the gate.
+
+With a budget option, the gate also looks at the latest passed run of each goal on this build. It closes (exit `10`) if that run took longer than
+`--budget-ms`, or over `--max-regression-pct` percent longer than the p95 of the passed runs in the 30 days before it, on any
+build. The [budgets of the config](#time-budgets) apply too, and win for their goals. With fewer than 3 earlier runs, or if the run itself was
+not recorded, the gate only warns. A history that cannot be read is exit 11. As in `deja stats`, runs with `-e` or a network option count. Each goal in the evidence
+then has `performance`, and the text has a second table. Without these options, the evidence is the same as before.
 
 The evidence JSON (`schemaVersion` 1) holds `verdict` (`passed`, `closed` or `error`), the build
 fingerprint, the host's `label`, and per goal: `outcome`, `validatedAt` (the run time), `flowSha256`,
@@ -2100,7 +2169,7 @@ directory, so give an absolute `--config` path unless the client starts in the p
 | `7` | Flaky (`--rerun-failed`): the replay failed, then passed or failed differently on a rerun of the same YAML. Not a pass; the first failure is recorded |
 | `6` | Manifest mode: `flow-changed`, `not-validated`, `needs-migration` or `assertions-changed`. Nothing was replayed or written. Run with `--verify`, or review the change and run `remember` |
 | `8` | `manifest check`: at least one entry is `flow-changed`, `assertions-changed`, `identity-mismatch`, `missing-file` or `closure-error`. A manifest that is malformed, of an unknown version or missing exits `2` |
-| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed`. `verify`: a goal did not pass, or the receipt is not valid. `stats`: a goal is over `--budget-ms` or `--budget-regression-pct` |
+| `10` | `gate`: the gate is closed. At least one goal is `failed`, `flaky`, `not-run` or `flow-changed`, or over a time budget you asked for. `verify`: a goal did not pass, or the receipt is not valid. `stats`: a goal is over `--budget-ms`, `--budget-regression-pct` or a budget of `--regressions` |
 | `11` | `gate`: it could not decide. The store, a stored walk or flow, or the build could not be read or trusted (`invalid`), or the evidence file could not be written |
 | `5` | The store is locked by another run (`STORE_LOCKED`), two runs collided taking over a stale lock (`STORE_LOCK_CONTENTION`), or the filesystem cannot hold the lock (`STORE_LOCK_UNAVAILABLE`). Use a different `--store <id>` per device; for contention, run again |
 

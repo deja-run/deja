@@ -40,6 +40,8 @@ deja test .maestro                               # a suite directory or one flow
 deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
+deja test .maestro --smart-retry --order failed-first             # retry only flows that passed before
+deja test .maestro --quarantine quarantine.txt                    # known flaky flows do not fail the suite
 deja test .maestro --watch                       # run affected flows again after each edit, until Ctrl-C
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 deja test .maestro --audit all                   # also check accessibility, layout and slow steps
@@ -60,6 +62,7 @@ deja run --all [--devices <d1,d2>]               # replay every goal in the mani
 deja run --all --changed-from origin/main        # only goals affected by changes since a git ref
 deja manifest check                              # do flows still match deja.walks.json? (no device)
 deja gate --goals deja.walks.json                # did every goal pass on this exact build?
+deja gate --goals deja.walks.json --max-regression-pct 25        # and did none get slower?
 
 # Explain, repair and prove
 deja fix                                         # explain the last failure: fix the flow or the app?
@@ -80,6 +83,7 @@ deja explore "<goal>" --out <new.yaml>           # find a way to a goal and writ
 deja list                                        # remembered flows
 deja inspect .deja/reports/latest.json           # a saved report, or a goal's history
 deja stats [--goal <name>] [--days <n>]          # pass and flake rates, durations, worst steps
+deja stats --regressions                         # exit 10 if a goal got slower, with the budgets of the config
 deja stats --budget-ms 60000 --budget-regression-pct 25          # exit 10 if a goal got too slow
 deja shots .maestro --themes light,dark --status-bar-clean       # screenshots and a contact sheet (themes: iOS, Android, web)
 deja run <goal> --trace                          # record every step (also: deja test --trace)

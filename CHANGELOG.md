@@ -6,6 +6,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `deja test --smart-retry` retries a failed flow only if it has passed before. A flow that never passed fails at once, and the report says why it was not retried.
+- `deja test --order fastest-first`, `flaky-first` or `failed-first` starts flows by their recorded runs. `--shard` still splits the suite the same way on every machine.
+- `deja test --quarantine <file>`, or `quarantine` in the config, names flows whose failures do not fail the suite. They still run and are labelled in every report, which also says when a flow has passed 5 times in a row and can leave.
+- `deja stats --regressions` exits `10` if a goal got more than 25 percent slower. `budgets` and `defaultMaxRegressionPct` in the config set other limits, also per goal.
+- `deja gate --max-regression-pct`, `--budget-ms` and `--enforce-budgets` also close the gate for a goal that is too slow. Without them, the gate and its evidence stay the same.
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
 - [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
 - A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.

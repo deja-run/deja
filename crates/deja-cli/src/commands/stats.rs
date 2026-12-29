@@ -2,11 +2,12 @@
 //! recorded by `deja run` and `deja remember`. Read-only.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deja_core::audit::{baseline_p95, exceeds_baseline, p95};
+use deja_core::audit::{DEFAULT_BUDGET_PCT, MIN_BASELINE_RUNS, p95};
 use deja_core::normalize_goal;
 use deja_store::{
     RunEventFilter, RunEventStatus, SQLITE_MEMORY_PATH, SqliteStoreOptions, SqliteWalkStore,
@@ -18,6 +19,7 @@ use serde_json::json;
 
 use crate::CliDeps;
 use crate::cli::StatsArgs;
+use crate::commands::budgets::{BudgetPolicy, BudgetResult, BudgetStatus, Budgets, passed_ms};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::{
     EXIT_BUDGET_EXCEEDED, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_store_error,
@@ -45,48 +47,14 @@ pub(crate) struct GoalStats {
     p95_duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum BudgetStatus {
-    Ok,
-    Exceeded,
-    /// Too few earlier passed runs for a baseline, and no other budget was exceeded.
-    NoBaseline,
-    NoPassedRun,
-}
-
-impl BudgetStatus {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Exceeded => "EXCEEDED",
-            Self::NoBaseline => "no baseline",
-            Self::NoPassedRun => "no passed run",
-        }
-    }
-}
-
 /// The latest passed run of one goal against the budgets.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BudgetCheck {
     goal: String,
     goal_key: String,
-    status: BudgetStatus,
-    latest_duration_ms: Option<u64>,
-    /// p95 of the passed runs before the latest one.
-    baseline_p95_ms: Option<u64>,
-    baseline_runs: usize,
-    /// Latest run compared with the baseline.
-    change_pct: Option<f64>,
-    exceeded_max_duration: bool,
-    exceeded_regression: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Budgets {
-    max_duration_ms: Option<u64>,
-    regression_pct: Option<f64>,
+    #[serde(flatten)]
+    result: BudgetResult,
 }
 
 /// How many runs one step failed in.
@@ -165,18 +133,28 @@ pub fn run(
             return exit_code_for_store_error(&err);
         }
     };
-    let budgets = Budgets {
-        max_duration_ms: args.budget_ms,
-        regression_pct: args.budget_regression_pct,
+    let mut policy = BudgetPolicy {
+        general: Budgets {
+            max_duration_ms: args.budget_ms,
+            regression_pct: args.budget_regression_pct,
+        },
+        per_goal: BTreeMap::new(),
     };
-    let mut checks = budget_checks(&events, budgets);
+    if args.regressions {
+        let default = config.budgets.general.regression_pct;
+        let general = &mut policy.general.regression_pct;
+        *general = general.or(default).or(Some(DEFAULT_BUDGET_PCT));
+        policy.per_goal.clone_from(&config.budgets.per_goal);
+    }
+    let budgets = policy.general;
+    let mut checks = budget_checks(&events, &policy);
     for check in &mut checks {
         check.goal_key = redaction.redact_goal_key(&check.goal);
     }
     let exceeded = checks
         .iter()
-        .any(|check| check.status == BudgetStatus::Exceeded);
-    let has_budget = budgets.max_duration_ms.is_some() || budgets.regression_pct.is_some();
+        .any(|check| check.result.status == BudgetStatus::Exceeded);
+    let has_budget = !policy.is_empty();
     let mut goals = goal_stats(&events);
     let mut steps = step_stats(&events);
     steps.truncate(args.limit as usize);
@@ -228,10 +206,21 @@ pub fn run(
             }
         }
     }
-    if has_budget
-        && !checks
-            .iter()
-            .any(|check| matches!(check.status, BudgetStatus::Ok | BudgetStatus::Exceeded))
+    let unchecked = checks
+        .iter()
+        .filter(|check| check.result.status == BudgetStatus::NoBaseline)
+        .count();
+    if args.regressions && unchecked > 0 {
+        deps.output.writeln_stderr(&format!(
+            "deja warning: {unchecked} goal(s) have fewer than {MIN_BASELINE_RUNS} earlier passed runs, so they were not checked for regressions"
+        ));
+    } else if has_budget
+        && !checks.iter().any(|check| {
+            matches!(
+                check.result.status,
+                BudgetStatus::Ok | BudgetStatus::Exceeded
+            )
+        })
     {
         deps.output
             .writeln_stderr("deja warning: there are too few passed runs to check every budget");
@@ -343,64 +332,31 @@ fn read_events(
     Ok((labels, events))
 }
 
-/// Checks the latest passed run of every goal, exceeded budgets first. Failed and retried runs are
-/// left out, since their duration says nothing about how fast the flow is.
-fn budget_checks(events: &[StoredRunEvent], budgets: Budgets) -> Vec<BudgetCheck> {
+/// Checks the latest passed run of every goal, exceeded budgets first.
+fn budget_checks(events: &[StoredRunEvent], policy: &BudgetPolicy) -> Vec<BudgetCheck> {
     let mut by_goal: BTreeMap<&str, Vec<&StoredRunEvent>> = BTreeMap::new();
     for event in events {
         by_goal.entry(&event.goal_key).or_default().push(event);
     }
     let mut checks: Vec<BudgetCheck> = by_goal
         .into_iter()
-        .map(|(goal_key, runs)| {
-            let mut passed: Vec<&StoredRunEvent> = runs
-                .iter()
-                .copied()
-                .filter(|run| run.event.status == RunEventStatus::Passed)
-                .collect();
+        .map(|(goal_key, mut runs)| {
+            let goal = runs[runs.len() - 1].goal.clone();
             // Several stores are read one after the other. As text, `00:00:00Z` is after `00:00:00.5Z`.
-            passed.sort_by_key(|run| parse_rfc3339_utc(&run.event.created_at));
-            let durations: Vec<u64> = passed.iter().map(|run| run.event.duration_ms).collect();
+            runs.sort_by_key(|run| parse_rfc3339_utc(&run.event.created_at));
+            let durations = passed_ms(runs);
             let (latest, earlier) = match durations.split_last() {
                 Some((latest, earlier)) => (Some(*latest), earlier),
                 None => (None, &[][..]),
             };
-            let baseline = baseline_p95(earlier);
-            let exceeded_max_duration = latest
-                .zip(budgets.max_duration_ms)
-                .is_some_and(|(latest, max)| latest > max);
-            let exceeded_regression = latest
-                .zip(baseline)
-                .zip(budgets.regression_pct)
-                .is_some_and(|((latest, baseline), pct)| exceeds_baseline(latest, baseline, pct));
-            let status = if exceeded_max_duration || exceeded_regression {
-                BudgetStatus::Exceeded
-            } else if latest.is_none() {
-                BudgetStatus::NoPassedRun
-            } else if budgets.regression_pct.is_some() && baseline.is_none() {
-                BudgetStatus::NoBaseline
-            } else {
-                BudgetStatus::Ok
-            };
             BudgetCheck {
-                goal: runs[runs.len() - 1].goal.clone(),
+                goal,
                 goal_key: goal_key.to_string(),
-                status,
-                latest_duration_ms: latest,
-                baseline_p95_ms: baseline,
-                baseline_runs: earlier.len(),
-                change_pct: latest.zip(baseline.filter(|baseline| *baseline > 0)).map(
-                    |(latest, baseline)| {
-                        let change = (latest as f64 / baseline as f64 - 1.0) * 100.0;
-                        (change * 10.0).round() / 10.0
-                    },
-                ),
-                exceeded_max_duration,
-                exceeded_regression,
+                result: BudgetResult::new(latest, earlier, policy.for_goal(goal_key)),
             }
         })
         .collect();
-    checks.sort_by_key(|check| check.status != BudgetStatus::Exceeded);
+    checks.sort_by_key(|check| check.result.status != BudgetStatus::Exceeded);
     checks
 }
 
@@ -417,15 +373,28 @@ fn budget_lines(checks: &[BudgetCheck], budgets: Budgets) -> Vec<String> {
         return lines;
     }
     let ms = |value: Option<u64>| value.map_or("-".to_string(), |ms| format!("{ms} ms"));
-    let mut rows = vec![["STATUS", "LATEST", "BASELINE", "CHANGE", "GOAL"].map(str::to_string)];
-    rows.extend(checks.iter().map(|check| {
+    let mut rows = vec![
         [
-            check.status.as_str().to_string(),
-            ms(check.latest_duration_ms),
-            ms(check.baseline_p95_ms),
-            check
+            "STATUS", "LATEST", "P95", "MEDIAN", "RUNS", "CHANGE", "LIMIT", "GOAL",
+        ]
+        .map(str::to_string),
+    ];
+    rows.extend(checks.iter().map(|check| {
+        let result = &check.result;
+        let limits = [
+            result.max_duration_ms.map(|max| format!("{max} ms")),
+            result.max_regression_pct.map(|pct| format!("+{pct}%")),
+        ];
+        [
+            result.status.as_str().to_string(),
+            ms(result.latest_duration_ms),
+            ms(result.baseline_p95_ms),
+            ms(result.baseline_median_ms),
+            result.baseline_runs.to_string(),
+            result
                 .change_pct
                 .map_or("-".to_string(), |pct| format!("{pct:+.1}%")),
+            limits.into_iter().flatten().collect::<Vec<_>>().join(", "),
             check.goal.clone(),
         ]
     }));
@@ -435,20 +404,13 @@ fn budget_lines(checks: &[BudgetCheck], budgets: Budgets) -> Vec<String> {
             .max()
             .unwrap_or(0)
     };
-    let widths = [width(0), width(1), width(2), width(3)];
+    let widths: [usize; 7] = std::array::from_fn(width);
     lines.extend(rows.iter().map(|row| {
-        format!(
-            "  {:<a$}  {:>b$}  {:>c$}  {:>d$}  {}",
-            row[0],
-            row[1],
-            row[2],
-            row[3],
-            row[4],
-            a = widths[0],
-            b = widths[1],
-            c = widths[2],
-            d = widths[3],
-        )
+        let mut line = format!("  {:<1$}", row[0], widths[0]);
+        for (cell, width) in row.iter().zip(widths).skip(1) {
+            let _ = write!(line, "  {cell:>width$}");
+        }
+        format!("{line}  {}", row[7])
     }));
     lines
 }
@@ -557,12 +519,7 @@ pub(crate) fn rate(part: usize, total: usize) -> f64 {
 
 /// Median of non-empty sorted `values`.
 pub(crate) fn median(values: &[u64]) -> u64 {
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
-    } else {
-        values[mid - 1].midpoint(values[mid])
-    }
+    deja_store::median(values).unwrap_or_default()
 }
 
 fn human_lines(goals: &[GoalStats], steps: &[StepStats], days: u32) -> Vec<String> {
@@ -634,6 +591,8 @@ mod tests {
 
     fn runs(goal: &str, durations: &[u64]) -> Vec<StoredRunEvent> {
         let run = |(i, duration_ms): (usize, &u64)| StoredRunEvent {
+            id: i as i64 + 1,
+            build_fingerprint: "a".repeat(64),
             goal: goal.to_string(),
             goal_key: goal.to_string(),
             event: deja_store::RunEvent {
@@ -648,26 +607,36 @@ mod tests {
         durations.iter().enumerate().map(run).collect()
     }
 
-    fn budgets(max_duration_ms: Option<u64>, regression_pct: Option<f64>) -> Budgets {
-        Budgets {
+    fn budgets(max_duration_ms: Option<u64>, regression_pct: Option<f64>) -> BudgetPolicy {
+        let general = Budgets {
             max_duration_ms,
             regression_pct,
+        };
+        BudgetPolicy {
+            general,
+            per_goal: BTreeMap::new(),
         }
     }
 
     #[test]
     fn budgets_judge_the_latest_passed_run() {
         let mut events = runs("login", &[100, 110, 100, 200]);
-        let status = |events: &[StoredRunEvent], budgets| budget_checks(events, budgets)[0].status;
-        let regression = budgets(None, Some(25.0));
-        let check = &budget_checks(&events, regression)[0];
+        let status = |events: &[StoredRunEvent], policy: &BudgetPolicy| {
+            budget_checks(events, policy)[0].result.status
+        };
+        let regression = &budgets(None, Some(25.0));
+        let check = &budget_checks(&events, regression)[0].result;
         assert_eq!(check.status, BudgetStatus::Exceeded);
         assert_eq!(check.baseline_p95_ms, Some(110));
+        assert_eq!(check.baseline_median_ms, Some(100));
         assert_eq!(check.change_pct, Some(81.8));
-        assert_eq!(status(&events, budgets(None, Some(82.0))), BudgetStatus::Ok);
-        assert_eq!(status(&events, budgets(Some(200), None)), BudgetStatus::Ok);
         assert_eq!(
-            status(&events, budgets(Some(199), None)),
+            status(&events, &budgets(None, Some(82.0))),
+            BudgetStatus::Ok
+        );
+        assert_eq!(status(&events, &budgets(Some(200), None)), BudgetStatus::Ok);
+        assert_eq!(
+            status(&events, &budgets(Some(199), None)),
             BudgetStatus::Exceeded
         );
 
@@ -679,7 +648,7 @@ mod tests {
         let mut written = runs("login", &[100, 900]);
         written[0].event.created_at = "2026-01-01T00:00:00Z".to_string();
         written[1].event.created_at = "2026-01-01T00:00:00.500Z".to_string();
-        let check = &budget_checks(&written, budgets(Some(500), None))[0];
+        let check = &budget_checks(&written, &budgets(Some(500), None))[0].result;
         assert_eq!(check.latest_duration_ms, Some(900));
 
         for event in &mut events {
@@ -689,8 +658,19 @@ mod tests {
         let few = runs("login", &[100, 100, 900]);
         assert_eq!(status(&few, regression), BudgetStatus::NoBaseline);
         assert_eq!(
-            status(&few, budgets(Some(500), Some(25.0))),
+            status(&few, &budgets(Some(500), Some(25.0))),
             BudgetStatus::Exceeded
         );
+
+        // A goal's own limit wins over the general one.
+        let mut own = budgets(None, Some(25.0));
+        let limit = Budgets {
+            max_duration_ms: None,
+            regression_pct: Some(1_000.0),
+        };
+        own.per_goal.insert("login".to_string(), limit);
+        let slow = runs("login", &[100, 100, 100, 200]);
+        assert_eq!(status(&slow, regression), BudgetStatus::Exceeded);
+        assert_eq!(status(&slow, &own), BudgetStatus::Ok);
     }
 }

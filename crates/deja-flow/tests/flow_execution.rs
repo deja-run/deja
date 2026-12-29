@@ -4945,6 +4945,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                 device: Some("d1".to_string()),
                 error_type: None,
                 attempts: Vec::new(),
+                properties: Vec::new(),
             },
             BatchJunitCase {
                 goal: "Beta goal".to_string(),
@@ -4955,6 +4956,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                 device: Some("d2".to_string()),
                 error_type: None,
                 attempts: Vec::new(),
+                properties: Vec::new(),
             },
         ],
         2000,
@@ -4986,6 +4988,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                 device: Some("d1".to_string()),
                 error_type: None,
                 attempts: Vec::new(),
+                properties: Vec::new(),
             },
             BatchJunitCase {
                 goal: format!("02 flaky {secret}"),
@@ -5017,6 +5020,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                         checkpoint: None,
                     },
                 ],
+                properties: Vec::new(),
             },
             BatchJunitCase {
                 goal: "03 inflight".to_string(),
@@ -5027,6 +5031,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                 device: Some("d1".to_string()),
                 error_type: Some("Cancelled".to_string()),
                 attempts: Vec::new(),
+                properties: Vec::new(),
             },
             BatchJunitCase {
                 goal: "04 queued".to_string(),
@@ -5037,6 +5042,7 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
                 device: None,
                 error_type: None,
                 attempts: Vec::new(),
+                properties: Vec::new(),
             },
         ],
         1600,
@@ -5077,13 +5083,42 @@ fn synthesized_batch_junit_totals_order_retries_cancellation_and_redaction() {
             device: None,
             error_type: None,
             attempts: Vec::new(),
+            properties: Vec::new(),
         }],
         10,
     );
     assert!(reports_failure(&skipped_only));
     assert!(skipped_only.contains(r#"skipped="1""#));
 
-    // 4. Redaction removes provider secret while preserving structural totals.
+    // 4. Properties go before the result of a case, also for one that passed.
+    let labelled = |status| {
+        let case = BatchJunitCase {
+            goal: "g".to_string(),
+            status,
+            outcome: "failed".to_string(),
+            duration_ms: 0,
+            detail: None,
+            device: None,
+            error_type: None,
+            attempts: Vec::new(),
+            properties: vec![("quarantined".to_string(), "\"yes\" & <no>".to_string())],
+        };
+        synthesized_batch_junit("Batch Suite", "passed", &[case], 0)
+    };
+    let property = "<properties>\n        <property name=\"quarantined\" value=\"&quot;yes&quot; &amp; &lt;no&gt;\"/>\n      </properties>\n";
+    let failed = labelled(BatchJunitCaseStatus::Failed);
+    assert!(
+        failed.contains(&format!("{property}      <failure message=")),
+        "{failed}"
+    );
+    let passed = labelled(BatchJunitCaseStatus::Passed);
+    assert!(
+        passed.contains(&format!("{property}    </testcase>")),
+        "{passed}"
+    );
+    assert!(!reports_failure(&passed));
+
+    // 5. Redaction removes provider secret while preserving structural totals.
     let redactor = create_redactor("/tmp/ws", None, &[]);
     let provider = provider_key_redactor([("OPENAI_API_KEY", secret.as_str())]);
     let redacted = redact_junit_with_redactors(&mixed_xml, &redactor, &provider);

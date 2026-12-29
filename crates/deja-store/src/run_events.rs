@@ -7,6 +7,9 @@
 //! The two tables are an addition to the v5 schema and do not change `user_version`: read-only
 //! commands accept a store that lacks them, and older `deja` versions ignore them.
 
+use std::collections::BTreeMap;
+
+use deja_core::audit::p95;
 use deja_core::{WalkIdentity, normalize_goal};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -121,9 +124,105 @@ pub struct RunEvent {
 /// A [`RunEvent`] read back with the goal it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRunEvent {
+    /// Row id. Ids grow with every run, but only within one store.
+    pub id: i64,
+    /// All zeros for an installed app, which has no build.
+    pub build_fingerprint: String,
     pub goal: String,
     pub goal_key: String,
     pub event: RunEvent,
+}
+
+/// Newest runs of a goal that count as recent in a [`GoalHistory`].
+pub const RECENT_RUNS: usize = 20;
+
+/// What the recorded runs say about one goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalHistory {
+    /// All recorded runs, by outcome.
+    pub passed: usize,
+    pub flaky: usize,
+    pub failed: usize,
+    /// The same for the newest [`RECENT_RUNS`] only.
+    pub recent_passed: usize,
+    pub recent_flaky: usize,
+    pub recent_failed: usize,
+    /// Passed runs since the last one that failed or was flaky.
+    pub consecutive_passes: usize,
+    pub last_status: RunEventStatus,
+    /// Of the passed runs. A failed or retried run says nothing about how long the goal takes.
+    pub median_passed_ms: Option<u64>,
+    pub p95_passed_ms: Option<u64>,
+}
+
+impl GoalHistory {
+    /// `runs` are the runs of one goal, oldest first. `None` without any.
+    fn new(runs: &[&StoredRunEvent]) -> Option<Self> {
+        let count = |runs: &[&StoredRunEvent], status| {
+            let matching = runs.iter().filter(|run| run.event.status == status);
+            matching.count()
+        };
+        let recent = &runs[runs.len().saturating_sub(RECENT_RUNS)..];
+        let mut durations: Vec<u64> = runs
+            .iter()
+            .filter(|run| run.event.status == RunEventStatus::Passed)
+            .map(|run| run.event.duration_ms)
+            .collect();
+        durations.sort_unstable();
+        Some(Self {
+            passed: count(runs, RunEventStatus::Passed),
+            flaky: count(runs, RunEventStatus::Flaky),
+            failed: count(runs, RunEventStatus::Failed),
+            recent_passed: count(recent, RunEventStatus::Passed),
+            recent_flaky: count(recent, RunEventStatus::Flaky),
+            recent_failed: count(recent, RunEventStatus::Failed),
+            consecutive_passes: runs
+                .iter()
+                .rev()
+                .take_while(|run| run.event.status == RunEventStatus::Passed)
+                .count(),
+            last_status: runs.last()?.event.status,
+            median_passed_ms: median(&durations),
+            p95_passed_ms: p95(&durations),
+        })
+    }
+}
+
+/// Median of sorted `values`, rounded down.
+#[must_use]
+pub fn median(values: &[u64]) -> Option<u64> {
+    let mid = values.len() / 2;
+    let upper = *values.get(mid)?;
+    Some(if values.len() % 2 == 1 {
+        upper
+    } else {
+        values[mid - 1].midpoint(upper)
+    })
+}
+
+/// Puts runs read from several stores in the order they happened, each once: two store ids can lead to
+/// the same database.
+pub fn sort_run_events(events: &mut Vec<StoredRunEvent>) {
+    // As text, `00:00:00Z` is after `00:00:00.5Z`.
+    events.sort_by_cached_key(|run| {
+        let at = parse_rfc3339_utc(&run.event.created_at);
+        (at, run.id, run.goal_key.clone())
+    });
+    events.dedup();
+}
+
+/// The history of every goal in `events`, by goal key. `events` may come from several stores.
+#[must_use]
+pub fn goal_histories(mut events: Vec<StoredRunEvent>) -> BTreeMap<String, GoalHistory> {
+    sort_run_events(&mut events);
+    let mut by_goal: BTreeMap<&str, Vec<&StoredRunEvent>> = BTreeMap::new();
+    for event in &events {
+        by_goal.entry(&event.goal_key).or_default().push(event);
+    }
+    by_goal
+        .into_iter()
+        .filter_map(|(goal_key, runs)| Some((goal_key.to_string(), GoalHistory::new(&runs)?)))
+        .collect()
 }
 
 /// Selects run events of one target.
@@ -352,6 +451,14 @@ impl SqliteWalkStore {
         self.with_write_tx(|tx| insert_run_event(tx, &row, &event.failed_steps))
     }
 
+    /// The history of every goal with runs matching `filter`, by goal key.
+    pub fn goal_histories(
+        &self,
+        filter: &RunEventFilter<'_>,
+    ) -> Result<BTreeMap<String, GoalHistory>, StoreError> {
+        self.list_run_events(filter).map(goal_histories)
+    }
+
     /// Runs matching `filter`, oldest first. Empty for a store that predates run events.
     pub fn list_run_events(
         &self,
@@ -422,6 +529,8 @@ impl SqliteWalkStore {
                     continue;
                 }
                 events.push(StoredRunEvent {
+                    id: row.id,
+                    build_fingerprint: row.build_fingerprint,
                     event: RunEvent {
                         status: RunEventStatus::parse(&row.status)?,
                         failed_steps: query_failed_steps(conn, row.id)?,

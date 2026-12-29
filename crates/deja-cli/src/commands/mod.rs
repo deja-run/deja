@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod bench;
+pub mod budgets;
 pub mod changed_from;
 pub mod checkpoints;
 pub mod completions;
@@ -24,6 +25,7 @@ pub mod mcp;
 mod mcp_runner;
 pub mod migrate;
 pub mod net;
+mod quarantine;
 pub mod remember;
 pub mod run;
 pub mod run_batch;
