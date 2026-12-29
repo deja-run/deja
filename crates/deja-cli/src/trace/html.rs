@@ -217,16 +217,23 @@ pub fn render_html(
     let slots = [
         (DATA_SLOT, script_json(doc)),
         (IMAGES_SLOT, script_json(&images.sources)),
-        (SNIPPETS_SLOT, script_json(&step_snippets(doc))),
+        (
+            SNIPPETS_SLOT,
+            script_json(&step_snippets(doc, doc.platform.as_deref())),
+        ),
         (NETWORK_SLOT, script_json(&network)),
     ];
     fill(viewer_page(), &slots)
 }
 
-/// For each step of `doc`, which must be redacted, the snippets for the elements of its screen.
+/// For each step of `doc`, which must be redacted, the snippets for the elements of its screen
+/// on `platform`.
 #[must_use]
-pub fn step_snippets(doc: &RunTraceDocument) -> Vec<Vec<NodeSnippet>> {
-    let of_step = |step: &StepTraceRecord| step.hierarchy.as_ref().map(node_snippets);
+pub fn step_snippets(doc: &RunTraceDocument, platform: Option<&str>) -> Vec<Vec<NodeSnippet>> {
+    let of_step = |step: &StepTraceRecord| {
+        let tree = step.hierarchy.as_ref()?;
+        Some(node_snippets(tree, platform))
+    };
     doc.steps
         .iter()
         .map(|step| of_step(step).unwrap_or_default())

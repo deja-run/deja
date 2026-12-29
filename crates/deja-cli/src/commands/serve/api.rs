@@ -413,7 +413,8 @@ impl Api {
         Ok(json!({
             "id": id,
             "artifactBase": format!("{parent}/{id}"),
-            "snippets": step_snippets(&doc),
+            // The evidence of a failure alone does not say what it ran on.
+            "snippets": step_snippets(&doc, doc.platform.as_deref().or(Some(&self.config.platform))),
             "network": network,
             "trace": doc,
             "fixMarkdown": packet.as_ref().map(format_fix_markdown),

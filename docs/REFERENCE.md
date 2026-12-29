@@ -1046,7 +1046,7 @@ move through the steps.
 - **Click an element** on the screen or in the hierarchy to get steps for it: `tapOn`, `assertVisible`, and
   `inputText` for a text field, each with a Copy button. The selector is the `id`, or else the text. A badge says
   whether it is unique on that screen or how many elements it matches. Characters that mean something in a pattern are
-  escaped; the dots of an `id` only if they would match another element. Of overlapping elements, a click selects the smallest.
+  escaped; the dots of an `id` only if they could match another element. Of overlapping elements, a click selects the smallest.
 - **Timing** shows all steps on one time axis.
 - **Network** lists the requests and marks those that overlap with the selected step.
 

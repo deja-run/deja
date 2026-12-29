@@ -10,6 +10,9 @@ use crate::trace::{TraceHierarchy, TraceNode};
 /// What redaction leaves behind. A selector with it matches nothing in the app.
 const REDACTION_MARKS: &[&str] = &["<redacted", "[REDACTED]", "<workspace>", "<home>"];
 
+/// With how many others of the same length an `id` with dots is compared.
+const MAX_COMPARED: usize = 64;
+
 /// How to select one element of a [`TraceHierarchy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,13 +55,17 @@ impl NodeSnippet {
 /// is preferred, since it does not change with the language.
 ///
 /// A selector is a pattern, so the value is escaped. Only the dots of an `id` stay as they are, like everyone
-/// writes them, unless they would find another element of the screen.
+/// writes them, unless they would find another element of the screen, or there are too many to look.
+///
+/// `platform` is the one of the trace, for example `android`.
 #[must_use]
-pub fn node_snippets(tree: &TraceHierarchy) -> Vec<NodeSnippet> {
+pub fn node_snippets(tree: &TraceHierarchy, platform: Option<&str>) -> Vec<NodeSnippet> {
+    let is_android = platform == Some("android");
     let ids = Values::new(tree.nodes.iter().flat_map(|node| {
         let id = node.id.as_deref();
-        // On Android, `save` also finds `com.example:id/save`. Other platforms have no such ids.
+        // There, `save` also finds `com.example:id/save`. Elsewhere, `:id/` is a normal part of an id.
         let name = id
+            .filter(|_| is_android)
             .and_then(|id| id.split_once(":id/"))
             .map(|(_, name)| name);
         [id, name].into_iter().flatten()
@@ -121,7 +128,7 @@ impl<'a> Values<'a> {
     /// The most readable pattern for `value` that finds nothing else, and how many elements it finds.
     fn pattern_for(&self, key: &str, value: &str) -> (String, usize) {
         let readable = selector_for(key, value, Spelling::Backslash);
-        if readable == value && !self.has_dot_match(value) {
+        if readable == value && !self.may_find_others(value) {
             return (readable, self.count(value));
         }
         // As a text, dots are escaped too. A selector also finds an element that is called like the pattern
@@ -141,9 +148,10 @@ impl<'a> Values<'a> {
             .expect("there are two spellings")
     }
 
-    /// Whether `pattern`, in which only dots are special, finds another value. This is much faster than a
-    /// regular expression for each element of each step.
-    fn has_dot_match(&self, pattern: &str) -> bool {
+    /// Whether `pattern`, in which only dots are special, may find another value. This is much faster than a
+    /// regular expression for each element of each step. If there are more than [`MAX_COMPARED`] values that it
+    /// could find, it does not look, so that the work stays linear in the size of the screen.
+    fn may_find_others(&self, pattern: &str) -> bool {
         let finds = |value: &str| {
             let mut pairs = pattern.chars().zip(value.chars());
             value != pattern && pairs.all(|(dot, ch)| dot == ch || dot == '.' && ch != '\n')
@@ -152,7 +160,9 @@ impl<'a> Values<'a> {
             && self
                 .by_length
                 .get(&pattern.chars().count())
-                .is_some_and(|values| values.iter().any(|value| finds(value)))
+                .is_some_and(|values| {
+                    values.len() > MAX_COMPARED || values.iter().any(|value| finds(value))
+                })
     }
 }
 
@@ -203,13 +213,18 @@ mod tests {
     }
 
     fn snippets(nodes: Vec<TraceNode>) -> Vec<NodeSnippet> {
-        node_snippets(&TraceHierarchy {
+        snippets_on("ios", nodes)
+    }
+
+    fn snippets_on(platform: &str, nodes: Vec<TraceNode>) -> Vec<NodeSnippet> {
+        let tree = TraceHierarchy {
             viewport_width: 1.0,
             viewport_height: 1.0,
             total_nodes: nodes.len(),
             truncated: false,
             nodes,
-        })
+        };
+        node_snippets(&tree, Some(platform))
     }
 
     /// The parameters of the only step in `yaml`.
@@ -299,7 +314,7 @@ mod tests {
             "user_name",
             "pay",
         ];
-        let found = snippets(ids.map(|id| node("Button", id, "", "")).to_vec());
+        let found = snippets_on("android", ids.map(|id| node("Button", id, "", "")).to_vec());
         let matches: Vec<_> = found.iter().map(|s| s.matches).collect();
         // The name alone finds an Android id as well.
         assert_eq!(matches, [1, 1, 2, 2, 1, 1, 1, 1, 2]);
@@ -321,6 +336,35 @@ mod tests {
                 pattern.matches(id) || name(id).is_some_and(|name| pattern.matches(name))
             };
             assert_eq!(ids.iter().filter(finds).count(), snippet.matches, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_android_finds_an_id_by_the_name_in_it() {
+        for (platform, matches) in [("android", 2), ("ios", 1), ("web", 1)] {
+            let nodes = ["panel:id/save", "save"].map(|id| node("Button", id, "", ""));
+            let found = snippets_on(platform, nodes.to_vec());
+            assert_eq!(found[0].matches, 1, "{platform}");
+            assert_eq!(found[1].matches, matches, "{platform}");
+        }
+    }
+
+    #[test]
+    fn many_ids_with_dots_are_not_compared_with_each_other() {
+        let ids = |count: usize| {
+            let id = |at| format!("com.example.shop.catalog.row.{at:05}");
+            (0..count).map(|at| node("Cell", &id(at), "", "")).collect()
+        };
+        assert!(!snippets(ids(MAX_COMPARED))[0].selector.contains('\\'));
+
+        let start = std::time::Instant::now();
+        let found = snippets(ids(20_000));
+        // Generous, for slow machines. Comparing all of them takes 200 million comparisons.
+        assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+        assert_eq!(found.len(), 20_000);
+        for snippet in found {
+            assert_eq!(snippet.matches, 1);
+            assert!(snippet.selector.contains(r"shop\\.catalog"));
         }
     }
 

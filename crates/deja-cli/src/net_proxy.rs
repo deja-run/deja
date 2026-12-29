@@ -226,7 +226,7 @@ impl NetLog {
     }
 
     /// `url` is not redacted yet. The request counts as open until the result is dropped.
-    fn begin(
+    pub(crate) fn begin(
         self: &Arc<Self>,
         started: Instant,
         method: &str,
@@ -259,17 +259,11 @@ impl NetLog {
     pub fn since(&self, start: Instant, redaction: &RedactionContext) -> NetworkTimeline {
         let now = Instant::now();
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        // The run goes first: it sees the whole text, without gaps from what the proxy knows.
-        let redact_url = |url: &str| {
-            [redaction, &self.redaction]
-                .into_iter()
-                .fold(url.to_string(), |url, context| {
-                    let redactor = CassetteRedactor {
-                        redactor: &context.redactor,
-                        provider: &context.provider,
-                    };
-                    redactor.url(&url)
-                })
+        // Together, since a value that the run hides can be a part of one that the proxy hides.
+        let redaction = redaction.union(&self.redaction);
+        let redactor = CassetteRedactor {
+            redactor: &redaction.redactor,
+            provider: &redaction.provider,
         };
         let logged: Vec<LoggedRequest> = {
             let requests = self.requests();
@@ -287,7 +281,7 @@ impl NetLog {
                 method: redaction.redact_str(&one.method),
                 url: one.url.map_or_else(
                     || LONG_URL.to_string(),
-                    |url| shorten(&redact_url(&url), MAX_TIMELINE_URL_CHARS),
+                    |url| shorten(&redactor.url(&url), MAX_TIMELINE_URL_CHARS),
                 ),
                 status: one.status,
                 mode: one.mode,
@@ -299,7 +293,7 @@ impl NetLog {
 
 /// A request in a [`NetLog`] that has no complete answer yet.
 #[derive(Debug)]
-struct OpenRequest {
+pub(crate) struct OpenRequest {
     log: Arc<NetLog>,
     id: u64,
 }

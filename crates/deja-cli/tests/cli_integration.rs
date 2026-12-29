@@ -10522,6 +10522,83 @@ async fn an_html_report_that_cannot_be_written_fails_the_batch_everywhere() {
     assert!(read("summary.md").starts_with("## Déjà test: error"));
 }
 
+/// Whichever file cannot be written, all the others say so.
+#[tokio::test]
+async fn every_output_has_the_final_outcome_of_the_batch() {
+    let ws = TempWs::new("html-final-outcome");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    ws.write("not_a_dir", "blocking file");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let outputs = [
+        ("--markdown-summary", "summary.md"),
+        ("--report", "report.json"),
+        ("--html-report", "r.html"),
+    ];
+    let subsets: [&[&str]; 4] = [
+        &["--markdown-summary"],
+        &["--report"],
+        &["--html-report"],
+        &["--markdown-summary", "--report"],
+    ];
+    for blocked in subsets {
+        let mut argv = vec![
+            "deja".to_string(),
+            "test".into(),
+            "suite".into(),
+            "--json".into(),
+        ];
+        for (flag, file) in outputs {
+            let _ = fs::remove_file(ws.path.join(file));
+            let dir = if blocked.contains(&flag) {
+                "not_a_dir/"
+            } else {
+                ""
+            };
+            argv.extend([flag.to_string(), format!("{dir}{file}")]);
+        }
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{blocked:?}: {}", out.stderr);
+        let is_written = |flag: &str| !blocked.contains(&flag);
+        let read = |path: &str| fs::read_to_string(ws.path.join(path)).unwrap();
+
+        let shown: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            (&shown["outcome"], &shown["exitCode"]),
+            (&json!("error"), &json!(2))
+        );
+        assert_eq!(
+            shown["errors"].as_array().unwrap().len(),
+            blocked.len(),
+            "{shown}"
+        );
+        let saved: Value = serde_json::from_str(&read(".deja/reports/batch-latest.json")).unwrap();
+        assert_eq!(saved, shown);
+        if is_written("--report") {
+            let report: Value = serde_json::from_str(&read("report.json")).unwrap();
+            assert_eq!(report, shown, "{blocked:?}");
+        }
+        if is_written("--markdown-summary") {
+            let summary = read("summary.md");
+            assert!(summary.starts_with("## Déjà test: error"), "{blocked:?}");
+        }
+        assert_eq!(
+            out.stderr.contains("HTML report: r.html"),
+            is_written("--html-report")
+        );
+        if is_written("--html-report") {
+            let page = html_report_data(&ws, "r.html");
+            assert_eq!(
+                (&page["outcome"], &page["status"]),
+                (&json!("error"), &json!("failed"))
+            );
+            assert_eq!(page["errors"], shown["errors"]);
+            assert_eq!(page["counts"]["passed"], 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
     let ws = TempWs::new("suite-usage");

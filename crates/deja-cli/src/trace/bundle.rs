@@ -436,7 +436,7 @@ impl StepTraceSink for AttemptTrace {
 mod tests {
     use std::fs;
 
-    use deja_core::NetworkCassette;
+    use deja_core::{NetworkCassette, NetworkEventMode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -692,6 +692,48 @@ mod tests {
         for file in [NETWORK_JSON, TRACE_HTML] {
             let text = fs::read_to_string(dir.join(file)).unwrap();
             assert!(!text.contains("zq7") && !text.contains("aaz"), "{file}");
+        }
+    }
+
+    /// The shorter value is a part of the longer one or overlaps it, and each side knows only one of them.
+    #[tokio::test]
+    async fn overlapping_secrets_of_the_run_and_the_proxy_leave_nothing_behind() {
+        let ws = TempDir::new();
+        let context = |secret: &str| {
+            RedactionContext::new(&ws.0, None, &[secret.to_string()], &BTreeMap::new())
+        };
+        let long = "kq1-wv2-xj3-zp4";
+        // In the middle, at the start, past the end, and the other way around.
+        for (name, run_secret, proxy_secret, path) in [
+            ("middle", "wv2-xj3", long, long),
+            ("start", "kq1-wv2", long, long),
+            ("past", "zp4-yh5", long, "kq1-wv2-xj3-zp4-yh5"),
+            ("proxy", long, "wv2-xj3", long),
+        ] {
+            let log = Arc::new(NetLog::new(false, context(proxy_secret)));
+            let trace = Arc::new(RunTrace::new(
+                &ws.0,
+                &ws.0.join("t"),
+                &format!("{name}.json"),
+            ));
+            trace.attempt(1).record(step(0));
+            let url = format!("http://shop.example/{path}/cart?next={path}");
+            drop(log.begin(Instant::now(), "GET", &url, NetworkEventMode::Replay));
+            trace
+                .save(&report(), &ws.0, &context(run_secret), Some(&log))
+                .unwrap();
+            let dir = ws.0.join("t").join(name);
+            let event = load_network(&dir).unwrap().events.remove(0);
+            assert_eq!(
+                event.url, "http://shop.example/REDACTED/cart?next=REDACTED",
+                "{name}"
+            );
+            for file in [NETWORK_JSON, TRACE_HTML] {
+                let text = fs::read_to_string(dir.join(file)).unwrap();
+                for part in ["kq1", "wv2", "xj3", "zp4", "yh5"] {
+                    assert!(!text.contains(part), "{name}: {part} in {file}");
+                }
+            }
         }
     }
 
