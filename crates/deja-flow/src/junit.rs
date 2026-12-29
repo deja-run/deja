@@ -346,6 +346,25 @@ pub struct BatchJunitCase {
     pub device: Option<String>,
     pub error_type: Option<String>,
     pub attempts: Vec<BatchJunitAttemptSummary>,
+    /// Name and value of each `<property>` of the test case.
+    pub properties: Vec<(String, String)>,
+}
+
+/// The lines of `<properties>`, or nothing without any.
+fn format_case_properties(properties: &[(String, String)]) -> String {
+    if properties.is_empty() {
+        return String::new();
+    }
+    let mut out = "    <properties>\n".to_string();
+    for (name, value) in properties {
+        out.push_str(&format!(
+            "      <property name=\"{}\" value=\"{}\"/>\n",
+            escape_xml(name),
+            escape_xml(value)
+        ));
+    }
+    out.push_str("    </properties>\n");
+    out
 }
 
 fn format_batch_attempt_summary(attempt: &BatchJunitAttemptSummary) -> String {
@@ -395,10 +414,16 @@ pub fn synthesized_batch_junit(
     for case in cases {
         let goal = escape_xml(&case.goal);
         let seconds = format!("{:.3}", (case.duration_ms as f64) / 1000.0);
+        let properties = format_case_properties(&case.properties);
         match case.status {
-            BatchJunitCaseStatus::Passed => {
+            BatchJunitCaseStatus::Passed if properties.is_empty() => {
                 rendered_cases.push(format!(
                     "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"SUCCESS\"/>"
+                ));
+            }
+            BatchJunitCaseStatus::Passed => {
+                rendered_cases.push(format!(
+                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"SUCCESS\">\n{properties}  </testcase>"
                 ));
             }
             BatchJunitCaseStatus::Failed => {
@@ -427,7 +452,7 @@ pub fn synthesized_batch_junit(
                 let short_msg = escape_xml(&collapse_whitespace_and_truncate(&full_detail, 300));
                 let body = escape_xml(&full_detail);
                 rendered_cases.push(format!(
-                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"ERROR\">\n    <failure message=\"{short_msg}\">{body}</failure>\n  </testcase>"
+                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"ERROR\">\n{properties}    <failure message=\"{short_msg}\">{body}</failure>\n  </testcase>"
                 ));
             }
             BatchJunitCaseStatus::Errored => {
@@ -454,7 +479,7 @@ pub fn synthesized_batch_junit(
                 let short_msg = escape_xml(&collapse_whitespace_and_truncate(&full_detail, 300));
                 let body = escape_xml(&full_detail);
                 rendered_cases.push(format!(
-                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"ERROR\">\n    <error type=\"{err_type}\" message=\"{short_msg}\">{body}</error>\n  </testcase>"
+                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"ERROR\">\n{properties}    <error type=\"{err_type}\" message=\"{short_msg}\">{body}</error>\n  </testcase>"
                 ));
             }
             BatchJunitCaseStatus::Skipped => {
@@ -471,7 +496,7 @@ pub fn synthesized_batch_junit(
                 };
                 let short_msg = escape_xml(&collapse_whitespace_and_truncate(&skip_text, 300));
                 rendered_cases.push(format!(
-                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"SKIPPED\">\n    <skipped message=\"{short_msg}\"/>\n  </testcase>"
+                    "  <testcase id=\"{goal}\" name=\"{goal}\" classname=\"{goal}\" time=\"{seconds}\" status=\"SKIPPED\">\n{properties}    <skipped message=\"{short_msg}\"/>\n  </testcase>"
                 ));
             }
         }

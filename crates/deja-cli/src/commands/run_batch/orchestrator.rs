@@ -1,6 +1,5 @@
 //! Plans a batch, starts one worker per device, and merges what they report.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,20 +11,21 @@ use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_flow::{BatchJunitCase, FlowFrontmatter};
 use deja_store::{
-    ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601, validate_store_id,
+    ConsumerFlows, GoalHistory, RunEventFilter, SqliteStoreOptions, SqliteWalkStore, StoreError,
+    goal_histories, now_iso8601, validate_store_id,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::records::{
-    BatchGoalOutcomeRecord, compute_batch_exit_code, derive_batch_outcome, make_error_goal_record,
-    make_skipped_goal_record,
+    BatchGoalOutcomeRecord, annotate_goal_record, compute_batch_exit_code, derive_batch_outcome,
+    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record,
 };
 use super::worker::{SharedQueueState, WorkerShard, WorkerSharedContext, run_shard_worker};
-use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification};
+use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification, order_rank};
 use crate::CliDeps;
-use crate::cli::RunArgs;
+use crate::cli::{RunArgs, TestOrder};
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
     GoalTargetFilter, INSTALLED_APP_FINGERPRINT, allocate_batch_id,
@@ -39,6 +39,7 @@ use crate::commands::exec_common::{
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
+use crate::commands::store_files::distinct_open_stores;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
 use crate::exit_codes::{
@@ -179,6 +180,42 @@ pub(super) async fn scan_duration_medians_cancellable(
         }
     }
     Ok(medians)
+}
+
+/// What the runs in all of `stores` say about each goal of this target. `Err(None)` if cancelled.
+async fn read_goal_histories(
+    stores: &[Arc<SqliteWalkStore>],
+    config: &Arc<LoadedConfig>,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, GoalHistory>, Option<StoreError>> {
+    let (stores, config, cancelled) = (stores.to_vec(), Arc::clone(config), cancel.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        let filter = RunEventFilter {
+            app_id: &config.app_id,
+            platform: &config.platform,
+            adapter: config.adapter.as_deref(),
+            browser: config.browser.as_deref(),
+            ..RunEventFilter::default()
+        };
+        let mut events = Vec::new();
+        let stores: Vec<&SqliteWalkStore> = stores.iter().map(Arc::as_ref).collect();
+        for store in distinct_open_stores(&config.workspace_root, &stores)? {
+            if cancelled.is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+            events.extend(store.list_run_events(&filter)?);
+        }
+        Ok(goal_histories(events))
+    });
+    let result = read.await.unwrap_or_else(|err| {
+        Err(StoreError::Io(std::io::Error::other(format!(
+            "run history task failed: {err}"
+        ))))
+    });
+    if cancel.is_cancelled() {
+        return Err(None);
+    }
+    result.map_err(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,6 +420,10 @@ pub(super) async fn run_batch_inner(
     }
     if let Some(mpath) = suite.as_ref().and_then(|suite| suite.markdown.as_deref()) {
         implicit_protected.push(("--markdown-summary", mpath));
+    }
+    let quarantine_file = suite.as_ref().and_then(|s| s.quarantine_file.as_deref());
+    if let Some(qpath) = quarantine_file {
+        implicit_protected.push(("--quarantine", qpath));
     }
     if let Some(hpath) = suite.as_ref().and_then(|suite| suite.html.as_deref()) {
         implicit_protected.push(("--html-report", hpath));
@@ -861,11 +902,24 @@ pub(super) async fn run_batch_inner(
     // Pool all integrity-verified historical `duration_ms` samples across EVERY shard store inside
     // a cancellable `spawn_blocking` task so LPT uses the exact pooled median while remaining
     // promptly interruptible on cancellation.
-    // A suite keeps the order its author gave it.
+    // A suite keeps the order its author gave it, unless `--order` asks for another one. That is applied
+    // here, after `--shard`, so that CI jobs with different histories still split the suite the same way.
     let mut aggregated_medians: BTreeMap<String, u64> = BTreeMap::new();
-    if !cancelled_during_setup && !zero_selected && suite.is_none() {
-        match scan_duration_medians_cancellable(&opened_stores, &deps.cancel).await {
-            Ok(medians) => aggregated_medians = medians,
+    let mut histories: BTreeMap<String, GoalHistory> = BTreeMap::new();
+    if !cancelled_during_setup && !zero_selected {
+        let read = match suite {
+            Some(ref suite) if suite.needs_history() => {
+                read_goal_histories(&opened_stores, &config, &deps.cancel)
+                    .await
+                    .map(|found| histories = found)
+            }
+            Some(_) => Ok(()),
+            None => scan_duration_medians_cancellable(&opened_stores, &deps.cancel)
+                .await
+                .map(|medians| aggregated_medians = medians),
+        };
+        match read {
+            Ok(()) => {}
             Err(None) => {
                 cancelled_during_setup = true;
             }
@@ -888,13 +942,35 @@ pub(super) async fn run_batch_inner(
         }
     }
 
-    // Build ordered input goals + LPT work queue: `(Reverse(historical_median_ms), index)`.
+    let retries = args
+        .retries
+        .map(usize::from)
+        .or(if args.rerun_failed { Some(1) } else { None })
+        .unwrap_or_else(|| usize::from(config.retries));
+    let smart_retry = suite.as_ref().is_some_and(|suite| suite.smart_retry);
+    let order = suite.as_ref().map_or(TestOrder::Default, |s| s.order);
+
+    // Build ordered input goals + LPT work queue: see `BatchGoal::schedule_key`.
     let mut input_goals: Vec<BatchGoal> = selected_goals_with_reasons
         .into_iter()
         .enumerate()
         .map(|(index, (goal, selection_reason))| {
             let historical_median_ms = aggregated_medians.get(&goal.key).copied();
+            let history = histories.get(&goal.key);
+            let never_passed =
+                smart_retry && history.is_none_or(|runs| runs.passed + runs.flaky == 0);
             BatchGoal {
+                order_rank: order_rank(order, history),
+                max_extra_retries: match (smart_retry, never_passed) {
+                    (false, _) => retries,
+                    (true, false) => retries.max(1),
+                    (true, true) => 0,
+                },
+                never_passed,
+                quarantined: suite
+                    .as_ref()
+                    .is_some_and(|suite| suite.flows[index].quarantined),
+                earlier_passes: history.map_or(0, |runs| runs.consecutive_passes),
                 index,
                 goal,
                 historical_median_ms,
@@ -905,7 +981,7 @@ pub(super) async fn run_batch_inner(
         .collect();
 
     let mut lpt_sorted = input_goals.clone();
-    lpt_sorted.sort_by_key(|g| (Reverse(g.historical_median_ms), g.index));
+    lpt_sorted.sort_by_key(BatchGoal::schedule_key);
     let scheduled_order: Vec<String> = lpt_sorted.iter().map(|g| g.goal.text.clone()).collect();
 
     // Resolve runtime ONCE per shard via `driver_factory.resolve_runtime`.
@@ -1017,12 +1093,6 @@ pub(super) async fn run_batch_inner(
         let extra_protected_arc = Arc::new(extra_protected_owned);
         let batch_screenshot_root = Arc::new(config.workspace_root.join(&batch_screenshots_rel));
 
-        let max_extra_retries = args
-            .retries
-            .map(usize::from)
-            .or(if args.rerun_failed { Some(1) } else { None })
-            .unwrap_or_else(|| usize::from(config.retries));
-
         let mut handles = Vec::with_capacity(opened_shards.len());
         for (shard_idx, shard) in opened_shards.iter().enumerate() {
             let worker_ctx = WorkerSharedContext {
@@ -1033,7 +1103,6 @@ pub(super) async fn run_batch_inner(
                 build_fingerprint: Arc::clone(&build_fingerprint),
                 build_fingerprint_ms,
                 args_verify: args.verify,
-                max_extra_retries,
                 effective_junit: effective_junit.clone(),
                 explicit_report: explicit_report.clone(),
                 manifest_protected: Arc::clone(&manifest_protected),
@@ -1087,7 +1156,8 @@ pub(super) async fn run_batch_inner(
     let mut locked_results = results.lock().await;
     let mut final_records: Vec<BatchGoalOutcomeRecord> = Vec::with_capacity(total_goals);
     for bg in &input_goals {
-        if let Some(rec) = locked_results[bg.index].take() {
+        if let Some(mut rec) = locked_results[bg.index].take() {
+            annotate_goal_record(&mut rec, bg);
             final_records.push(rec);
         } else if cancelled {
             final_records.push(make_skipped_goal_record(
@@ -1180,7 +1250,12 @@ pub(super) async fn run_batch_inner(
     let mut goal_results: Vec<BatchGoalResult> = Vec::with_capacity(final_records.len());
 
     for rec in final_records {
-        goal_exit_codes.push(rec.result.exit_code);
+        if is_quarantined_failure(&rec) {
+            *counts.quarantined.get_or_insert(0) += 1;
+            goal_exit_codes.push(EXIT_OK);
+        } else {
+            goal_exit_codes.push(rec.result.exit_code);
+        }
         match rec.result.outcome.as_str() {
             "repaired" => {
                 counts.passed += 1;

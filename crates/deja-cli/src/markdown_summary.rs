@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::output::{
     BatchGoalResult, CliBatchRunReport, RedactionContext, failure_category_wire, healed_note,
+    quarantine_hint, quarantine_summary,
 };
 
 /// Longest failure message shown, in characters.
@@ -55,6 +56,9 @@ pub fn render_markdown_summary(report: &CliBatchRunReport, redaction: &Redaction
         }
     }
     let _ = writeln!(out, "\n{}", about.join(", "));
+    if let Some(count) = counts.quarantined {
+        let _ = writeln!(out, "\n⚠️ {}", quarantine_summary(count));
+    }
 
     if !report.goals.is_empty() {
         out.push_str(
@@ -64,7 +68,12 @@ pub fn render_markdown_summary(report: &CliBatchRunReport, redaction: &Redaction
         for entry in &report.goals {
             let cells = [
                 code(&entry.goal, redaction),
-                status(&entry.outcome),
+                status(&entry.outcome)
+                    + if entry.quarantined {
+                        " (quarantined)"
+                    } else {
+                        ""
+                    },
                 format_duration(entry.duration_ms),
                 failed_step(entry).map_or_else(String::new, |step| code(&step, redaction)),
                 failure_class(entry).to_string(),
@@ -93,6 +102,24 @@ pub fn render_markdown_summary(report: &CliBatchRunReport, redaction: &Redaction
         .collect();
     if !healed.is_empty() {
         let _ = writeln!(out, "\n### Healed\n\n{}", healed.join("\n"));
+    }
+
+    let notes: Vec<String> = report
+        .goals
+        .iter()
+        .flat_map(|entry| {
+            let skipped = entry.retry_skipped.as_ref();
+            let notes = [
+                skipped.map(|why| format!("not retried: {why}")),
+                quarantine_hint(entry),
+            ];
+            let goal = code(&entry.goal, redaction);
+            let lines = notes.into_iter().flatten();
+            lines.map(move |note| format!("- {goal}: {note}"))
+        })
+        .collect();
+    if !notes.is_empty() {
+        let _ = writeln!(out, "\n### Notes\n\n{}", notes.join("\n"));
     }
 
     let failures: Vec<(&str, &str)> = report

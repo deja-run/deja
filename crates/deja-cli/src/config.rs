@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deja_core::{FlowClosure, StaleBuildPolicy, validate_forbidden_values};
+use deja_core::{FlowClosure, StaleBuildPolicy, normalize_goal, validate_forbidden_values};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_driver_web::{ScreenSize, WebViewport, validate_http_url};
@@ -16,8 +16,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::commands::audit::AuditSettings;
+use crate::commands::budgets::{BudgetPolicy, Budgets};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::NetSession;
+use crate::commands::quarantine::quarantine_key;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
 use crate::glob::compile_glob;
 use crate::net_proxy::{NET_PROXY_ENV, NET_PROXY_URL_ENV};
@@ -156,6 +158,10 @@ pub struct LoadedConfig {
     pub semantic: Option<SemanticConfig>,
     /// Optional MCP settings.
     pub mcp: Option<McpConfig>,
+    /// `budgets` and `defaultMaxRegressionPct`. They fail nothing until a command is told to use them.
+    pub budgets: BudgetPolicy,
+    /// `quarantine`: flows whose failures do not fail `deja test`, as written.
+    pub quarantine: Vec<String>,
     /// Source-to-goal / flow / tag glob mappings used by `--changed-from` (`DEJA-80`).
     pub affected_sources: BTreeMap<String, Vec<String>>,
     /// Non-fatal deprecation warnings to emit to stderr.
@@ -729,6 +735,12 @@ pub fn parse_config(
                 .map_err(|err| ConfigError(format!("invalid `mcp` config: {err}")))?,
         ),
     };
+    let budgets = parse_budgets(obj)?;
+    let quarantine = match obj.get("quarantine") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(val) => parse_flow_list(val)
+            .map_err(|err| ConfigError(format!("invalid `quarantine` config: {err}")))?,
+    };
     let affected_sources = parse_affected_sources(obj.get("affectedSources"))?;
 
     // `--installed-app` overrides `buildPath`, so then not even its type matters.
@@ -928,6 +940,8 @@ pub fn parse_config(
         allow_remote_url,
         semantic,
         mcp,
+        budgets,
+        quarantine,
         affected_sources,
         warnings,
         checkpoints_requested: is_truthy_env(opts.env, "DEJA_CHECKPOINTS"),
@@ -1014,6 +1028,110 @@ pub fn resolve_device(
         return Ok(Some(trimmed.to_string()));
     }
     Ok(config_device.map(ToString::to_string))
+}
+
+/// `budgets` and `defaultMaxRegressionPct`.
+fn parse_budgets(obj: &serde_json::Map<String, Value>) -> Result<BudgetPolicy, ConfigError> {
+    let percent = |val: Option<&Value>, field: &str| match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_f64()
+            .filter(|pct| pct.is_finite() && *pct > 0.0)
+            .map(Some)
+            .ok_or_else(|| ConfigError(format!("`{field}` must be a number greater than 0"))),
+    };
+    let mut policy = BudgetPolicy {
+        general: Budgets {
+            max_duration_ms: None,
+            regression_pct: percent(
+                obj.get("defaultMaxRegressionPct"),
+                "defaultMaxRegressionPct",
+            )?,
+        },
+        per_goal: BTreeMap::new(),
+    };
+    let entries = match obj.get("budgets") {
+        None | Some(Value::Null) => return Ok(policy),
+        Some(val) => val.as_object().ok_or_else(|| {
+            ConfigError(
+                "`budgets` must be a JSON object that maps goals or flow paths to limits"
+                    .to_string(),
+            )
+        })?,
+    };
+    for (goal, limits) in entries {
+        if has_unsafe_control_or_bidi_char(goal) {
+            return Err(ConfigError(format!(
+                "`budgets` key {goal:?} contains unsafe control, line-break, bidi, or zero-width characters"
+            )));
+        }
+        let key = normalize_goal(goal)
+            .map(|goal| goal.key)
+            .map_err(|err| ConfigError(format!("invalid `budgets` key {goal:?}: {err}")))?;
+        let field = |name: &str| format!("budgets.{goal}.{name}");
+        let Some(limits) = limits.as_object() else {
+            return Err(ConfigError(format!(
+                "`budgets.{goal}` must be a JSON object"
+            )));
+        };
+        // A misspelled limit would never be enforced.
+        if let Some(unknown) = limits
+            .keys()
+            .find(|name| !matches!(name.as_str(), "maxDurationMs" | "maxRegressionPct"))
+        {
+            return Err(ConfigError(format!(
+                "`{}` is not a budget; use `maxDurationMs` and `maxRegressionPct`",
+                field(unknown)
+            )));
+        }
+        let budgets = Budgets {
+            max_duration_ms: limits
+                .get("maxDurationMs")
+                .filter(|val| !val.is_null())
+                .map(|val| parse_positive_u64(val, &field("maxDurationMs")))
+                .transpose()?,
+            regression_pct: percent(limits.get("maxRegressionPct"), &field("maxRegressionPct"))?,
+        };
+        if budgets.is_empty() {
+            return Err(ConfigError(format!(
+                "`budgets.{goal}` needs `maxDurationMs` or `maxRegressionPct`"
+            )));
+        }
+        if policy.per_goal.insert(key, budgets).is_some() {
+            return Err(ConfigError(format!(
+                "`budgets` has more than one entry for the goal {goal:?}"
+            )));
+        }
+    }
+    Ok(policy)
+}
+
+/// A JSON array of goals or flow paths.
+pub(crate) fn parse_flow_list(val: &Value) -> Result<Vec<String>, String> {
+    let entries = val
+        .as_array()
+        .ok_or_else(|| "it must be an array of flow paths".to_string())?;
+    entries
+        .iter()
+        .map(|entry| {
+            let entry = entry
+                .as_str()
+                .ok_or_else(|| "each entry must be a string".to_string())?;
+            check_flow_name(entry).map(|()| entry.to_string())
+        })
+        .collect()
+}
+
+pub(crate) fn check_flow_name(entry: &str) -> Result<(), String> {
+    if has_unsafe_control_or_bidi_char(entry) {
+        return Err(format!(
+            "entry contains unsafe control, line-break, bidi, or zero-width characters: {entry:?}"
+        ));
+    }
+    if quarantine_key(entry).trim().is_empty() {
+        return Err("a flow path must not be empty".to_string());
+    }
+    Ok(())
 }
 
 fn parse_affected_sources(
@@ -1750,6 +1868,97 @@ mod tests {
         .expect_err("web must reject crashReportGraceMs");
         assert!(err.to_string().contains("crashReportGraceMs"));
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn budgets_and_quarantine_are_validated() {
+        let ws = temp_ws("budgets");
+        let load = |extra: Value| {
+            let mut config = serde_json::json!({"platform": "ios", "appId": "dev.deja.app"});
+            let fields = extra.as_object().unwrap().clone();
+            config.as_object_mut().unwrap().extend(fields);
+            let opts = LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: None,
+                capability: CommandCapability::Static,
+                device_override: None,
+                build_override: None,
+                env: &BTreeMap::new(),
+            };
+            parse_config(&config.to_string(), ws.join("deja.config.json"), &opts)
+        };
+        let plain = load(serde_json::json!({})).unwrap();
+        assert!(plain.budgets.is_empty() && plain.quarantine.is_empty());
+
+        let loaded = load(serde_json::json!({
+            "defaultMaxRegressionPct": 40,
+            "budgets": {
+                "./flows/Login.yaml": {"maxDurationMs": 15000, "maxRegressionPct": 12.5},
+                "checkout": {"maxDurationMs": 900},
+            },
+            "quarantine": ["flows/a.yaml"],
+        }))
+        .unwrap();
+        let limits = |key: &str| {
+            let budgets = loaded.budgets.for_goal(key);
+            (budgets.max_duration_ms, budgets.regression_pct)
+        };
+        assert_eq!(limits("flows/login.yaml"), (Some(15_000), Some(12.5)));
+        assert_eq!(limits("checkout"), (Some(900), Some(40.0)));
+        assert_eq!(limits("other"), (None, Some(40.0)));
+        assert_eq!(loaded.quarantine, ["flows/a.yaml"]);
+
+        for (bad, reason) in [
+            (serde_json::json!({"budgets": []}), "`budgets` must be"),
+            (serde_json::json!({"budgets": {"a": 5}}), "`budgets.a` must"),
+            (
+                serde_json::json!({"budgets": {" ": {"maxDurationMs": 5}}}),
+                "key",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {}}}),
+                "`budgets.a` needs",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxDurationMs": 0}}}),
+                "greater than 0",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxDurationMs": 1.5}}}),
+                "integer",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxRegressionPct": 0}}}),
+                "greater than 0",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxRegressionPct": -5}}}),
+                "greater than 0",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxDuration": 5}}}),
+                "not a budget",
+            ),
+            (
+                serde_json::json!({"budgets": {"a": {"maxDurationMs": 5}, " A ": {"maxDurationMs": 6}}}),
+                "more than one",
+            ),
+            (
+                serde_json::json!({"defaultMaxRegressionPct": 0}),
+                "defaultMaxRegressionPct",
+            ),
+            (
+                serde_json::json!({"defaultMaxRegressionPct": "25"}),
+                "defaultMaxRegressionPct",
+            ),
+            (serde_json::json!({"quarantine": "a.yaml"}), "`quarantine`"),
+            (serde_json::json!({"quarantine": [1]}), "`quarantine`"),
+            (serde_json::json!({"quarantine": ["a\nb"]}), "`quarantine`"),
+        ] {
+            let err = load(bad.clone()).expect_err(&bad.to_string()).to_string();
+            assert!(err.contains(reason), "{bad}: {err}");
+        }
         let _ = fs::remove_dir_all(&ws);
     }
 

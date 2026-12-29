@@ -11,6 +11,7 @@ use super::{Source, read_run_report};
 use crate::output::{
     BatchGoalResult, CliBatchRunReport, CliRunReport, RedactionContext, failure_category_wire,
     format_batch_status_summary_line, format_cli_summary_line, healed_note, outcome_wire_name,
+    quarantine_hint,
 };
 use crate::page::{compose, fill, script_json};
 use crate::trace::html::{EmbeddedPng, embed_png};
@@ -284,6 +285,10 @@ fn batch_page(
     {
         about.push(("Not affected", count.to_string()));
     }
+    if let Some(count) = report.counts.quarantined {
+        let text = format!("{count} failed or flaky, not counted in the result");
+        about.push(("Quarantined", text));
+    }
     about.push(("Started", clean.name(&report.started_at)));
     Page {
         title,
@@ -406,6 +411,9 @@ fn batch_flow(entry: &BatchGoalResult, build: &str, root: &Path, clean: &Cleaner
     flow.goal = clean.name(&entry.goal);
     flow.status = Status::of(&entry.outcome, entry.passed);
     flow.outcome = clean.name(&entry.outcome);
+    if entry.quarantined {
+        flow.outcome.push_str(" (quarantined)");
+    }
     flow.duration_ms = entry.duration_ms;
     flow.device = entry.device.as_deref().map(|device| clean.name(device));
     if !entry.errors.is_empty() {
@@ -413,6 +421,13 @@ fn batch_flow(entry: &BatchGoalResult, build: &str, root: &Path, clean: &Cleaner
     }
     flow.notes
         .extend(healed_note(entry).map(|note| clean.text(&note, MAX_MESSAGE_CHARS)));
+    let retry_skipped = entry.retry_skipped.clone();
+    flow.notes.extend(
+        [quarantine_hint(entry), retry_skipped]
+            .into_iter()
+            .flatten()
+            .map(|note| clean.text(&note, MAX_MESSAGE_CHARS)),
+    );
     if let Some(path) = &entry.report_path {
         flow.evidence.insert(0, clean.name(path));
     }

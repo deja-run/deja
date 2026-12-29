@@ -6,6 +6,11 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `deja test --smart-retry` retries a failed flow only if it has passed before. A flow that never passed fails at once, and the report says why it was not retried.
+- `deja test --order fastest-first`, `flaky-first` or `failed-first` starts flows by their recorded runs. `--shard` still splits the suite the same way on every machine.
+- `deja test --quarantine <file>`, or `quarantine` in the config, names flows whose failures do not fail the suite. They still run and are labelled in every report, which also says when a flow has passed 5 times in a row and can leave.
+- `deja stats --regressions` exits `10` if a goal got more than 25 percent slower. `budgets` and `defaultMaxRegressionPct` in the config set other limits, also per goal.
+- `deja gate --max-regression-pct`, `--budget-ms` and `--enforce-budgets` also close the gate for a goal that is too slow. Without them, the gate and its evidence stay the same.
 - `deja test --html-report <file>` and `deja report <report> --out <file>` write one offline HTML page about a run of one or many flows: totals, filters and search, and for each flow its attempts, step times, errors, audit findings, and the screenshots and changed pixels of failures. Text is redacted, screenshots are not. The page holds up to 32 MiB of pictures, those of failed flows first, and only you can read it.
 - `deja serve` and the viewer of `--trace`: click an element on the screenshot to select it in the hierarchy and copy `tapOn`, `assertVisible` or `inputText` steps for it, with a note if the selector matches more than one element. Both also have the steps on one time axis, and the arrow keys move through them.
 - `--trace` with a network option such as `--record-net`, `--replay-net` or `--net-fault` saves the requests of the run in `network.json`, without headers and bodies. The viewer and `deja serve` mark those that overlap with the selected step.

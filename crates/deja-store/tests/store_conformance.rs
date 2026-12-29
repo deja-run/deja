@@ -21,9 +21,9 @@ use deja_store::{
     PostRunValidationOptions, RecordValidationInput, RunEvent, RunEventFilter, RunEventStatus,
     SQLITE_SCHEMA_VERSION, SaveManifestWalkOptions, SqliteStoreOptions, SqliteWalkStore,
     StoreError, StoreGateOptions, UpsertWalkInput, ValidationRunIntegrityFields, WriterLock,
-    compute_validation_run_integrity, current_hostname, evaluate_gate, import_legacy_walks_json,
-    inspect_lock_holder, machine_id, now_iso8601, parse_proc_start_ticks, parse_rfc3339_utc,
-    process_start, store_gate_passed, store_metadata_path, validate_store_id,
+    compute_validation_run_integrity, current_hostname, evaluate_gate, goal_histories,
+    import_legacy_walks_json, inspect_lock_holder, machine_id, now_iso8601, parse_proc_start_ticks,
+    parse_rfc3339_utc, process_start, store_gate_passed, store_metadata_path, validate_store_id,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -4216,6 +4216,11 @@ fn run_events_round_trip_filter_and_detect_tampering() {
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].event, flaky_event());
     assert_eq!(all[1].event, passed);
+    assert!(all[0].id < all[1].id);
+    assert_eq!(
+        all[0].build_fingerprint,
+        ios_identity("Login", "b1").build_fingerprint
+    );
 
     let by_goal = RunEventFilter {
         goal: Some("CHECK out"),
@@ -4266,6 +4271,84 @@ fn run_events_round_trip_filter_and_detect_tampering() {
         store.close();
         conn.execute_batch(undo).unwrap();
     }
+}
+
+#[test]
+fn goal_histories_count_runs_and_judge_speed_by_passed_ones() {
+    use RunEventStatus::{Failed, Flaky, Passed};
+
+    let ws = TempWorkspace::new("goal-histories");
+    let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path())).unwrap();
+    let record = |store: &SqliteWalkStore, goal: &str, minute: usize, status, duration_ms| {
+        let event = RunEvent {
+            status,
+            failure_category: None,
+            runtime: None,
+            duration_ms,
+            created_at: format!("2026-12-03T10:{minute:02}:00.000Z"),
+            failed_steps: Vec::new(),
+        };
+        let identity = ios_identity(goal, "b1");
+        store.record_run_event(&identity, &event).unwrap();
+    };
+    assert!(store.goal_histories(&ios_events()).unwrap().is_empty());
+    for (minute, (status, duration_ms)) in [
+        (Failed, 9_000),
+        (Passed, 100),
+        (Flaky, 8_000),
+        (Passed, 300),
+        (Passed, 201),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        record(&store, "Check Out", minute, status, duration_ms);
+    }
+    record(&store, "never", 0, Failed, 50);
+    for minute in 0..25 {
+        let status = if minute < 5 { Flaky } else { Passed };
+        record(&store, "stable now", minute, status, 10);
+    }
+
+    let histories = store.goal_histories(&ios_events()).unwrap();
+    let checkout = &histories["check out"];
+    assert_eq!(
+        (checkout.passed, checkout.flaky, checkout.failed),
+        (3, 1, 1)
+    );
+    assert_eq!(checkout.consecutive_passes, 2);
+    assert_eq!(checkout.last_status, Passed);
+    assert_eq!(checkout.median_passed_ms, Some(201));
+    assert_eq!(checkout.p95_passed_ms, Some(300));
+    let never = &histories["never"];
+    assert_eq!((never.passed, never.failed), (0, 1));
+    assert_eq!((never.last_status, never.median_passed_ms), (Failed, None));
+    let stable = &histories["stable now"];
+    assert_eq!((stable.flaky, stable.recent_flaky), (5, 0));
+    assert_eq!((stable.recent_passed, stable.consecutive_passes), (20, 20));
+
+    // Several stores: by time, whatever order they are read in.
+    let other =
+        SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path()).with_store_id("other"))
+            .unwrap();
+    record(&other, "Check Out", 4, Failed, 1);
+    let first = store.list_run_events(&ios_events()).unwrap();
+    let second = other.list_run_events(&ios_events()).unwrap();
+    let merged = goal_histories([second, first].concat());
+    let checkout = &merged["check out"];
+    assert_eq!((checkout.passed, checkout.failed), (3, 2));
+    assert_eq!(checkout.consecutive_passes, 1);
+
+    // Runs of two stores can have the same id, time and payload, and still both count.
+    let [left, right] = ["left", "right"].map(|id| {
+        let options = SqliteStoreOptions::new(ws.path()).with_store_id(id);
+        let store = SqliteWalkStore::open_writable(options).unwrap();
+        record(&store, "twin", 7, Passed, 70);
+        store.list_run_events(&ios_events()).unwrap()
+    });
+    assert_eq!(left, right);
+    let twin = &goal_histories([left, right].concat())["twin"];
+    assert_eq!((twin.passed, twin.consecutive_passes), (2, 2));
 }
 
 #[test]
