@@ -957,8 +957,8 @@ impl ConsumerFlows {
                 adapter: adapter.clone(),
                 browser: norm.browser.clone(),
                 flow: flow.clone(),
-                closure_sha256: closure.manifest_sha256(None),
-                assertions_sha256: digests.for_manifest(None),
+                closure_sha256: closure.sha256.clone(),
+                assertions_sha256: digests.current().to_string(),
                 owner_rules: None,
                 profile: None,
             };
@@ -970,8 +970,12 @@ impl ConsumerFlows {
                 .cloned();
 
             if let Some(ref ex) = existing {
-                probe.closure_sha256 = closure.manifest_sha256(Some(&ex.closure_sha256));
-                probe.assertions_sha256 = digests.for_manifest(Some(&ex.assertions_sha256));
+                probe.closure_sha256 = closure.or_current(&ex.closure_sha256);
+                // Next to a new closure hash, a reader that knows rows has no file to compute the legacy digest of
+                // a row that names one.
+                if closure.accepts(&ex.closure_sha256) || closure.legacy.is_none() {
+                    probe.assertions_sha256 = digests.or_current(&ex.assertions_sha256);
+                }
             }
             let closure_hash = probe.closure_sha256;
             let assertions_hash = probe.assertions_sha256;
@@ -1009,7 +1013,7 @@ impl ConsumerFlows {
             )?;
 
             if let Some(ref ex) = existing
-                && ex.assertions_sha256 != assertions_hash
+                && !digests.accepts(&ex.assertions_sha256)
             {
                 let may_accept = matches!(
                     options.validation.origin,

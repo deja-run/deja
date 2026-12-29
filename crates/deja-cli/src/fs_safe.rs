@@ -285,6 +285,35 @@ pub fn write_atomic_nofollow_excl_with_mode(
     bytes: &[u8],
     unix_mode: Option<u32>,
 ) -> io::Result<()> {
+    write_atomic_tracked(target, bytes, unix_mode).map(drop)
+}
+
+/// A file as it was written, to tell it from another one that has the same path later. An inode can be used again, so
+/// the size and the time count as well as the [`FileIdentity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WrittenFile {
+    file: FileIdentity,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl WrittenFile {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            file: FileIdentity::from_metadata(meta),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Like [`write_atomic_nofollow_excl_with_mode`]. What it returns is taken before the file gets its name, so it is never
+/// about a file which another process puts there right after.
+pub(crate) fn write_atomic_tracked(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<WrittenFile> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -317,16 +346,19 @@ pub fn write_atomic_nofollow_excl_with_mode(
         .unwrap_or_else(|| "deja.out".to_string());
     let temp_path = target.with_file_name(format!(".{file_name}.{}.tmp", temp_nonce()));
 
-    let write_res = (|| -> io::Result<()> {
+    let write_res = (|| -> io::Result<WrittenFile> {
         let mut f = create_new_nofollow_with_mode(&temp_path, unix_mode)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        Ok(())
+        Ok(WrittenFile::from_metadata(&f.metadata()?))
     })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    let written = match write_res {
+        Ok(written) => written,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
 
     // Re-check target immediately before rename to narrow symlink race window.
     if let Ok(lmeta) = fs::symlink_metadata(target)
@@ -343,7 +375,7 @@ pub fn write_atomic_nofollow_excl_with_mode(
         let _ = fs::remove_file(&temp_path);
         return Err(err);
     }
-    Ok(())
+    Ok(written)
 }
 
 fn create_new_nofollow_with_mode(path: &Path, unix_mode: Option<u32>) -> io::Result<File> {

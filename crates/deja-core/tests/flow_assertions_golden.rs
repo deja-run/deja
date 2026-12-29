@@ -1101,7 +1101,7 @@ fn digests_from_before_rows_are_still_accepted() {
 }
 
 /// Before Déjà knew rows, a variable called `runFlow` named a file. Both digests of such a flow are still accepted,
-/// and written for readers that know no others.
+/// but a new entry gets the current ones.
 #[test]
 fn closures_from_before_rows_are_still_accepted() {
     let ws = TempDir::new("legacy-closure");
@@ -1128,15 +1128,19 @@ fn closures_from_before_rows_are_still_accepted() {
     let digests = AssertionDigests::of(&closure).unwrap();
     assert!(closure.accepts(&legacy) && closure.accepts(&current));
     assert!(digests.accepts(&legacy_assertions));
-    assert_eq!(closure.manifest_sha256(None), legacy);
-    assert_eq!(digests.for_manifest(None), legacy_assertions);
+    let current_assertions = assertions_sha256(&closure).unwrap();
+    assert_eq!(digests.current(), current_assertions);
     // An unchanged entry stays as it is.
-    assert_eq!(closure.manifest_sha256(Some(&current)), current);
-    let recorded = assertions_sha256(&closure).unwrap();
-    assert_eq!(digests.for_manifest(Some(&recorded)), recorded);
+    for recorded in [&current, &legacy] {
+        assert_eq!(closure.or_current(recorded), *recorded);
+    }
+    for recorded in [&current_assertions, &legacy_assertions] {
+        assert_eq!(digests.or_current(recorded), *recorded);
+    }
     assert_eq!(closure.clone().recorded_as(&legacy).sha256, legacy);
     let other = "0".repeat(64);
     assert_eq!(closure.clone().recorded_as(&other).sha256, current);
+    assert_eq!(closure.or_current(&other), current);
 
     // The old checksum still covers that file.
     ws.write("flows/sub/x.yaml", "appId: a\n---\n- back\n");
@@ -1151,9 +1155,9 @@ fn closures_from_before_rows_are_still_accepted() {
     assert_eq!(collect().legacy, None);
 }
 
-/// A variable called `assertVisible` was an assertion for readers of version 1, so that is what they have to find.
+/// A variable called `assertVisible` was an assertion before Déjà knew rows. That digest is accepted, not written.
 #[test]
-fn manifests_get_the_assertion_digest_of_version_1() {
+fn an_assertion_digest_from_before_rows_is_accepted() {
     let ws = TempDir::new("manifest-digest");
     ws.write(
         "flow.yaml",
@@ -1162,5 +1166,7 @@ fn manifests_get_the_assertion_digest_of_version_1() {
     let closure = collect_flow_closure(ws.path(), &ws.path().join("flow.yaml")).unwrap();
     let digests = AssertionDigests::of(&closure).unwrap();
     let v1 = "deja-assertions-v1\nflow.yaml||data|assertVisible|\"example\"\nflow.yaml|||assertVisible|\"Saved\"\n";
-    assert_eq!(digests.for_manifest(None), hex::encode(Sha256::digest(v1)));
+    assert!(digests.accepts(&hex::encode(Sha256::digest(v1))));
+    let current = "deja-assertions-v1\nflow.yaml|||assertVisible|\"Saved\"\n";
+    assert_eq!(digests.current(), hex::encode(Sha256::digest(current)));
 }

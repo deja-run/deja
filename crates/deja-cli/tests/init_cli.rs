@@ -804,3 +804,36 @@ fn fixed_words_of_the_report_are_never_masked() {
         assert!(!out.contains(&format!("com.{word}")), "{out}");
     }
 }
+
+/// A variable of a row that is called `runFlow` runs no file, so the hashes are only of the flow itself.
+#[test]
+fn the_manifest_gets_the_hashes_that_know_rows() {
+    let app = "com.acme.shop";
+    let header = "data:\n  - {runFlow: common/start.yaml, assertVisible: example}\n";
+    let project = Project::new(&[
+        ("Shop.xcodeproj/project.pbxproj", ""),
+        (
+            ".maestro/login.yaml",
+            &format!("appId: {app}\n{header}---\n- launchApp\n- assertVisible: Done\n"),
+        ),
+        (".maestro/common/start.yaml", &flow(app, "back")),
+    ]);
+    project.init(&[]);
+    let main = project.0.join(".maestro/login.yaml");
+    let closure = deja_core::collect_flow_closure(&project.0, &main).unwrap();
+    assert!(closure.legacy.is_some());
+    let manifest: Value = serde_json::from_str(&project.read("deja.walks.json")).unwrap();
+    let walk = manifest["walks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|walk| walk["flow"] == ".maestro/login.yaml")
+        .unwrap();
+    assert_eq!(walk["closureSha256"], closure.sha256);
+    assert_eq!(
+        walk["assertionsSha256"],
+        deja_core::assertions_sha256(&closure).unwrap()
+    );
+    let (code, out, err) = project.deja(&["manifest", "check"]);
+    assert_eq!(code, 0, "{out}{err}");
+}

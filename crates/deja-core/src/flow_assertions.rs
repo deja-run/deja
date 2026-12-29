@@ -611,14 +611,10 @@ impl AssertionDigests {
         Ok(Self { current, legacy })
     }
 
-    /// The digest for a manifest: `recorded` if it is accepted, or else the one that every reader of version 1
-    /// computes.
+    /// The digest for a new entry.
     #[must_use]
-    pub fn for_manifest(&self, recorded: Option<&str>) -> String {
-        match recorded {
-            Some(recorded) if self.accepts(recorded) => recorded.to_string(),
-            _ => self.legacy.as_ref().unwrap_or(&self.current).clone(),
-        }
+    pub fn current(&self) -> &str {
+        &self.current
     }
 
     /// Whether the assertions are still those of `recorded`.

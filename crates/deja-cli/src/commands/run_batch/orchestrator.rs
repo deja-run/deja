@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::records::{
     BatchGoalOutcomeRecord, annotate_goal_record, compute_batch_exit_code, derive_batch_outcome,
-    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record, unstable_flows,
+    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record, unstable_entries,
 };
 use super::worker::{SharedQueueState, WorkerShard, WorkerSharedContext, run_shard_worker};
 use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification, order_rank};
@@ -37,6 +37,7 @@ use crate::commands::exec_common::{
     write_internal_batch_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::quarantine::quarantine_key;
 use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::commands::store_files::distinct_open_stores;
@@ -47,7 +48,7 @@ use crate::exit_codes::{
     EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
     exit_code_for_store_error,
 };
-use crate::fs_safe::write_atomic_nofollow_excl;
+use crate::fs_safe::{WrittenFile, write_atomic_tracked};
 use crate::glob::compile_glob;
 use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
@@ -1159,13 +1160,20 @@ pub(super) async fn run_batch_inner(
     let mut final_records: Vec<BatchGoalOutcomeRecord> = Vec::with_capacity(total_goals);
     let unstable = suite
         .as_ref()
-        .map(|suite| unstable_flows(&suite.flows, &input_goals, &locked_results))
+        .map(|suite| {
+            unstable_entries(
+                &suite.quarantine_runs,
+                &suite.flows,
+                &input_goals,
+                &locked_results,
+            )
+        })
         .unwrap_or_default();
     for bg in &input_goals {
         if let Some(mut rec) = locked_results[bg.index].take() {
-            let is_unstable = suite
-                .as_ref()
-                .is_some_and(|suite| unstable.contains(suite.flows[bg.index].path.as_path()));
+            let is_unstable = suite.as_ref().is_some_and(|suite| {
+                unstable.contains(&quarantine_key(&suite.flows[bg.index].flow_name))
+            });
             annotate_goal_record(&mut rec, bg, is_unstable);
             final_records.push(rec);
         } else if cancelled {
@@ -1359,16 +1367,17 @@ pub(super) async fn run_batch_inner(
                 total_ms,
                 &redaction,
             )
-            .map(|sha256| {
+            .map(|(sha256, identity)| {
                 let root = &config.workspace_root;
                 let artifact = junit_artifact(root, path, sha256, &redaction);
                 batch_report.artifacts.push(artifact);
+                identity
             })
             .map_err(|err| format!("failed to write JUnit report: {err}"))
         }
         BatchOutput::Markdown(path) => {
             let text = render_markdown_summary(batch_report, &redaction);
-            write_atomic_nofollow_excl(path, text.as_bytes()).map_err(|err| {
+            write_atomic_tracked(path, text.as_bytes(), None).map_err(|err| {
                 let path = path.display();
                 format!("failed to write --markdown-summary {path}: {err}")
             })
@@ -1381,20 +1390,21 @@ pub(super) async fn run_batch_inner(
             .redact_batch_report(batch_report)
             .and_then(|json| serde_json::to_string_pretty(&json))
             .map_err(std::io::Error::from)
-            .and_then(|text| write_atomic_nofollow_excl(path, format!("{text}\n").as_bytes()))
+            .and_then(|text| write_atomic_tracked(path, format!("{text}\n").as_bytes(), None))
             .map_err(|err| {
                 let path = path.display();
                 format!("failed to write explicit --report {path}: {err}")
             }),
         BatchOutput::Html(path) => {
             let root = &config.workspace_root;
-            let written = write_batch_page(path, root, batch_report, &redaction);
-            let result = written.as_ref().map(drop).map_err(|err| {
-                let path = path.display();
-                format!("failed to write --html-report {path}: {err}")
-            });
-            page = written.ok().map(|page| (page, path.to_path_buf()));
-            result
+            page = None;
+            let (rendered, identity) = write_batch_page(path, root, batch_report, &redaction)
+                .map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write --html-report {path}: {err}")
+                })?;
+            page = Some((rendered, path.to_path_buf()));
+            Ok(identity)
         }
     };
     publish_outputs(&mut batch_report, requested, write, |report, msg| {
@@ -1490,22 +1500,22 @@ impl<'a> BatchOutput<'a> {
 fn publish_outputs<'a, S>(
     state: &mut S,
     mut outputs: Vec<BatchOutput<'a>>,
-    mut write: impl FnMut(&mut S, &BatchOutput<'a>) -> Result<(), String>,
+    mut write: impl FnMut(&mut S, &BatchOutput<'a>) -> Result<WrittenFile, String>,
     fail: impl Fn(&mut S, String),
 ) {
-    let mut published: BTreeSet<&Path> = BTreeSet::new();
+    let mut published: BTreeMap<&Path, WrittenFile> = BTreeMap::new();
     let mut next = 0;
     while let Some(output) = outputs.get(next) {
         let path = output.path();
         match write(state, output) {
-            Ok(()) => {
-                published.insert(path);
+            Ok(identity) => {
+                published.insert(path, identity);
                 next += 1;
             }
             Err(msg) => {
                 fail(state, msg);
-                if published.remove(path)
-                    && let Err(err) = withdraw_output(path)
+                if let Some(identity) = published.remove(path)
+                    && let Err(err) = withdraw_output(path, &identity)
                 {
                     let path = path.display();
                     fail(
@@ -1520,10 +1530,13 @@ fn publish_outputs<'a, S>(
     }
 }
 
-/// Removes a file that this run wrote. One that is gone, or is something else by now, is left alone.
-fn withdraw_output(path: &Path) -> std::io::Result<()> {
+/// Removes the file that this run wrote as `published`. If it is gone, or another one is there by now, for example
+/// from a run at the same time, nothing happens.
+fn withdraw_output(path: &Path, published: &WrittenFile) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => std::fs::remove_file(path),
+        Ok(meta) if meta.is_file() && WrittenFile::from_metadata(&meta) == *published => {
+            std::fs::remove_file(path)
+        }
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
@@ -1622,11 +1635,9 @@ mod output_tests {
                 if fails.contains(&writes) {
                     return Err(format!("write {writes}"));
                 }
-                std::fs::write(
-                    output.path(),
-                    if state.is_empty() { "passed" } else { "error" },
-                )
-                .map_err(|err| err.to_string())
+                let text = if state.is_empty() { "passed" } else { "error" };
+                write_atomic_tracked(output.path(), text.as_bytes(), None)
+                    .map_err(|err| err.to_string())
             };
             publish_outputs(&mut state, outputs, write, |state, msg| state.push(msg));
             let shown = [&junit, &markdown, &report, &html]
@@ -1650,6 +1661,45 @@ mod output_tests {
             (shown, errors),
             (["error", "", "error", ""].map(String::from), 2)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another run writes the same path before this one takes its file back.
+    #[test]
+    fn an_output_of_another_run_is_not_removed() {
+        let dir = std::env::temp_dir().join(format!("deja-replaced-{}", std::process::id()));
+        let path = dir.join("junit.xml");
+        let write = || write_atomic_tracked(&path, b"passed", None).unwrap();
+
+        let ours = write();
+        // Even one with the same content.
+        let theirs = write();
+        withdraw_output(&path, &ours).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"passed");
+        withdraw_output(&path, &theirs).unwrap();
+        assert!(!path.exists());
+        withdraw_output(&path, &theirs).unwrap();
+
+        // The same while the outputs are published.
+        let page = dir.join("report.html");
+        let outputs = vec![BatchOutput::Junit(&path), BatchOutput::Html(&page)];
+        let mut writes = 0;
+        let mut errors: Vec<String> = Vec::new();
+        publish_outputs(
+            &mut errors,
+            outputs,
+            |_, output| {
+                writes += 1;
+                if writes == 1 {
+                    return Ok(write_atomic_tracked(output.path(), b"ours", None).unwrap());
+                }
+                write_atomic_tracked(&path, b"theirs", None).unwrap();
+                Err("disk full".to_string())
+            },
+            |errors, msg| errors.push(msg),
+        );
+        assert_eq!(errors, ["disk full"; 2]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

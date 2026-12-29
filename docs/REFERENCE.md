@@ -269,7 +269,8 @@ case, with `#` comments, or is a JSON array. `quarantine` in `deja.config.json` 
 
 With [rows of data](#rows-of-data), each row has its own history: it is ordered and retried by its own runs, and counts its own passes. A quarantine
 entry names the flow and covers all of its rows, so the report suggests to remove it only once every row of the flow ran and has 5
-passes in a row. If a row has them but another one failed, or was left out by `--row` or `--shard`, its result has `otherRowsUnstable`.
+passes in a row. The same goes for flows whose paths differ only in case, since one entry covers them all. If a row or flow has 5 passes but another one of the entry
+failed, or was left out by tags, `--row` or `--shard`, its result has `otherRowsUnstable`.
 
 #### Rows of data
 

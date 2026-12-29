@@ -17728,14 +17728,27 @@ async fn a_manifest_from_before_rows_stays_valid() {
     write_suite_flow(&ws, "flows/sub.yaml", "", "never");
     let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
     let legacy = closure.legacy.as_ref().expect("another checksum").clone();
-    let digests = deja_core::AssertionDigests::of(&closure).unwrap();
+    let legacy_assertions = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(concat!(
+        "deja-assertions-v1\n",
+        "a.yaml||data|runFlow|params={}\n",
+        "sub.yaml|a.yaml||data|runFlow|params={}||assertVisible|\"Done\"\n",
+        "a.yaml||data|assertVisible|\"example\"\n",
+        "a.yaml|||assertVisible|\"Done\"\n",
+    )));
+    // What a reader that knows rows computes by itself.
+    let has_current_hashes = |manifest: &Value| {
+        let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
+        let assertions = deja_core::assertions_sha256(&closure).unwrap();
+        manifest["walks"][0]["closureSha256"] == closure.sha256
+            && manifest["walks"][0]["assertionsSha256"] == assertions
+    };
     let manifest = json!({
         "manifestVersion": 1,
         "hashVersion": 1,
         "walks": [{
             "goal": "goal a", "appId": TEST_APP_ID, "platform": "ios", "adapter": "maestro-ios/v1",
             "flow": "flows/a.yaml", "closureSha256": legacy.sha256,
-            "assertionsSha256": digests.for_manifest(None),
+            "assertionsSha256": legacy_assertions,
         }],
     });
     ws.write("deja.walks.json", &manifest.to_string());
@@ -17757,17 +17770,33 @@ async fn a_manifest_from_before_rows_stays_valid() {
     }
     assert_eq!(typed(&factory), ["typed"; 3]);
 
-    // A new entry gets the same hashes, for readers that know no rows.
+    // A real change is still noticed. An entry that gets a new closure hash gets both current ones.
+    assert!(!has_current_hashes(&saved()));
+    write_suite_flow(&ws, "flows/a.yaml", rows, "typed again");
+    let (code, _) = run_deja(&ws, &factory, &["deja", "run", "goal a"]).await;
+    assert_eq!(code, 6);
+    let argv = ["deja", "run", "goal a", "--verify"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(has_current_hashes(&saved()), "{}", saved());
+
+    // So does a new entry.
     fs::remove_file(ws.path.join("deja.walks.json")).unwrap();
     let argv = ["deja", "remember", "goal a", "--flow", "flows/a.yaml"];
     let (code, out) = run_deja(&ws, &factory, &argv).await;
     assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(saved()["walks"], manifest["walks"]);
-
-    // A real change is still noticed.
-    write_suite_flow(&ws, "flows/sub.yaml", "", "changed");
-    let (code, _) = run_deja(&ws, &factory, &["deja", "run", "goal a"]).await;
-    assert_eq!(code, 6);
+    let fresh = saved();
+    assert!(has_current_hashes(&fresh), "{fresh}");
+    for argv in [
+        &["deja", "manifest", "check"][..],
+        &["deja", "run", "goal a", "--verify"],
+        &["deja", "run", "goal a"],
+        &["deja", "gate", "--goals", "goals.txt"],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(saved(), fresh, "{argv:?}");
+    }
 }
 
 #[tokio::test]
