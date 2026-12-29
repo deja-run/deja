@@ -34,6 +34,9 @@ What is different with `remote`:
 - **The app must already be on the device.** `buildPath` is still the build that a walk belongs to, so `run` and `remember`
   need it and `test` does not. Déjà cannot see which build the runner has. Keeping the two the same is up to you.
 - `device` is optional and only a name in reports. One runner is one session, so several devices or shards are refused.
+  `deja run --devices <name>` keeps its results in a store of that name, as for local devices.
+- Web flows may only open `127.0.0.1`, `localhost` and `[::1]`, seen from the runner, as without `remote`. With
+  `allowRemoteUrl: true` or `--allow-remote-url`, they may open every `http` and `https` site. Déjà checks this before it asks the runner.
 - Reports and `deja gate` show the runtime as `remote-ios`, `remote-android` or `remote-web`. For Web, `deja gate` needs runs
   with the configured window size in their runtime, so it does not count remote ones.
 - The network flags (`--record-net`, `--replay-net`, `--net-fault`) are refused, and checkpoints are off.
@@ -88,6 +91,7 @@ color scheme and checkpoints have no request in v1, so Déjà treats them as mis
 ## `GET /hierarchy`
 
 Parameters: `appId`, `includeSystemUi` (`true` or `false`), `knownHash` (optional), and `css` (repeated, optional).
+Déjà always sends the first two.
 
 ```json
 {
@@ -110,6 +114,8 @@ Parameters: `appId`, `includeSystemUi` (`true` or `false`), `knownHash` (optiona
 }
 ```
 
+- `nodes` is always needed, also if it is empty, except with `"unchanged": true`. Without it, the answer is an error. The
+  same is true for `/waitForSelector`. In `/act`, it only counts as a `hierarchyError`, because the action has run.
 - `frame` and taps use the same units.
 - `truncated: true` means that elements are missing. Such a screen never proves that something is gone.
 - `hierarchyHash` is optional. If its value equals `knownHash`, the answer can be `"unchanged": true` without `nodes`.
@@ -158,7 +164,7 @@ The answer:
 { "ok": true, "elapsedMs": 85, "hierarchy": { "nodes": [] }, "hierarchyError": null }
 ```
 
-- `ok: false` means that the action did not work.
+- `ok: false` means that the action did not work. This is an error for every action, also for `shutdown`.
 - If the action worked but the screen could not be read, the answer is `ok: true` with a `hierarchyError`. Déjà then does not
   repeat the action.
 - `checkAppCrash` answers with `"crash": { "source": "crash-report", "reportFile?", "process?", "detail?" }`, or without

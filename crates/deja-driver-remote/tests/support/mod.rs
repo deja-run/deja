@@ -191,18 +191,26 @@ pub const CAPABILITIES: [&str; 8] = [
 ];
 
 pub fn health() -> Response {
+    health_of("ios")
+}
+
+pub fn health_of(platform: &str) -> Response {
     Response::json(
         200,
-        &json!({ "ok": true, "protocolVersion": VERSION, "platform": "ios" }),
+        &json!({ "ok": true, "protocolVersion": VERSION, "platform": platform }),
     )
 }
 
 pub fn capabilities(names: &[&str]) -> Response {
+    capabilities_of("ios", names)
+}
+
+pub fn capabilities_of(platform: &str, names: &[&str]) -> Response {
     Response::json(
         200,
         &json!({
             "protocolVersion": VERSION,
-            "platform": "ios",
+            "platform": platform,
             "capabilities": names,
             "sessionId": "session-1",
         }),
@@ -295,12 +303,19 @@ impl App {
 
 /// A runner that behaves, for an app that asks for a name and greets it.
 pub fn shop(capability_names: &'static [&'static str]) -> impl Fn(&Request) -> Response {
+    shop_on("ios", capability_names)
+}
+
+pub fn shop_on(
+    platform: &'static str,
+    capability_names: &'static [&'static str],
+) -> impl Fn(&Request) -> Response {
     let app = Mutex::new(App::default());
     move |request| {
         let mut app = app.lock().unwrap();
         match request.path.as_str() {
-            "/health" => health(),
-            "/capabilities" => capabilities(capability_names),
+            "/health" => health_of(platform),
+            "/capabilities" => capabilities_of(platform, capability_names),
             "/hierarchy" => Response::json(200, &app.tree()),
             "/screenshot" => Response::bytes("image/png", PNG.to_vec()),
             "/act" => {

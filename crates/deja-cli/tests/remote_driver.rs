@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use deja_cli::commands::exec_common::build_driver_context;
+use deja_cli::commands::run_batch::device_to_store_id;
 use deja_cli::config::{CommandCapability, LoadConfigOptions, load_config};
 use deja_cli::output::{CapturedOutput, OutputSink};
 use deja_cli::{CliDeps, run_cli_from_args};
 use serde_json::{Value, json};
-use support::{APP_ID, CAPABILITIES, MockRunner, Request, shop};
+use support::{APP_ID, CAPABILITIES, MockRunner, Request, shop, shop_on};
 use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "remote-token-123";
@@ -188,4 +189,120 @@ async fn doctor_checks_the_runner_instead_of_this_machine() {
     let (code, output) = workspace.run(&["doctor"]).await;
     assert_eq!(code, 1, "{output}");
     assert!(output.contains("cannot connect"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_web_flows_only_open_loopback_urls_unless_allowed() {
+    const APP_URL: &str = "http://127.0.0.1:4174/";
+    let runner = MockRunner::start(shop_on("web", &CAPABILITIES)).await;
+    let workspace = Workspace::new(
+        "web",
+        &runner,
+        &json!({ "platform": "web", "appId": APP_URL, "adapter": "maestro-web/v1", "browser": "chromium", "crashReportGraceMs": null }),
+    );
+    let flow = |step: &str| format!("appId: {APP_URL}\n---\n- launchApp\n- {step}\n");
+    let opened = || {
+        let names = runner.names();
+        names.iter().filter(|name| *name == "openLink").count()
+    };
+    for step in [
+        "openLink: https://example.com",
+        "openBrowser: https://example.com",
+    ] {
+        fs::write(workspace.0.join("flow.yaml"), flow(step)).unwrap();
+        let before = opened();
+        let (code, output) = workspace.run(&["test", "flow.yaml"]).await;
+        assert_ne!(code, 0, "{output}");
+        assert!(output.contains("--allow-remote-url"), "{output}");
+        assert_eq!(opened(), before, "{output}");
+        let (code, output) = workspace
+            .run(&["test", "flow.yaml", "--allow-remote-url"])
+            .await;
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(opened(), before + 1, "{output}");
+    }
+    fs::write(
+        workspace.0.join("flow.yaml"),
+        flow("openLink: http://localhost:4174/cart"),
+    )
+    .unwrap();
+    let (code, output) = workspace.run(&["test", "flow.yaml"]).await;
+    assert_eq!(code, 0, "{output}");
+}
+
+#[test]
+fn remote_and_local_web_drivers_open_the_same_urls() {
+    for url in [
+        "",
+        "http://127.0.0.1",
+        "HTTP://LOCALHOST:4174/a?b=https://example.com#c",
+        "https://[::1]:3000/",
+        "http://[::1]3000",
+        "http://[::1",
+        "http://[::1]:",
+        "http://[::2]:3000",
+        "http://[no]",
+        "http://127.0.0.2",
+        "http://127.0.0.1.evil.example",
+        "http://127.0.0.1@evil.example",
+        "http://127.0.0.1\\@evil.example",
+        "http://127.0.0.1?@evil.example",
+        "http://127.1",
+        "http://localhost.",
+        "http://localhost:",
+        "http://localhost:0",
+        "http://localhost:+80",
+        "http://localhost:065535",
+        "http://localhost:65536",
+        "http://localhost:80:80",
+        "http://localhost/a b",
+        "http://localhost/\n",
+        "http://",
+        "http:///path",
+        "http://:80",
+        "http:/localhost",
+        "https://example.com",
+        "https://example.com:8443/a",
+        "https://user:password@example.com",
+        "https://ex%61mple.com",
+        "https://exämple.com",
+        "ä",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "about:blank",
+        "ws://localhost",
+    ] {
+        for allow in [false, true] {
+            assert_eq!(
+                deja_driver_remote::validate_web_destination(url, allow).is_ok(),
+                deja_driver_web::validate_http_url(url, allow).is_ok(),
+                "{url:?}, allow: {allow}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_gives_a_remote_batch_its_own_store() {
+    let runner = MockRunner::start(shop(&CAPABILITIES)).await;
+    let workspace = Workspace::new("store", &runner, &json!({ "buildPath": "app.bin" }));
+    fs::write(workspace.0.join("app.bin"), "build 1").unwrap();
+    fs::write(workspace.0.join("goals.txt"), "log in\n").unwrap();
+    let store = device_to_store_id("Lab phone");
+    let remember = ["remember", "log in", "--flow", "flow.yaml"];
+    let batch = ["run", "--goals", "goals.txt", "--devices", "Lab phone"];
+
+    // The default store is another one.
+    let (code, output) = workspace.run(&remember).await;
+    assert_eq!(code, 0, "{output}");
+    let (code, output) = workspace.run(&batch).await;
+    assert_eq!(code, 3, "{output}");
+    assert!(output.contains("no remembered walk"), "{output}");
+
+    let (code, output) = workspace
+        .run(&[&remember[..], &["--store", &store]].concat())
+        .await;
+    assert_eq!(code, 0, "{output}");
+    let (code, output) = workspace.run(&batch).await;
+    assert_eq!(code, 0, "{output}");
 }

@@ -1,7 +1,7 @@
 //! Where the runner is, how to authenticate, and the limits of every request.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -114,6 +114,73 @@ pub fn validate_remote_url(raw: &str, allow_insecure_http: bool) -> Result<Url, 
     }
 }
 
+/// Checks the URL that a web flow opens, by the rules of `deja_driver_web::validate_http_url`. Driver
+/// crates do not depend on each other, so a test in `deja-cli` keeps the two the same.
+///
+/// The error does not repeat the URL, which can hold secrets.
+pub fn validate_web_destination(raw: &str, allow_remote_url: bool) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("URL must not be empty".to_string());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL must not contain control or whitespace characters".to_string());
+    }
+    let rest = ["http://", "https://"]
+        .into_iter()
+        .find_map(|scheme| {
+            let head = raw.get(..scheme.len())?;
+            head.eq_ignore_ascii_case(scheme)
+                .then(|| &raw[scheme.len()..])
+        })
+        .ok_or("only http:// or https:// URLs are permitted")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("URL is missing its host".to_string());
+    }
+    if authority.contains(['@', '\\']) {
+        return Err("URL must not contain userinfo `@` or a backslash before its path".to_string());
+    }
+
+    let (host, port, is_loopback, is_valid) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']').ok_or("unclosed IPv6 bracket in URL")?;
+        let port = match rest.strip_prefix(':') {
+            None if !rest.is_empty() => {
+                return Err("unexpected characters after the IPv6 host in URL".to_string());
+            }
+            port => port,
+        };
+        (host, port, host == "::1", host.parse::<Ipv6Addr>().is_ok())
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        let is_loopback = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+        let is_valid = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        (host, port, is_loopback, is_valid)
+    };
+    if !is_loopback && !allow_remote_url {
+        return Err(format!(
+            "host must be loopback (127.0.0.1, localhost, or [::1]); got {host:?}. To test a site that \
+             is not on this computer, pass --allow-remote-url or set `allowRemoteUrl: true` in \
+             deja.config.json"
+        ));
+    }
+    if !is_loopback && !is_valid {
+        return Err(format!("host {host:?} is not valid"));
+    }
+    let is_port = |port: &str| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+    };
+    if port.is_some_and(|port| !is_port(port)) {
+        return Err("URL has an invalid port (expected 1..=65535)".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn known_platform(name: &str) -> Option<&'static str> {
     ["ios", "android", "web"]
         .into_iter()
@@ -134,6 +201,8 @@ pub struct RemoteDriverConfig {
     pub max_json_bytes: usize,
     pub max_screenshot_bytes: usize,
     pub allow_insecure_http: bool,
+    /// Lets web flows open sites that are not on loopback.
+    pub allow_remote_url: bool,
 }
 
 impl RemoteDriverConfig {
@@ -148,6 +217,7 @@ impl RemoteDriverConfig {
             max_json_bytes: DEFAULT_MAX_JSON_BYTES,
             max_screenshot_bytes: DEFAULT_MAX_SCREENSHOT_BYTES,
             allow_insecure_http: false,
+            allow_remote_url: false,
         }
     }
 
@@ -166,6 +236,12 @@ impl RemoteDriverConfig {
     #[must_use]
     pub fn with_allow_insecure_http(mut self, allow: bool) -> Self {
         self.allow_insecure_http = allow;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_remote_url(mut self, allow: bool) -> Self {
+        self.allow_remote_url = allow;
         self
     }
 }

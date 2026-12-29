@@ -11,11 +11,13 @@ use deja_driver_remote::{
 };
 use deja_flow::{
     ActAction, ActPayload, CancellationToken, DriverCapability, DriverError, FlowExecutionConfig,
-    FlowExecutor, LaunchOptions, PlatformDriver, Selector, UiPoint, WaitSelectorRequest,
+    FlowExecutor, LaunchOptions, OpenLinkOptions, PlatformDriver, Selector, UiPoint,
+    WaitSelectorRequest,
 };
 use serde_json::json;
 use support::{
     APP_ID, CAPABILITIES, MockRunner, PNG, Request, Response, VERSION, capabilities, health, shop,
+    shop_on,
 };
 
 const TOKEN: &str = "s3cr3t/token+value==";
@@ -680,4 +682,137 @@ async fn a_sink_sees_every_observation() {
     );
     let viewport = driver.last_viewport(&cancel).await.unwrap().unwrap();
     assert_eq!(viewport.width, 390.0);
+}
+
+#[tokio::test]
+async fn web_flows_only_open_loopback_urls_unless_allowed() {
+    const LOCAL: &str = "http://127.0.0.1:4174/";
+    const OUTSIDE: &str = "https://example.com";
+    let cancel = CancellationToken::new();
+    let launch = LaunchOptions::default();
+    let link = OpenLinkOptions::default();
+    for allow in [false, true] {
+        let runner = MockRunner::start(shop_on("web", &CAPABILITIES)).await;
+        let config = RemoteDriverConfig::new(&runner.url, "web").with_allow_remote_url(allow);
+        let driver = RemoteDriver::new(config).unwrap();
+        for result in [
+            driver.launch_app(OUTSIDE, &launch, &cancel).await,
+            driver.open_link(Some(LOCAL), OUTSIDE, &link, &cancel).await,
+        ] {
+            match result {
+                Ok(()) => assert!(allow),
+                Err(DriverError::InvalidArgument(message)) => {
+                    assert!(
+                        !allow && message.contains("--allow-remote-url"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        if !allow {
+            assert!(runner.requests().is_empty());
+        }
+        // Never allowed, because it is no page.
+        let file = driver
+            .open_link(None, "file:///etc/passwd", &link, &cancel)
+            .await;
+        assert!(matches!(file, Err(DriverError::InvalidArgument(_))));
+
+        driver.launch_app(LOCAL, &launch, &cancel).await.unwrap();
+        driver
+            .open_link(None, "http://localhost:4174/cart", &link, &cancel)
+            .await
+            .unwrap();
+        let opened = runner.names().iter().filter(|n| *n == "openLink").count();
+        assert_eq!(opened, if allow { 2 } else { 1 });
+    }
+
+    // Links into apps are not web pages.
+    let runner = MockRunner::start(shop(&CAPABILITIES)).await;
+    driver(&runner)
+        .open_link(None, "shop://cart", &link, &cancel)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_hierarchy_without_nodes_is_an_error() {
+    let cancel = CancellationToken::new();
+    for screen in [
+        json!({}),
+        json!({ "nodes": null, "viewport": { "width": 390, "height": 844 } }),
+    ] {
+        let runner = runner(move |request| {
+            Response::json(
+                200,
+                &match request.path.as_str() {
+                    "/hierarchy" => screen.clone(),
+                    "/act" => json!({ "ok": true, "hierarchy": screen }),
+                    _ => json!({ "matched": true, "hierarchy": screen }),
+                },
+            )
+        })
+        .await;
+        let driver = driver(&runner);
+        let err = driver
+            .hierarchy(APP_ID, false, None, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+        assert!(err.to_string().contains("without `nodes`"), "{err}");
+        let gone = WaitSelectorRequest::not_visible(
+            APP_ID,
+            Selector::by_text("Save"),
+            Duration::from_secs(1),
+        );
+        assert!(driver.wait_for_selector(&gone, &cancel).await.is_err());
+        // The tap has run, so only its screen is missing.
+        let outcome = driver.act_and_observe(&tap(true), &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy.is_none());
+        assert!(outcome.hierarchy_error.is_some());
+    }
+
+    let same = runner(|_| Response::json(200, &json!({ "unchanged": true }))).await;
+    let hierarchy = driver(&same)
+        .hierarchy(APP_ID, false, Some("0123456789abcdef"), &cancel)
+        .await
+        .unwrap();
+    assert!(hierarchy.unchanged && hierarchy.nodes.is_empty());
+    let empty = runner(|_| Response::json(200, &json!({ "nodes": [] }))).await;
+    let hierarchy = driver(&empty)
+        .hierarchy(APP_ID, false, None, &cancel)
+        .await
+        .unwrap();
+    assert!(!hierarchy.unchanged && hierarchy.nodes.is_empty());
+}
+
+#[tokio::test]
+async fn css_lookups_send_every_documented_parameter() {
+    let runner = MockRunner::start(shop(&["accessibility_tree", "css_selectors"])).await;
+    driver(&runner)
+        .hierarchy_with_css(
+            APP_ID,
+            &["a".to_string(), "b".to_string()],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.requests().pop().unwrap().query,
+        "appId=com.example.shop&includeSystemUi=false&css=a&css=b"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_shutdown_is_reported() {
+    let runner = runner(|_| Response::json(200, &json!({ "ok": false }))).await;
+    let driver = driver(&runner);
+    driver
+        .ensure_session(&CancellationToken::new())
+        .await
+        .unwrap();
+    let err = driver.shutdown().await.unwrap_err();
+    assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
+    assert!(err.to_string().contains("action failed"), "{err}");
 }

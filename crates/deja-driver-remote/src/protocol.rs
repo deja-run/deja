@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use deja_flow::{
     ActAction, DriverCapabilities, DriverCapability, DriverCrashSignal, LaunchOptions, Selector,
-    UiHierarchy, UiNode, UiPoint, WaitSelectorRequest,
+    UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +267,52 @@ pub struct ActRequest {
     pub known_hash: Option<String>,
 }
 
+/// A [`UiHierarchy`] in an answer. It tells a screen without elements from an answer without `nodes`,
+/// which proves nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireHierarchy {
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub viewport: Option<UiSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<f64>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub hierarchy_hash: String,
+    #[serde(default)]
+    pub unchanged: bool,
+    /// Can only be missing if the screen is `unchanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<UiNode>>,
+}
+
+impl WireHierarchy {
+    /// `None` if the answer has no `nodes`, although it does not say `unchanged`.
+    #[must_use]
+    pub fn into_hierarchy(self) -> Option<UiHierarchy> {
+        let nodes = match self.nodes {
+            Some(nodes) => nodes,
+            None if self.unchanged => Vec::new(),
+            None => return None,
+        };
+        Some(UiHierarchy {
+            app_id: self.app_id,
+            state: self.state,
+            viewport: self.viewport,
+            density: self.density,
+            truncated: self.truncated,
+            hierarchy_hash: self.hierarchy_hash,
+            unchanged: self.unchanged,
+            nodes,
+        })
+    }
+}
+
 /// Answer of `POST /act`. An action that ran but whose screen could not be read is `ok` with a
 /// `hierarchy_error`, so that nobody repeats it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,7 +322,7 @@ pub struct ActResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hierarchy: Option<UiHierarchy>,
+    pub hierarchy: Option<WireHierarchy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy_error: Option<String>,
     /// Only for `checkAppCrash`: the crash that was found.
@@ -341,7 +387,7 @@ pub struct WaitForSelectorResponse {
     pub node: Option<UiNode>,
     /// Missing only if the screen could not be read at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hierarchy: Option<UiHierarchy>,
+    pub hierarchy: Option<WireHierarchy>,
 }
 
 /// `GET /screenshot` as JSON. The other form is the PNG itself, as `image/png`.

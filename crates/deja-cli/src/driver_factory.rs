@@ -462,7 +462,8 @@ fn remote_driver(
     let config = RemoteDriverConfig::new(&remote.url, platform)
         .with_token(remote.bearer_token.clone())
         .with_request_timeout(timeout)
-        .with_allow_insecure_http(remote.allow_insecure_http);
+        .with_allow_insecure_http(remote.allow_insecure_http)
+        .with_allow_remote_url(remote.allow_remote_url);
     RemoteDriver::new(config)
         .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))
 }

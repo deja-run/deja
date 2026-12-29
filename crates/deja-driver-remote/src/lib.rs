@@ -8,7 +8,7 @@ mod transport;
 
 pub use config::{
     DEFAULT_REQUEST_TIMEOUT, RedactedToken, RemoteConfigError, RemoteDriverConfig,
-    validate_remote_url,
+    validate_remote_url, validate_web_destination,
 };
 pub use driver::{ObservationSink, RemoteDriver, RemoteObservation};
 pub use protocol::PROTOCOL_VERSION;

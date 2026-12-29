@@ -20,11 +20,13 @@ use serde::de::DeserializeOwned;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{RemoteConfigError, RemoteDriverConfig, known_platform};
+use crate::config::{
+    RemoteConfigError, RemoteDriverConfig, known_platform, validate_web_destination,
+};
 use crate::protocol::{
     ActRequest, ActResponse, CapabilitiesResponse, HealthResponse, MediaFile, PROTOCOL_VERSION,
     RemoteAction, ScreenshotResponse, VersionProbe, WaitForSelectorRequest,
-    WaitForSelectorResponse, millis,
+    WaitForSelectorResponse, WireHierarchy, millis,
 };
 use crate::transport::{Answer, Call, Transport};
 
@@ -227,13 +229,18 @@ impl RemoteDriver {
         Ok(session)
     }
 
-    /// Records a screen, unless it claims to equal one that the request did not name.
+    /// Records a screen, unless it lacks its nodes or claims to equal one that the request did not name.
     fn accept_hierarchy(
         &self,
         operation: &'static str,
-        hierarchy: UiHierarchy,
+        hierarchy: WireHierarchy,
         sent_hash: bool,
     ) -> Result<UiHierarchy, DriverError> {
+        let Some(hierarchy) = hierarchy.into_hierarchy() else {
+            return Err(self
+                .transport
+                .broken(operation, "the runner sent a hierarchy without `nodes`"));
+        };
         if hierarchy.unchanged && !sent_hash {
             // Without nodes, it would look like an empty screen.
             return Err(self.transport.broken(
@@ -311,6 +318,35 @@ impl RemoteDriver {
         Ok(response)
     }
 
+    /// Refuses a web page that the flow may not open, before the runner hears of it.
+    fn check_destination(
+        &self,
+        app_id: Option<&str>,
+        action: &RemoteAction,
+    ) -> Result<(), DriverError> {
+        let url = match action {
+            RemoteAction::OpenLink { url, .. } => url,
+            RemoteAction::LaunchApp { .. } => app_id.unwrap_or_default(),
+            _ => return Ok(()),
+        };
+        if self.platform != "web" {
+            return Ok(());
+        }
+        validate_web_destination(url, self.config.allow_remote_url)
+            .map_err(DriverError::InvalidArgument)
+    }
+
+    /// The runner answered, but the action did not work.
+    fn require_ok(&self, operation: &str, response: &ActResponse) -> Result<(), DriverError> {
+        if response.ok {
+            return Ok(());
+        }
+        Err(self.transport.broken(
+            operation,
+            "the remote runner reports that the action failed",
+        ))
+    }
+
     /// Runs `action` alone, and fails unless the runner says that it worked.
     async fn act(
         &self,
@@ -318,6 +354,7 @@ impl RemoteDriver {
         action: RemoteAction,
         cancel: &CancellationToken,
     ) -> Result<ActResponse, DriverError> {
+        self.check_destination(app_id, &action)?;
         let operation = action.operation();
         self.require(&action.required_capabilities(), operation, cancel)
             .await?;
@@ -332,12 +369,7 @@ impl RemoteDriver {
         let response = self
             .send_act(&request, self.config.request_timeout, cancel)
             .await?;
-        if !response.ok {
-            return Err(self.transport.broken(
-                operation,
-                "the remote runner reports that the action failed",
-            ));
-        }
+        self.require_ok(operation, &response)?;
         Ok(response)
     }
 
@@ -611,7 +643,10 @@ impl PlatformDriver for RemoteDriver {
                 DriverCapability::CssSelectors,
             ];
             self.require(&needed, "hierarchy", cancel).await?;
-            let mut query = vec![("appId", app_id.to_string())];
+            let mut query = vec![
+                ("appId", app_id.to_string()),
+                ("includeSystemUi", false.to_string()),
+            ];
             query.extend(css.iter().map(|css| ("css", css.clone())));
             self.get_hierarchy(query, false, cancel).await
         })
@@ -791,9 +826,10 @@ impl PlatformDriver for RemoteDriver {
                 known_hash: None,
             };
             let timeout = self.config.request_timeout.min(SHUTDOWN_TIMEOUT);
-            self.send_act(&request, timeout, &CancellationToken::new())
-                .await
-                .map(drop)
+            let response = self
+                .send_act(&request, timeout, &CancellationToken::new())
+                .await?;
+            self.require_ok(request.action.operation(), &response)
         })
     }
 

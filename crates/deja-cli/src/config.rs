@@ -99,6 +99,8 @@ pub struct RemoteConfig {
     pub bearer_token: Option<RedactedToken>,
     pub timeout_ms: u64,
     pub allow_insecure_http: bool,
+    /// The `allowRemoteUrl` of the project, which is not a field of `remote`.
+    pub allow_remote_url: bool,
 }
 
 /// Loaded, validated Déjà configuration.
@@ -710,7 +712,7 @@ pub fn parse_config(
         }
     }
 
-    let remote = parse_remote(obj.get("remote"), opts)?;
+    let remote = parse_remote(obj.get("remote"), allow_remote_url, opts)?;
     // Hides the token in everything that a command prints or saves.
     if let Some(token) = remote.as_ref().and_then(|r| r.bearer_token.as_ref())
         && seen_forbidden.insert(token.expose().to_string())
@@ -1024,6 +1026,7 @@ pub(crate) fn is_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
 /// place.
 fn parse_remote(
     raw: Option<&Value>,
+    allow_remote_url: bool,
     opts: &LoadConfigOptions<'_>,
 ) -> Result<Option<RemoteConfig>, ConfigError> {
     let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
@@ -1105,6 +1108,7 @@ fn parse_remote(
         bearer_token,
         timeout_ms,
         allow_insecure_http,
+        allow_remote_url,
     }))
 }
 

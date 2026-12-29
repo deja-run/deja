@@ -1403,24 +1403,21 @@ fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<Shar
         }]);
     }
 
-    if config.remote.is_some() {
-        let devices = resolve_remote_devices(&args.devices, None)?;
-        return Ok(devices
-            .into_iter()
-            .map(|device| ShardSpec {
-                device,
-                store_id: args.store.clone(),
-            })
-            .collect());
-    }
-
+    // The device of a remote runner is only a name, so it has no format to check.
+    let remote_devices = match &config.remote {
+        Some(_) => Some(resolve_remote_devices(&args.devices, None)?),
+        None => None,
+    };
+    let is_remote = remote_devices.is_some();
     let mut specs = Vec::with_capacity(args.devices.len());
     let mut seen_devices: HashSet<String> = HashSet::new();
     let mut seen_store_ids: HashSet<String> = HashSet::new();
 
-    for raw in &args.devices {
+    for raw in remote_devices.as_ref().unwrap_or(&args.devices) {
         let trimmed = raw.trim();
-        let canonical_device = if config.platform == "ios" {
+        let canonical_device = if is_remote {
+            trimmed.to_string()
+        } else if config.platform == "ios" {
             validate_udid(trimmed).map_err(|err| match err {
                 IosDriverError::PhysicalDevice(message) => message,
                 err => format!("iOS `--devices` entry must be an explicit simulator UDID (got {trimmed:?}): {err}"),
