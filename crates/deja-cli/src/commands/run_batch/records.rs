@@ -1,13 +1,14 @@
 //! What is kept of each goal, and the outcome of the whole batch.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use deja_core::FailureCategory;
 use deja_flow::{BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus};
 
-use super::BatchGoal;
 use super::worker::WorkerSharedContext;
+use super::{BatchGoal, SuiteBatchFlow};
 use crate::commands::exec_common::{ExecutedAttempt, write_internal_reports};
 use crate::exit_codes::{
     EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_FLAKY, EXIT_INVALID_MEMORY, EXIT_MANIFEST_DRIFT,
@@ -15,8 +16,8 @@ use crate::exit_codes::{
     exit_code_for_outcome,
 };
 use crate::output::{
-    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire,
-    failure_checkpoint_detail, outcome_wire_name, quarantine_hint,
+    BatchGoalResult, CliRunReport, PASSES_TO_LEAVE_QUARANTINE, RedactionContext,
+    failure_category_wire, failure_checkpoint_detail, outcome_wire_name, quarantine_hint,
 };
 
 /// Why `--smart-retry` did not retry a flow.
@@ -110,10 +111,10 @@ pub(super) fn derive_batch_outcome(
     }
 }
 
-/// Whether a failed attempt says something about the flow or the app. It does not if the flow never got
-/// to a step, for example because the driver had no session, or if the runner or the device failed.
+/// Whether a failed attempt says something about the flow or the app. It does not if the flow never
+/// began, for example because the driver had no session, or if the runner or the device failed.
 pub(super) fn failed_in_flow(attempt: &ExecutedAttempt) -> bool {
-    !attempt.timing.steps.is_empty()
+    attempt.flow_started
         && attempt
             .failure
             .as_ref()
@@ -128,8 +129,44 @@ pub(super) fn is_quarantined_failure(rec: &BatchGoalOutcomeRecord) -> bool {
         && matches!(rec.result.exit_code, EXIT_FAILURE | EXIT_FLAKY)
 }
 
-/// Adds what earlier runs mean for this result, and labels its JUnit case.
-pub(super) fn annotate_goal_record(rec: &mut BatchGoalOutcomeRecord, bg: &BatchGoal) {
+/// Of a quarantined goal that passed: passed runs in a row, this one included.
+fn consecutive_passes(rec: &BatchGoalOutcomeRecord, bg: &BatchGoal) -> Option<usize> {
+    (bg.quarantined && rec.result.outcome == "passed").then_some(bg.earlier_passes + 1)
+}
+
+/// The quarantined flows that have to stay in the quarantine, since an entry covers every row of a flow. A row
+/// that did not run, also because of `--row` or `--shard`, is not known to be stable.
+pub(super) fn unstable_flows<'a>(
+    flows: &'a [SuiteBatchFlow],
+    goals: &[BatchGoal],
+    results: &[Option<BatchGoalOutcomeRecord>],
+) -> BTreeSet<&'a Path> {
+    let mut unproven: BTreeMap<&Path, usize> = flows
+        .iter()
+        .filter(|flow| flow.quarantined)
+        .map(|flow| (flow.path.as_path(), flow.flow_rows))
+        .collect();
+    for bg in goals {
+        let is_stable = results[bg.index]
+            .as_ref()
+            .and_then(|rec| consecutive_passes(rec, bg))
+            .is_some_and(|passes| passes >= PASSES_TO_LEAVE_QUARANTINE);
+        if is_stable && let Some(left) = unproven.get_mut(flows[bg.index].path.as_path()) {
+            *left = left.saturating_sub(1);
+        }
+    }
+    unproven.retain(|_, left| *left > 0);
+    unproven.into_keys().collect()
+}
+
+/// Adds what earlier runs mean for this result, and labels its JUnit case. `is_unstable` is whether the flow is one
+/// of [`unstable_flows`].
+pub(super) fn annotate_goal_record(
+    rec: &mut BatchGoalOutcomeRecord,
+    bg: &BatchGoal,
+    is_unstable: bool,
+) {
+    let passes = consecutive_passes(rec, bg);
     let result = &mut rec.result;
     let failed_at_first = result
         .report
@@ -139,9 +176,9 @@ pub(super) fn annotate_goal_record(rec: &mut BatchGoalOutcomeRecord, bg: &BatchG
     if bg.never_passed && failed_at_first && !result.passed {
         result.retry_skipped = Some(NEVER_PASSED.to_string());
     }
-    if bg.quarantined && result.outcome == "passed" {
-        result.consecutive_passes = Some(bg.earlier_passes + 1);
-    }
+    result.consecutive_passes = passes;
+    result.other_rows_unstable =
+        is_unstable && passes.is_some_and(|passes| passes >= PASSES_TO_LEAVE_QUARANTINE);
     let mut property = |name: &str, value: String| {
         let property = (name.to_string(), value);
         rec.junit_case.properties.push(property);
@@ -270,6 +307,7 @@ pub(super) fn make_report_goal_record(
             checkpoint,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case,
@@ -308,6 +346,7 @@ pub(super) fn make_cancelled_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {
@@ -352,6 +391,7 @@ pub(super) fn make_skipped_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {
@@ -402,6 +442,7 @@ pub(super) fn make_error_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {

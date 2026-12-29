@@ -650,6 +650,13 @@ pub struct FlowExecutionOutcome {
     /// crash-report grace window.
     #[serde(default)]
     pub crash_probe_completed: bool,
+    /// Whether an `onFlowFailure` step ran. A crash that is found after that says nothing about the failure, so
+    /// callers must not look for one, also if [`Self::crash_probe_completed`] is `false`.
+    #[serde(skip)]
+    pub failure_hooks_ran: bool,
+    /// Whether the driver had a session and the flow began, also if it failed before its first step ended.
+    #[serde(skip)]
+    pub flow_started: bool,
     /// Optional scrubbed, bounded final visible context captured on passing flows when
     /// [`FlowExecutionConfig::capture_final_visible_context`] is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,6 +804,8 @@ struct RuntimeState {
     step_counter: usize,
     assertions_executed: u64,
     timing: RunTimingBreakdown,
+    failure_hooks_ran: bool,
+    flow_started: bool,
     call_stack: Vec<PathBuf>,
     last_hierarchy: Option<UiHierarchy>,
     last_hierarchy_is_fresh: bool,
@@ -1263,6 +1272,8 @@ impl FlowExecutor {
             step_counter: 0,
             assertions_executed: 0,
             timing: RunTimingBreakdown::default(),
+            failure_hooks_ran: false,
+            flow_started: false,
             call_stack: root_file.into_iter().collect(),
             last_hierarchy: None,
             last_hierarchy_is_fresh: false,
@@ -1306,6 +1317,7 @@ impl FlowExecutor {
         };
         let result = match session {
             Ok(()) => {
+                state.flow_started = true;
                 self.execute_root_flow(driver, parsed, &flow_dir, &mut state, &child_cancel)
                     .await
             }
@@ -1424,6 +1436,8 @@ impl FlowExecutor {
                     screenshots: state.screenshots,
                     script_logs: state.script_logs,
                     crash_probe_completed: false,
+                    failure_hooks_ran: state.failure_hooks_ran,
+                    flow_started: state.flow_started,
                     checkpoint: None,
                     final_visible_context,
                     last_hierarchy: None,
@@ -1466,6 +1480,8 @@ impl FlowExecutor {
                     screenshots: state.screenshots,
                     script_logs: state.script_logs,
                     crash_probe_completed: false,
+                    failure_hooks_ran: state.failure_hooks_ran,
+                    flow_started: state.flow_started,
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy: state.last_hierarchy,
@@ -1540,6 +1556,8 @@ impl FlowExecutor {
                     screenshots: state.screenshots,
                     script_logs: state.script_logs,
                     crash_probe_completed,
+                    failure_hooks_ran: state.failure_hooks_ran,
+                    flow_started: state.flow_started,
                     checkpoint: None,
                     final_visible_context: None,
                     last_hierarchy,
@@ -1669,6 +1687,8 @@ impl FlowExecutor {
             screenshots: Vec::new(),
             script_logs: Vec::new(),
             crash_probe_completed: false,
+            failure_hooks_ran: false,
+            flow_started: false,
             checkpoint: None,
             final_visible_context: None,
             last_hierarchy: None,
@@ -1982,6 +2002,7 @@ impl FlowExecutor {
             }
 
             info!(steps = hook.steps.len(), "running onFlowFailure steps");
+            state.failure_hooks_ran = true;
             let app_id = state.app_id.clone();
             let mismatch = state.visual_mismatch.take();
             // A flow that the hook runs can fail too, and keep its own evidence.

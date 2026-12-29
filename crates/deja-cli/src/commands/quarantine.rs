@@ -29,7 +29,12 @@ fn parse_quarantine(text: &str) -> Result<Vec<String>, String> {
     if text.trim_start().starts_with(['[', '{']) {
         let value: Value =
             serde_json::from_str(text).map_err(|err| format!("invalid JSON: {err}"))?;
-        return parse_flow_list(&value);
+        // Like a line: spaces around a path are no part of it, but those inside are.
+        let entries = parse_flow_list(&value)?;
+        return Ok(entries
+            .iter()
+            .map(|entry| entry.trim().to_string())
+            .collect());
     }
     text.lines()
         .map(|line| without_comment(line).trim())
@@ -75,6 +80,10 @@ mod tests {
         assert_eq!(
             parse_quarantine(" [\"a # b.yaml\", \"c.yaml\"]").unwrap(),
             ["a # b.yaml", "c.yaml"]
+        );
+        assert_eq!(
+            parse_quarantine(r#"["  ./suite/a.yaml  ", " a b.yaml", "a  b.yaml "]"#).unwrap(),
+            ["./suite/a.yaml", "a b.yaml", "a  b.yaml"]
         );
         for empty in ["", "# nothing\n", "[]"] {
             assert!(parse_quarantine(empty).unwrap().is_empty(), "{empty:?}");

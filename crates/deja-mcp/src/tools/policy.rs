@@ -49,7 +49,7 @@ pub(super) fn verify_unchanged_closure(
     let live = collect_flow_closure(workspace_root, flow_abs_path)
         .map_err(|err| format!("flow closure became unreadable during execution: {err}"))?;
     verify_closure_files_nofollow(workspace_root, &live)?;
-    if live.sha256 != expected_closure_sha256 {
+    if !live.accepts(expected_closure_sha256) {
         return Err(format!(
             "the flow or a file it runs changed during execution (started with {}, now {})",
             expected_closure_sha256, live.sha256

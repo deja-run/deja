@@ -89,7 +89,7 @@ pub fn apply_heal(
         source,
     })?;
     let live = collect_flow_closure(&root, Path::new(&flow.flow_path)).map_err(StoreError::Core)?;
-    if live.sha256 != patch.original_closure_sha256 {
+    if !live.accepts(&patch.original_closure_sha256) {
         return Err(ApplyError::FlowChanged);
     }
 

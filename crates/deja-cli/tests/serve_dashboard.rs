@@ -196,7 +196,11 @@ fn a_trace_can_be_inspected_scrubbed_and_compared_with_its_requests() {
     // The smallest element at the place, although the window is there as well.
     page.run("all(view()).find((e) => e.className === 'screen').click({ clientX: 20, clientY: 30 }); null");
     let text = page.text();
-    assert!(text.contains("unique label"), "{text}");
+    assert!(
+        text.contains("only match among the recorded labels and values"),
+        "{text}"
+    );
+    assert!(!text.contains("unique"), "{text}");
     let yaml = "- tapOn:\n    text: \"Pay: now\"\n";
     assert!(text.contains(yaml), "{text}");
     page.click("Copy");

@@ -70,9 +70,11 @@ const DejaInspector = (() => {
     return steps;
   };
   const matchText = (snippet, tree) => {
-    const kind = snippet.key === "id" ? "id" : "label";
-    if (snippet.matches > 1) return `matches ${snippet.matches} nodes — add ${kind === "id" ? "index" : "index/id"}`;
-    return tree.truncated ? `unique ${kind} in the recorded part` : `unique ${kind}`;
+    const isId = snippet.key === "id";
+    if (snippet.matches > 1) return `matches ${snippet.matches} nodes — add ${isId ? "index" : "index/id"}`;
+    // A flow also looks at titles and placeholders, which a trace only has in place of a missing label.
+    const unique = isId ? "unique id" : "only match among the recorded labels and values";
+    return tree.truncated ? `${unique} in the recorded part` : unique;
   };
   /** What to paste into a flow for the element at `at`. */
   const snippetBox = (tree, at, snippets) => {

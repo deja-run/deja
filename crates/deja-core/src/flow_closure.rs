@@ -13,7 +13,9 @@ use unicode_normalization::UnicodeNormalization;
 use crate::canonical_json::cmp_utf16;
 use crate::contracts::StoredFlowFile;
 use crate::error::CoreError;
-use crate::flow_references::{FlowReferenceCommand, FlowReferenceKind, find_flow_references};
+use crate::flow_references::{
+    FlowReferenceCommand, FlowReferenceKind, Rows, find_flow_references, find_references,
+};
 
 /// Maximum number of files in one flow closure (including the main flow).
 pub const MAX_FILES: usize = 64;
@@ -51,6 +53,42 @@ pub struct FlowClosure {
     pub files: Vec<ClosureFile>,
     /// Closure checksum over every sorted `path` and file `sha256`.
     pub sha256: String,
+    /// The closure from before Déjà knew `data` and `matrix`, if it is another one: a variable that was called
+    /// `runFlow` named a file. For checksums only, since a flow does not run such a file.
+    pub legacy: Option<Box<FlowClosure>>,
+}
+
+impl FlowClosure {
+    /// Whether `recorded` is a version-1 `closureSha256` of these files.
+    #[must_use]
+    pub fn accepts(&self, recorded: &str) -> bool {
+        self.sha256 == recorded
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.sha256 == recorded)
+    }
+
+    /// Takes over `recorded` as the checksum if it is accepted, so that everything that comes from this
+    /// closure agrees with the entry that has it.
+    #[must_use]
+    pub fn recorded_as(mut self, recorded: &str) -> Self {
+        if self.accepts(recorded) {
+            self.sha256 = recorded.to_string();
+        }
+        self
+    }
+
+    /// The `closureSha256` for a manifest: `recorded` if it is accepted, or else the one that every reader of
+    /// version 1 computes.
+    #[must_use]
+    pub fn manifest_sha256(&self, recorded: Option<&str>) -> String {
+        match (recorded, &self.legacy) {
+            (Some(recorded), _) if self.accepts(recorded) => recorded.to_string(),
+            (_, Some(legacy)) => legacy.sha256.clone(),
+            (_, None) => self.sha256.clone(),
+        }
+    }
 }
 
 /// Planned `.deja/flows` write layout for a collected closure.
@@ -309,6 +347,9 @@ struct ClosureCollector {
     found_order: Vec<PathBuf>,
     edges: HashMap<PathBuf, Vec<PathBuf>>,
     media_bytes: usize,
+    rows: Rows,
+    /// Whether the header of a flow has `data` or `matrix`.
+    has_rows: bool,
 }
 
 impl ClosureCollector {
@@ -416,8 +457,11 @@ impl ClosureCollector {
         }
 
         let utf8 = String::from_utf8_lossy(&self.found[&path].0).into_owned();
-        let references = match find_flow_references(&utf8) {
-            Ok(refs) => refs,
+        let references = match find_references(&utf8, self.rows) {
+            Ok((refs, has_rows)) => {
+                self.has_rows |= has_rows;
+                refs
+            }
             Err(err @ (CoreError::FlowReference(_) | CoreError::FlowFileCommand(_))) => {
                 return Err(CoreError::FlowClosure(format!(
                     "{}: {err}",
@@ -524,6 +568,20 @@ impl ClosureCollector {
 /// `assertScreenshot`),
 /// enforcing lexical and canonical workspace confinement, secret/hidden path checks, and size/count caps.
 pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, CoreError> {
+    let (mut closure, has_rows) = collect_closure(root, main, Rows::Skipped)?;
+    if has_rows {
+        // Where this fails, there never was such a closure.
+        closure.legacy = collect_closure(root, main, Rows::Legacy)
+            .ok()
+            .map(|(legacy, _)| legacy)
+            .filter(|legacy| legacy.sha256 != closure.sha256)
+            .map(Box::new);
+    }
+    Ok(closure)
+}
+
+/// The closure, and whether the header of a flow in it has rows.
+fn collect_closure(root: &Path, main: &Path, rows: Rows) -> Result<(FlowClosure, bool), CoreError> {
     let canonical_root = fs::canonicalize(root)?;
     let initial_main = if main.is_relative() {
         lexical_normalize(&canonical_root.join(main))
@@ -553,6 +611,8 @@ pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, Cor
         found_order: Vec::new(),
         edges: HashMap::new(),
         media_bytes: 0,
+        rows,
+        has_rows: false,
     };
 
     let mut stack = Vec::new();
@@ -583,11 +643,13 @@ pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, Cor
     files.sort_by(|left, right| cmp_utf16(&left.path, &right.path));
 
     let sha256 = closure_sha256_of(&files);
-    Ok(FlowClosure {
+    let closure = FlowClosure {
         main: posix_relative(&base, &initial_main),
         files,
         sha256,
-    })
+        legacy: None,
+    };
+    Ok((closure, collector.has_rows))
 }
 
 /// Plan the `.deja/flows` storage layout for a collected closure.

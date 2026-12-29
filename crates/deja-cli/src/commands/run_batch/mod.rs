@@ -222,6 +222,8 @@ pub(crate) struct SuiteBatchFlow {
     pub(crate) quarantined: bool,
     /// The variables of the row. Empty for a flow without data.
     pub(crate) row_env: DataRow,
+    /// How many rows the flow has, also those that `--row` or `--shard` leave out. 1 without data.
+    pub(crate) flow_rows: usize,
     /// The `data` or `matrix` of the flow when the suite was planned.
     pub(crate) inline_data: Option<FlowData>,
 }

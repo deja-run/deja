@@ -9,8 +9,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use deja_core::{
-    ClosureFile, CoreError, FlowClosure, FlowReferenceKind, ManifestWalk, WalkManifest,
-    assertions_sha256, collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
+    AssertionDigests, ClosureFile, CoreError, FlowClosure, FlowReferenceKind, ManifestWalk,
+    WalkManifest, collect_flow_closure, empty_walk_manifest, is_key_like_name, normalize_goal,
     parse_walk_manifest, serialize_walk_manifest,
 };
 use deja_driver_android::validate_package_id;
@@ -681,6 +681,7 @@ fn inspect_closures(
                         source: String::new(),
                     }],
                     sha256: String::new(),
+                    legacy: None,
                 }
             }
         };
@@ -1052,9 +1053,10 @@ fn build_manifest(
                 adapter: adapter(platform),
                 browser: (platform == Platform::Web).then(|| "chromium".to_string()),
                 flow: flow.rel.clone(),
-                closure_sha256: closure.sha256.clone(),
-                assertions_sha256: assertions_sha256(&closure)
-                    .map_err(|err| issue("invalid-flow", err.to_string()))?,
+                closure_sha256: closure.manifest_sha256(None),
+                assertions_sha256: AssertionDigests::of(&closure)
+                    .map_err(|err| issue("invalid-flow", err.to_string()))?
+                    .for_manifest(None),
                 owner_rules: None,
                 profile: None,
             };

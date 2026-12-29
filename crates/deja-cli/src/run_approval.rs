@@ -74,9 +74,12 @@ impl RunApproval {
         self.check_config(config)?;
         let main = closure.files.iter().find(|file| file.path == closure.main);
         let main = main.map_or("", |file| file.source.as_str());
-        let is_approved = self
-            .suites_like(config)
-            .any(|suite| suite.flows.get(main) == Some(&closure.sha256));
+        let is_approved = self.suites_like(config).any(|suite| {
+            suite
+                .flows
+                .get(main)
+                .is_some_and(|sha| closure.accepts(sha))
+        });
         if is_approved {
             Ok(())
         } else {

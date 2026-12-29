@@ -13,9 +13,11 @@
 # acquire  Prints the path of the worktree, and nothing else, on stdout. A new branch starts at --base
 #          (default origin/main). A branch that already exists locally is checked out as it is. A free
 #          slot is skipped if it has unsaved work, or if this script did not make it.
-# release  Refuses to drop uncommitted work, or commits that are on no branch, without --force.
+# release  Refuses to drop uncommitted work, or commits that are on no branch, without --force. Even then it
+#          refuses if there is another git repository, bare or not, in the slot outside of target/.
 # prune    Frees leases that are older than DEJA_WT_STALE_HOURS (default 24), whose owner process is gone
-#          and whose worktree is clean. --all also deletes the free slots with their target/ directories.
+#          and whose worktree is clean. --all also deletes the free slots with their target/ directories, but
+#          not one that has other ignored files, such as .env.local.
 #
 # The owner is the shell that calls acquire, also from cd "$(scripts/wt-pool.sh acquire ...)". If that
 # shell ends before the task does, name a process that lives longer with --owner-pid or
@@ -30,10 +32,11 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 SELF="$(CDPATH="" cd -- "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 CLAIMED="" # lock directory to give back if the script stops early
 TEST_DIR=""
+FOUND="" # result of nested_repository and ignored_file
 
 # Without the slot lock (descriptor 9), so that no process that git leaves behind can hold it.
 git() { command git "$@" 9>&-; }
-say() { echo "wt-pool: $*" >&2; }
+say() { printf 'wt-pool: %s\n' "$*" >&2; }
 die() { say "$*"; exit 1; }
 usage() { sed -n '2,/^set -/p' "$SELF" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
@@ -153,8 +156,9 @@ calling_shell() {
   while true; do
     up="$(ps -o ppid= -p "$pid" 2>/dev/null)" || return 1
     up="${up//[[:space:]]/}"
+    # In a container the caller can be process 1, whose parent is 0. That is no process, so never go there.
+    if [[ "$up" == 0 || "$up" == 1 ]]; then break; fi
     is_pid "$up" || return 1
-    if ((up == 1)); then break; fi
     args="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || return 1
     up_args="$(ps -ww -o args= -p "$up" 2>/dev/null)" || return 1
     if [[ "$args" != "$up_args" ]]; then break; fi
@@ -292,6 +296,11 @@ cmd_release() {
     reason="$(unsaved_work "$slot")"
     if [[ -n "$reason" ]]; then
       ((force)) || die "$target has $reason (use --force to drop them)"
+      # git clean leaves a nested repository alone only if it has a .git, and would delete a bare one.
+      nested_repository "$slot" target || die "cannot read all of $target; nothing was dropped"
+      if [[ -n "$FOUND" ]]; then
+        die "$target has a git repository in $FOUND; move or delete it first, nothing was dropped"
+      fi
       discard_work "$slot"
       reason="$(unsaved_work "$slot")"
       if [[ -n "$reason" ]]; then say "$target still has $reason, so acquire will skip it"; fi
@@ -346,26 +355,49 @@ lease_in_use() {
   fi
 }
 
-# Prints the first git repository, bare or not, inside the slot. Fails if a directory cannot be read.
+# Sets FOUND to the first git repository, bare or not, inside the slot, or to nothing. Leaves out the directory
+# "skip" of the slot, if there is one. Fails if a directory cannot be read.
+# FOUND is no output, because $(...) would cut newlines off the end of a path, and so could miss one.
 nested_repository() {
-  local slot="$1" found entry dir
-  found="$(find "$slot" -mindepth 2 \( -name .git -o -name HEAD \) -print)" || return 1
-  while IFS= read -r entry; do
-    dir="$(dirname "$entry")"
-    if [[ "$entry" == */.git ]] || [[ -n "$entry" && -d "$dir/objects" && -d "$dir/refs" ]]; then
-      echo "${dir#"$slot"/}"
+  local slot="$1" skip="${2:-}" entry dir complete=0
+  FOUND=""
+  # The empty entry at the end says that find could read everything.
+  while IFS= read -r -d '' entry; do
+    if [[ -z "$entry" ]]; then complete=1; break; fi
+    if [[ -n "$skip" && "$entry" == "$slot/$skip/"* ]]; then continue; fi
+    dir="${entry%/*}"
+    if [[ "$entry" == */.git ]] || [[ -d "$dir/objects" && -d "$dir/refs" ]]; then
+      FOUND="${dir#"$slot"/}"
       return
     fi
-  done <<<"$found"
+  done < <(find "$slot" -mindepth 2 \( -name .git -o -name HEAD \) -print0 9>&- && printf '\0')
+  ((complete))
+}
+
+# Sets FOUND to the first ignored file or directory of the slot outside of target/, or to nothing. Fails if git
+# does.
+ignored_file() {
+  local slot="$1" entry complete=0
+  FOUND=""
+  while IFS= read -r -d '' entry; do
+    if [[ -z "$entry" ]]; then complete=1; break; fi
+    if [[ "$entry" == '!! '* && "$entry" != '!! target/'* ]]; then
+      FOUND="${entry#'!! '}"
+      return
+    fi
+  done < <(git -C "$slot" status --ignored=matching --porcelain -z --untracked-files=normal && printf '\0')
+  ((complete))
 }
 
 # Deletes a slot that has no unsaved work, with its target/. Fails, and says why, if it has to stay.
 # Git would delete ignored files without a question, so repositories anywhere in the slot count.
 delete_slot() {
-  local slot="$1" name nested
+  local slot="$1" name
   name="$(basename "$slot")"
-  nested="$(nested_repository "$slot")" || { say "keeping $name: cannot read all of it"; return 1; }
-  if [[ -n "$nested" ]]; then say "keeping $name: $nested is a git repository"; return 1; fi
+  nested_repository "$slot" || { say "keeping $name: cannot read all of it"; return 1; }
+  if [[ -n "$FOUND" ]]; then say "keeping $name: $FOUND is a git repository"; return 1; fi
+  ignored_file "$slot" || { say "keeping $name: git cannot list its ignored files"; return 1; }
+  if [[ -n "$FOUND" ]]; then say "keeping $name: $FOUND is ignored by git, so it is saved nowhere else"; return 1; fi
   # Git refuses to remove a worktree with untracked files, and target/ is one if no rule ignores it.
   if [[ -d "$slot/target" && ! -L "$slot/target" ]] \
     && [[ "$(git -C "$slot" status --porcelain --untracked-files=normal -- target)" == "?? target/" ]]; then
@@ -570,11 +602,31 @@ precious" ]
   git -C "$first/nested" add file
   git -C "$first/nested" commit --quiet -m nested
   echo dropped >"$first/untracked"
+  log="$TEST_DIR/nested.err"
+  check "release --force refuses a nested repository" refuses "$tool" release pool-1 --force
+  check "it keeps the files of a nested repository" [ "$(cat "$first/nested/file")" = kept ]
+  check "it drops nothing" [ -e "$first/untracked" -a -d "$pool/.pool-1.lock" ]
+  rm -rf "$first/nested"
+  git clone --quiet --bare "$clone" "$first/a/bare" 2>/dev/null
+  "$tool" release pool-1 --force 2>"$log" && die "self-test failed: release --force refuses a nested bare repository"
+  check "release --force says why" grep -q "pool-1 has a git repository in a/bare;" "$log"
+  check "release --force keeps a nested bare repository" [ "$(git -C "$first/a/bare" rev-parse main)" = "$head" ]
+  rm -rf "$first/a"
+  git init --quiet "$first/target/nested"
   "$tool" release pool-1 --force 2>/dev/null
   check "release --force drops untracked files" [ ! -e "$first/untracked" ]
-  check "release --force keeps a nested repository" [ "$(git -C "$first/nested" show HEAD:file)" = kept ]
-  check "release --force keeps the files of a nested repository" [ "$(cat "$first/nested/file")" = kept ]
-  rm -rf "$first/nested"
+  check "release --force keeps a repository in target/" [ -d "$first/target/nested/.git" ]
+  rm -rf "$first/target"
+
+  # In a container the caller can be process 1, and the parent of that is 0.
+  mkdir "$TEST_DIR/container"
+  printf '#!/bin/sh\necho 0\n' >"$TEST_DIR/container/ps"
+  chmod +x "$TEST_DIR/container/ps"
+  check "a parent 0 ends the search for the calling shell" \
+    [ "$(PATH="$TEST_DIR/container:$PATH" calling_shell)" = "$PPID" ]
+  PATH="$TEST_DIR/container:$PATH" "$tool" acquire task/container --no-fetch >/dev/null
+  check "acquire in a container records the calling shell" grep -qx "pid=$$" "$pool/.pool-1.lock/meta"
+  "$tool" release pool-1 2>/dev/null
 
   # A sandbox can block ps.
   mkdir "$TEST_DIR/bin"
@@ -626,6 +678,38 @@ precious" ]
   check "prune --all unregisters the slot" refuses grep -q "$pool/pool-1\$" \
     <(git -C "$clone" worktree list --porcelain)
   check "prune --all keeps a repository in target/" [ -d "$pool/pool-2/target/nested/.git" ]
+
+  # Names that are easy to lose. target/ is ignored here.
+  export DEJA_WT_POOL_DIR="$TEST_DIR/pool4"
+  pool="$DEJA_WT_POOL_DIR"
+  printf '%s\n' /target/ .env.local >"$clone/.git/info/exclude"
+  for i in 1 2 3 4 5 6; do "$tool" acquire "task/name-$i" --slots 6 --no-fetch >/dev/null; done
+  for i in 1 2 3 4 5 6; do
+    "$tool" release "pool-$i" 2>/dev/null
+    mkdir "$pool/pool-$i/target"
+  done
+  a=$'two\nlines'
+  git clone --quiet --bare "$clone" "$pool/pool-1/target/$a" 2>/dev/null
+  git init --quiet "$pool/pool-2/target/"$'\n'
+  git init --quiet "$pool/pool-3/target/-n"
+  echo secret >"$pool/pool-4/.env.local"
+  echo cache >"$pool/pool-5/target/cache"
+  mkdir "$pool/pool-6/target/closed"
+  chmod 000 "$pool/pool-6/target/closed"
+  "$tool" prune --all 2>"$log"
+  chmod 700 "$pool/pool-6/target/closed"
+  check "prune --all keeps a repository whose path has a newline" \
+    [ "$(git -C "$pool/pool-1/target/$a" rev-parse main)" = "$head" ]
+  check "prune --all keeps a repository whose name is a newline" [ -d "$pool/pool-2/target/"$'\n'/.git ]
+  check "prune --all keeps a repository called -n" [ -d "$pool/pool-3/target/-n/.git" ]
+  check "prune --all keeps ignored files" [ "$(cat "$pool/pool-4/.env.local")" = secret ]
+  check "prune --all names an ignored file" grep -q "keeping pool-4: .env.local is ignored by git" "$log"
+  check "prune --all deletes an ignored target/" [ ! -e "$pool/pool-5" ]
+  if ((EUID)); then
+    check "prune --all keeps a slot that it cannot read" grep -q "keeping pool-6: cannot read all of it" "$log"
+  fi
+  nested_repository "$pool/pool-3/target"
+  check "a directory called -n is reported" [ "$(say "$FOUND" 2>&1)" = "wt-pool: -n" ]
   echo "wt-pool: self-test passed"
 }
 

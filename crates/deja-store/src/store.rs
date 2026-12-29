@@ -1520,7 +1520,7 @@ impl SqliteWalkStore {
             ));
         }
         if let Some(ref expected) = options.expected_closure_sha256
-            && expected != &closure.sha256
+            && !closure.accepts(expected)
         {
             return Err(StoreError::Core(
                 deja_core::CoreError::ExpectedClosureMismatch {
@@ -3170,7 +3170,7 @@ fn verify_classic_stored_flow_inner(
                 )));
             }
         };
-        if &closure.sha256 != expected_closure_sha {
+        if !closure.accepts(expected_closure_sha) {
             return Ok(ClassicFlowCheck::FlowChanged {
                 detail: format!(
                     "the flow or a file it runs changed (expected {}, now {})",

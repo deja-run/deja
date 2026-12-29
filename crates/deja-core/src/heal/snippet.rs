@@ -24,7 +24,8 @@ pub struct NodeSnippet {
     /// The value of `key` as a YAML scalar, quoted where necessary. It matches only the exact value.
     pub selector: String,
     /// How many recorded elements the selector finds, this one included. With more than one, a flow
-    /// also needs an `index`, or another selector.
+    /// also needs an `index`, or another selector. A flow can find more of them by `text`, see
+    /// [`Self::is_only_match`].
     pub matches: usize,
     /// For a text input: what to type, as a YAML scalar.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,8 +33,10 @@ pub struct NodeSnippet {
 }
 
 impl NodeSnippet {
+    /// Whether the selector finds no other element as far as the trace knows. For a `text` that is no promise: a trace
+    /// has one label for each element, but a flow also looks at its title and its placeholder.
     #[must_use]
-    pub const fn is_unique(&self) -> bool {
+    pub const fn is_only_match(&self) -> bool {
         self.matches == 1
     }
 
@@ -57,21 +60,22 @@ impl NodeSnippet {
 /// A selector is a pattern, so the value is escaped. Only the dots of an `id` stay as they are, like everyone
 /// writes them, unless they would find another element of the screen, or there are too many to look.
 ///
-/// `platform` is the one of the trace, for example `android`.
+/// `platform` is the one of the trace, for example `android`. If it is not known, the ids count as those of Android,
+/// where a selector finds more.
 #[must_use]
 pub fn node_snippets(tree: &TraceHierarchy, platform: Option<&str>) -> Vec<NodeSnippet> {
-    let is_android = platform == Some("android");
+    let may_be_android = platform.is_none_or(|platform| platform == "android");
     let ids = Values::new(tree.nodes.iter().flat_map(|node| {
         let id = node.id.as_deref();
         // There, `save` also finds `com.example:id/save`. Elsewhere, `:id/` is a normal part of an id.
         let name = id
-            .filter(|_| is_android)
+            .filter(|_| may_be_android)
             .and_then(|id| id.split_once(":id/"))
             .map(|(_, name)| name);
         [id, name].into_iter().flatten()
     }));
     let texts = Values::new(tree.nodes.iter().flat_map(|node| {
-        // `text` finds the label and the value of an element.
+        // `text` finds the label and the value of an element, and texts that are not in a trace.
         let label = node.label.as_deref();
         let value = node.value.as_deref().filter(|value| label != Some(value));
         [label, value].into_iter().flatten()
@@ -224,7 +228,7 @@ mod tests {
             truncated: false,
             nodes,
         };
-        node_snippets(&tree, Some(platform))
+        node_snippets(&tree, (platform != "unknown").then_some(platform))
     }
 
     /// The parameters of the only step in `yaml`.
@@ -261,7 +265,7 @@ mod tests {
                 (4, "text", "\"42\"", 1),
             ]
         );
-        assert!(found[0].is_unique() && !found[1].is_unique());
+        assert!(found[0].is_only_match() && !found[1].is_only_match());
         assert_eq!(found[1].step("tapOn"), "- tapOn:\n    id: row\n");
     }
 
@@ -341,7 +345,9 @@ mod tests {
 
     #[test]
     fn only_android_finds_an_id_by_the_name_in_it() {
-        for (platform, matches) in [("android", 2), ("ios", 1), ("web", 1)] {
+        // Without a platform, it could be Android.
+        let platforms = [("android", 2), ("unknown", 2), ("ios", 1), ("web", 1)];
+        for (platform, matches) in platforms {
             let nodes = ["panel:id/save", "save"].map(|id| node("Button", id, "", ""));
             let found = snippets_on(platform, nodes.to_vec());
             assert_eq!(found[0].matches, 1, "{platform}");

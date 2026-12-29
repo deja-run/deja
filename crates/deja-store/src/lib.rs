@@ -39,7 +39,7 @@ pub use lock::{
 pub use migrate::{LegacyImportReport, import_legacy_walks_json, parse_legacy_walks_json};
 pub use run_events::{
     FailedStepEvent, GoalHistory, RECENT_RUNS, RunEvent, RunEventFilter, RunEventStatus,
-    StoredRunEvent, goal_histories, median, sort_run_events,
+    StoredRunEvent, exact_goal_histories, goal_histories, median, sort_run_events,
 };
 pub use schema::{
     BuildFingerprintCacheIntegrityFields, MIN_SQLITE_SCHEMA_VERSION, SQLITE_SCHEMA_VERSION,

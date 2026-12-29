@@ -268,7 +268,8 @@ case, with `#` comments, or is a JSON array. `quarantine` in `deja.config.json` 
 - After 5 passed runs in a row, the report suggests to remove the flow from the list.
 
 With [rows of data](#rows-of-data), each row has its own history: it is ordered and retried by its own runs, and counts its own passes. A quarantine
-entry names the flow and covers all of its rows, so remove it only once every row is stable.
+entry names the flow and covers all of its rows, so the report suggests to remove it only once every row of the flow ran and has 5
+passes in a row. If a row has them but another one failed, or was left out by `--row` or `--shard`, its result has `otherRowsUnstable`.
 
 #### Rows of data
 
@@ -1154,7 +1155,8 @@ move through the steps.
 
 - **Click an element** on the screen or in the hierarchy to get steps for it: `tapOn`, `assertVisible`, and
   `inputText` for a text field, each with a Copy button. The selector is the `id`, or else the text. A badge says
-  whether it is unique on that screen or how many elements it matches. Characters that mean something in a pattern are
+  how many elements of that screen it matches, or that an `id` is unique. A trace does not have every title and
+  placeholder that a `text` selector looks at, so for a text the badge only speaks of the recorded labels and values. Characters that mean something in a pattern are
   escaped; the dots of an `id` only if they could match another element. Of overlapping elements, a click selects the smallest.
 - **Timing** shows all steps on one time axis.
 - **Network** lists the requests and marks those that overlap with the selected step.
@@ -1213,8 +1215,9 @@ a symbolic link are left out.
 - All text is redacted before it is shortened and written. **The screenshots are not redacted.** Check them before you share the file.
 - The file is readable only by you (`0600`).
 - It holds up to 32 MiB of pictures, those of failed flows first, then of flaky ones. It says how many did not fit.
-- `--out` must be an `.html` file in the workspace or in the directory of the input.
-- If `--html-report` cannot be written, `deja test` exits with `2`. If the suite cannot be run, the page says why, as for
+- `--out` must be an `.html` file in the workspace or in the directory of the input, and not the input itself.
+- If `--html-report` cannot be written, `deja test` exits with `2`, and the other files that you asked for, also `--junit`, say so. One that
+  cannot be written again is removed. If the suite cannot be run, the page says why, as for
   the [Markdown summary](#run-a-maestro-suite-deja-test).
 
 Exit codes of `deja report`: `0`, or `2` if the input cannot be used or the output is refused.
@@ -2429,7 +2432,9 @@ scripts/wt-pool.sh prune                       # frees stale leases; --all also 
 ```
 
 `acquire` skips slots with unsaved work and worktrees that the script did not make. A lease is stale when its owner
-process is gone, it is older than 24 hours (`DEJA_WT_STALE_HOURS`), and the worktree is clean. The owner is the
+process is gone, it is older than 24 hours (`DEJA_WT_STALE_HOURS`), and the worktree is clean. `prune --all` keeps a slot
+with another git repository in it or with ignored files outside of `target/`, such as `.env.local`, and `release --force`
+refuses to drop work if there is another repository outside of `target/`. The owner is the
 calling shell. If that shell ends before the task, as it does for most agents, pass `--owner-pid <PID>` or set
 `DEJA_WT_OWNER_PID` to a process that lives as long as the task.
 

@@ -580,7 +580,7 @@ fn check_single_entry(
     }
 
     let closure = match collect_flow_closure(canonical_workspace, &canonical_flow) {
-        Ok(c) => c,
+        Ok(c) => c.recorded_as(&entry.closure_sha256),
         Err(CoreError::MissingFlowFile { path }) => {
             return ManifestCheckEntry {
                 goal: entry.goal.clone(),

@@ -980,6 +980,8 @@ pub struct ExecutedAttempt {
     /// Location of the failing step behind `failure` (`None` when the attempt passed).
     pub failed_step: Option<FailedStepReport>,
     pub timing: RunTimingBreakdown,
+    /// See [`FlowExecutionOutcome::flow_started`].
+    pub flow_started: bool,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
     /// What `takeScreenshot` wrote, in order.
@@ -1115,9 +1117,11 @@ pub async fn execute_single_attempt(
     );
 
     // Post-executor crash check fallback: ONLY run when `FlowExecutor` did not already finish
-    // a full `driver.check_app_crash` probe (e.g., if `flow_timeout` truncated the in-flow probe).
+    // a full `driver.check_app_crash` probe (e.g., if `flow_timeout` truncated the in-flow probe), and
+    // no `onFlowFailure` step could have crashed the app since.
     if !outcome.passed
         && !outcome.crash_probe_completed
+        && !outcome.failure_hooks_ran
         && !cancel.is_cancelled()
         && driver
             .capabilities()
@@ -1210,6 +1214,7 @@ pub async fn execute_single_attempt(
         visible_context,
         failed_step: outcome.failed_step.as_ref().map(|fs| fs.to_report()),
         timing: outcome.timing,
+        flow_started: outcome.flow_started,
         errors,
         artifacts,
         screenshots,

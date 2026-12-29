@@ -1678,7 +1678,7 @@ fn collect_and_verify_classic_closure(
         });
     }
     if let Some(ref expected_closure) = walk.closure_sha256
-        && closure.sha256 != *expected_closure
+        && !closure.accepts(expected_closure)
     {
         return Err(RunPlan::Refuse {
             cache_status: CacheStatus::Miss,
@@ -1729,7 +1729,7 @@ pub(crate) fn verify_unchanged_closure(
 ) -> Result<(), String> {
     let live = collect_flow_closure(workspace_root, flow_abs_path)
         .map_err(|err| format!("flow closure became unreadable during execution: {err}"))?;
-    if live.sha256 != expected_closure_sha256 {
+    if !live.accepts(expected_closure_sha256) {
         return Err(format!(
             "the flow or a file it runs changed during execution (started with {}, now {})",
             expected_closure_sha256, live.sha256

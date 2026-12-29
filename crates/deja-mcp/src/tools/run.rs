@@ -1189,7 +1189,7 @@ fn collect_and_verify_classic_closure(
         });
     }
     if let Some(ref expected_closure) = walk.closure_sha256
-        && closure.sha256 != *expected_closure
+        && !closure.accepts(expected_closure)
     {
         return Err(RunPlan::Refuse {
             cache_status: CacheStatus::Miss,

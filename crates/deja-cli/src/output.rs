@@ -243,6 +243,10 @@ pub struct BatchGoalResult {
     /// Of a quarantined flow that passed: passed runs in a row, this one included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consecutive_passes: Option<usize>,
+    /// These passes are enough to leave the quarantine, but another row of the flow failed, passed too few times or
+    /// did not run, and the quarantine covers all rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_rows_unstable: bool,
     /// Why `--smart-retry` did not retry this flow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_skipped: Option<String>,
@@ -1114,14 +1118,15 @@ pub fn quarantine_summary(count: usize) -> String {
 }
 
 /// Passed runs in a row after which a flow can leave the quarantine.
-const PASSES_TO_LEAVE_QUARANTINE: usize = 5;
+pub(crate) const PASSES_TO_LEAVE_QUARANTINE: usize = 5;
 
 /// Suggests to end the quarantine of a flow that has become stable.
 #[must_use]
 pub fn quarantine_hint(entry: &BatchGoalResult) -> Option<String> {
     let passes = entry
         .consecutive_passes
-        .filter(|passes| entry.quarantined && *passes >= PASSES_TO_LEAVE_QUARANTINE)?;
+        .filter(|passes| entry.quarantined && *passes >= PASSES_TO_LEAVE_QUARANTINE)
+        .filter(|_| !entry.other_rows_unstable)?;
     Some(format!(
         "ready to unquarantine: passed {passes} times in a row; remove it from the quarantine list"
     ))
@@ -1595,6 +1600,7 @@ mod tests {
                 checkpoint: None,
                 quarantined: false,
                 consecutive_passes: None,
+                other_rows_unstable: false,
                 retry_skipped: None,
                 selection_reason: None,
             }],

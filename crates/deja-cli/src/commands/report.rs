@@ -195,6 +195,13 @@ fn build(
         .into_iter()
         .find(|root| path_inside(root, &out))
         .unwrap_or(&input_dir);
+    // The input can be called `.html` too. This compares what the paths lead to, since a file system can ignore case.
+    if fs::canonicalize(&out).is_ok_and(|out| out == report) {
+        return Err(refused(format!(
+            "`--out` is the report that the page is made from: {}",
+            args.out.display()
+        )));
+    }
 
     let page = render(
         &source,

@@ -183,22 +183,44 @@ fn visit_references(node: &YamlValue, found: &mut Vec<FlowReference>) -> Result<
     }
 }
 
-/// Removes `data` and `matrix` from the header of a flow. The names in them are those of variables, so one
-/// that is called `runFlow` or `assertVisible` is no command.
-pub(crate) fn remove_data_blocks(documents: &mut [YamlValue]) {
-    if let Some(YamlValue::Map(header)) = documents.first_mut() {
-        header.retain(|(key, _)| !matches!(key.as_str(), "data" | "matrix"));
+/// What the `data` and `matrix` of a flow header are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rows {
+    /// Names of variables with their values, so one that is called `runFlow` or `assertVisible` is no command.
+    Skipped,
+    /// Commands, like every other key. Déjà hashed them this way before it knew rows.
+    Legacy,
+}
+
+/// Whether the header of a flow has `data` or `matrix`. With [`Rows::Skipped`], also removes them.
+pub(crate) fn take_data_blocks(documents: &mut [YamlValue], rows: Rows) -> bool {
+    let is_rows = |key: &str| matches!(key, "data" | "matrix");
+    let Some(YamlValue::Map(header)) = documents.first_mut() else {
+        return false;
+    };
+    let has_rows = header.iter().any(|(key, _)| is_rows(key));
+    if has_rows && rows == Rows::Skipped {
+        header.retain(|(key, _)| !is_rows(key));
     }
+    has_rows
 }
 
 /// Find every file a Maestro flow reads across all YAML documents and nested blocks.
 pub fn find_flow_references(contents: &str) -> Result<Vec<FlowReference>, CoreError> {
+    find_references(contents, Rows::Skipped).map(|(found, _)| found)
+}
+
+/// The files that a flow reads, and whether its header has rows.
+pub(crate) fn find_references(
+    contents: &str,
+    rows: Rows,
+) -> Result<(Vec<FlowReference>, bool), CoreError> {
     let mut documents =
         parse_yaml_documents(contents).map_err(|err| CoreError::FlowReference(err.to_string()))?;
-    remove_data_blocks(&mut documents);
+    let has_rows = take_data_blocks(&mut documents, rows);
     let mut found = Vec::new();
     for doc in &documents {
         visit_references(doc, &mut found)?;
     }
-    Ok(found)
+    Ok((found, has_rows))
 }

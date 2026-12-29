@@ -430,6 +430,7 @@ impl Healer<'_> {
         // The executor can run out of time before it has looked for a crash report.
         if !outcome.passed
             && !outcome.crash_probe_completed
+            && !outcome.failure_hooks_ran
             && !self.cancel.is_cancelled()
             && driver
                 .capabilities()
@@ -756,6 +757,7 @@ fn with_file(closure: &FlowClosure, file: usize, contents: &str) -> FlowClosure 
     changed.bytes = contents.as_bytes().to_vec();
     changed.sha256 = hex::encode(Sha256::digest(&changed.bytes));
     closure.sha256 = closure_sha256_of(&closure.files);
+    closure.legacy = None;
     closure
 }
 

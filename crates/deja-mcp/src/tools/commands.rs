@@ -344,7 +344,7 @@ impl<'a> FlowChecker<'a> {
                 .map(|hooks| hooks.closure.sha256.clone()),
             ..McpApprovedSuite::default()
         };
-        let mut checked_hooks = BTreeSet::new();
+        let mut hooks_checked_without_row = false;
         for flow in &suite.flows {
             let closure = collect_flow_closure(root, &flow.path)
                 .map_err(|err| ("CLOSURE_ERROR".into(), err.to_string()))?;
@@ -358,10 +358,12 @@ impl<'a> FlowChecker<'a> {
             if let Some(hooks) = &suite.hooks {
                 self.learn(workspace_hooks_env(hooks, &base_env, &runs));
             }
+            let mut hook_runs =
+                hook_runs_to_check(&runs, self.overrides, &mut hooks_checked_without_row);
             for overrides in &runs {
                 // The hooks see the variables of the run.
                 if let Some(hooks) = &suite.hooks
-                    && checked_hooks.insert(overrides.clone())
+                    && hook_runs.remove(overrides)
                 {
                     validate_workspace_hooks_app_id_confinement(
                         hooks, app_id, &base_env, overrides,
@@ -448,6 +450,21 @@ impl<'a> FlowChecker<'a> {
         }
         Ok(())
     }
+}
+
+/// The different `runs` of one flow for which the hooks of the workspace still have to be checked. From one flow to
+/// the next, only whether they were checked with the variables of the `request` alone is remembered: that is the
+/// same for all flows without rows, while the rows of a whole suite would take a lot of memory.
+fn hook_runs_to_check<'r>(
+    runs: &'r [DataRow],
+    request: &DataRow,
+    checked_without_row: &mut bool,
+) -> BTreeSet<&'r DataRow> {
+    let mut to_check: BTreeSet<&DataRow> = runs.iter().collect();
+    if to_check.contains(request) && std::mem::replace(checked_without_row, true) {
+        to_check.remove(request);
+    }
+    to_check
 }
 
 fn suite_error(err: WorkspaceConfigError) -> Stopped {
@@ -906,4 +923,23 @@ fn gate_summary(report: &Value) -> Result<Value, Stopped> {
         "failingGoals": failing,
         "goals": goals,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_are_checked_once_per_row_of_a_flow_and_once_without_a_row() {
+        let row = |who: &str| DataRow::from([("WHO".to_string(), who.to_string())]);
+        let request = DataRow::new();
+        let mut without_row = false;
+        let mut count =
+            |runs: &[DataRow]| hook_runs_to_check(runs, &request, &mut without_row).len();
+        assert_eq!(count(&[row("a"), row("b"), row("a")]), 2);
+        assert_eq!(count(&[DataRow::new()]), 1);
+        assert_eq!(count(&[DataRow::new()]), 0);
+        // Nothing is kept of the rows of another flow.
+        assert_eq!(count(&[row("a"), DataRow::new()]), 1);
+    }
 }

@@ -24,7 +24,7 @@ const IMAGES_SLOT: &str = "__DEJA_REPORT_IMAGES__";
 const MAX_NAME_CHARS: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 4 * 1024;
 const MAX_MESSAGES: usize = 20;
-/// Per flow. The last ones are kept, since a failure ends a flow.
+/// Per flow. The step that failed the run and the last ones are kept: cleanup steps can follow the failure.
 const MAX_STEPS: usize = 300;
 /// Per flow.
 const MAX_FINDINGS: usize = 100;
@@ -437,15 +437,26 @@ fn batch_flow(entry: &BatchGoalResult, build: &str, root: &Path, clean: &Cleaner
 fn run_flow(report: &CliRunReport, root: &Path, clean: &Cleaner<'_>) -> Flow {
     let run = &report.core;
     let outcome = outcome_wire_name(run.outcome);
-    let (steps, dropped_steps) = steps_of(report, root);
+    let KnownSteps {
+        mut steps,
+        failing_step,
+        mut dropped_steps,
+    } = steps_of(report, root);
     let place = |step: &StepTraceRecord| {
         let file = step.flow_file.as_deref()?;
         let line = step.flow_line.map_or(String::new(), |n| format!(":{n}"));
         Some(clean.name(&format!("{file}{line}")))
     };
+    let is_failing = |step: &StepTraceRecord| Some(step.index) == failing_step;
+    // From all steps, and the one that failed the run first.
     let failures = steps
         .iter()
-        .filter(|step| step.status == StepTraceStatus::Failed)
+        .filter(|step| is_failing(step))
+        .chain(
+            steps
+                .iter()
+                .filter(|step| step.status == StepTraceStatus::Failed && !is_failing(step)),
+        )
         .take(MAX_MESSAGES)
         .map(|step| FailedStep {
             attempt: step.attempt,
@@ -464,6 +475,7 @@ fn run_flow(report: &CliRunReport, root: &Path, clean: &Cleaner<'_>) -> Flow {
                 .map(|error| clean.text(&error.message, MAX_MESSAGE_CHARS)),
         })
         .collect();
+    dropped_steps += trim_steps(&mut steps, failing_step);
     Flow {
         goal: clean.name(&run.identity.goal),
         status: Status::of(outcome, run.passed),
@@ -540,8 +552,33 @@ fn run_flow(report: &CliRunReport, root: &Path, clean: &Cleaner<'_>) -> Flow {
     }
 }
 
-/// The steps as far as they are known, and how many are missing. A trace knows more than a report.
-fn steps_of(report: &CliRunReport, root: &Path) -> (Vec<StepTraceRecord>, u64) {
+/// The steps of a run as far as they are known.
+#[derive(Default)]
+struct KnownSteps {
+    steps: Vec<StepTraceRecord>,
+    /// [`StepTraceRecord::index`] of the step that failed the run.
+    failing_step: Option<u32>,
+    /// How many are missing.
+    dropped_steps: u64,
+}
+
+/// Leaves at most [`MAX_STEPS`], and returns how many it removed.
+fn trim_steps(steps: &mut Vec<StepTraceRecord>, failing_step: Option<u32>) -> u64 {
+    let extra = steps.len().saturating_sub(MAX_STEPS);
+    let failing = steps[..extra]
+        .iter()
+        .position(|step| Some(step.index) == failing_step);
+    // Room for that step is made at the start of the others.
+    let kept = failing.map(|at| steps[at].clone());
+    steps.drain(..extra + usize::from(kept.is_some()));
+    if let Some(step) = kept {
+        steps.insert(0, step);
+    }
+    extra as u64
+}
+
+/// A trace knows more than a report.
+fn steps_of(report: &CliRunReport, root: &Path) -> KnownSteps {
     let loaded = load_report(report, root).or_else(|_| {
         // Its evidence cannot be used. The report itself still has the times.
         let mut report = report.clone();
@@ -549,12 +586,13 @@ fn steps_of(report: &CliRunReport, root: &Path) -> (Vec<StepTraceRecord>, u64) {
         load_report(&report, root)
     });
     let Ok(loaded) = loaded else {
-        return (Vec::new(), 0);
+        return KnownSteps::default();
     };
-    let mut steps = loaded.doc.steps;
-    let extra = steps.len().saturating_sub(MAX_STEPS);
-    steps.drain(..extra);
-    (steps, loaded.doc.dropped_steps + extra as u64)
+    KnownSteps {
+        steps: loaded.doc.steps,
+        failing_step: loaded.doc.failing_step,
+        dropped_steps: loaded.doc.dropped_steps,
+    }
 }
 
 /// A picture among the evidence of a failed attempt.
@@ -612,6 +650,31 @@ mod tests {
     #[test]
     fn the_report_is_self_contained_and_never_parses_markup() {
         assert_self_contained(report_page());
+    }
+
+    #[test]
+    fn a_long_cleanup_does_not_hide_the_step_that_failed() {
+        let steps = |count: u32| -> Vec<StepTraceRecord> {
+            (1..=count)
+                .map(|index| {
+                    serde_json::from_value(serde_json::json!({
+                        "index": index, "attempt": 1, "command": "back", "action": "back",
+                        "status": "passed", "startedAtMs": index, "durationMs": 1,
+                    }))
+                    .unwrap()
+                })
+                .collect()
+        };
+        let trimmed = |count, failing| {
+            let mut steps = steps(count);
+            let dropped = trim_steps(&mut steps, failing);
+            let ends = [steps[0].index, steps[1].index, steps[steps.len() - 1].index];
+            (ends, steps.len(), dropped)
+        };
+        assert_eq!(trimmed(300, Some(2)), ([1, 2, 300], 300, 0));
+        assert_eq!(trimmed(350, Some(2)), ([2, 52, 350], 300, 50));
+        assert_eq!(trimmed(350, Some(51)), ([51, 52, 350], 300, 50));
+        assert_eq!(trimmed(350, None), ([51, 52, 350], 300, 50));
     }
 
     #[test]

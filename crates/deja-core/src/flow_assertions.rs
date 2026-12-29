@@ -11,7 +11,7 @@ use crate::canonical_json::canonical_json;
 use crate::contracts::trim_es_whitespace;
 use crate::error::CoreError;
 use crate::flow_closure::{ClosureFile, FlowClosure, MAX_DEPTH};
-use crate::flow_references::{FlowReferenceKind, remove_data_blocks};
+use crate::flow_references::{FlowReferenceKind, Rows, take_data_blocks};
 use crate::yaml::{YamlValue, parse_yaml_documents};
 
 /// Version of the assertion hash format (`deja-assertions-v1`).
@@ -319,29 +319,19 @@ impl FlowAssertionCollector {
 /// Enforces [`MAX_CLOSURE_ASSERTIONS`] and [`MAX_CLOSURE_ASSERTION_BYTES`] before allocating
 /// expanded entries so adversarial inline flows fail closed without exhausting memory.
 pub fn find_flow_assertions(contents: &str) -> Result<Vec<FlowAssertion>, CoreError> {
-    find_assertions(contents, Rows::Skipped)
+    find_assertions(contents, Rows::Skipped).map(|(found, _)| found)
 }
 
-/// What the `data` and `matrix` of a flow header are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rows {
-    /// Names of variables with their values.
-    Skipped,
-    /// Commands, like every other key. Déjà hashed them this way before it knew rows.
-    Legacy,
-}
-
-fn find_assertions(contents: &str, rows: Rows) -> Result<Vec<FlowAssertion>, CoreError> {
+/// The assertions of one file, and whether its header has rows.
+fn find_assertions(contents: &str, rows: Rows) -> Result<(Vec<FlowAssertion>, bool), CoreError> {
     let mut documents =
         parse_yaml_documents(contents).map_err(|err| CoreError::FlowReference(err.to_string()))?;
-    if rows == Rows::Skipped {
-        remove_data_blocks(&mut documents);
-    }
+    let has_rows = take_data_blocks(&mut documents, rows);
     let mut collector = FlowAssertionCollector::new();
     for doc in &documents {
         collector.visit(doc, false)?;
     }
-    Ok(collector.found)
+    Ok((collector.found, has_rows))
 }
 
 fn posix_resolve_relative(from_file: &str, rel: &str) -> String {
@@ -364,6 +354,8 @@ fn posix_resolve_relative(from_file: &str, rel: &str) -> String {
 
 struct ClosureAssertionWalker<'a> {
     rows: Rows,
+    /// Whether the header of a flow has `data` or `matrix`.
+    has_rows: bool,
     files: HashMap<&'a str, &'a ClosureFile>,
     parsed_cache: HashMap<&'a str, Rc<Vec<FlowAssertion>>>,
     found: Vec<ClosureAssertion>,
@@ -396,7 +388,9 @@ impl<'a> ClosureAssertionWalker<'a> {
             .get(path)
             .ok_or_else(|| CoreError::FlowClosure(format!("closure is missing file: {path}")))?;
         let text = String::from_utf8_lossy(&file.bytes);
-        let parsed = Rc::new(find_assertions(&text, self.rows)?);
+        let (parsed, has_rows) = find_assertions(&text, self.rows)?;
+        self.has_rows |= has_rows;
+        let parsed = Rc::new(parsed);
         self.parsed_cache.insert(path, Rc::clone(&parsed));
         Ok(parsed)
     }
@@ -496,13 +490,13 @@ impl<'a> ClosureAssertionWalker<'a> {
 /// and capping total lines at [`MAX_CLOSURE_ASSERTIONS`] and total bytes at
 /// [`MAX_CLOSURE_ASSERTION_BYTES`] (`DEJA-38` L2).
 pub fn closure_assertions(closure: &FlowClosure) -> Result<Vec<ClosureAssertion>, CoreError> {
-    expand_assertions(closure, Rows::Skipped)
+    expand_assertions(closure, Rows::Skipped).map(|(found, _)| found)
 }
 
 fn expand_assertions(
     closure: &FlowClosure,
     rows: Rows,
-) -> Result<Vec<ClosureAssertion>, CoreError> {
+) -> Result<(Vec<ClosureAssertion>, bool), CoreError> {
     let files: HashMap<&str, &ClosureFile> = closure
         .files
         .iter()
@@ -517,6 +511,7 @@ fn expand_assertions(
 
     let mut walker = ClosureAssertionWalker {
         rows,
+        has_rows: false,
         files,
         parsed_cache: HashMap::new(),
         found: Vec::new(),
@@ -524,7 +519,7 @@ fn expand_assertions(
     };
     let mut chain = Vec::new();
     walker.walk(main_key, &mut chain, true)?;
-    Ok(walker.found)
+    Ok((walker.found, walker.has_rows))
 }
 
 /// Files that `file` runs with `runFlow` or `retry`, as it names them, and that hold an assertion, either
@@ -592,7 +587,7 @@ pub fn asserting_flow_references(
 ///
 /// To compare it with one that was recorded earlier, use [`AssertionDigests`].
 pub fn assertions_sha256(closure: &FlowClosure) -> Result<String, CoreError> {
-    digest(closure, Rows::Skipped)
+    digest(closure, Rows::Skipped).map(|(digest, _)| digest)
 }
 
 /// Every version-1 `assertionsSha256` that a recorded one may have if the assertions of a flow are unchanged.
@@ -605,24 +600,25 @@ pub struct AssertionDigests {
 
 impl AssertionDigests {
     pub fn of(closure: &FlowClosure) -> Result<Self, CoreError> {
-        let current = assertions_sha256(closure)?;
-        let may_have_rows = closure.files.iter().any(|file| {
-            file.kind == FlowReferenceKind::Flow
-                && parse_yaml_documents(&String::from_utf8_lossy(&file.bytes)).is_ok_and(
-                    |documents| {
-                        documents.first().is_some_and(|header| {
-                            header.get("data").is_some() || header.get("matrix").is_some()
-                        })
-                    },
-                )
-        });
-        // This fails if a variable is called `runFlow` or `runScript`: the closure no longer has that file, so
-        // its `closureSha256` is another one too.
-        let legacy = may_have_rows
-            .then(|| digest(closure, Rows::Legacy).ok())
+        let (current, has_rows) = digest(closure, Rows::Skipped)?;
+        // A variable that is called `runFlow` or `runScript` names a file that only the legacy closure has. This
+        // fails if there is no such closure.
+        let legacy = (has_rows || closure.legacy.is_some())
+            .then(|| digest(closure.legacy.as_deref().unwrap_or(closure), Rows::Legacy).ok())
             .flatten()
+            .map(|(legacy, _)| legacy)
             .filter(|legacy| *legacy != current);
         Ok(Self { current, legacy })
+    }
+
+    /// The digest for a manifest: `recorded` if it is accepted, or else the one that every reader of version 1
+    /// computes.
+    #[must_use]
+    pub fn for_manifest(&self, recorded: Option<&str>) -> String {
+        match recorded {
+            Some(recorded) if self.accepts(recorded) => recorded.to_string(),
+            _ => self.legacy.as_ref().unwrap_or(&self.current).clone(),
+        }
     }
 
     /// Whether the assertions are still those of `recorded`.
@@ -643,14 +639,16 @@ impl AssertionDigests {
     }
 }
 
-fn digest(closure: &FlowClosure, rows: Rows) -> Result<String, CoreError> {
-    let assertions = expand_assertions(closure, rows)?;
+/// The digest, and whether the header of a flow has rows.
+fn digest(closure: &FlowClosure, rows: Rows) -> Result<(String, bool), CoreError> {
+    let (assertions, has_rows) = expand_assertions(closure, rows)?;
     let lines: Vec<&str> = assertions.iter().map(|a| a.entry.as_str()).collect();
     let payload = format!(
         "deja-assertions-v{ASSERTION_HASH_VERSION}\n{}\n",
         lines.join("\n")
     );
-    Ok(hex::encode(Sha256::digest(payload.as_bytes())))
+    let digest = hex::encode(Sha256::digest(payload.as_bytes()));
+    Ok((digest, has_rows))
 }
 
 /// `assertionsSha256` of one YAML file on its own, without expanding the files it runs.

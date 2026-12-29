@@ -445,6 +445,7 @@ fn expand_rows(
                     flow_name,
                     path: flow.path.clone(),
                     row_env: DataRow::new(),
+                    flow_rows: 1,
                     inline_data: None,
                     quarantined: is_quarantined,
                 });
@@ -456,6 +457,7 @@ fn expand_rows(
             }
         };
         has_rows = true;
+        let flow_rows = rows.len();
         // Named before any is left out, so that a row has the same name in every shard.
         let names = name_rows(&rows, |name| redaction.redact_str(name) == name);
         let mut selected = BTreeSet::new();
@@ -475,6 +477,7 @@ fn expand_rows(
                     flow_name: flow_name.clone(),
                     path: flow.path.clone(),
                     row_env: row,
+                    flow_rows,
                     // Shares the rows with the other cases.
                     inline_data: inline.cloned(),
                     quarantined: is_quarantined,
