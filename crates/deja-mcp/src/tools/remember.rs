@@ -4,9 +4,9 @@ use std::fs;
 use std::time::Instant;
 
 use deja_core::{
-    CacheMissReason, CacheStatus, CoreError, FlowClosure, ManifestWalk, RunAttempt, RunCommand,
-    RunOutcome, WalkOrigin, assertions_sha256, check_manifest_flow_path, check_owner_rules,
-    closure_assertions, collect_flow_closure, manifest_walk_key, normalize_goal,
+    AssertionDigests, CacheMissReason, CacheStatus, CoreError, FlowClosure, ManifestWalk,
+    RunAttempt, RunCommand, RunOutcome, WalkOrigin, assertions_sha256, check_manifest_flow_path,
+    check_owner_rules, closure_assertions, collect_flow_closure, manifest_walk_key, normalize_goal,
 };
 use deja_explore::record_run_graph;
 use deja_flow::{
@@ -311,7 +311,8 @@ pub(super) async fn handle_deja_remember(
         }
 
         if let Some(ex) = existing
-            && ex.assertions_sha256 != expected_assertions_sha256
+            && !AssertionDigests::of(&closure)
+                .is_ok_and(|digests| digests.accepts(&ex.assertions_sha256))
         {
             store.close();
             let total_ms = cmd_t0.elapsed().as_millis() as u64;

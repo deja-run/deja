@@ -1596,3 +1596,43 @@ async fn apple_vision_reads_a_canvas() {
     println!("{}", ran.json()["diff"]["contents"].as_str().unwrap());
     assert_eq!(ran.json()["status"], "healed");
 }
+
+/// An unchanged flow stays verified if its `assertionsSha256` is from before Déjà knew `data`.
+#[tokio::test]
+async fn a_manifest_from_before_rows_still_verifies() {
+    let ws = Ws::with_manifest();
+    ws.write(
+        "flows/save.yaml",
+        &FLOW.replace("---", "data:\n  - assertVisible: example\n---"),
+    );
+    ws.pin(&[("save a note", "flows/save.yaml")]);
+    let mut manifest: Value = serde_json::from_str(&ws.read("deja.walks.json")).unwrap();
+    let lines = "deja-assertions-v1\nsave.yaml||data|assertVisible|\"example\"\nsave.yaml|||assertVisible|\"Saved\"\n";
+    let legacy = hex::encode(Sha256::digest(lines));
+    assert_ne!(manifest["walks"][0]["assertionsSha256"], legacy);
+    manifest["walks"][0]["assertionsSha256"] = legacy.into();
+    let manifest = format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap());
+    ws.write("deja.walks.json", &manifest);
+    ws.write("goals.txt", "save a note\n");
+
+    for args in [
+        &["manifest", "check"][..],
+        &["verify"],
+        &["verify", "--check", ".deja/receipts/latest.json"],
+        &["gate", "--goals", "goals.txt"],
+        &["run", "save a note"],
+        &["run", "save a note", "--verify"],
+        &["remember", "save a note", "--flow", "flows/save.yaml"],
+    ] {
+        let ran = ws.deja(&working(), args).await;
+        assert_eq!(ran.code, 0, "{args:?}: {ran:?}");
+        assert_eq!(ws.read("deja.walks.json"), manifest, "{args:?}");
+    }
+
+    ws.write(
+        "flows/save.yaml",
+        &ws.read("flows/save.yaml").replace("Saved", "Save"),
+    );
+    let changed = ws.deja(&working(), &["manifest", "check"]).await;
+    assert_ne!(changed.code, 0, "{changed:?}");
+}

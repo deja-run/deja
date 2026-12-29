@@ -179,6 +179,7 @@ fn steps_contain_take_screenshot(steps: &[FlowStep]) -> bool {
 pub(super) fn parsed_flow_has_take_screenshot(parsed: &ParsedFlow) -> bool {
     steps_contain_take_screenshot(&parsed.header.on_flow_start)
         || steps_contain_take_screenshot(&parsed.steps)
+        || steps_contain_take_screenshot(&parsed.header.on_flow_failure)
         || steps_contain_take_screenshot(&parsed.header.on_flow_complete)
 }
 

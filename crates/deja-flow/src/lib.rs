@@ -7,6 +7,7 @@ pub mod backoff;
 pub mod capabilities;
 pub mod checkpoint;
 pub mod classifier;
+pub mod data;
 pub mod driver;
 pub mod executor;
 pub mod js;
@@ -46,6 +47,9 @@ pub use classifier::{
     ClassificationInput, FailedStepContext, FailedStepReport, FailureClassifier, StepFailureKind,
     StepSource, count_assertions_in_closure, count_assertions_in_flow_yaml,
 };
+pub use data::{
+    DEFAULT_MAX_ROWS, DataError, DataRow, FlowData, MAX_ROWS, RowSelector, name_rows, run_overrides,
+};
 pub use deja_core::screenshot_file_path;
 pub use driver::{
     ActAction, ActOutcome, ActPayload, ColorScheme, DeviceOrientation, DriverCrashSignal,
@@ -83,7 +87,7 @@ pub use parser::{
     PressKeyStep, RandomInput, RepeatStep, RetryStep, RunFlowStep, RunFlowTarget, RunScriptStep,
     ScrollDirection, ScrollUntilVisibleStep, SetClipboardStep, SetLocationStep, SetOrientationStep,
     StepLines, StepOptions, SwipeStep, TakeScreenshotStep, TapStep, TravelStep,
-    WaitForAnimationToEndStep, closure_env, parse_flow, static_app_id,
+    WaitForAnimationToEndStep, closure_env, closure_env_for_each, parse_flow, static_app_id,
     validate_closure_app_id_confinement, validate_closure_app_id_confinement_with_overrides,
     validate_flow_app_id_confinement, validate_workspace_hooks_app_id_confinement,
     workspace_hooks_env,

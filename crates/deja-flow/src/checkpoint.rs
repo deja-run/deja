@@ -323,6 +323,9 @@ pub(crate) fn match_prefix<'a>(
     if !sub.header.on_flow_start.is_empty() || !sub.header.on_flow_complete.is_empty() {
         return Err("the subflow has onFlowStart or onFlowComplete hooks");
     }
+    if !sub.header.on_flow_failure.is_empty() {
+        return Err("the subflow has an onFlowFailure hook");
+    }
     let launch = sub
         .steps
         .first()
@@ -515,6 +518,7 @@ impl PrefixAudit {
         self.add_expressions(flow);
         self.add_steps(&flow.steps);
         self.add_steps(&flow.header.on_flow_start);
+        self.add_steps(&flow.header.on_flow_failure);
         self.add_steps(&flow.header.on_flow_complete);
     }
 

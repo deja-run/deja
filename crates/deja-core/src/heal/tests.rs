@@ -856,3 +856,15 @@ fn a_pattern_that_still_matches_holds() {
         flow.replace("Old", "New")
     );
 }
+
+/// The executor counts the steps that ran, and `onFlowFailure` steps only run after the failure to repair.
+#[test]
+fn on_flow_failure_steps_do_not_shift_the_others() {
+    let yaml =
+        "appId: a\nonFlowFailure:\n  - tapOn: F\nonFlowComplete:\n  - tapOn: C\n---\n- tapOn: B\n";
+    let step = |index| super::selector_of_step(yaml, index).and_then(|(_, query)| query?.text);
+    assert_eq!(step(0).as_deref(), Some("B"));
+    assert_eq!(step(1).as_deref(), Some("C"));
+    assert_eq!(step(2).as_deref(), Some("F"));
+    assert_eq!(super::step_index_at_line(yaml, 3), Some(2));
+}

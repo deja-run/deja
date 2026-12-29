@@ -577,6 +577,7 @@ fn read_suite_config(dir: &Path, rel_dir: &str) -> (WorkspaceConfig, Option<Flow
             let header = &config.hooks.header;
             let hooks: Vec<&str> = [
                 ("`onFlowStart`", &header.on_flow_start),
+                ("`onFlowFailure`", &header.on_flow_failure),
                 ("`onFlowComplete`", &header.on_flow_complete),
             ]
             .into_iter()
