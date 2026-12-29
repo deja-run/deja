@@ -17835,3 +17835,38 @@ async fn the_page_shows_the_failed_step_before_a_long_cleanup() {
     let line = 310 + 2 + 1 + 3;
     assert!(page.contains(&format!("\"place\":\"suite/a.yaml:{line}\"")));
 }
+
+/// A validation counts only in the store of the run, also with a manifest.
+#[tokio::test]
+async fn hints_to_remember_name_the_store_of_the_run() {
+    let ws = TempWs::new("remember-hint-store");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "typed");
+    let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
+    let manifest = json!({
+        "manifestVersion": 1,
+        "hashVersion": 1,
+        "walks": [{
+            "goal": "goal a", "appId": TEST_APP_ID, "platform": "ios", "adapter": "maestro-ios/v1",
+            "flow": "flows/a.yaml", "closureSha256": closure.sha256,
+            "assertionsSha256": "0".repeat(64),
+        }],
+    });
+    ws.write("deja.walks.json", &manifest.to_string());
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (store, flag) in [(&[][..], ""), (&["--store", "lab"], " --store lab")] {
+        for (goal, hint) in [
+            ("goal b", format!("`deja remember{flag}`")),
+            (
+                "goal a",
+                format!("`deja remember --flow flows/a.yaml{flag} --accept-assertion-change`"),
+            ),
+        ] {
+            let argv = [&["deja", "run", goal, "--verify"], store].concat();
+            let (code, out) = run_deja(&ws, &factory, &argv).await;
+            assert_ne!(code, 0);
+            let output = format!("{}{}", out.stdout, out.stderr);
+            assert!(output.contains(&hint), "{argv:?}: {output}");
+        }
+    }
+}

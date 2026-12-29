@@ -60,6 +60,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- If a run with `--devices` or `--store` finds no remembered walk, the suggested `deja remember` names the store that the run reads. (DEJA-140)
 - Web: if the first Chromium that Déjà finds does not start, it tries the next one, and records the version of the one that runs. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
 - A goal with a line break, U+0085 or another control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
 - The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
