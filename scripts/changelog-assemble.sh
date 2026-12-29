@@ -74,7 +74,10 @@ sub read_fragment {
         return unless defined $section;
         push @problems, "$name:$heading_line: no \"- \" entry under ### $section" unless @$body;
         trim_end($body);
-        push @{ $entries{$section} }, @$body;
+        # Links, also with spaces or a line break before the target.
+        my $text = join "\n", @$body;
+        $text =~ s{\]\((\s*<?[ \t]*)\.\./}{]($1}g;
+        push @{ $entries{$section} }, split /\n/, $text;
     };
     for my $i (0 .. $#lines) {
         my ($line, $at) = ($lines[$i], "$name:" . ($i + 1));
@@ -95,7 +98,6 @@ sub read_fragment {
             push @problems, "$at: text before the first \"### <Section>\" heading" unless $early++;
         }
         elsif ($line =~ /^- +\S/ || ($line =~ /^[ \t]/ && @$body)) {
-            $line =~ s{\]\((<?)\.\./}{]($1}g;
             push @$body, $line;
         }
         else {
@@ -260,6 +262,10 @@ self_test() {
   start $'## [Unreleased]\n[Unreleased]: https://example.com'
   fragment a $'### Added\n- A'
   becomes "link definitions right after the heading" $'## [Unreleased]\n\n### Added\n\n- A\n\n[Unreleased]: https://example.com'
+
+  start $'## [Unreleased]'
+  fragment a $'### Added\n- [CI]( ../docs/CI.md) [CI](<../docs/CI.md>) [CI](< ../docs/CI.md>) [CI]( <../docs/CI.md>)\n- [CI](\n  ../docs/CI.md) and ( ../docs/CI.md)'
+  becomes "links with spaces before the target" $'## [Unreleased]\n\n### Added\n\n- [CI]( docs/CI.md) [CI](<docs/CI.md>) [CI](< docs/CI.md>) [CI]( <docs/CI.md>)\n- [CI](\n  docs/CI.md) and ( ../docs/CI.md)'
 
   start $'## [Unreleased]\n\n### Changed'
   fragment a $'### Added\n- A\n\n### Changed\n- C'
