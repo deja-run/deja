@@ -11,10 +11,9 @@ use std::time::Duration;
 use deja_core::{
     AssertionDigests, CacheMissReason, CoreError, DEFAULT_FLOW_SCHEMA_VERSION, FlowChange,
     FlowClosure, ManifestWalk, RunOutcome, StaleBuildPolicy, StoredWalk, WalkIdentity,
-    WalkManifest, WalkOrigin, assertions_sha256, check_manifest_flow_path, check_owner_rules,
-    closure_assertions, collect_flow_closure, empty_walk_manifest, json_holds_forbidden_value,
-    manifest_walk_key, normalize_goal, parse_walk_manifest, serialize_walk_manifest,
-    validate_forbidden_values,
+    WalkManifest, WalkOrigin, check_manifest_flow_path, check_owner_rules, closure_assertions,
+    collect_flow_closure, empty_walk_manifest, json_holds_forbidden_value, manifest_walk_key,
+    normalize_goal, parse_walk_manifest, serialize_walk_manifest, validate_forbidden_values,
 };
 use sha2::{Digest, Sha256};
 
@@ -455,7 +454,7 @@ impl ConsumerFlows {
 
     /// Inspect one manifest entry's files on disk, computing live `closureSha256` and `assertionsSha256`.
     ///
-    /// `assertionsSha256` is that of `entry` if [`AssertionDigests`] accepts it.
+    /// Both are those of `entry` if [`FlowClosure::accepts`] and [`AssertionDigests`] accept them.
     pub fn inspect_entry(
         &self,
         entry: &ManifestWalk,
@@ -486,7 +485,7 @@ impl ConsumerFlows {
         }
 
         let closure = match collect_flow_closure(&root, &canonical) {
-            Ok(c) => c,
+            Ok(c) => c.recorded_as(&entry.closure_sha256),
             Err(CoreError::MissingFlowFile { path }) => {
                 return Ok(InspectedConsumerEntry::Missing { file: path });
             }
@@ -933,7 +932,7 @@ impl ConsumerFlows {
         let assertions = closure_assertions(&closure)?;
         let digests = AssertionDigests::of(&closure)?;
 
-        if closure.sha256 != options.expected_closure_sha256 {
+        if !closure.accepts(&options.expected_closure_sha256) {
             return Err(StoreError::ManifestChanged(format!(
                 "the flow or a file it runs changed after verification (expected closure {}, now {}); nothing was written",
                 options.expected_closure_sha256, closure.sha256
@@ -959,7 +958,7 @@ impl ConsumerFlows {
                 browser: norm.browser.clone(),
                 flow: flow.clone(),
                 closure_sha256: closure.sha256.clone(),
-                assertions_sha256: assertions_sha256(&closure)?,
+                assertions_sha256: digests.current().to_string(),
                 owner_rules: None,
                 profile: None,
             };
@@ -971,8 +970,14 @@ impl ConsumerFlows {
                 .cloned();
 
             if let Some(ref ex) = existing {
-                probe.assertions_sha256 = digests.or_current(&ex.assertions_sha256);
+                probe.closure_sha256 = closure.or_current(&ex.closure_sha256);
+                // Next to a new closure hash, a reader that knows rows has no file to compute the legacy digest of
+                // a row that names one.
+                if closure.accepts(&ex.closure_sha256) || closure.legacy.is_none() {
+                    probe.assertions_sha256 = digests.or_current(&ex.assertions_sha256);
+                }
             }
+            let closure_hash = probe.closure_sha256;
             let assertions_hash = probe.assertions_sha256;
 
             if matches!(
@@ -992,7 +997,7 @@ impl ConsumerFlows {
                     )));
                 }
                 if options.validation.origin == Some(WalkOrigin::ReplayedOnNewBuild)
-                    && ex.closure_sha256 != closure.sha256
+                    && ex.closure_sha256 != closure_hash
                 {
                     return Err(StoreError::Core(CoreError::FlowChanged {
                         manifest_closure_sha256: ex.closure_sha256.clone(),
@@ -1008,7 +1013,7 @@ impl ConsumerFlows {
             )?;
 
             if let Some(ref ex) = existing
-                && ex.assertions_sha256 != assertions_hash
+                && !digests.accepts(&ex.assertions_sha256)
             {
                 let may_accept = matches!(
                     options.validation.origin,
@@ -1032,7 +1037,7 @@ impl ConsumerFlows {
                 adapter: adapter.clone(),
                 browser: norm.browser.clone(),
                 flow: flow.clone(),
-                closure_sha256: closure.sha256.clone(),
+                closure_sha256: closure_hash.clone(),
                 assertions_sha256: assertions_hash.clone(),
                 owner_rules: existing.as_ref().and_then(|e| e.owner_rules.clone()),
                 profile: existing.as_ref().and_then(|e| e.profile.clone()),
@@ -1057,7 +1062,7 @@ impl ConsumerFlows {
 
             // Re-verify disk closure right before persisting to narrow the post-verify TOCTOU window.
             let live_closure = collect_flow_closure(&root, &canonical)?;
-            if live_closure.sha256 != options.expected_closure_sha256 {
+            if !live_closure.accepts(&options.expected_closure_sha256) {
                 return Err(StoreError::ManifestChanged(format!(
                     "the flow or a file it runs changed after verification (expected closure {}, now {}); nothing was written",
                     options.expected_closure_sha256, live_closure.sha256
@@ -1079,7 +1084,7 @@ impl ConsumerFlows {
                 flow_sha256: main.sha256.clone(),
                 subflow_files: None,
                 legacy_closure: false,
-                closure_sha256: Some(closure.sha256.clone()),
+                closure_sha256: Some(closure_hash.clone()),
                 validation: options.validation.clone(),
                 exploration: None,
                 repair_history: None,

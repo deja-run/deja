@@ -446,6 +446,7 @@ fn closure(files: &[(&str, &str)]) -> FlowClosure {
             })
             .collect(),
         sha256: String::new(),
+        legacy: None,
     }
 }
 

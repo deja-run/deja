@@ -1,22 +1,24 @@
 //! What is kept of each goal, and the outcome of the whole batch.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use deja_core::FailureCategory;
 use deja_flow::{BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus};
 
-use super::BatchGoal;
 use super::worker::WorkerSharedContext;
+use super::{BatchGoal, SuiteBatchFlow};
 use crate::commands::exec_common::{ExecutedAttempt, write_internal_reports};
+use crate::commands::quarantine::quarantine_key;
 use crate::exit_codes::{
     EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_FLAKY, EXIT_INVALID_MEMORY, EXIT_MANIFEST_DRIFT,
     EXIT_OK, EXIT_STORE_LOCKED, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
     exit_code_for_outcome,
 };
 use crate::output::{
-    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire,
-    failure_checkpoint_detail, outcome_wire_name, quarantine_hint,
+    BatchGoalResult, CliRunReport, PASSES_TO_LEAVE_QUARANTINE, RedactionContext,
+    failure_category_wire, failure_checkpoint_detail, outcome_wire_name, quarantine_hint,
 };
 
 /// Why `--smart-retry` did not retry a flow.
@@ -110,10 +112,10 @@ pub(super) fn derive_batch_outcome(
     }
 }
 
-/// Whether a failed attempt says something about the flow or the app. It does not if the flow never got
-/// to a step, for example because the driver had no session, or if the runner or the device failed.
+/// Whether a failed attempt says something about the flow or the app. It does not if the flow never
+/// began, for example because the driver had no session, or if the runner or the device failed.
 pub(super) fn failed_in_flow(attempt: &ExecutedAttempt) -> bool {
-    !attempt.timing.steps.is_empty()
+    attempt.flow_started
         && attempt
             .failure
             .as_ref()
@@ -128,8 +130,44 @@ pub(super) fn is_quarantined_failure(rec: &BatchGoalOutcomeRecord) -> bool {
         && matches!(rec.result.exit_code, EXIT_FAILURE | EXIT_FLAKY)
 }
 
-/// Adds what earlier runs mean for this result, and labels its JUnit case.
-pub(super) fn annotate_goal_record(rec: &mut BatchGoalOutcomeRecord, bg: &BatchGoal) {
+/// Of a quarantined goal that passed: passed runs in a row, this one included.
+fn consecutive_passes(rec: &BatchGoalOutcomeRecord, bg: &BatchGoal) -> Option<usize> {
+    (bg.quarantined && rec.result.outcome == "passed").then_some(bg.earlier_passes + 1)
+}
+
+/// The keys of the entries that have to stay in the quarantine, since an entry covers every row of a flow, and every
+/// flow whose path differs only in case. One that did not run, also because of tags, `--row` or `--shard`, is not
+/// known to be stable.
+pub(super) fn unstable_entries(
+    quarantine_runs: &BTreeMap<String, usize>,
+    flows: &[SuiteBatchFlow],
+    goals: &[BatchGoal],
+    results: &[Option<BatchGoalOutcomeRecord>],
+) -> BTreeSet<String> {
+    let mut unproven = quarantine_runs.clone();
+    for bg in goals {
+        let is_stable = results[bg.index]
+            .as_ref()
+            .and_then(|rec| consecutive_passes(rec, bg))
+            .is_some_and(|passes| passes >= PASSES_TO_LEAVE_QUARANTINE);
+        if is_stable
+            && let Some(left) = unproven.get_mut(&quarantine_key(&flows[bg.index].flow_name))
+        {
+            *left = left.saturating_sub(1);
+        }
+    }
+    unproven.retain(|_, left| *left > 0);
+    unproven.into_keys().collect()
+}
+
+/// Adds what earlier runs mean for this result, and labels its JUnit case. `is_unstable` is whether the entry of the
+/// flow is one of [`unstable_entries`].
+pub(super) fn annotate_goal_record(
+    rec: &mut BatchGoalOutcomeRecord,
+    bg: &BatchGoal,
+    is_unstable: bool,
+) {
+    let passes = consecutive_passes(rec, bg);
     let result = &mut rec.result;
     let failed_at_first = result
         .report
@@ -139,9 +177,9 @@ pub(super) fn annotate_goal_record(rec: &mut BatchGoalOutcomeRecord, bg: &BatchG
     if bg.never_passed && failed_at_first && !result.passed {
         result.retry_skipped = Some(NEVER_PASSED.to_string());
     }
-    if bg.quarantined && result.outcome == "passed" {
-        result.consecutive_passes = Some(bg.earlier_passes + 1);
-    }
+    result.consecutive_passes = passes;
+    result.other_rows_unstable =
+        is_unstable && passes.is_some_and(|passes| passes >= PASSES_TO_LEAVE_QUARANTINE);
     let mut property = |name: &str, value: String| {
         let property = (name.to_string(), value);
         rec.junit_case.properties.push(property);
@@ -270,6 +308,7 @@ pub(super) fn make_report_goal_record(
             checkpoint,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case,
@@ -308,6 +347,7 @@ pub(super) fn make_cancelled_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {
@@ -352,6 +392,7 @@ pub(super) fn make_skipped_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {
@@ -402,6 +443,7 @@ pub(super) fn make_error_goal_record(
             checkpoint: None,
             quarantined: bg.quarantined,
             consecutive_passes: None,
+            other_rows_unstable: false,
             retry_skipped: None,
         },
         junit_case: BatchJunitCase {
@@ -416,5 +458,107 @@ pub(super) fn make_error_goal_record(
             properties: Vec::new(),
         },
         failed_in_flow: false,
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use std::path::PathBuf;
+
+    use deja_core::normalize_goal;
+    use deja_flow::DataRow;
+
+    use super::super::quarantine_runs;
+    use super::*;
+
+    /// The hint and `otherRowsUnstable` of each of `runs`: the path of the flow, its passes before, and whether it
+    /// passes now. All flows of the suite, `covered`, are in the quarantine.
+    fn advice(covered: &[&str], runs: &[(&str, usize, bool)]) -> Vec<(bool, bool)> {
+        let redaction = RedactionContext::new(&PathBuf::from("/ws"), None, &[], &BTreeMap::new());
+        let flows: Vec<SuiteBatchFlow> = runs
+            .iter()
+            .map(|(path, ..)| SuiteBatchFlow {
+                name: (*path).to_string(),
+                flow_name: (*path).to_string(),
+                path: PathBuf::from(path),
+                quarantined: true,
+                row_env: DataRow::default(),
+                flow_rows: 1,
+                inline_data: None,
+            })
+            .collect();
+        let goals: Vec<BatchGoal> = runs
+            .iter()
+            .enumerate()
+            .map(|(index, (path, earlier_passes, _))| BatchGoal {
+                index,
+                goal: normalize_goal(path).unwrap(),
+                historical_median_ms: None,
+                selection_reason: None,
+                eligible_shards: None,
+                order_rank: 0,
+                max_extra_retries: 0,
+                never_passed: false,
+                quarantined: true,
+                earlier_passes: *earlier_passes,
+            })
+            .collect();
+        let mut results: Vec<Option<BatchGoalOutcomeRecord>> = goals
+            .iter()
+            .zip(runs)
+            .map(|(bg, (_, _, passed))| {
+                let mut rec = make_skipped_goal_record(bg, "", &redaction);
+                rec.result.passed = *passed;
+                rec.result.outcome = if *passed { "passed" } else { "failed" }.to_string();
+                Some(rec)
+            })
+            .collect();
+        let covered = covered
+            .iter()
+            .map(|path| (PathBuf::from(path), quarantine_key(path)))
+            .collect();
+        let unstable =
+            unstable_entries(&quarantine_runs(covered, &flows), &flows, &goals, &results);
+        goals
+            .iter()
+            .zip(&mut results)
+            .map(|(bg, rec)| {
+                let rec = rec.as_mut().unwrap();
+                let key = quarantine_key(&flows[bg.index].flow_name);
+                annotate_goal_record(rec, bg, unstable.contains(&key));
+                let hint = quarantine_hint(&rec.result).is_some();
+                (hint, rec.result.other_rows_unstable)
+            })
+            .collect()
+    }
+
+    /// Paths that differ only in case are different flows on some systems, but one entry covers both.
+    #[test]
+    fn an_entry_stays_until_every_flow_it_covers_is_stable() {
+        let (upper, lower) = ("suite/A.yaml", "suite/a.yaml");
+        let both = [upper, lower];
+        let ready = (true, false);
+        let held_back = (false, true);
+        let not_yet = (false, false);
+        assert_eq!(
+            advice(&both, &[(upper, 4, true), (lower, 9, false)]),
+            [held_back, not_yet]
+        );
+        assert_eq!(
+            advice(&both, &[(upper, 4, true), (lower, 3, true)]),
+            [held_back, not_yet]
+        );
+        // The other one did not run.
+        assert_eq!(advice(&both, &[(upper, 4, true)]), [held_back]);
+        assert_eq!(
+            advice(&both, &[(upper, 4, true), (lower, 4, true)]),
+            [ready, ready]
+        );
+        // A flow of another entry does not matter.
+        let other = "suite/b.yaml";
+        assert_eq!(
+            advice(&[upper, other], &[(upper, 4, true), (other, 0, false)]),
+            [ready, not_yet]
+        );
     }
 }

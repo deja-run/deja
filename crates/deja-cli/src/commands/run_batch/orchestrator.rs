@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use deja_core::{CoreError, Goal, RunArtifact, WALK_RESULT_SCHEMA_VERSION, normalize_goal};
+use deja_core::{CoreError, Goal, WALK_RESULT_SCHEMA_VERSION, normalize_goal};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_flow::{BatchJunitCase, FlowFrontmatter};
 use deja_store::{
     ConsumerFlows, GoalHistory, RunEventFilter, SqliteStoreOptions, SqliteWalkStore, StoreError,
-    goal_histories, now_iso8601, validate_store_id,
+    exact_goal_histories, now_iso8601, validate_store_id,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::records::{
     BatchGoalOutcomeRecord, annotate_goal_record, compute_batch_exit_code, derive_batch_outcome,
-    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record,
+    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record, unstable_entries,
 };
 use super::worker::{SharedQueueState, WorkerShard, WorkerSharedContext, run_shard_worker};
 use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification, order_rank};
@@ -37,6 +37,7 @@ use crate::commands::exec_common::{
     write_internal_batch_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::quarantine::quarantine_key;
 use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::commands::store_files::distinct_open_stores;
@@ -47,7 +48,7 @@ use crate::exit_codes::{
     EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
     exit_code_for_store_error,
 };
-use crate::fs_safe::write_atomic_nofollow_excl;
+use crate::fs_safe::{WrittenFile, write_atomic_tracked};
 use crate::glob::compile_glob;
 use crate::markdown_summary::render_markdown_summary;
 use crate::output::{
@@ -183,7 +184,8 @@ pub(super) async fn scan_duration_medians_cancellable(
     Ok(medians)
 }
 
-/// What the runs in all of `stores` say about each goal of this target. `Err(None)` if cancelled.
+/// What the runs in all of `stores` say about each goal of this target, by its exact text: a path of a flow, with
+/// its row. `Err(None)` if cancelled.
 async fn read_goal_histories(
     stores: &[Arc<SqliteWalkStore>],
     config: &Arc<LoadedConfig>,
@@ -206,7 +208,7 @@ async fn read_goal_histories(
             }
             events.extend(store.list_run_events(&filter)?);
         }
-        Ok(goal_histories(events))
+        Ok(exact_goal_histories(events))
     });
     let result = read.await.unwrap_or_else(|err| {
         Err(StoreError::Io(std::io::Error::other(format!(
@@ -957,7 +959,7 @@ pub(super) async fn run_batch_inner(
         .enumerate()
         .map(|(index, (goal, selection_reason))| {
             let historical_median_ms = aggregated_medians.get(&goal.key).copied();
-            let history = histories.get(&goal.key);
+            let history = histories.get(&goal.text);
             let never_passed =
                 smart_retry && history.is_none_or(|runs| runs.passed + runs.flaky == 0);
             BatchGoal {
@@ -1156,9 +1158,23 @@ pub(super) async fn run_batch_inner(
     // (on cancellation) or errored (if eligible shard(s) failed runtime lookup or driver attach).
     let mut locked_results = results.lock().await;
     let mut final_records: Vec<BatchGoalOutcomeRecord> = Vec::with_capacity(total_goals);
+    let unstable = suite
+        .as_ref()
+        .map(|suite| {
+            unstable_entries(
+                &suite.quarantine_runs,
+                &suite.flows,
+                &input_goals,
+                &locked_results,
+            )
+        })
+        .unwrap_or_default();
     for bg in &input_goals {
         if let Some(mut rec) = locked_results[bg.index].take() {
-            annotate_goal_record(&mut rec, bg);
+            let is_unstable = suite.as_ref().is_some_and(|suite| {
+                unstable.contains(&quarantine_key(&suite.flows[bg.index].flow_name))
+            });
+            annotate_goal_record(&mut rec, bg, is_unstable);
             final_records.push(rec);
         } else if cancelled {
             final_records.push(make_skipped_goal_record(
@@ -1276,60 +1292,14 @@ pub(super) async fn run_batch_inner(
         goal_results.push(rec.result);
     }
 
-    let prelim_exit = compute_batch_exit_code(
+    let final_exit = compute_batch_exit_code(
         cancelled,
         cancel_signal,
         refused_junit.load(Ordering::SeqCst) || refused_report.load(Ordering::SeqCst),
         &goal_exit_codes,
     );
-    let batch_outcome = derive_batch_outcome(cancelled, prelim_exit, &goal_results);
-    let total_ms = batch_t0.elapsed().as_millis() as u64;
-
-    let mut explicit_artifact_failed =
-        refused_junit.load(Ordering::SeqCst) || refused_report.load(Ordering::SeqCst);
-    let mut batch_artifacts: Vec<RunArtifact> = Vec::new();
-    let mut batch_errors: Vec<String> = Vec::new();
-
-    if let Some(ref jpath) = effective_junit {
-        if refused_junit.load(Ordering::SeqCst) {
-            let msg = redaction.redact_str(&format!(
-                "refusing to write --junit over a protected flow closure path: {}",
-                jpath.display()
-            ));
-            batch_errors.push(msg.clone());
-            deps.output.writeln_stderr(&format!("deja error: {msg}"));
-        } else {
-            match write_batch_junit(
-                jpath,
-                "Test Suite",
-                &batch_outcome,
-                &junit_cases,
-                total_ms,
-                &redaction,
-            ) {
-                Ok(sha256) => batch_artifacts.push(junit_artifact(
-                    &config.workspace_root,
-                    jpath,
-                    sha256,
-                    &redaction,
-                )),
-                Err(err) => {
-                    let msg = redaction.redact_str(&format!("failed to write JUnit report: {err}"));
-                    batch_errors.push(msg.clone());
-                    deps.output.writeln_stderr(&format!("deja error: {msg}"));
-                    explicit_artifact_failed = true;
-                }
-            }
-        }
-    }
-
-    let final_exit = compute_batch_exit_code(
-        cancelled,
-        cancel_signal,
-        explicit_artifact_failed,
-        &goal_exit_codes,
-    );
     let final_outcome = derive_batch_outcome(cancelled, final_exit, &goal_results);
+    let total_ms = batch_t0.elapsed().as_millis() as u64;
 
     let mut batch_report = CliBatchRunReport {
         schema_version: WALK_RESULT_SCHEMA_VERSION,
@@ -1356,8 +1326,8 @@ pub(super) async fn run_batch_inner(
         counts,
         goals: goal_results,
         suite: suite.as_ref().map(|suite| suite.report.clone()),
-        artifacts: batch_artifacts,
-        errors: batch_errors,
+        artifacts: Vec::new(),
+        errors: Vec::new(),
     };
 
     let fail_artifact = |report: &mut CliBatchRunReport, msg: String| {
@@ -1369,9 +1339,9 @@ pub(super) async fn run_batch_inner(
         report.passed = report.exit_code == EXIT_OK && !cancelled;
     };
 
-    // The files that the user asked for. If one cannot be written, those before it are written again, so that
-    // all of them, the internal reports, stdout and the exit code agree on the outcome.
+    // The files that the user asked for.
     let mut requested = Vec::new();
+    requested.extend(effective_junit.as_deref().map(BatchOutput::Junit));
     if let Some(ref suite) = suite {
         suite.markdown_handled.store(true, Ordering::SeqCst);
         suite.html_handled.store(true, Ordering::SeqCst);
@@ -1382,52 +1352,67 @@ pub(super) async fn run_batch_inner(
         requested.extend(suite.html.as_deref().map(BatchOutput::Html));
     }
     let mut page = None;
-    let mut next = 0;
-    while let Some(output) = requested.get(next) {
-        let written = match output {
-            BatchOutput::Markdown(path) => {
-                let text = render_markdown_summary(&batch_report, &redaction);
-                write_atomic_nofollow_excl(path, text.as_bytes()).map_err(|err| {
-                    let path = path.display();
-                    format!("failed to write --markdown-summary {path}: {err}")
-                })
-            }
-            BatchOutput::Report(path) if refused_report.load(Ordering::SeqCst) => Err(format!(
-                "refusing to write --report over a protected flow closure path: {}",
-                path.display()
-            )),
-            BatchOutput::Report(path) => redaction
-                .redact_batch_report(&batch_report)
-                .and_then(|json| serde_json::to_string_pretty(&json))
-                .map_err(std::io::Error::from)
-                .and_then(|text| write_atomic_nofollow_excl(path, format!("{text}\n").as_bytes()))
+    let write = |batch_report: &mut CliBatchRunReport, output: &BatchOutput<'_>| match *output {
+        BatchOutput::Junit(path) if refused_junit.load(Ordering::SeqCst) => Err(format!(
+            "refusing to write --junit over a protected flow closure path: {}",
+            path.display()
+        )),
+        BatchOutput::Junit(path) => {
+            batch_report.artifacts.clear();
+            write_batch_junit(
+                path,
+                "Test Suite",
+                &batch_report.outcome,
+                &junit_cases,
+                total_ms,
+                &redaction,
+            )
+            .map(|(sha256, identity)| {
+                let root = &config.workspace_root;
+                let artifact = junit_artifact(root, path, sha256, &redaction);
+                batch_report.artifacts.push(artifact);
+                identity
+            })
+            .map_err(|err| format!("failed to write JUnit report: {err}"))
+        }
+        BatchOutput::Markdown(path) => {
+            let text = render_markdown_summary(batch_report, &redaction);
+            write_atomic_tracked(path, text.as_bytes(), None).map_err(|err| {
+                let path = path.display();
+                format!("failed to write --markdown-summary {path}: {err}")
+            })
+        }
+        BatchOutput::Report(path) if refused_report.load(Ordering::SeqCst) => Err(format!(
+            "refusing to write --report over a protected flow closure path: {}",
+            path.display()
+        )),
+        BatchOutput::Report(path) => redaction
+            .redact_batch_report(batch_report)
+            .and_then(|json| serde_json::to_string_pretty(&json))
+            .map_err(std::io::Error::from)
+            .and_then(|text| write_atomic_tracked(path, format!("{text}\n").as_bytes(), None))
+            .map_err(|err| {
+                let path = path.display();
+                format!("failed to write explicit --report {path}: {err}")
+            }),
+        BatchOutput::Html(path) => {
+            let root = &config.workspace_root;
+            page = None;
+            let (rendered, identity) = write_batch_page(path, root, batch_report, &redaction)
                 .map_err(|err| {
                     let path = path.display();
-                    format!("failed to write explicit --report {path}: {err}")
-                }),
-            BatchOutput::Html(path) => {
-                let root = &config.workspace_root;
-                let written = write_batch_page(path, root, &batch_report, &redaction);
-                let result = written.as_ref().map(drop).map_err(|err| {
-                    let path = path.display();
                     format!("failed to write --html-report {path}: {err}")
-                });
-                page = written.ok().map(|page| (page, *path));
-                result
-            }
-        };
-        match written {
-            Ok(()) => next += 1,
-            Err(msg) => {
-                fail_artifact(&mut batch_report, redaction.redact_str(&msg));
-                requested.remove(next);
-                next = 0;
-            }
+                })?;
+            page = Some((rendered, path.to_path_buf()));
+            Ok(identity)
         }
-    }
+    };
+    publish_outputs(&mut batch_report, requested, write, |report, msg| {
+        fail_artifact(report, redaction.redact_str(&msg));
+    });
     if let Some((page, path)) = page {
         note_omitted(&page, deps);
-        let shown = workspace_relative_display(&config.workspace_root, path);
+        let shown = workspace_relative_display(&config.workspace_root, &path);
         let note = format!("deja note: HTML report: {shown}");
         deps.output.writeln_stderr(&redaction.redact_str(&note));
     }
@@ -1491,11 +1476,71 @@ pub(super) async fn run_batch_inner(
     batch_report.exit_code
 }
 
-/// A file that the user asked for, other than the JUnit file.
+/// A file that the user asked for.
 enum BatchOutput<'a> {
+    Junit(&'a Path),
     Markdown(&'a Path),
     Report(&'a Path),
     Html(&'a Path),
+}
+
+impl<'a> BatchOutput<'a> {
+    fn path(&self) -> &'a Path {
+        match self {
+            Self::Junit(path) | Self::Markdown(path) | Self::Report(path) | Self::Html(path) => {
+                path
+            }
+        }
+    }
+}
+
+/// Writes `outputs`, which show the result that `state` holds. If one cannot be written, `fail` notes that in `state`,
+/// and those before it are written again, so that all of them agree on the result. One that cannot be written again
+/// is removed, since it still has the result from before.
+fn publish_outputs<'a, S>(
+    state: &mut S,
+    mut outputs: Vec<BatchOutput<'a>>,
+    mut write: impl FnMut(&mut S, &BatchOutput<'a>) -> Result<WrittenFile, String>,
+    fail: impl Fn(&mut S, String),
+) {
+    let mut published: BTreeMap<&Path, WrittenFile> = BTreeMap::new();
+    let mut next = 0;
+    while let Some(output) = outputs.get(next) {
+        let path = output.path();
+        match write(state, output) {
+            Ok(identity) => {
+                published.insert(path, identity);
+                next += 1;
+            }
+            Err(msg) => {
+                fail(state, msg);
+                if let Some(identity) = published.remove(path)
+                    && let Err(err) = withdraw_output(path, &identity)
+                {
+                    let path = path.display();
+                    fail(
+                        state,
+                        format!("failed to remove the outdated {path}: {err}"),
+                    );
+                }
+                outputs.remove(next);
+                next = 0;
+            }
+        }
+    }
+}
+
+/// Removes the file that this run wrote as `published`. If it is gone, or another one is there by now, for example
+/// from a run at the same time, nothing happens.
+fn withdraw_output(path: &Path, published: &WrittenFile) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && WrittenFile::from_metadata(&meta) == *published => {
+            std::fs::remove_file(path)
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<ShardSpec>, String> {
@@ -1563,4 +1608,98 @@ fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<Shar
         return Err("`--devices` produced no valid device identifiers".to_string());
     }
     Ok(specs)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    /// A disk that is full from the third write on, after the first one that failed.
+    #[test]
+    fn an_output_that_cannot_be_written_again_is_removed() {
+        let dir = std::env::temp_dir().join(format!("deja-outputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [junit, markdown, report, html] =
+            ["junit.xml", "summary.md", "report.json", "report.html"].map(|name| dir.join(name));
+        let publish = |fails: &[usize]| {
+            let mut state = Vec::new();
+            let mut writes = 0;
+            let outputs = vec![
+                BatchOutput::Junit(&junit),
+                BatchOutput::Markdown(&markdown),
+                BatchOutput::Report(&report),
+                BatchOutput::Html(&html),
+            ];
+            let write = |state: &mut Vec<String>, output: &BatchOutput<'_>| {
+                writes += 1;
+                if fails.contains(&writes) {
+                    return Err(format!("write {writes}"));
+                }
+                let text = if state.is_empty() { "passed" } else { "error" };
+                write_atomic_tracked(output.path(), text.as_bytes(), None)
+                    .map_err(|err| err.to_string())
+            };
+            publish_outputs(&mut state, outputs, write, |state, msg| state.push(msg));
+            let shown = [&junit, &markdown, &report, &html]
+                .map(|path| std::fs::read_to_string(path).unwrap_or_default());
+            for path in [&junit, &markdown, &report, &html] {
+                let _ = std::fs::remove_file(path);
+            }
+            (shown, state.len())
+        };
+
+        assert_eq!(publish(&[]).0, ["passed"; 4]);
+        // The report cannot be written, and then the JUnit file and the summary not again.
+        let (shown, errors) = publish(&[3, 4, 5]);
+        assert_eq!(
+            (shown, errors),
+            (["", "", "", "error"].map(String::from), 3)
+        );
+        // The page fails, and the summary cannot be written again.
+        let (shown, errors) = publish(&[4, 6]);
+        assert_eq!(
+            (shown, errors),
+            (["error", "", "error", ""].map(String::from), 2)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another run writes the same path before this one takes its file back.
+    #[test]
+    fn an_output_of_another_run_is_not_removed() {
+        let dir = std::env::temp_dir().join(format!("deja-replaced-{}", std::process::id()));
+        let path = dir.join("junit.xml");
+        let write = || write_atomic_tracked(&path, b"passed", None).unwrap();
+
+        let ours = write();
+        // Even one with the same content.
+        let theirs = write();
+        withdraw_output(&path, &ours).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"passed");
+        withdraw_output(&path, &theirs).unwrap();
+        assert!(!path.exists());
+        withdraw_output(&path, &theirs).unwrap();
+
+        // The same while the outputs are published.
+        let page = dir.join("report.html");
+        let outputs = vec![BatchOutput::Junit(&path), BatchOutput::Html(&page)];
+        let mut writes = 0;
+        let mut errors: Vec<String> = Vec::new();
+        publish_outputs(
+            &mut errors,
+            outputs,
+            |_, output| {
+                writes += 1;
+                if writes == 1 {
+                    return Ok(write_atomic_tracked(output.path(), b"ours", None).unwrap());
+                }
+                write_atomic_tracked(&path, b"theirs", None).unwrap();
+                Err("disk full".to_string())
+            },
+            |errors, msg| errors.push(msg),
+        );
+        assert_eq!(errors, ["disk full"; 2]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

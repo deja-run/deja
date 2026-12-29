@@ -294,12 +294,20 @@ async fn devices_gives_a_remote_batch_its_own_store() {
     let remember = ["remember", "log in", "--flow", "flow.yaml"];
     let batch = ["run", "--goals", "goals.txt", "--devices", "Lab phone"];
 
+    let hint = "`deja remember \"log in\" --flow <path>`";
+    let (code, output) = workspace.run(&["run", "--goals", "goals.txt"]).await;
+    assert_eq!(code, 3, "{output}");
+    assert!(output.contains(hint), "{output}");
+
     // The default store is another one.
     let (code, output) = workspace.run(&remember).await;
     assert_eq!(code, 0, "{output}");
     let (code, output) = workspace.run(&batch).await;
     assert_eq!(code, 3, "{output}");
     assert!(output.contains("no remembered walk"), "{output}");
+    // Without the store, the hint would name the command that did not help.
+    let hint = format!("`deja remember \"log in\" --flow <path> --store {store}`");
+    assert!(output.contains(&hint), "{output}");
 
     let (code, output) = workspace
         .run(&[&remember[..], &["--store", &store]].concat())

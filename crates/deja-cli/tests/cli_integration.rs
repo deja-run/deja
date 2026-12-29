@@ -114,6 +114,7 @@ struct MockDriver {
     captured_media: CapturedMedia,
     crash_probe_calls: Arc<AtomicUsize>,
     crash_probe_delay_first: Option<Duration>,
+    crash_probe_fails_first: bool,
     crash_signal: Arc<Mutex<Option<DriverCrashSignal>>>,
     on_launch: Option<OnLaunchHook>,
     on_tap: Option<OnTapHook>,
@@ -145,6 +146,7 @@ impl MockDriver {
             captured_media: Arc::new(Mutex::new(Vec::new())),
             crash_probe_calls: Arc::new(AtomicUsize::new(0)),
             crash_probe_delay_first: None,
+            crash_probe_fails_first: false,
             crash_signal: Arc::new(Mutex::new(None)),
             on_launch: None,
             on_tap: None,
@@ -459,6 +461,13 @@ impl PlatformDriver for MockDriver {
             }
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
+            }
+            if call_num == 1 && self.crash_probe_fails_first {
+                return Err(DriverError::Transport {
+                    operation: "crash check".to_string(),
+                    detail: "busy".to_string(),
+                    transient: true,
+                });
             }
             Ok(self.crash_signal.lock().unwrap().clone())
         })
@@ -17576,4 +17585,317 @@ async fn test_row_selects_one_row_by_its_name_in_reports() {
     let (code, out) = run_deja(&ws, &factory, &argv).await;
     assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("rows 3 and 4"), "{}", out.stderr);
+}
+
+/// The hook can crash the app. That is not why the flow failed.
+#[tokio::test]
+async fn a_crash_after_on_flow_failure_is_not_the_failure_of_the_flow() {
+    let ws = TempWs::new("suite-hook-crash");
+    write_suite_config(&ws, json!({}));
+    for (hook, category) in [
+        ("onFlowFailure:\n  - back\n", "selector"),
+        ("", "app_crash"),
+    ] {
+        ws.write(
+            "suite/a.yaml",
+            &format!("appId: {TEST_APP_ID}\n{hook}---\n- launchApp\n- tapOn:\n    id: missing\n"),
+        );
+        let mut driver = MockDriver::new(vec![hierarchy_with_nodes(TEST_APP_ID, vec![])])
+            .with_crash(DriverCrashSignal {
+                source: CrashSignalSource::CrashReport,
+                report_file: None,
+                process: None,
+                detail: None,
+            });
+        driver.crash_probe_fails_first = true;
+        let (deps, captured) = make_deps(
+            &ws.path,
+            Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
+            default_probes(),
+            CancellationToken::new(),
+        );
+        let argv = ["deja", "test", "suite", "--json", "--step-timeout", "1"];
+        assert_eq!(run_cli_from_args(argv, &deps).await, 1);
+        let report: Value = serde_json::from_str(&captured.lock().unwrap().stdout).unwrap();
+        let failure = &report["goals"][0]["report"]["failure"];
+        assert_eq!(failure["category"], category, "{report}");
+    }
+}
+
+#[tokio::test]
+async fn a_quarantined_flow_that_fails_in_its_first_guard_has_run() {
+    let ws = TempWs::new("suite-quarantine-guard");
+    write_suite_config(&ws, json!({"quarantine": ["suite/a.yaml"]}));
+    ws.write(
+        "suite/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\n---\n- runFlow:\n    when:\n      true: ${{missing.value}}\n    commands:\n      - back\n"
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let (code, report, _) = test_json(&ws, &factory, &[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["goals"][0]["passed"], false);
+    assert_eq!(report["counts"]["quarantined"], 1);
+}
+
+/// `a b` and `a  b` have the same goal key, but are different files.
+#[tokio::test]
+async fn flows_that_differ_only_in_spaces_have_their_own_history() {
+    let ws = TempWs::new("suite-history-spaces");
+    write_suite(
+        &ws,
+        &["a  b", "a b"],
+        json!({"quarantine": ["suite/a b.yaml", "suite/a  b.yaml"]}),
+    );
+    seed_runs(&ws, None, "suite/a b.yaml", &[("passed", 5); 4]);
+    seed_runs(&ws, None, "suite/a  b.yaml", &[("failed", 5)]);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("a  b");
+    let (_, report, _) = test_json(&ws, &factory, &["--smart-retry"]).await;
+    let goal = |name: &str| {
+        let goals = report["goals"].as_array().unwrap();
+        goals.iter().find(|goal| goal["goal"] == name).unwrap()
+    };
+    assert!(goal("suite/a  b.yaml")["retrySkipped"].is_string());
+    assert_eq!(goal("suite/a b.yaml")["consecutivePasses"], 5);
+    typed(&factory);
+
+    // The one that failed last goes first, now that the suite names it last.
+    let ws = TempWs::new("suite-order-spaces");
+    write_suite(&ws, &["a  b", "a b"], json!({}));
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (failed, passed) in [("a  b", "a b"), ("a b", "a  b")] {
+        let _ = fs::remove_dir_all(ws.path.join(".deja"));
+        seed_runs(&ws, None, &format!("suite/{failed}.yaml"), &[("failed", 5)]);
+        seed_runs(&ws, None, &format!("suite/{passed}.yaml"), &[("passed", 5)]);
+        let (code, report, _) = test_json(&ws, &factory, &["--order", "failed-first"]).await;
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(typed(&factory), [failed, passed]);
+    }
+}
+
+/// The quarantine covers all rows of a flow, so one stable row is not enough to end it.
+#[tokio::test]
+async fn a_flow_leaves_the_quarantine_only_if_every_row_is_stable() {
+    let ws = TempWs::new("suite-quarantine-rows");
+    write_suite_config(&ws, json!({"quarantine": ["suite/login.yaml"]}));
+    let rows = "data:\n  - {name: one, WHO: good}\n  - {name: two, WHO: bad}\n";
+    write_suite_flow(&ws, "suite/login.yaml", rows, "${WHO}");
+    seed_runs(&ws, None, "suite/login.yaml[one]", &[("passed", 5); 9]);
+    seed_runs(&ws, None, "suite/login.yaml[two]", &[("passed", 5); 2]);
+    let hint = "ready to unquarantine";
+    let run = async |factory: &Arc<BatchMockFactory>, flags: &[&str]| {
+        let files = ["--junit", "out/j.xml", "--markdown-summary", "out/s.md"];
+        let (_, report, _) = test_json(&ws, factory, &[&files, flags].concat()).await;
+        let hints = ["out/j.xml", "out/s.md"].map(|path| {
+            let text = fs::read_to_string(ws.path.join(path)).unwrap();
+            text.matches(hint).count()
+        });
+        (report["goals"].clone(), hints)
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    // Row two has 3 passes, then it is left out, and then it fails.
+    let (goals, hints) = run(&factory, &[]).await;
+    assert_eq!(hints, [0, 0], "{goals}");
+    assert_eq!(goals[0]["consecutivePasses"], 10);
+    assert_eq!(goals[0]["otherRowsUnstable"], true);
+    assert_eq!(goals[1].get("otherRowsUnstable"), None);
+    seed_runs(&ws, None, "suite/login.yaml[two]", &[("passed", 5); 5]);
+    for flags in [["--row", "one"], ["--shard", "1/2"]] {
+        let (goals, hints) = run(&factory, &flags).await;
+        assert_eq!(goals.as_array().unwrap().len(), 1);
+        assert_eq!(hints, [0, 0], "{flags:?} {goals}");
+    }
+    let (goals, hints) = run(&factory, &[]).await;
+    assert_eq!(hints, [2, 2], "{goals}");
+    assert_eq!(goals[0].get("otherRowsUnstable"), None);
+
+    let failing = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    failing.add_failing_goal("bad");
+    let (goals, hints) = run(&failing, &[]).await;
+    assert_eq!(hints, [0, 0], "{goals}");
+}
+
+/// A manifest from before Déjà knew rows, with a flow whose header has a variable called `runFlow`.
+#[tokio::test]
+async fn a_manifest_from_before_rows_stays_valid() {
+    let ws = TempWs::new("manifest-legacy-rows");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    let rows = "data:\n  - {runFlow: sub.yaml, assertVisible: example}\n";
+    write_suite_flow(&ws, "flows/a.yaml", rows, "typed");
+    write_suite_flow(&ws, "flows/sub.yaml", "", "never");
+    let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
+    let legacy = closure.legacy.as_ref().expect("another checksum").clone();
+    let legacy_assertions = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(concat!(
+        "deja-assertions-v1\n",
+        "a.yaml||data|runFlow|params={}\n",
+        "sub.yaml|a.yaml||data|runFlow|params={}||assertVisible|\"Done\"\n",
+        "a.yaml||data|assertVisible|\"example\"\n",
+        "a.yaml|||assertVisible|\"Done\"\n",
+    )));
+    // What a reader that knows rows computes by itself.
+    let has_current_hashes = |manifest: &Value| {
+        let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
+        let assertions = deja_core::assertions_sha256(&closure).unwrap();
+        manifest["walks"][0]["closureSha256"] == closure.sha256
+            && manifest["walks"][0]["assertionsSha256"] == assertions
+    };
+    let manifest = json!({
+        "manifestVersion": 1,
+        "hashVersion": 1,
+        "walks": [{
+            "goal": "goal a", "appId": TEST_APP_ID, "platform": "ios", "adapter": "maestro-ios/v1",
+            "flow": "flows/a.yaml", "closureSha256": legacy.sha256,
+            "assertionsSha256": legacy_assertions,
+        }],
+    });
+    ws.write("deja.walks.json", &manifest.to_string());
+    ws.write("goals.txt", "goal a\n");
+    let saved = || -> Value {
+        serde_json::from_str(&fs::read_to_string(ws.path.join("deja.walks.json")).unwrap()).unwrap()
+    };
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for argv in [
+        &["deja", "manifest", "check"][..],
+        &["deja", "run", "goal a", "--verify"],
+        &["deja", "run", "goal a"],
+        &["deja", "run", "--all"],
+        &["deja", "gate", "--goals", "goals.txt"],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(saved(), manifest, "{argv:?}");
+    }
+    assert_eq!(typed(&factory), ["typed"; 3]);
+
+    // A real change is still noticed. An entry that gets a new closure hash gets both current ones.
+    assert!(!has_current_hashes(&saved()));
+    write_suite_flow(&ws, "flows/a.yaml", rows, "typed again");
+    let (code, _) = run_deja(&ws, &factory, &["deja", "run", "goal a"]).await;
+    assert_eq!(code, 6);
+    let argv = ["deja", "run", "goal a", "--verify"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(has_current_hashes(&saved()), "{}", saved());
+
+    // So does a new entry.
+    fs::remove_file(ws.path.join("deja.walks.json")).unwrap();
+    let argv = ["deja", "remember", "goal a", "--flow", "flows/a.yaml"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let fresh = saved();
+    assert!(has_current_hashes(&fresh), "{fresh}");
+    for argv in [
+        &["deja", "manifest", "check"][..],
+        &["deja", "run", "goal a", "--verify"],
+        &["deja", "run", "goal a"],
+        &["deja", "gate", "--goals", "goals.txt"],
+    ] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(saved(), fresh, "{argv:?}");
+    }
+}
+
+#[tokio::test]
+async fn report_never_overwrites_its_input() {
+    let ws = TempWs::new("report-own-input");
+    write_suite(&ws, &["a"], json!({}));
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let (code, report, _) = test_json(&ws, &factory, &["--report", "run.json"]).await;
+    assert_eq!(code, 0, "{report}");
+    fs::rename(ws.path.join("run.json"), ws.path.join("run.html")).unwrap();
+    let before = fs::read(ws.path.join("run.html")).unwrap();
+    for out in ["run.html", "./suite/../run.html"] {
+        let argv = ["deja", "report", "run.html", "--out", out];
+        let (code, captured) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{}", captured.stderr);
+        assert!(
+            captured.stderr.contains("is made from"),
+            "{}",
+            captured.stderr
+        );
+        assert_eq!(fs::read(ws.path.join("run.html")).unwrap(), before);
+    }
+    let argv = ["deja", "report", "run.html", "--out", "page.html"];
+    assert_eq!(run_deja(&ws, &factory, &argv).await.0, 0);
+}
+
+/// All files say the same when the last one cannot be written.
+#[tokio::test]
+async fn junit_agrees_with_an_output_that_failed() {
+    let ws = TempWs::new("suite-junit-agrees");
+    write_suite(&ws, &["a"], json!({}));
+    ws.write("blocked", "a file, not a directory");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let flags = ["--junit", "j.xml", "--html-report", "blocked/r.html"];
+    let (code, report, stderr) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 2, "{report} {stderr}");
+    let junit = fs::read(ws.path.join("j.xml")).unwrap();
+    let text = String::from_utf8_lossy(&junit);
+    assert!(text.contains(r#"name="outcome" value="error""#), "{text}");
+    let artifacts = report["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1, "{report}");
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&junit));
+    assert_eq!(artifacts[0]["sha256"], sha);
+}
+
+/// The page has the last 300 steps of a flow. The one that failed can be before them.
+#[tokio::test]
+async fn the_page_shows_the_failed_step_before_a_long_cleanup() {
+    let ws = TempWs::new("report-long-cleanup");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nonFlowFailure:\n{}---\n- launchApp\n- inputText: broken\n- assertVisible: Missing\n",
+            "  - inputText: hook\n".repeat(310)
+        ),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let flags = ["--html-report", "r.html"];
+    let (code, report, _) = test_json(&ws, &factory, &flags).await;
+    assert_eq!(code, 1, "{report}");
+    let steps = report["goals"][0]["report"]["timing"]["steps"].as_array();
+    assert!(steps.unwrap().len() > 300, "{report}");
+    let page = fs::read_to_string(ws.path.join("r.html")).unwrap();
+    let line = 310 + 2 + 1 + 3;
+    assert!(page.contains(&format!("\"place\":\"suite/a.yaml:{line}\"")));
+}
+
+/// A validation counts only in the store of the run, also with a manifest.
+#[tokio::test]
+async fn hints_to_remember_name_the_store_of_the_run() {
+    let ws = TempWs::new("remember-hint-store");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "typed");
+    let closure = collect_flow_closure(&ws.path, &ws.path.join("flows/a.yaml")).unwrap();
+    let manifest = json!({
+        "manifestVersion": 1,
+        "hashVersion": 1,
+        "walks": [{
+            "goal": "goal a", "appId": TEST_APP_ID, "platform": "ios", "adapter": "maestro-ios/v1",
+            "flow": "flows/a.yaml", "closureSha256": closure.sha256,
+            "assertionsSha256": "0".repeat(64),
+        }],
+    });
+    ws.write("deja.walks.json", &manifest.to_string());
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (store, flag) in [(&[][..], ""), (&["--store", "lab"], " --store lab")] {
+        for (goal, hint) in [
+            ("goal b", format!("`deja remember{flag}`")),
+            (
+                "goal a",
+                format!("`deja remember --flow flows/a.yaml{flag} --accept-assertion-change`"),
+            ),
+        ] {
+            let argv = [&["deja", "run", goal, "--verify"], store].concat();
+            let (code, out) = run_deja(&ws, &factory, &argv).await;
+            assert_ne!(code, 0);
+            let output = format!("{}{}", out.stdout, out.stderr);
+            assert!(output.contains(&hint), "{argv:?}: {output}");
+        }
+    }
 }

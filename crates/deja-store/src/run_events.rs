@@ -212,15 +212,29 @@ pub fn sort_run_events(events: &mut [StoredRunEvent]) {
 
 /// The history of every goal in `events`, by goal key. `events` may come from several databases.
 #[must_use]
-pub fn goal_histories(mut events: Vec<StoredRunEvent>) -> BTreeMap<String, GoalHistory> {
+pub fn goal_histories(events: Vec<StoredRunEvent>) -> BTreeMap<String, GoalHistory> {
+    histories_by(events, |event| &event.goal_key)
+}
+
+/// Like [`goal_histories`], but by the exact text of the goal. The flows `a b.yaml` and `a  b.yaml` of a suite are
+/// two files with the same goal key.
+#[must_use]
+pub fn exact_goal_histories(events: Vec<StoredRunEvent>) -> BTreeMap<String, GoalHistory> {
+    histories_by(events, |event| &event.goal)
+}
+
+fn histories_by(
+    mut events: Vec<StoredRunEvent>,
+    name: impl Fn(&StoredRunEvent) -> &str,
+) -> BTreeMap<String, GoalHistory> {
     sort_run_events(&mut events);
     let mut by_goal: BTreeMap<&str, Vec<&StoredRunEvent>> = BTreeMap::new();
     for event in &events {
-        by_goal.entry(&event.goal_key).or_default().push(event);
+        by_goal.entry(name(event)).or_default().push(event);
     }
     by_goal
         .into_iter()
-        .filter_map(|(goal_key, runs)| Some((goal_key.to_string(), GoalHistory::new(&runs)?)))
+        .filter_map(|(goal, runs)| Some((goal.to_string(), GoalHistory::new(&runs)?)))
         .collect()
 }
 

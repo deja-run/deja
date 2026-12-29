@@ -87,7 +87,7 @@ pub fn stored_closure(workspace_root: &Path, walk: &StoredWalk) -> Result<FlowCl
     let closure_matches = walk
         .closure_sha256
         .as_ref()
-        .is_none_or(|sha| *sha == closure.sha256);
+        .is_none_or(|sha| closure.accepts(sha));
     if main_matches && subflows_match && closure_matches {
         Ok(closure)
     } else {

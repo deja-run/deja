@@ -147,6 +147,7 @@ mod tests {
                 })
                 .collect(),
             sha256: String::new(),
+            legacy: None,
         };
         find_unsupported_step(&closure, platform).map(|step| (step.source, step.command))
     }

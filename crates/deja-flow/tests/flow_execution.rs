@@ -151,6 +151,10 @@ struct MockState {
     crash_signal: Option<DriverCrashSignal>,
     crash_signals_by_app: BTreeMap<String, DriverCrashSignal>,
     crash_check_delay: Option<Duration>,
+    /// The next crash check fails.
+    crash_check_fails_once: bool,
+    /// `ensure_session` fails.
+    no_session: bool,
     /// `inputText` fails with `NoKeyboardFocus`.
     no_keyboard_focus: bool,
     hierarchy_delay: Option<Duration>,
@@ -248,11 +252,11 @@ impl PlatformDriver for MockDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            self.state
-                .lock()
-                .unwrap()
-                .events
-                .push(DriverEvent::EnsureSession);
+            let mut st = self.state.lock().unwrap();
+            st.events.push(DriverEvent::EnsureSession);
+            if st.no_session {
+                return Err(DriverError::SessionClosed("gone".to_string()));
+            }
             Ok(())
         })
     }
@@ -663,6 +667,13 @@ impl PlatformDriver for MockDriver {
             let mut st = self.state.lock().unwrap();
             st.events
                 .push(DriverEvent::CheckAppCrash(app_id.to_string()));
+            if std::mem::take(&mut st.crash_check_fails_once) {
+                return Err(DriverError::Transport {
+                    operation: "crash check".to_string(),
+                    detail: "busy".to_string(),
+                    transient: true,
+                });
+            }
             Ok(st
                 .crash_signals_by_app
                 .get(app_id)
@@ -7501,4 +7512,40 @@ async fn a_failure_inside_on_flow_failure_does_not_replace_the_evidence() {
         "{:?}",
         out.hook_errors
     );
+}
+
+/// A crash check that fails says nothing, but once the hook has run, it is too late for another one.
+#[tokio::test]
+async fn the_outcome_says_that_on_flow_failure_ran_even_if_the_crash_check_failed() {
+    let ws = TempDir::new("failure-hook-crash-check");
+    for (hook, ran) in [("onFlowFailure:\n  - inputText: hook\n", true), ("", false)] {
+        let driver = MockDriver::full();
+        driver.set_screen(home_screen("Home"));
+        driver.state.lock().unwrap().crash_check_fails_once = true;
+        let yaml = format!("appId: a\n{hook}---\n- assertVisible: Missing\n");
+        let out = FlowExecutor::new(failure_hook_config(ws.path()))
+            .execute_yaml(&driver, &yaml, &CancellationToken::new())
+            .await;
+        assert!(!out.passed && out.flow_started);
+        assert!(!out.crash_probe_completed);
+        assert_eq!(out.failure_hooks_ran, ran);
+        assert_eq!(typed_texts(&driver).len(), usize::from(ran));
+    }
+}
+
+#[tokio::test]
+async fn a_flow_has_started_once_there_is_a_session() {
+    let ws = TempDir::new("flow-started");
+    // The guard fails before any step has ended.
+    let yaml = "appId: a\n---\n- runFlow:\n    when:\n      true: ${missing.value}\n    commands:\n      - back\n";
+    for has_session in [true, false] {
+        let driver = MockDriver::full();
+        driver.state.lock().unwrap().no_session = !has_session;
+        let out = FlowExecutor::new(failure_hook_config(ws.path()))
+            .execute_yaml(&driver, yaml, &CancellationToken::new())
+            .await;
+        assert!(!out.passed);
+        assert!(out.timing.steps.is_empty(), "{:?}", out.timing);
+        assert_eq!(out.flow_started, has_session);
+    }
 }

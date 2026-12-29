@@ -15,8 +15,8 @@ use crate::cli::ReportArgs;
 use crate::commands::inspect::load_optional_static_config;
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
-    confined_path, ensure_confined_parent_dir, lexical_normalize, path_inside,
-    read_to_string_nofollow_bounded, write_atomic_nofollow_excl_with_mode,
+    WrittenFile, confined_path, ensure_confined_parent_dir, lexical_normalize, path_inside,
+    read_to_string_nofollow_bounded, write_atomic_tracked,
 };
 use crate::output::{
     CliBatchRunReport, CliRunReport, RedactionContext, workspace_relative_display,
@@ -108,21 +108,21 @@ pub(crate) fn is_html(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
 }
 
-/// Writes the page of the batch `report`, which need not be redacted, to `out`.
+/// Writes the page of the batch `report`, which need not be redacted, to `out`, like [`write_page`].
 pub(crate) fn write_batch_page(
     out: &Path,
     workspace_root: &Path,
     report: &CliBatchRunReport,
     redaction: &RedactionContext,
-) -> std::io::Result<Rendered> {
+) -> std::io::Result<(Rendered, WrittenFile)> {
     let page = render_batch(report, workspace_root, redaction, None, MAX_EMBEDDED_BYTES);
-    write_page(out, &page.html)?;
-    Ok(page)
+    let identity = write_page(out, &page.html)?;
+    Ok((page, identity))
 }
 
 /// Atomic, and readable only by the current user: screenshots are not redacted.
-pub(crate) fn write_page(out: &Path, html: &str) -> std::io::Result<()> {
-    write_atomic_nofollow_excl_with_mode(out, html.as_bytes(), Some(0o600))
+pub(crate) fn write_page(out: &Path, html: &str) -> std::io::Result<WrittenFile> {
+    write_atomic_tracked(out, html.as_bytes(), Some(0o600))
 }
 
 /// Tells about images that are not in the page.
@@ -195,6 +195,13 @@ fn build(
         .into_iter()
         .find(|root| path_inside(root, &out))
         .unwrap_or(&input_dir);
+    // The input can be called `.html` too. This compares what the paths lead to, since a file system can ignore case.
+    if fs::canonicalize(&out).is_ok_and(|out| out == report) {
+        return Err(refused(format!(
+            "`--out` is the report that the page is made from: {}",
+            args.out.display()
+        )));
+    }
 
     let page = render(
         &source,

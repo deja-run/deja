@@ -9,7 +9,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `remote` in `deja.config.json` drives a device on another machine, over the versioned HTTP protocol in [`docs/REMOTE_DRIVER.md`](docs/REMOTE_DRIVER.md). The bearer token comes only from an environment variable, and plain `http://` works only on this machine unless you allow it. Déjà has the client side only. Without `remote`, nothing changes. (DEJA-87)
 - `deja test --smart-retry` retries a failed flow only if it has passed before. A flow that never passed fails at once, and the report says why it was not retried.
 - `deja test --order fastest-first`, `flaky-first` or `failed-first` starts flows by their recorded runs. `--shard` still splits the suite the same way on every machine.
-- `deja test --quarantine <file>`, or `quarantine` in the config, names flows whose failures do not fail the suite. They still run and are labelled in every report, which also says when a flow has passed 5 times in a row and can leave.
+- `deja test --quarantine <file>`, or `quarantine` in the config, names flows whose failures do not fail the suite. They still run and are labelled in every report, which also says when a flow has passed 5 times in a row, with all of its rows, and can leave.
 - `deja stats --regressions` exits `10` if a goal got more than 25 percent slower. `budgets` and `defaultMaxRegressionPct` in the config set other limits, also per goal.
 - `deja gate --max-regression-pct`, `--budget-ms` and `--enforce-budgets` also close the gate for a goal that is too slow. Without them, the gate and its evidence stay the same.
 - `deja test --html-report <file>` and `deja report <report> --out <file>` write one offline HTML page about a run of one or many flows: totals, filters and search, and for each flow its attempts, step times, errors, audit findings, and the screenshots and changed pixels of failures. Text is redacted, screenshots are not. The page holds up to 32 MiB of pictures, those of failed flows first, and only you can read it.
@@ -60,6 +60,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Fixed
 
+- If a run with `--devices` or `--store` finds no remembered walk, the suggested `deja remember` names the store that the run reads. (DEJA-140)
 - Web: if the first Chromium that Déjà finds does not start, it tries the next one, and records the version of the one that runs. On Ubuntu, `/usr/bin/chromium` can fail where `/usr/bin/google-chrome` works.
 - A goal with a line break, U+0085 or another control character can no longer split or forge a line in the text output of `run`, `test`, `list`, `inspect`, `stats`, `verify` and `gate`.
 - The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.

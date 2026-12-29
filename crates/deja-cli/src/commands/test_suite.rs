@@ -33,7 +33,9 @@ use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
 use crate::commands::quarantine::{quarantine_key, read_quarantine};
 use crate::commands::report::{is_html, render_error, write_page};
-use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
+use crate::commands::run_batch::{
+    SuiteBatch, SuiteBatchFlow, SuiteHeal, quarantine_runs, run_suite,
+};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
@@ -445,6 +447,7 @@ fn expand_rows(
                     flow_name,
                     path: flow.path.clone(),
                     row_env: DataRow::new(),
+                    flow_rows: 1,
                     inline_data: None,
                     quarantined: is_quarantined,
                 });
@@ -456,6 +459,7 @@ fn expand_rows(
             }
         };
         has_rows = true;
+        let flow_rows = rows.len();
         // Named before any is left out, so that a row has the same name in every shard.
         let names = name_rows(&rows, |name| redaction.redact_str(name) == name);
         let mut selected = BTreeSet::new();
@@ -475,6 +479,7 @@ fn expand_rows(
                     flow_name: flow_name.clone(),
                     path: flow.path.clone(),
                     row_env: row,
+                    flow_rows,
                     // Shares the rows with the other cases.
                     inline_data: inline.cloned(),
                     quarantined: is_quarantined,
@@ -673,6 +678,15 @@ fn plan(
         deps.output.writeln_stderr(&redaction.redact_str(&warning));
     })
     .map_err(|msg| ("INVALID_QUARANTINE", msg))?;
+    let covered: BTreeMap<PathBuf, String> = suite
+        .flows
+        .iter()
+        .map(|flow| {
+            let name = workspace_relative_display(&config.workspace_root, &flow.path);
+            (flow.path.clone(), quarantine_key(&name))
+        })
+        .filter(|(_, key)| quarantined.contains(key))
+        .collect();
     suite.select(&tags).map_err(suite_error)?;
 
     let mut flows = expand_rows(
@@ -698,6 +712,7 @@ fn plan(
         );
     }
 
+    let quarantine_runs = quarantine_runs(covered, &flows);
     let selected_flows = flows.len();
     if let Some((index, total)) = shard {
         flows = flows
@@ -788,6 +803,7 @@ fn plan(
         config: Arc::new(config),
         redaction,
         flows,
+        quarantine_runs,
         protected: inputs.protected.into_iter().collect(),
         data_file,
         continue_on_failure,

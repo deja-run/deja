@@ -1387,6 +1387,15 @@ pub(crate) struct ExecutionPlan {
     pub(crate) mode: ExecMode,
 }
 
+/// ` --store <id>` for a `deja remember` that has to write to `store`, or nothing for the default store. An id has
+/// only letters, digits, `.`, `_` and `-`, so a shell needs no quotes around it.
+fn store_flag(store: &SqliteWalkStore) -> String {
+    store
+        .store_id()
+        .map(|id| format!(" --store {id}"))
+        .unwrap_or_default()
+}
+
 pub(crate) fn plan_execution(
     config: &LoadedConfig,
     consumer: Option<&ConsumerFlows>,
@@ -1409,9 +1418,10 @@ pub(crate) fn plan_execution(
                         miss_reason: reason,
                         outcome,
                         detail: format!(
-                            "manifest has no matching entry for {:?} ({}); use `deja remember` to add a new entry",
+                            "manifest has no matching entry for {:?} ({}); use `deja remember{}` to add a new entry",
                             identity.goal,
-                            reason.as_str()
+                            reason.as_str(),
+                            store_flag(store)
                         ),
                         yaml_path: None,
                     });
@@ -1442,8 +1452,11 @@ pub(crate) fn plan_execution(
                     miss_reason: CacheMissReason::FlowChanged,
                     outcome: RunOutcome::AssertionsChanged,
                     detail: format!(
-                        "the flow's assertions changed (manifest {}, now {}); run `deja remember --flow {} --accept-assertion-change` after review",
-                        entry.assertions_sha256, current_assertions, entry.flow
+                        "the flow's assertions changed (manifest {}, now {}); run `deja remember --flow {}{} --accept-assertion-change` after review",
+                        entry.assertions_sha256,
+                        current_assertions,
+                        entry.flow,
+                        store_flag(store)
                     ),
                     yaml_path: Some(entry.flow),
                 });
@@ -1620,8 +1633,10 @@ pub(crate) fn plan_execution(
                     CacheMissReason::NotFound => (
                         RunOutcome::ExplorationRejected,
                         format!(
-                            "no remembered walk found for {:?}; record one first with `deja remember {:?} --flow <path>`",
-                            identity.goal, identity.goal
+                            "no remembered walk found for {:?}; record one first with `deja remember {:?} --flow <path>{}`",
+                            identity.goal,
+                            identity.goal,
+                            store_flag(store)
                         ),
                     ),
                     CacheMissReason::StaleBuild => (
@@ -1678,7 +1693,7 @@ fn collect_and_verify_classic_closure(
         });
     }
     if let Some(ref expected_closure) = walk.closure_sha256
-        && closure.sha256 != *expected_closure
+        && !closure.accepts(expected_closure)
     {
         return Err(RunPlan::Refuse {
             cache_status: CacheStatus::Miss,
@@ -1729,7 +1744,7 @@ pub(crate) fn verify_unchanged_closure(
 ) -> Result<(), String> {
     let live = collect_flow_closure(workspace_root, flow_abs_path)
         .map_err(|err| format!("flow closure became unreadable during execution: {err}"))?;
-    if live.sha256 != expected_closure_sha256 {
+    if !live.accepts(expected_closure_sha256) {
         return Err(format!(
             "the flow or a file it runs changed during execution (started with {}, now {})",
             expected_closure_sha256, live.sha256

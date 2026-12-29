@@ -64,7 +64,7 @@ jobs:
           # Anything other than a pull request merge commit gets every target.
           if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             # Assigned on its own line, so that a failing diff fails the job.
-            sensitive="$(git diff --name-only --no-renames HEAD^1 HEAD -- Cargo.lock ':(glob)rust-toolchain*' ':(glob).github/workflows/release*.yml' scripts/release-smoke.sh packaging drivers ':(glob)**/Cargo.toml')"
+            sensitive="$(git diff --name-only --no-renames HEAD^1 HEAD -- Cargo.lock ':(glob)rust-toolchain*' ':(glob).github/workflows/release*.yml' scripts/release-smoke.sh packaging drivers ':(glob)crates/deja-driver-*/**' ':(glob)**/Cargo.toml')"
             if [ -z "$sensitive" ]; then
               matrix="[$fast]"
             fi

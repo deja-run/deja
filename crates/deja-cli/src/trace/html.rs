@@ -227,7 +227,7 @@ pub fn render_html(
 }
 
 /// For each step of `doc`, which must be redacted, the snippets for the elements of its screen
-/// on `platform`.
+/// on `platform`. Evidence that is opened without the report of its run has none.
 #[must_use]
 pub fn step_snippets(doc: &RunTraceDocument, platform: Option<&str>) -> Vec<Vec<NodeSnippet>> {
     let of_step = |step: &StepTraceRecord| {
@@ -275,6 +275,22 @@ mod tests {
         assert_eq!(data["goal"], hostile);
         assert_eq!(data, serde_json::to_value(&doc).unwrap());
         assert_eq!(embedded(&html, "deja-trace-images"), serde_json::json!({}));
+    }
+
+    /// Failure evidence without the report of its run does not say which platform it is from.
+    #[test]
+    fn without_a_platform_an_android_name_counts_as_a_match() {
+        let node = |id: &str| serde_json::json!({"depth": 0, "type": "Button", "id": id});
+        let tree = serde_json::json!({
+            "viewportWidth": 1.0, "viewportHeight": 1.0, "totalNodes": 2, "truncated": false,
+            "nodes": [node("com.example:id/save"), node("save")],
+        });
+        let mut doc = document(1);
+        doc.steps[0].hierarchy = Some(serde_json::from_value(tree).unwrap());
+        for (platform, matches) in [(None, 2), (Some("android"), 2), (Some("ios"), 1)] {
+            let snippets = step_snippets(&doc, platform);
+            assert_eq!(snippets[0][1].matches, matches, "{platform:?}");
+        }
     }
 
     #[test]

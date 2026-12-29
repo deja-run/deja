@@ -681,6 +681,7 @@ fn inspect_closures(
                         source: String::new(),
                     }],
                     sha256: String::new(),
+                    legacy: None,
                 }
             }
         };

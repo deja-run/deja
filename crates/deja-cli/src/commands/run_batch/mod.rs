@@ -81,6 +81,8 @@ pub(crate) struct SuiteBatch {
     pub(crate) redaction: Arc<RedactionContext>,
     /// In running order.
     pub(crate) flows: Vec<SuiteBatchFlow>,
+    /// See [`quarantine_runs`].
+    pub(crate) quarantine_runs: BTreeMap<String, usize>,
     /// Suite files that no output may overwrite.
     pub(crate) protected: Vec<PathBuf>,
     /// `--data`.
@@ -222,8 +224,29 @@ pub(crate) struct SuiteBatchFlow {
     pub(crate) quarantined: bool,
     /// The variables of the row. Empty for a flow without data.
     pub(crate) row_env: DataRow,
+    /// How many rows the flow has, also those that `--row` or `--shard` leave out. 1 without data.
+    pub(crate) flow_rows: usize,
     /// The `data` or `matrix` of the flow when the suite was planned.
     pub(crate) inline_data: Option<FlowData>,
+}
+
+/// How many stable runs each quarantine entry, by its key, needs before it can be removed. `covered` are the quarantined
+/// flows of the suite, and `flows` the runs that are left of them before `--shard`. A flow that has none can never be
+/// known to be stable.
+pub(crate) fn quarantine_runs(
+    covered: BTreeMap<PathBuf, String>,
+    flows: &[SuiteBatchFlow],
+) -> BTreeMap<String, usize> {
+    let rows: BTreeMap<&Path, usize> = flows
+        .iter()
+        .map(|flow| (flow.path.as_path(), flow.flow_rows))
+        .collect();
+    let mut runs = BTreeMap::new();
+    for (path, key) in covered {
+        let needed = runs.entry(key).or_insert(0_usize);
+        *needed = needed.saturating_add(rows.get(path.as_path()).copied().unwrap_or(usize::MAX));
+    }
+    runs
 }
 
 impl SuiteBatchFlow {

@@ -13,7 +13,9 @@ use unicode_normalization::UnicodeNormalization;
 use crate::canonical_json::cmp_utf16;
 use crate::contracts::StoredFlowFile;
 use crate::error::CoreError;
-use crate::flow_references::{FlowReferenceCommand, FlowReferenceKind, find_flow_references};
+use crate::flow_references::{
+    FlowReferenceCommand, FlowReferenceKind, Rows, find_flow_references, find_references,
+};
 
 /// Maximum number of files in one flow closure (including the main flow).
 pub const MAX_FILES: usize = 64;
@@ -51,6 +53,42 @@ pub struct FlowClosure {
     pub files: Vec<ClosureFile>,
     /// Closure checksum over every sorted `path` and file `sha256`.
     pub sha256: String,
+    /// The closure from before Déjà knew `data` and `matrix`, if it is another one: a variable that was called
+    /// `runFlow` named a file. For checksums only, since a flow does not run such a file.
+    pub legacy: Option<Box<FlowClosure>>,
+}
+
+impl FlowClosure {
+    /// Whether `recorded` is a version-1 `closureSha256` of these files.
+    #[must_use]
+    pub fn accepts(&self, recorded: &str) -> bool {
+        self.sha256 == recorded
+            || self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.sha256 == recorded)
+    }
+
+    /// Takes over `recorded` as the checksum if it is accepted, so that everything that comes from this
+    /// closure agrees with the entry that has it.
+    #[must_use]
+    pub fn recorded_as(mut self, recorded: &str) -> Self {
+        if self.accepts(recorded) {
+            self.sha256 = recorded.to_string();
+        }
+        self
+    }
+
+    /// `recorded` itself if it is accepted, so that an unchanged entry stays as it is, or else the current
+    /// checksum.
+    #[must_use]
+    pub fn or_current(&self, recorded: &str) -> String {
+        if self.accepts(recorded) {
+            recorded.to_string()
+        } else {
+            self.sha256.clone()
+        }
+    }
 }
 
 /// Planned `.deja/flows` write layout for a collected closure.
@@ -301,17 +339,33 @@ pub fn closure_sha256_of<T: PathChecksum>(files: &[T]) -> String {
     hex::encode(hasher.finalize())
 }
 
-struct ClosureCollector {
+/// Files that are already read, by their [`ClosureFile::source`].
+type Snapshot<'a> = HashMap<&'a str, &'a [u8]>;
+
+struct ClosureCollector<'a> {
     root: PathBuf,
+    /// Used instead of what is on disk by now.
+    snapshot: Snapshot<'a>,
     main_path: PathBuf,
     allowed_hidden: HashSet<String>,
     found: HashMap<PathBuf, (Vec<u8>, FlowReferenceKind)>,
     found_order: Vec<PathBuf>,
     edges: HashMap<PathBuf, Vec<PathBuf>>,
     media_bytes: usize,
+    rows: Rows,
+    /// Whether the header of a flow has `data` or `matrix`.
+    has_rows: bool,
 }
 
-impl ClosureCollector {
+impl ClosureCollector<'_> {
+    fn read(&self, path: &Path, kind: FlowReferenceKind) -> Result<Vec<u8>, CoreError> {
+        // A file in the snapshot has passed the checks of `read_confined`.
+        match self.snapshot.get(posix_relative(&self.root, path).as_str()) {
+            Some(bytes) => Ok(bytes.to_vec()),
+            None => self.read_confined(path, kind),
+        }
+    }
+
     fn read_confined(&self, path: &Path, kind: FlowReferenceKind) -> Result<Vec<u8>, CoreError> {
         let canonical = match fs::canonicalize(path) {
             Ok(p) => p,
@@ -393,7 +447,7 @@ impl ClosureCollector {
             )));
         }
 
-        let bytes = self.read_confined(&path, kind)?;
+        let bytes = self.read(&path, kind)?;
         if kind == FlowReferenceKind::Media {
             self.media_bytes = self.media_bytes.saturating_add(bytes.len());
             if self.media_bytes > MAX_TOTAL_MEDIA_BYTES {
@@ -416,8 +470,11 @@ impl ClosureCollector {
         }
 
         let utf8 = String::from_utf8_lossy(&self.found[&path].0).into_owned();
-        let references = match find_flow_references(&utf8) {
-            Ok(refs) => refs,
+        let references = match find_references(&utf8, self.rows) {
+            Ok((refs, has_rows)) => {
+                self.has_rows |= has_rows;
+                refs
+            }
             Err(err @ (CoreError::FlowReference(_) | CoreError::FlowFileCommand(_))) => {
                 return Err(CoreError::FlowClosure(format!(
                     "{}: {err}",
@@ -524,6 +581,35 @@ impl ClosureCollector {
 /// `assertScreenshot`),
 /// enforcing lexical and canonical workspace confinement, secret/hidden path checks, and size/count caps.
 pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, CoreError> {
+    let (mut closure, has_rows) = collect_closure(root, main, Rows::Skipped, Snapshot::new())?;
+    if has_rows {
+        closure.legacy = legacy_closure(root, main, &closure).map(Box::new);
+    }
+    Ok(closure)
+}
+
+/// The closure from before rows were known, if it is another one than `closure`. The files that both have are not
+/// read again, so that both checksums are of the same bytes.
+fn legacy_closure(root: &Path, main: &Path, closure: &FlowClosure) -> Option<FlowClosure> {
+    let snapshot = closure
+        .files
+        .iter()
+        .map(|file| (file.source.as_str(), file.bytes.as_slice()))
+        .collect();
+    // Where this fails, there never was such a closure.
+    collect_closure(root, main, Rows::Legacy, snapshot)
+        .ok()
+        .map(|(legacy, _)| legacy)
+        .filter(|legacy| legacy.sha256 != closure.sha256)
+}
+
+/// The closure, and whether the header of a flow in it has rows.
+fn collect_closure(
+    root: &Path,
+    main: &Path,
+    rows: Rows,
+    snapshot: Snapshot<'_>,
+) -> Result<(FlowClosure, bool), CoreError> {
     let canonical_root = fs::canonicalize(root)?;
     let initial_main = if main.is_relative() {
         lexical_normalize(&canonical_root.join(main))
@@ -547,12 +633,15 @@ pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, Cor
 
     let mut collector = ClosureCollector {
         root: canonical_root.clone(),
+        snapshot,
         main_path: initial_main.clone(),
         allowed_hidden,
         found: HashMap::new(),
         found_order: Vec::new(),
         edges: HashMap::new(),
         media_bytes: 0,
+        rows,
+        has_rows: false,
     };
 
     let mut stack = Vec::new();
@@ -583,11 +672,13 @@ pub fn collect_flow_closure(root: &Path, main: &Path) -> Result<FlowClosure, Cor
     files.sort_by(|left, right| cmp_utf16(&left.path, &right.path));
 
     let sha256 = closure_sha256_of(&files);
-    Ok(FlowClosure {
+    let closure = FlowClosure {
         main: posix_relative(&base, &initial_main),
         files,
         sha256,
-    })
+        legacy: None,
+    };
+    Ok((closure, collector.has_rows))
 }
 
 /// Plan the `.deja/flows` storage layout for a collected closure.
@@ -893,4 +984,42 @@ pub fn check_stored_subflows(
     }
 
     Ok(StoredClosureCheck::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files that change or go away between the two passes cannot give checksums of different versions.
+    #[test]
+    fn both_checksums_are_of_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("deja-snapshot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let main = dir.join("main.yaml");
+        let shared = dir.join("shared.yaml");
+        let row_file = dir.join("sub/row.yaml");
+        let text = "appId: a\ndata:\n  - runFlow: sub/row.yaml\n---\n- runFlow: shared.yaml\n";
+        fs::write(&main, text).unwrap();
+        fs::write(&shared, "appId: a\n---\n- back\n").unwrap();
+        fs::write(&row_file, "appId: a\n---\n- launchApp\n").unwrap();
+
+        let closure = collect_flow_closure(&dir, &main).unwrap();
+        let expected = closure.legacy.as_deref().expect("another checksum");
+        assert_eq!((closure.files.len(), expected.files.len()), (2, 3));
+
+        fs::write(&main, "appId: a\n---\n- runFlow: gone.yaml\n").unwrap();
+        fs::remove_file(&shared).unwrap();
+        assert_eq!(
+            legacy_closure(&dir, &main, &closure).as_ref(),
+            Some(expected)
+        );
+        // Only the file that the current closure does not have comes from the disk.
+        fs::write(&row_file, "appId: a\n---\n- hideKeyboard\n").unwrap();
+        let legacy = legacy_closure(&dir, &main, &closure).unwrap();
+        for (new, old) in legacy.files.iter().zip(&expected.files) {
+            assert_eq!(new == old, old.path != "sub/row.yaml", "{}", old.path);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

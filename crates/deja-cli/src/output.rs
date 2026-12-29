@@ -27,7 +27,10 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::audit::audit_lines;
-use crate::fs_safe::{lexical_normalize, write_atomic_confined, write_atomic_nofollow_excl};
+use crate::fs_safe::{
+    WrittenFile, lexical_normalize, write_atomic_confined, write_atomic_nofollow_excl,
+    write_atomic_tracked,
+};
 
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -243,6 +246,10 @@ pub struct BatchGoalResult {
     /// Of a quarantined flow that passed: passed runs in a row, this one included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consecutive_passes: Option<usize>,
+    /// These passes are enough to leave the quarantine, but another row or flow that the same entry covers failed,
+    /// passed too few times or did not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_rows_unstable: bool,
     /// Why `--smart-retry` did not retry this flow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_skipped: Option<String>,
@@ -718,14 +725,14 @@ pub fn junit_artifact(
 }
 
 /// Write a redacted merged batch JUnit XML report to `path`. Returns its SHA-256 for [`junit_artifact`].
-pub fn write_batch_junit(
+pub(crate) fn write_batch_junit(
     path: &Path,
     suite_name: &str,
     outcome: &str,
     cases: &[BatchJunitCase],
     duration_ms: u64,
     redaction: &RedactionContext,
-) -> io::Result<String> {
+) -> io::Result<(String, WrittenFile)> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -738,7 +745,9 @@ pub fn write_batch_junit(
         ));
     }
     let xml = synthesized_batch_junit(suite_name, outcome, cases, duration_ms);
-    write_junit(path, &xml, redaction)
+    let xml = redact_junit_with_redactors(&xml, &redaction.redactor, &redaction.provider);
+    let identity = write_atomic_tracked(path, xml.as_bytes(), None)?;
+    Ok((hex::encode(Sha256::digest(xml)), identity))
 }
 
 /// Write a redacted fallback JUnit XML file on early CLI/config/store errors.
@@ -1114,14 +1123,15 @@ pub fn quarantine_summary(count: usize) -> String {
 }
 
 /// Passed runs in a row after which a flow can leave the quarantine.
-const PASSES_TO_LEAVE_QUARANTINE: usize = 5;
+pub(crate) const PASSES_TO_LEAVE_QUARANTINE: usize = 5;
 
 /// Suggests to end the quarantine of a flow that has become stable.
 #[must_use]
 pub fn quarantine_hint(entry: &BatchGoalResult) -> Option<String> {
     let passes = entry
         .consecutive_passes
-        .filter(|passes| entry.quarantined && *passes >= PASSES_TO_LEAVE_QUARANTINE)?;
+        .filter(|passes| entry.quarantined && *passes >= PASSES_TO_LEAVE_QUARANTINE)
+        .filter(|_| !entry.other_rows_unstable)?;
     Some(format!(
         "ready to unquarantine: passed {passes} times in a row; remove it from the quarantine list"
     ))
@@ -1430,7 +1440,7 @@ mod tests {
         let env = BTreeMap::new();
         let redaction = RedactionContext::new(&ws, None, &["hunter2".to_string()], &env);
         let artifact = |path: &Path| {
-            let sha256 = write_batch_junit(path, "s", "passed", &[], 1, &redaction).unwrap();
+            let (sha256, _) = write_batch_junit(path, "s", "passed", &[], 1, &redaction).unwrap();
             let written = std::fs::read(path).unwrap();
             assert_eq!(sha256, hex::encode(Sha256::digest(written)));
             junit_artifact(&ws, path, sha256, &redaction)
@@ -1595,6 +1605,7 @@ mod tests {
                 checkpoint: None,
                 quarantined: false,
                 consecutive_passes: None,
+                other_rows_unstable: false,
                 retry_skipped: None,
                 selection_reason: None,
             }],

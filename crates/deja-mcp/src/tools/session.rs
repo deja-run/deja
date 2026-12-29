@@ -432,6 +432,7 @@ pub(super) async fn execute_single_closure_attempt(
 
     if !outcome.passed
         && !outcome.crash_probe_completed
+        && !outcome.failure_hooks_ran
         && !cancel.is_cancelled()
         && driver
             .capabilities()

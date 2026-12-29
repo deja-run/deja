@@ -1099,3 +1099,74 @@ fn digests_from_before_rows_are_still_accepted() {
     ));
     assert_eq!(digest, current);
 }
+
+/// Before Déjà knew rows, a variable called `runFlow` named a file. Both digests of such a flow are still accepted,
+/// but a new entry gets the current ones.
+#[test]
+fn closures_from_before_rows_are_still_accepted() {
+    let ws = TempDir::new("legacy-closure");
+    let sha = |bytes: &str| hex::encode(Sha256::digest(bytes.as_bytes()));
+    let sub = "appId: a\n---\n- assertVisible: Sub\n";
+    let main = "appId: a\ndata:\n  - runFlow: sub/x.yaml\n---\n- assertVisible: Saved\n";
+    ws.write("flows/sub/x.yaml", sub);
+    ws.write("flows/main.yaml", main);
+    let collect = || collect_flow_closure(ws.path(), &ws.path().join("flows/main.yaml")).unwrap();
+    let closure = collect();
+    assert_eq!(closure.files.len(), 1, "a row runs no file");
+    let current = closure.sha256.clone();
+    assert_eq!(current, sha(&format!("main.yaml\n{}\n", sha(main))));
+
+    let legacy = sha(&format!(
+        "main.yaml\n{}\nsub/x.yaml\n{}\n",
+        sha(main),
+        sha(sub)
+    ));
+    let call = "main.yaml||data|runFlow|params={}";
+    let legacy_assertions = sha(&format!(
+        "deja-assertions-v1\n{call}\nsub/x.yaml|{call}||assertVisible|\"Sub\"\nmain.yaml|||assertVisible|\"Saved\"\n"
+    ));
+    let digests = AssertionDigests::of(&closure).unwrap();
+    assert!(closure.accepts(&legacy) && closure.accepts(&current));
+    assert!(digests.accepts(&legacy_assertions));
+    let current_assertions = assertions_sha256(&closure).unwrap();
+    assert_eq!(digests.current(), current_assertions);
+    // An unchanged entry stays as it is.
+    for recorded in [&current, &legacy] {
+        assert_eq!(closure.or_current(recorded), *recorded);
+    }
+    for recorded in [&current_assertions, &legacy_assertions] {
+        assert_eq!(digests.or_current(recorded), *recorded);
+    }
+    assert_eq!(closure.clone().recorded_as(&legacy).sha256, legacy);
+    let other = "0".repeat(64);
+    assert_eq!(closure.clone().recorded_as(&other).sha256, current);
+    assert_eq!(closure.or_current(&other), current);
+
+    // The old checksum still covers that file.
+    ws.write("flows/sub/x.yaml", "appId: a\n---\n- back\n");
+    assert!(!collect().accepts(&legacy));
+    fs::remove_file(ws.path().join("flows/sub/x.yaml")).unwrap();
+    assert_eq!(collect().legacy, None);
+    // Rows that name no file change nothing.
+    ws.write(
+        "flows/main.yaml",
+        "appId: a\ndata:\n  - who: x\n---\n- back\n",
+    );
+    assert_eq!(collect().legacy, None);
+}
+
+/// A variable called `assertVisible` was an assertion before Déjà knew rows. That digest is accepted, not written.
+#[test]
+fn an_assertion_digest_from_before_rows_is_accepted() {
+    let ws = TempDir::new("manifest-digest");
+    ws.write(
+        "flow.yaml",
+        "appId: a\ndata:\n  - assertVisible: example\n---\n- assertVisible: Saved\n",
+    );
+    let closure = collect_flow_closure(ws.path(), &ws.path().join("flow.yaml")).unwrap();
+    let digests = AssertionDigests::of(&closure).unwrap();
+    let v1 = "deja-assertions-v1\nflow.yaml||data|assertVisible|\"example\"\nflow.yaml|||assertVisible|\"Saved\"\n";
+    assert!(digests.accepts(&hex::encode(Sha256::digest(v1))));
+    let current = "deja-assertions-v1\nflow.yaml|||assertVisible|\"Saved\"\n";
+    assert_eq!(digests.current(), hex::encode(Sha256::digest(current)));
+}
