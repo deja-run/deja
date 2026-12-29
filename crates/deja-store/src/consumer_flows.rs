@@ -9,11 +9,12 @@ use std::thread;
 use std::time::Duration;
 
 use deja_core::{
-    CacheMissReason, CoreError, DEFAULT_FLOW_SCHEMA_VERSION, FlowChange, FlowClosure, ManifestWalk,
-    RunOutcome, StaleBuildPolicy, StoredWalk, WalkIdentity, WalkManifest, WalkOrigin,
-    assertions_sha256, check_manifest_flow_path, check_owner_rules, closure_assertions,
-    collect_flow_closure, empty_walk_manifest, json_holds_forbidden_value, manifest_walk_key,
-    normalize_goal, parse_walk_manifest, serialize_walk_manifest, validate_forbidden_values,
+    AssertionDigests, CacheMissReason, CoreError, DEFAULT_FLOW_SCHEMA_VERSION, FlowChange,
+    FlowClosure, ManifestWalk, RunOutcome, StaleBuildPolicy, StoredWalk, WalkIdentity,
+    WalkManifest, WalkOrigin, assertions_sha256, check_manifest_flow_path, check_owner_rules,
+    closure_assertions, collect_flow_closure, empty_walk_manifest, json_holds_forbidden_value,
+    manifest_walk_key, normalize_goal, parse_walk_manifest, serialize_walk_manifest,
+    validate_forbidden_values,
 };
 use sha2::{Digest, Sha256};
 
@@ -453,6 +454,8 @@ impl ConsumerFlows {
     }
 
     /// Inspect one manifest entry's files on disk, computing live `closureSha256` and `assertionsSha256`.
+    ///
+    /// `assertionsSha256` is that of `entry` if [`AssertionDigests`] accepts it.
     pub fn inspect_entry(
         &self,
         entry: &ManifestWalk,
@@ -496,7 +499,7 @@ impl ConsumerFlows {
             .ok_or_else(|| {
                 StoreError::ConsumerFlow("collected closure is missing its main flow".to_string())
             })?;
-        let assertions_hash = assertions_sha256(&closure)?;
+        let assertions_hash = AssertionDigests::of(&closure)?.or_current(&entry.assertions_sha256);
         Ok(InspectedConsumerEntry::Ok {
             canonical_flow: canonical,
             main_sha256: main.sha256.clone(),
@@ -808,13 +811,6 @@ impl ConsumerFlows {
                 options.expected_closure_sha256, entry.closure_sha256
             )));
         }
-        if entry.assertions_sha256 != options.expected_assertions_sha256 {
-            return Err(StoreError::ManifestChanged(format!(
-                "the manifest entry's assertions changed while this run was executing (ran {}, manifest now {}); nothing was written",
-                options.expected_assertions_sha256, entry.assertions_sha256
-            )));
-        }
-
         let (_, closure, main_sha256, current_assertions_sha256) =
             match self.inspect_entry(&entry)? {
                 InspectedConsumerEntry::Missing { file } => {
@@ -836,7 +832,14 @@ impl ConsumerFlows {
                 options.expected_closure_sha256, closure.sha256
             )));
         }
-        if current_assertions_sha256 != options.expected_assertions_sha256 {
+        let digests = AssertionDigests::of(&closure)?;
+        if !digests.accepts(&entry.assertions_sha256) {
+            return Err(StoreError::ManifestChanged(format!(
+                "the manifest entry's assertions changed while this run was executing (ran {}, manifest now {}); nothing was written",
+                options.expected_assertions_sha256, entry.assertions_sha256
+            )));
+        }
+        if !digests.accepts(&options.expected_assertions_sha256) {
             return Err(StoreError::ManifestChanged(format!(
                 "the flow's assertions changed during execution (ran {}, now {}); nothing was written",
                 options.expected_assertions_sha256, current_assertions_sha256
@@ -928,7 +931,7 @@ impl ConsumerFlows {
                 StoreError::ConsumerFlow("closure is missing its main flow".to_string())
             })?;
         let assertions = closure_assertions(&closure)?;
-        let assertions_hash = assertions_sha256(&closure)?;
+        let digests = AssertionDigests::of(&closure)?;
 
         if closure.sha256 != options.expected_closure_sha256 {
             return Err(StoreError::ManifestChanged(format!(
@@ -937,17 +940,18 @@ impl ConsumerFlows {
             )));
         }
         if let Some(ref expected_assert) = options.expected_assertions_sha256
-            && &assertions_hash != expected_assert
+            && !digests.accepts(expected_assert)
         {
             return Err(StoreError::ManifestChanged(format!(
                 "the flow's assertions changed after verification (expected {}, now {}); nothing was written",
-                expected_assert, assertions_hash
+                expected_assert,
+                digests.or_current(expected_assert)
             )));
         }
 
         self.with_manifest_lock(|| {
             let manifest = self.load()?;
-            let probe = ManifestWalk {
+            let mut probe = ManifestWalk {
                 goal: norm.goal.clone(),
                 app_id: norm.app_id.clone(),
                 platform: norm.platform.clone(),
@@ -955,7 +959,7 @@ impl ConsumerFlows {
                 browser: norm.browser.clone(),
                 flow: flow.clone(),
                 closure_sha256: closure.sha256.clone(),
-                assertions_sha256: assertions_hash.clone(),
+                assertions_sha256: assertions_sha256(&closure)?,
                 owner_rules: None,
                 profile: None,
             };
@@ -965,6 +969,11 @@ impl ConsumerFlows {
                 .iter()
                 .find(|e| manifest_walk_key(e).ok().as_deref() == Some(target_key.as_str()))
                 .cloned();
+
+            if let Some(ref ex) = existing {
+                probe.assertions_sha256 = digests.or_current(&ex.assertions_sha256);
+            }
+            let assertions_hash = probe.assertions_sha256;
 
             if matches!(
                 options.validation.origin,

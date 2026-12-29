@@ -1094,7 +1094,7 @@ fn scan_commands_for_text_selectors(
                             );
                         }
                     }
-                    "onFlowStart" | "onFlowComplete" => {
+                    "onFlowStart" | "onFlowFailure" | "onFlowComplete" => {
                         scan_commands_for_text_selectors(file, value, allowed, violations);
                     }
                     _ => {}

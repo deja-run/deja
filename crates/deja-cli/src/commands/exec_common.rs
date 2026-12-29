@@ -1079,6 +1079,7 @@ pub async fn execute_single_attempt(
     let mut exec_cfg = flow_execution_config(config, closure, timeout_ms, redaction);
     exec_cfg.screenshot_dir_override = output.screenshot_dir.map(Path::to_path_buf);
     exec_cfg.capture_final_screenshot = output.capture_final_screenshot;
+    exec_cfg.capture_failure_screenshot = true;
     exec_cfg.audit = config.audit.as_ref().map(|audit| audit.categories.clone());
     let runtime_secrets = exec_cfg.runtime_secrets.clone();
     let step_observations = StepObservationLog::default();

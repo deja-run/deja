@@ -19,6 +19,7 @@ use deja_core::{
     normalize_goal,
 };
 use deja_explore::{ModelChooser, stored_closure, stored_walk};
+use deja_flow::{DataRow, FlowData, FlowFrontmatter, run_overrides};
 use deja_store::{ConsumerFlows, SqliteWalkStore, StoreError};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -62,6 +63,8 @@ pub(crate) struct SuiteBatch {
     pub(crate) flows: Vec<SuiteBatchFlow>,
     /// Suite files that no output may overwrite.
     pub(crate) protected: Vec<PathBuf>,
+    /// `--data`.
+    pub(crate) data_file: Option<PathBuf>,
     /// Whether flows still start after one failed.
     pub(crate) continue_on_failure: bool,
     pub(crate) markdown: Option<PathBuf>,
@@ -154,10 +157,17 @@ impl Verification {
     }
 }
 
+/// One run of a flow.
 pub(crate) struct SuiteBatchFlow {
-    /// Workspace-relative path with `/` separators; it also names the flow in reports and stats.
+    /// Names the run in reports and stats: `flow_name`, and for a row of data `flow_name[row]`.
     pub(crate) name: String,
+    /// Workspace-relative path with `/` separators.
+    pub(crate) flow_name: String,
     pub(crate) path: PathBuf,
+    /// The variables of the row. Empty for a flow without data.
+    pub(crate) row_env: DataRow,
+    /// The `data` or `matrix` of the flow when the suite was planned.
+    pub(crate) inline_data: Option<FlowData>,
 }
 
 impl SuiteBatchFlow {
@@ -170,11 +180,39 @@ impl SuiteBatchFlow {
         })
     }
 
+    /// `config` with the variables of the row. They are not the project's own values, so like `-e` values
+    /// they make the run ad hoc, which never counts as a validation.
+    fn config(&self, config: &Arc<LoadedConfig>) -> Arc<LoadedConfig> {
+        if self.row_env.is_empty() {
+            return Arc::clone(config);
+        }
+        let mut with_row = (**config).clone();
+        with_row.env_overrides = run_overrides(&self.row_env, &config.env_overrides);
+        Arc::new(with_row)
+    }
+
     fn plan(&self, workspace_root: &Path) -> Result<RunPlan, StoreError> {
         let closure = collect_flow_closure(workspace_root, &self.path)?;
+        let main = closure.files.iter().find(|file| file.path == closure.main);
+        // A flow that cannot be parsed fails when it runs.
+        if let Some(Ok(header)) =
+            main.map(|main| FlowFrontmatter::parse(&String::from_utf8_lossy(&main.bytes)))
+            && header.data != self.inline_data
+        {
+            return Ok(RunPlan::Refuse {
+                cache_status: CacheStatus::NotChecked,
+                miss_reason: CacheMissReason::FlowChanged,
+                outcome: RunOutcome::FlowChanged,
+                detail: format!(
+                    "the `data` or `matrix` of {} changed after the suite was planned; run it again",
+                    self.flow_name
+                ),
+                yaml_path: Some(self.flow_name.clone()),
+            });
+        }
         Ok(RunPlan::Execute(Box::new(ExecutionPlan {
             flow_abs_path: self.path.clone(),
-            display_flow_path: self.name.clone(),
+            display_flow_path: self.flow_name.clone(),
             closure,
             cache_status: CacheStatus::NotChecked,
             miss_reason: None,

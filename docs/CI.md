@@ -5,12 +5,12 @@
 [`.github/workflows/rust-checks.yml`](../.github/workflows/rust-checks.yml) runs on `main` pushes,
 pull requests, and manual dispatch with read-only repository permissions:
 
-- **`ubuntu-latest` always runs** (~25 s cached) and gates **`macos-latest`**, which only runs after
-  `ubuntu-latest` passes and only on manual dispatch or when changes touch macOS/workspace files
+- **`ubuntu-latest` always runs.** **`macos-latest`** runs next to it, without waiting for it. A short
+  `changes` job starts it only on manual dispatch or when changes touch macOS/workspace files
   (`crates/deja-driver-ios/`, `crates/deja-cli/`, `crates/deja-flow/`, `crates/deja-store/`,
   `crates/deja-core/`, `crates/deja-mcp/`, `crates/deja-explore/`, `drivers/ios/`, `Cargo.toml`, `Cargo.lock`, `rustfmt.toml`, or
   `.github/workflows/rust-checks.yml`). This keeps remote CI fast and avoids spending macOS runner
-  minutes on docs-only, Android/Web driver, or failing Linux runs.
+  minutes on docs-only or Android/Web driver changes.
 - **Live Web E2E always runs**, in a job of its own on `ubuntu-latest`. It runs
   [`scripts/verify-web-live.sh`](../scripts/verify-web-live.sh): the ignored tests of `web_cli_e2e`, in the headless
   Google Chrome of the runner image, with no Maestro, Java, Node or Bun on the `PATH`.

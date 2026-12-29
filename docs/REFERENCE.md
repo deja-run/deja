@@ -82,7 +82,7 @@ Run it in the project folder. It needs no flags and writes:
 - **Flows** come from `.maestro/`, `maestro/` or `flows/`, the first that has any, or from `--from-maestro <dir>`.
   `--from-maestro` without a folder fails if there are none. Flows without a header count too.
 - **The suite's `config.yaml`:** its `flows` patterns apply, and its `env` is copied to `deja.config.json`. `deja run`
-  does not run its `onFlowStart` and `onFlowComplete`, so with those no flow is listed: move the steps into each flow's
+  does not run its `onFlowStart`, `onFlowFailure` and `onFlowComplete`, so with those no flow is listed: move the steps into each flow's
   header first.
 - **Platform:** project files in the root, `ios/` and `android/` (`*.xcodeproj`, `*.xcworkspace` or `Package.swift`;
   `build.gradle`, `build.gradle.kts` or `gradlew`; `package.json`). If several match, the order is iOS, Android, Web.
@@ -191,6 +191,7 @@ its repair is remembered with the flow's path as the goal.
 | `--config-yaml <file>` | Use this workspace config instead of the suite's own `config.yaml`. Its patterns still start at the suite directory. |
 | `--include-tags`, `--exclude-tags` | Repeatable or comma-separated. A flow runs if it has any included tag and no excluded one. Each option, when given, replaces the config's list. |
 | `-e`, `--env KEY=VAL` | Repeatable. Order of precedence, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, `env` in the flow, `-e`. |
+| `--data <file>`, `--row <row>`, `--max-rows <n>` | Run each flow once for every row of a CSV or JSON file. See [Rows of data](#rows-of-data). |
 | `--platform`, `--app-id` | `--platform` must match the config's platform. `--app-id` replaces its `appId`. |
 | `--installed-app` | iOS only. Drive the app that is already on the simulator and ignore `buildPath`. See [Installed and system apps](#installed-and-system-apps-ios). |
 | `--device`, `--devices` | Repeatable or comma-separated. Flows are spread over all of them, each with its own store. Without it, the configured device runs everything. |
@@ -210,7 +211,7 @@ its repair is remembered with the flow's path as the goal.
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
 failed step (`file:line`), failure class and evidence directory of each flow. Like the other reports it
 is redacted: `secrets`, `redact` and `fixtureCredentials` values, and the value of any variable with a
-secret-like name (such as `PASSWORD` or `API_TOKEN`) from `-e` or an `env` block, also in subflows and hooks.
+secret-like name (such as `PASSWORD` or `API_TOKEN`) from `-e`, an `env` block or a [row of data](#rows-of-data), also in subflows and hooks.
 
 If the suite cannot be run, for example because no flow matches the tags, the Markdown and JUnit files say
 why. They are not written when the problem comes before Déjà knows the suite's files, such as a bad option or
@@ -225,6 +226,69 @@ a new file outside the suite directory. Existing files outside the workspace, su
 Exit codes: `0` all passed, `1` a flow failed, `7` nothing failed but a flow was flaky, `2` a usage or
 config error, a flow that cannot be parsed, or no matching flow. See [Exit codes](#exit-codes).
 
+#### Rows of data
+
+A flow can run several times with different variables. Put the rows in a file:
+
+```sh
+deja test .maestro/login.yaml --data users.csv
+deja test .maestro/login.yaml --data users.json --row 2          # only the second row
+deja test .maestro/login.yaml --data users.csv --row "wrong password"
+```
+
+```csv
+name,EMAIL,PASSWORD
+valid,qa@example.com,correct-horse
+wrong password,qa@example.com,nope
+```
+
+Or put them in the header of the flow, as `data` (a list of rows) or `matrix` (every combination of the lists):
+
+```yaml
+appId: com.example.app
+matrix:
+  LOCALE: [en, de]
+  PLAN: [free, pro]        # changes first: en/free, en/pro, de/free, de/pro
+---
+- launchApp
+- inputText: ${PLAN}
+```
+
+- **Files.** CSV follows RFC 4180, and its first line has the variable names. JSON is a list of flat objects with strings, numbers and booleans, such as `[{"EMAIL": "a@example.com"}]`.
+  Names use letters, digits and `_`. Put a number in quotes if its exact digits matter, such as `"007"` or `"1.10"`.
+- **Precedence**, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, every `env` in the flows, the row, `-e`.
+- **Names.** Each row is a run of its own in every report, called `login.yaml[row-1]`, `login.yaml[row-2]` and so on. A row with a `name` or `case` is called
+  after that instead: `login.yaml[wrong-password]`. No other value gets into a name.
+- **`--row`** takes a number from 1, the name of a row in reports, or its `name` or `case`. A name in reports wins, and a `name` or `case` that several rows have is an error. It is repeatable or comma-separated. Flows without rows are left out then.
+- **`--max-rows`** is the most rows a flow may have, before `--row` selects any (default 100, at most 1000). A flow with more is an error.
+- **`--shard`** spreads the rows, not the flows. A row has the same name in every shard.
+- **Secrets.** The value of a variable with a secret-like name is hidden in all output, also when another shard has the row. Errors about the data name the row and the column, never the value.
+- `--data` applies to every selected flow. It cannot be used with a flow that has its own `data` or `matrix`, or with `--heal`. `--heal` does not repair flows with `data` or `matrix`.
+- Only `deja test` and `deja_test` use the rows. Other commands run such a flow once without them, so give its variables a default in `env`. In a subflow, `data` and `matrix` do nothing.
+- A run with a row never counts for `deja gate` and never changes the manifest.
+
+#### Failure hook: `onFlowFailure`
+
+`onFlowFailure` in the header of a flow, or in the suite's `config.yaml`, has steps that only run after a failure:
+
+```yaml
+appId: com.example.app
+onFlowFailure:
+  - runFlow: common/sign-out.yaml
+onFlowComplete:
+  - stopApp
+---
+- launchApp
+- assertVisible: Welcome
+```
+
+- After a failure in `onFlowStart` or the main steps, the order is: `onFlowFailure` of the flow, its `onFlowComplete`, `onFlowFailure` of the workspace, its `onFlowComplete`.
+- It never changes how the flow failed. The failed step, the failure class, the screenshot, the hierarchy and the crash check are from before its first step.
+  If one of its own steps fails, the rest of them are skipped and the report lists the error after that of the flow, as `onFlowFailure: ...`.
+- It does not run after a pass, a cancelled run or a flow that ran out of time. Its steps count towards `--timeout`.
+- In a subflow, it also runs when the failure is then ignored (`optional`) or retried.
+- Maestro does not have this hook.
+
 #### Watch mode
 
 `--watch` keeps `deja test` open. It runs the suite once, waits for a file to change, and runs what the change affects:
@@ -238,7 +302,7 @@ deja test .maestro --include-tags smoke --watch --watch-path build/App.app
 | --- | --- |
 | A flow, or a subflow, script or media file that only one selected flow uses | That flow |
 | A file that several selected flows use | All selected flows |
-| `deja.config.json`, the suite's `config.yaml`, or a file its hooks use | All selected flows |
+| `deja.config.json`, the suite's `config.yaml`, a file its hooks use, or the `--data` file | All selected flows |
 | Anything in a `--watch-path` (repeatable; a file or a directory, but not where Déjà writes, such as `.deja`) | All selected flows |
 | Another YAML or JavaScript file in the suite directory | Nothing, until a flow uses it |
 
@@ -305,7 +369,8 @@ onFlowStart:
 - `flowsOrder` entries match a relative path, a file name or a flow `name`, with or without the
   extension. They run first, in that order; the rest follow sorted by path. With several devices,
   flows start in this order but overlap.
-- `appId` must be the app in `deja.config.json`. `onFlowStart` and `onFlowComplete` run around every flow.
+- `appId` must be the app in `deja.config.json`. `onFlowStart` and `onFlowComplete` run around every flow, and
+  [`onFlowFailure`](#failure-hook-onflowfailure) after each one that fails.
 - Tags are read from the flow's header alone. A flow that tags leave out may have unfinished or invalid commands.
 - Other keys, such as Maestro Cloud settings, are ignored with a warning.
 - The suite, its config and its flows must be inside `workspaceRoot`. `..` patterns are refused, and symlinks that
@@ -1003,7 +1068,7 @@ what it saved. `deja_run` and `deja_remember` over MCP save only the hierarchy a
 
 | File | Artifact `kind` | Content |
 | --- | --- | --- |
-| `failure-attempt-<n>.png` | `failure-screenshot` | The screen after the failure |
+| `failure-attempt-<n>.png` | `failure-screenshot` | The screen after the failure, before any `onFlowFailure` step |
 | `failure-attempt-<n>-current.png` | `failure-screenshot` | The screen that a failed `assertScreenshot` compared |
 | `failure-attempt-<n>-diff.png` | `diff` | The pixels in it that changed, in red |
 | `failure-attempt-<n>-hierarchy.json` | `failure-hierarchy` | The last UI hierarchy the flow read (`null` if it read none) and `visibleContext` |
@@ -2227,6 +2292,36 @@ cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-ch
 [`CI checks`](CI.md) additionally documents the GitHub Actions Rust workflow, its exact
 clean-checkout commands and artifact scans, and why real device runs remain separately
 evidenced local integration gates. CI makes no device, model, or iOS simulator claim.
+
+#### Warm worktrees and cross-review
+
+[`scripts/wt-pool.sh`](../scripts/wt-pool.sh) lends out sibling worktrees (`pool-1` to `pool-4`, in `deja-wt/`
+next to the primary checkout or in `DEJA_WT_POOL_DIR`). Each slot keeps its `target/`, so builds stay incremental:
+
+```sh
+cd "$(scripts/wt-pool.sh acquire my-branch)"   # new branch from a fetched origin/main (or --base <ref>)
+scripts/wt-pool.sh status
+scripts/wt-pool.sh release pool-1              # refuses unsaved work without --force; keeps target/
+scripts/wt-pool.sh prune                       # frees stale leases; --all also deletes free slots
+```
+
+`acquire` skips slots with unsaved work and worktrees that the script did not make. A lease is stale when its owner
+process is gone, it is older than 24 hours (`DEJA_WT_STALE_HOURS`), and the worktree is clean. The owner is the
+calling shell. If that shell ends before the task, as it does for most agents, pass `--owner-pid <PID>` or set
+`DEJA_WT_OWNER_PID` to a process that lives as long as the task.
+
+[`scripts/cross-review.sh`](../scripts/cross-review.sh) runs `codex review` on the pushed head of a pull request in
+a detached checkout, and replaces local paths in the result. It refuses to post if a secret pattern, a URL with a password or a home path is left, or if
+the head of the pull request is no longer the reviewed commit:
+
+```sh
+scripts/cross-review.sh --pr 123                                  # review only; prints where the file is
+scripts/cross-review.sh --pr 123 --post --receipt-dir . --fallback-claude
+```
+
+`--receipt-dir` needs `--post`, and records the reviewed SHA in `build/cross-review-pr-<N>.sha` once the review is
+posted. `--fallback-claude` uses `claude-worker`
+only if Codex is unavailable. After you change either script, run it with `--self-test`.
 
 The legacy TypeScript/Bun packages and optional read-only Vite viewer were retired in `DEJA-75`.
 

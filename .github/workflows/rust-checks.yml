@@ -14,10 +14,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  ubuntu:
-    name: ubuntu-latest / Rust workspace
+  # Kept apart from the Rust jobs, so that macOS does not wait for the Ubuntu build.
+  changes:
+    name: Detect macOS-relevant changes
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     outputs:
       run_macos: ${{ steps.macos_gate.outputs.run_macos }}
     steps:
@@ -53,6 +54,16 @@ jobs:
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
           fi
+
+  ubuntu:
+    name: ubuntu-latest / Rust workspace
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -99,8 +110,8 @@ jobs:
 
   macos:
     name: macos-latest / Rust workspace
-    needs: ubuntu
-    if: ${{ needs.ubuntu.outputs.run_macos == 'true' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.run_macos == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 25
     # The ubuntu job already checks formatting, links, leaks and the results chart.
