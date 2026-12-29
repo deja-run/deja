@@ -19,9 +19,10 @@ The checks below need no device, emulator, or model credentials. See [docs/REFER
 
 ## Checks
 
-These are the steps `.github/workflows/rust-checks.yml` runs on Ubuntu. On macOS it leaves out the first and the last. Run them from the repository root before you open a pull request:
+These are the steps `.github/workflows/rust-checks.yml` runs on Ubuntu. On macOS it leaves out the first two and the last. Run them from the repository root before you open a pull request:
 
 ```sh
+scripts/changelog-assemble.sh --check
 cargo fmt --all -- --check
 cargo fetch --locked
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
@@ -51,6 +52,8 @@ xcrun simctl delete "$UDID"
 - Keep each pull request small and focused on one change.
 - Add or update tests for behavior changes, and say in the description how you
   checked the change (commands run and their results).
+- Describe user-visible changes in a new file in [`CHANGELOG.d/`](CHANGELOG.d/README.md). Do not
+  edit `CHANGELOG.md`.
 - Never commit secrets, tokens, API keys, or `.env` files. Use `example.com`
   for any email addresses in fixtures.
 - Use [GitHub issues](https://github.com/deja-run/deja/issues) to report

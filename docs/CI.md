@@ -17,10 +17,11 @@ pull requests, and manual dispatch with read-only repository permissions:
   `DEJA_CHROME` names that browser, because the bare Chromium build in the image cannot use the sandbox of Ubuntu.
 
 The Ubuntu job checks out the exact commit, installs the stable Rust toolchain (`rustfmt`, `clippy`),
-and runs the commands below. The macOS job leaves out `cargo fmt` and `deja-repo-check`, whose results do not
-depend on the platform, and may take up to 25 minutes:
+and runs the commands below. The macOS job leaves out `changelog-assemble.sh`, `cargo fmt` and `deja-repo-check`,
+whose results do not depend on the platform, and may take up to 25 minutes:
 
 ```sh
+scripts/changelog-assemble.sh --check
 cargo fmt --all -- --check
 cargo fetch --locked
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
@@ -29,16 +30,36 @@ DEJA_BOUNDARIES_ALL_TARGETS=1 cargo test --locked --offline -p deja-cli --test w
 cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart
 ```
 
+[`scripts/changelog-assemble.sh --check`](../scripts/changelog-assemble.sh) validates the
+[changelog fragments](../CHANGELOG.d/README.md) of the pull request.
+
 `deja-repo-check` validates every strict tracked JSON file, rejects generated cache/build/dependency/binary
 artifacts (including tracked `target/` files), checks every local Markdown link, scans text for
 private keys/token shapes and machine-specific home paths, verifies `docs/results-chart.svg` matches
 `docs/benchmarks/ios-maestro-vs-deja.json`, and fails if the checkout changed during checks.
+
+## CI: release smoke (all four targets, not on routine pull requests)
+
+[`.github/workflows/release-smoke.yml`](../.github/workflows/release-smoke.yml) builds the release binary and runs
+[`scripts/release-smoke.sh`](../scripts/release-smoke.sh) on `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64`.
+Every run tests all four:
+
+- **Pushes to `main`** that change anything in `crates/`, `drivers/`, `packaging/`, the Cargo or toolchain files, the
+  Web fixture, or the release scripts and workflows. So each merged code change gets a full run.
+- **Manual dispatch.**
+- **Pull requests** only if they touch dependencies (`Cargo.lock` or any `Cargo.toml`), the toolchain file, drivers
+  (`crates/deja-driver-*/`, `drivers/`), `packaging/`, the Web fixture in `spikes/002-web-deja/`, or the release scripts
+  and workflows.
+
+Other Rust pull requests run `Rust checks` (Ubuntu, macOS for the paths above, and live Web E2E) and do not queue
+`Release smoke`. If a merge breaks a release target, the run on `main` shows it before any tag exists.
 
 ## Reproduce a clean checkout
 
 ```sh
 git clone https://github.com/deja-run/deja.git
 cd deja
+scripts/changelog-assemble.sh --check
 cargo fmt --all -- --check
 cargo fetch --locked
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings

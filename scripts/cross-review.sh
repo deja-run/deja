@@ -6,18 +6,23 @@
 #   scripts/cross-review.sh --self-test
 #
 #   --base <ref>          Compare with this ref (default: origin/main)
+#   --commit <sha>        Review only the changes of this commit, in a checkout of it. It has to be in the
+#                         pull request, and not in its base branch. Not together with --base
 #   --branch <branch>     Branch of the pull request (default: read with gh)
 #   --title <title>       Title for the review (default: read with gh)
 #   --out-dir <dir>       Keep the raw and the sanitized review here (default: a temporary directory)
 #   --post                Post the sanitized review as a comment on the pull request
 #   --receipt-dir <dir>   After posting, write the reviewed SHA to <dir>/build/cross-review-pr-<N>.sha.
-#                         Needs --post
+#                         Needs --post. With --commit, the commit has to be the head, not a merge, and either
+#                         the only commit of the pull request or the next one after the SHA in the
+#                         existing receipt
 #   --fallback-claude     Review with claude-worker if Codex is unavailable: a usage limit, an outage, a
 #                         network error or timeout, or a missing or logged-out CLI. No other failure counts.
 #
 # The raw output stays on this computer. The script stops before posting if the review holds something
 # that looks like a secret, or a home path that could not be removed, or if the pull request has moved on. DEJA_REVIEW_TIMEOUT is the limit
-# for Codex in seconds (default 1800), where the timeout command exists. Needs git, gh and perl.
+# for Codex in seconds (default 1800), where the timeout command exists. Codex runs without RUSTC_WRAPPER,
+# because a wrapper such as sccache fails in its read-only sandbox. Needs git, gh and perl.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 umask 077
@@ -142,13 +147,13 @@ if (@problems) {
 print $text;
 PERL
 
-# sanitize <raw file> <sanitized file> <sha> <first line> [checkout directory...]
+# sanitize <raw file> <sanitized file> <last line> <first line> [checkout directory...]
 sanitize() {
-  local raw="$1" out="$2" sha="$3" intro="$4"
+  local raw="$1" out="$2" outro="$3" intro="$4"
   shift 4
   rm -f "$out"
   # The whole comment goes through the sanitizer, with the lines added here.
-  if ! printf '%s\n\n%s\n\nReviewed head: %s\n' "$intro" "$(cat "$raw")" "$sha" \
+  if ! printf '%s\n\n%s\n\n%s\n' "$intro" "$(cat "$raw")" "$outro" \
     | perl -e "$SANITIZER" -- "$@" >"$out.partial"; then
     rm -f "$out.partial"
     return 3
@@ -185,7 +190,7 @@ unavailable_reason() {
 
 # Runs this script on a repository of its own, with stand-ins for gh and codex.
 self_test_posting() {
-  local dir="$WORK/e2e" tool sha other status
+  local dir="$WORK/e2e" tool sha other outside next main_next merge after prior="" status
   mkdir -p "$dir/bin"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 STUB="$dir"
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
@@ -194,16 +199,29 @@ self_test_posting() {
 #!/usr/bin/env bash
 case "$*" in
   *headRefOid*) cat "$STUB/head" ;;
+  *baseRefName*) cat "$STUB/base" ;;
   *title*) echo "A title" ;;
   "pr comment"*) echo "$*" >>"$STUB/posted" ;;
 esac
 STUB_GH
   cat >"$dir/bin/codex" <<'STUB_CODEX'
 #!/usr/bin/env bash
+printf '%s\n' "$@" >"$STUB/codex-args"
+git rev-parse HEAD >"$STUB/checkout"
+if [[ -n "${RUSTC_WRAPPER+set}" ]]; then echo "error: RUSTC_WRAPPER is set" >&2; exit 1; fi
+if [[ -f "$STUB/codex-error" ]]; then cat "$STUB/codex-error" >&2; exit 1; fi
 if [[ -f "$STUB/next-head" ]]; then mv "$STUB/next-head" "$STUB/head"; fi
 cat "$STUB/review"
 STUB_CODEX
-  chmod +x "$dir/bin/gh" "$dir/bin/codex"
+  cat >"$dir/bin/claude-worker" <<'STUB_CLAUDE'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$STUB/claude-args"
+[[ "$4" == --cwd ]] && git -C "$5" rev-parse HEAD >"$STUB/checkout"
+printf '%s\n' "Status: ok" "--- Result ---" "No findings"
+STUB_CLAUDE
+  chmod +x "$dir/bin/gh" "$dir/bin/codex" "$dir/bin/claude-worker"
+  echo main >"$dir/base" # without this file, the stand-in for gh fails
+  export RUSTC_WRAPPER=sccache # the stand-in for codex fails if it sees this
   git init --quiet --bare "$dir/remote.git"
   git clone --quiet "$dir/remote.git" "$dir/repo" 2>/dev/null
   tool="$dir/repo/scripts/cross-review.sh"
@@ -216,21 +234,25 @@ STUB_CODEX
   git -C "$dir/repo" commit --quiet --allow-empty -m two
   sha="$(git -C "$dir/repo" rev-parse HEAD)"
   git -C "$dir/repo" push --quiet origin HEAD:refs/heads/topic HEAD:refs/pull/7/head
+  outside="$(git -C "$dir/repo" commit-tree -p "$other" -m three "$other^{tree}")"
 
   # posting <exit status> <posted: 0 or 1> <head at the start> <options...>
+  # A receipt with the text of $prior exists before, if that is set.
   posting() {
-    local want="$1" posted="$2" receipt="$dir/repo/build/cross-review-pr-7.sha"
+    local want="$1" posted="$2" head="$3" receipt="$dir/repo/build/cross-review-pr-7.sha"
     count=$((count + 1))
-    echo "$3" >"$dir/head"
+    echo "$head" >"$dir/head"
     shift 3
-    rm -f "$dir/posted" "$receipt"
+    rm -f "$dir/posted" "$dir/codex-args" "$dir/claude-args" "$dir/checkout" "$receipt"
+    if [[ -n "$prior" ]]; then echo "$prior" >"$receipt"; fi
     status=0
     PATH="$dir/bin:$PATH" "$tool" --pr 7 --out-dir "$dir/out" "$@" 2>"$dir/err" || status=$?
     [[ "$status" == "$want" ]] || die "self-test: case $count ended with $status: $(cat "$dir/err")"
     if ((posted)); then
-      [[ -s "$dir/posted" && "$(cat "$receipt")" == "$sha" ]] || die "self-test: case $count has no receipt"
+      [[ -s "$dir/posted" && "$(cat "$receipt")" == "$head" ]] || die "self-test: case $count has no receipt"
     else
-      [[ ! -e "$dir/posted" && ! -e "$receipt" ]] || die "self-test: case $count posted or left a receipt"
+      [[ ! -e "$dir/posted" ]] || die "self-test: case $count posted"
+      [[ "$(cat "$receipt" 2>/dev/null)" == "$prior" ]] || die "self-test: case $count changed the receipt"
     fi
   }
   local all=(--branch topic --title "A title" --post --receipt-dir "$dir/repo")
@@ -245,6 +267,108 @@ STUB_CODEX
   posting 1 0 "$sha" "${all[@]}"
   echo "postgres://app:""hunter2@db.example.com/x" >"$dir/review"
   posting 1 0 "$sha" "${all[@]}"
+
+  # called_with <file> <arguments...>: a stand-in got these arguments, maybe among others.
+  called_with() {
+    local file="$dir/$1"
+    shift
+    [[ "$(tr '\n' ' ' <"$file")" == *"$* "* ]] || die "self-test: case $count: no '$*' in $(cat "$file")"
+  }
+  echo "- [P2] A finding" >"$dir/review"
+  posting 0 1 "$sha" "${all[@]}"
+  called_with codex-args review --base origin/main --title A title
+  posting 0 1 "$sha" "${all[@]}" --commit "$sha"
+  called_with codex-args review --commit "$sha" --title A title
+  grep -qx "Reviewed head: $sha" "$dir/out/review.md" || die "self-test: --commit does not name the head"
+  posting 0 1 "$sha" "${all[@]}" --commit "${sha:0:12}"
+  called_with codex-args review --commit "$sha"
+  # refuses <exit status> <message> <head> <options...>: nothing is reviewed or posted.
+  refuses() {
+    local want="$1" message="$2"
+    shift 2
+    posting "$want" 0 "$@"
+    grep -qF -- "$message" "$dir/err" || die "self-test: case $count: no '$message' in: $(cat "$dir/err")"
+    [[ ! -e "$dir/checkout" ]] || die "self-test: case $count ran a review"
+  }
+  # reviewed_at <commit>: the detached checkout was at this commit.
+  reviewed_at() {
+    [[ "$(cat "$dir/checkout")" == "$1" ]] || die "self-test: case $count reviewed the wrong checkout"
+  }
+  refuses 2 "exclude each other" "$sha" "${all[@]}" --commit "$sha" --base origin/main
+  refuses 2 "exclude each other" "$sha" "${all[@]}" --base origin/main --commit "$sha"
+  refuses 2 "--commit <sha>" "$sha" "${all[@]}" --commit --post
+  refuses 2 "--commit <sha>" "$sha" "${all[@]}" --commit HEAD
+  refuses 1 "unknown commit" "$sha" "${all[@]}" --commit 0123456789abcdef0123456789abcdef01234567
+  refuses 1 "is not part of PR 7" "$sha" "${all[@]}" --commit "$outside"
+  refuses 1 "is already in origin/main" "$sha" "${all[@]}" --commit "$other"
+  refuses 1 "is already in origin/main" "$sha" --post --commit "$other"
+
+  # A second commit on the branch, and then a merge of a newer main.
+  # push_topic <commit>: makes this commit the head of the pull request.
+  push_topic() { git -C "$dir/repo" push --quiet --force origin "$1:refs/heads/topic" "$1:refs/pull/7/head"; }
+  local tree="$other^{tree}"
+  next="$(git -C "$dir/repo" commit-tree -p "$sha" -m next "$tree")"
+  push_topic "$next"
+  refuses 1 "use --base origin/main" "$next" "${all[@]}" --commit "$next"
+  refuses 1 "no receipt for $sha" "$next" "${all[@]}" --commit "$sha"
+  prior="$sha"
+  posting 0 1 "$next" "${all[@]}" --commit "$next"
+  reviewed_at "$next"
+  prior="$other"
+  refuses 1 "use --base $other" "$next" "${all[@]}" --commit "$next"
+  prior="${sha:0:12}"
+  refuses 1 "use --base origin/main" "$next" "${all[@]}" --commit "$next"
+  prior=""
+  posting 0 0 "$next" --commit "$sha"
+  reviewed_at "$sha"
+  grep -qx "Reviewed commit: $sha" "$dir/out/review.md" || die "self-test: --commit names the wrong commit"
+  if grep -q "Reviewed head" "$dir/out/review.md"; then die "self-test: an older commit counts as the head"; fi
+  # With another base branch, the same head is the only commit.
+  git -C "$dir/repo" push --quiet origin "$sha:refs/heads/stacked"
+  echo stacked >"$dir/base"
+  posting 0 1 "$next" "${all[@]}" --commit "$next"
+  refuses 1 "is already in origin/stacked" "$next" --commit "$sha"
+  : >"$dir/base"
+  refuses 1 "gh names no base branch" "$next" --commit "$next"
+  rm "$dir/base"
+  refuses 1 "gh cannot read the base branch" "$next" --commit "$next"
+  prior="$sha"
+  refuses 1 "gh cannot read the base branch" "$next" "${all[@]}" --commit "$next"
+  prior=""
+  echo main >"$dir/base"
+
+  main_next="$(git -C "$dir/repo" commit-tree -p "$other" -m main "$tree")"
+  git -C "$dir/repo" push --quiet origin "$main_next:refs/heads/main"
+  merge="$(git -C "$dir/repo" commit-tree -p "$next" -p "$main_next" -m merge "$tree")"
+  after="$(git -C "$dir/repo" commit-tree -p "$merge" -m after "$tree")"
+  prior="$next"
+  push_topic "$merge"
+  refuses 1 "is a merge or a root commit, which --commit cannot cover; use --base origin/main" \
+    "$merge" "${all[@]}" --commit "$merge"
+  posting 0 1 "$merge" "${all[@]}" --base origin/main
+  push_topic "$after"
+  refuses 1 "use --base origin/main" "$after" "${all[@]}" --commit "$after" # the merge is unreviewed
+  prior="$merge"
+  posting 0 1 "$after" "${all[@]}" --commit "$after"
+  prior=""
+  merge="$(git -C "$dir/repo" commit-tree -p "$other" -p "$main_next" -m merge "$tree")"
+  push_topic "$merge" # all parents are in the base branch
+  refuses 1 "is a merge or a root commit" "$merge" "${all[@]}" --commit "$merge"
+  merge="$(git -C "$dir/repo" commit-tree -m root "$tree")"
+  push_topic "$merge"
+  refuses 1 "is a merge or a root commit" "$merge" "${all[@]}" --commit "$merge"
+  push_topic "$sha"
+
+  echo "ERROR: You've hit your usage limit." >"$dir/codex-error"
+  posting 1 0 "$sha" "${all[@]}" --commit "$sha"
+  posting 0 1 "$sha" "${all[@]}" --commit "$sha" --fallback-claude
+  called_with claude-args --diff-base "$sha^1"
+  posting 0 1 "$sha" "${all[@]}" --fallback-claude
+  called_with claude-args --diff-base origin/main
+  push_topic "$next"
+  posting 0 0 "$next" --commit "$sha" --fallback-claude
+  called_with claude-args --diff-base "$sha^1"
+  reviewed_at "$sha"
 }
 
 self_test() {
@@ -259,7 +383,7 @@ self_test() {
 
   run() {
     printf '%s\n' "$1" >"$WORK/raw"
-    sanitize "$WORK/raw" "$WORK/out" "$sha" "Intro" "$checkout" "$repo" 2>"$WORK/err"
+    sanitize "$WORK/raw" "$WORK/out" "Reviewed head: $sha" "Intro" "$checkout" "$repo" 2>"$WORK/err"
   }
   becomes() {
     count=$((count + 1))
@@ -345,22 +469,30 @@ Reviewed head: $sha" ]] || die "self-test: case $count is wrong: $(cat "$WORK/ou
 }
 
 run_codex() {
-  local limit=()
+  local limit=() scope=(--base "$BASE")
+  if [[ -n "$COMMIT_SHA" ]]; then scope=(--commit "$COMMIT_SHA"); fi
   command -v codex >/dev/null 2>&1 || return 127
   if command -v timeout >/dev/null 2>&1; then limit=(timeout "${DEJA_REVIEW_TIMEOUT:-1800}"); fi
   # The final review goes to stdout, and progress to stderr.
-  (cd "$CHECKOUT" && ${limit[@]+"${limit[@]}"} codex review --base "$BASE" --title "$TITLE") \
+  (cd "$CHECKOUT" && env -u RUSTC_WRAPPER ${limit[@]+"${limit[@]}"} \
+    codex review "${scope[@]}" --title "$TITLE") \
     </dev/null >"$OUT_DIR/review.raw.md" 2>"$OUT_DIR/codex.log"
 }
 
 run_claude() {
-  local prompt status=0
+  local prompt status=0 diff_base="$BASE" changes="the changes of pull request #$PR ($TITLE) against $BASE"
+  if [[ -n "$COMMIT_SHA" ]]; then
+    diff_base="$COMMIT_SHA^1"
+    git -C "$CHECKOUT" rev-parse --verify --quiet "$diff_base^{commit}" >/dev/null \
+      || die "claude-worker cannot review $COMMIT_SHA, because it has no parent"
+    changes="only the changes of commit $COMMIT_SHA of pull request #$PR ($TITLE)"
+  fi
   command -v claude-worker >/dev/null 2>&1 || die "claude-worker is not installed; leave the PR in draft"
-  prompt="Review the changes of pull request #$PR ($TITLE) against $BASE. Report only real problems that
+  prompt="Review $changes. Report only real problems that
 the changes cause: correctness, data loss, privacy, security, crashes and broken contracts. Give each
 finding a priority from P0 to P3, a path relative to the repository with a line number, and a concrete
 failure scenario. Never quote secrets or absolute local paths. If there are no findings, say so."
-  claude-worker run --mode review --cwd "$CHECKOUT" --diff-base "$BASE" --human --prompt "$prompt" \
+  claude-worker run --mode review --cwd "$CHECKOUT" --diff-base "$diff_base" --human --prompt "$prompt" \
     </dev/null >"$OUT_DIR/claude.log" 2>&1 || status=$?
   if ((status != 0)) || ! grep -qx 'Status: ok' "$OUT_DIR/claude.log"; then
     die "claude-worker failed too (see $OUT_DIR/claude.log); leave the PR in draft"
@@ -369,9 +501,30 @@ failure scenario. Never quote secrets or absolute local paths. If there are no f
   sed '1,/^--- Result ---$/d' "$OUT_DIR/claude.log" >"$OUT_DIR/review.raw.md"
 }
 
+# check_coverage <base commit> <receipt file>: stops unless a review of only COMMIT_SHA, the head, leaves
+# nothing of the pull request unreviewed.
+check_coverage() {
+  local base="$1" receipt="$2" previous="" parents merges instead="$PR_BASE"
+  parents="$(git rev-parse "$COMMIT_SHA^@")" || die "cannot read the parents of $COMMIT_SHA"
+  # A merge can undo changes of the base branch, and its diff to the first parent does not show that.
+  [[ "$parents" =~ ^[0-9a-f]{40,64}$ ]] \
+    || die "no receipt: $COMMIT_SHA is a merge or a root commit, which --commit cannot cover; use --base $PR_BASE"
+  if git merge-base --is-ancestor "$parents" "$base"; then return; fi
+  if [[ -f "$receipt" ]]; then previous="$(cat "$receipt")"; fi
+  if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+    [[ "$parents" != "$previous" ]] || return 0
+    # Comparing with the last receipt is enough if the commits after it have no merge.
+    if git merge-base --is-ancestor "$previous" "$COMMIT_SHA" 2>/dev/null \
+      && merges="$(git rev-list --merges "$previous..$COMMIT_SHA")" && [[ -z "$merges" ]]; then
+      instead="$previous"
+    fi
+  fi
+  die "no receipt: --commit does not cover the earlier unreviewed commits of PR $PR; use --base $instead"
+}
+
 main() {
-  PR="" BASE="origin/main" BRANCH="" TITLE="" OUT_DIR="" CHECKOUT=""
-  local post=0 receipt_dir="" fallback=0
+  PR="" PR_BASE="" BASE="" COMMIT_SHA="" BRANCH="" TITLE="" OUT_DIR="" CHECKOUT=""
+  local post=0 receipt_dir="" fallback=0 commit=""
   if [[ "${1:-}" == --self-test ]]; then
     (($# == 1)) || usage
     self_test
@@ -379,11 +532,12 @@ main() {
   fi
   while (($#)); do
     case "$1" in
-      --pr | --base | --branch | --title | --out-dir | --receipt-dir)
+      --pr | --base | --commit | --branch | --title | --out-dir | --receipt-dir)
         [[ $# -ge 2 && -n "$2" ]] || usage
         case "$1" in
           --pr) PR="$2" ;;
           --base) BASE="$2" ;;
+          --commit) commit="$2" ;;
           --branch) BRANCH="$2" ;;
           --title) TITLE="$2" ;;
           --out-dir) OUT_DIR="$2" ;;
@@ -397,7 +551,9 @@ main() {
     esac
   done
   [[ "$PR" =~ ^[1-9][0-9]*$ ]] || usage
-  [[ "$BASE" != -* ]] || usage
+  [[ "$BASE" != -* && "$commit" =~ ^([0-9a-fA-F]{4,64})?$ ]] || usage
+  [[ -z "$BASE" || -z "$commit" ]] || { say "--base and --commit exclude each other"; exit 2; }
+  BASE="${BASE:-origin/main}"
   if [[ -n "$receipt_dir" ]]; then
     ((post)) || { say "--receipt-dir needs --post: a receipt stands for a posted review"; exit 2; }
     receipt_dir="$(git -C "$receipt_dir" rev-parse --show-toplevel)" || die "--receipt-dir is not a worktree"
@@ -422,14 +578,38 @@ main() {
   sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
   [[ "$pr_head" == "$sha" ]] || die "$source is at $sha, but the head of PR $PR is $pr_head"
 
+  local status=0 reason intro="Cross-review by Codex" outro="Reviewed head: $sha" base_sha
+  if [[ -n "$commit" ]]; then
+    COMMIT_SHA="$(git rev-parse --verify --quiet "$commit^{commit}")" || die "unknown commit: $commit"
+    PR_BASE="$(gh pr view "$PR" --json baseRefName --jq .baseRefName)" \
+      || die "gh cannot read the base branch of PR $PR"
+    [[ -n "$PR_BASE" ]] || die "gh names no base branch for PR $PR"
+    git fetch --quiet --no-tags origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE" \
+      || die "origin has no branch $PR_BASE"
+    PR_BASE="origin/$PR_BASE"
+    base_sha="$(git rev-parse --verify "refs/remotes/$PR_BASE^{commit}")"
+    git merge-base --is-ancestor "$COMMIT_SHA" "$sha" || die "$COMMIT_SHA is not part of PR $PR"
+    if git merge-base --is-ancestor "$COMMIT_SHA" "$base_sha"; then
+      die "$COMMIT_SHA is already in $PR_BASE, and so not part of PR $PR"
+    fi
+    if [[ "$COMMIT_SHA" != "$sha" ]]; then outro="Reviewed commit: $COMMIT_SHA"; fi
+    # A receipt allows a merge of the head, so the reviews have to cover all commits.
+    if [[ -n "$receipt_dir" ]]; then
+      [[ "$COMMIT_SHA" == "$sha" ]] || die "no receipt for $COMMIT_SHA, because the head of PR $PR is $sha"
+      check_coverage "$base_sha" "$receipt_dir/build/cross-review-pr-$PR.sha"
+    fi
+  fi
+
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/deja-cross-review.XXXXXX")"
   WORK="$(cd "$WORK" && pwd -P)"
   CHECKOUT="$WORK/review"
-  git worktree add --quiet --detach "$CHECKOUT" "$sha"
-  git -C "$CHECKOUT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || die "unknown base: $BASE"
-
-  say "reviewing PR $PR at $sha against $BASE"
-  local status=0 reason intro="Cross-review by Codex"
+  git worktree add --quiet --detach "$CHECKOUT" "${COMMIT_SHA:-$sha}"
+  if [[ -n "$COMMIT_SHA" ]]; then
+    say "reviewing commit $COMMIT_SHA of PR $PR"
+  else
+    git -C "$CHECKOUT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || die "unknown base: $BASE"
+    say "reviewing PR $PR at $sha against $BASE"
+  fi
   run_codex || status=$?
   if ((status != 0)); then
     touch "$OUT_DIR/codex.log"
@@ -440,15 +620,16 @@ main() {
     intro="Self-review fallback (Codex limit/unavailable: $reason)"
     run_claude
   fi
+  if [[ -n "$COMMIT_SHA" ]]; then intro="$intro, only of commit $COMMIT_SHA"; fi
   grep -q '[^[:space:]]' "$OUT_DIR/review.raw.md" || die "the review is empty (see $OUT_DIR)"
-  [[ "$(git -C "$CHECKOUT" rev-parse HEAD)" == "$sha" ]] || die "the checkout moved during the review"
+  [[ "$(git -C "$CHECKOUT" rev-parse HEAD)" == "${COMMIT_SHA:-$sha}" ]] || die "the checkout moved during the review"
 
   # Paths into any worktree of this repository become relative.
   local roots=() entry
   while IFS= read -r entry; do
     roots+=("${entry#worktree }")
   done < <(git worktree list --porcelain | grep '^worktree ')
-  sanitize "$OUT_DIR/review.raw.md" "$OUT_DIR/review.md" "$sha" "$intro" ${roots[@]+"${roots[@]}"} \
+  sanitize "$OUT_DIR/review.raw.md" "$OUT_DIR/review.md" "$outro" "$intro" ${roots[@]+"${roots[@]}"} \
     || die "nothing was posted; the raw review is in $OUT_DIR"
 
   if ((post)); then

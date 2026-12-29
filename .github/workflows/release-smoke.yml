@@ -1,9 +1,10 @@
 name: Release smoke
 
-# Builds the release binary and runs the clean-PATH behavioral smoke test (DEJA-70) on pull
-# requests and `main` pushes that touch the release path, so the release gate is proven before any
-# tag exists. Ordinary code pull requests run two targets; `main`, manual runs, and changes to
-# dependencies, drivers, packaging or the release itself run all four.
+# Builds the release binary and runs the clean-PATH behavioral smoke test (DEJA-70) for all four
+# release targets, so the release gate is proven before any tag exists. Runs on `main` pushes that touch
+# code or the release path, on manual dispatch, and on pull requests that touch dependencies, drivers,
+# packaging or the release itself. Routine Rust pull requests do not queue it: `Rust checks` covers them
+# (Ubuntu, macOS and live Web E2E), and the push to `main` after the merge runs this workflow.
 # It never creates a release or uploads artifacts.
 on:
   push:
@@ -24,8 +25,9 @@ on:
       - "scripts/release-smoke.sh"
       - "spikes/002-web-deja/**"
       - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
-      - "crates/**"
+      - "crates/deja-driver-*/**"
       - "drivers/**"
       - "packaging/**"
       - "rust-toolchain*"
@@ -39,47 +41,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  plan:
-    name: Choose release targets
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.targets.outputs.matrix }}
-    steps:
-      - name: Check out
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Choose the target matrix
-        id: targets
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          fast='{"os":"macos-latest","artifact_target":"darwin-arm64"},{"os":"ubuntu-22.04","artifact_target":"linux-x64"}'
-          extra='{"os":"macos-15-intel","artifact_target":"darwin-x64"},{"os":"ubuntu-22.04-arm","artifact_target":"linux-arm64"}'
-          matrix="[$fast,$extra]"
-
-          # Anything other than a pull request merge commit gets every target.
-          if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            # Assigned on its own line, so that a failing diff fails the job.
-            sensitive="$(git diff --name-only --no-renames HEAD^1 HEAD -- Cargo.lock ':(glob)rust-toolchain*' ':(glob).github/workflows/release*.yml' scripts/release-smoke.sh packaging drivers ':(glob)crates/deja-driver-*/**' ':(glob)**/Cargo.toml')"
-            if [ -z "$sensitive" ]; then
-              matrix="[$fast]"
-            fi
-          fi
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
   smoke:
     name: Release smoke ${{ matrix.artifact_target }}
-    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        include:
+          - os: macos-latest
+            artifact_target: darwin-arm64
+          - os: macos-15-intel
+            artifact_target: darwin-x64
+          - os: ubuntu-22.04
+            artifact_target: linux-x64
+          - os: ubuntu-22.04-arm
+            artifact_target: linux-arm64
     steps:
       - name: Check out
         uses: actions/checkout@v4
