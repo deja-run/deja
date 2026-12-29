@@ -260,7 +260,8 @@ case, with `#` comments, or is a JSON array. `quarantine` in `deja.config.json` 
 - Their failed and flaky results do not change the exit code and do not trigger `--fail-fast`. All other flows count as ever: `1` if one failed, `7` if one was flaky.
 - They stay visible: `quarantined` in the JSON report (also in `counts`), a `quarantined` property in JUnit, and a label in the text and Markdown. JUnit still has
   their `<failure>`, so a CI step that reads the file may count it.
-- A quarantined flow that could not run at all still fails the suite, for example because its YAML is not valid or the device is gone.
+- Only failures of the flow or the app are tolerated. A quarantined flow still fails the suite if it could not run, for example because its YAML is
+  not valid or the driver got no session, or if the runner or the connection to the device failed (`runner` failures). With retries, this goes for every failed attempt.
 - After 5 passed runs in a row, the report suggests to remove the flow from the list.
 
 #### Watch mode
@@ -1151,6 +1152,7 @@ does not fail.
 ```
 
 - All limits must be greater than 0. An unknown field is an error (exit `2`).
+- A flow path may start with `./`. If a goal's exact name is also listed, that entry wins.
 - The output has the latest duration, the p95 and median of the earlier passed runs, their number and the change.
 - With fewer than 3 earlier passed runs, a slowdown cannot be judged. That is a warning, not a failure. `maxDurationMs` always counts.
 - The config alone fails nothing: only `stats --regressions` and the [budget options of `deja gate`](#release-gate) use it.

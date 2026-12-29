@@ -18,6 +18,13 @@ pub(crate) fn read_quarantine(path: &Path) -> Result<Vec<String>, String> {
         .map_err(|err| format!("cannot read --quarantine {}: {err}", path.display()))
 }
 
+/// What has to be equal for a quarantine entry to name a flow. Only for paths: a goal key would make
+/// `a b.yaml` and `a  b.yaml` the same.
+pub(crate) fn quarantine_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    path.trim_start_matches("./").to_lowercase()
+}
+
 fn parse_quarantine(text: &str) -> Result<Vec<String>, String> {
     if text.trim_start().starts_with(['[', '{']) {
         let value: Value =
@@ -47,6 +54,15 @@ fn without_comment(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_ignore_case_and_separators_but_not_spaces() {
+        for same in ["./flows/A b.yaml", "flows\\a B.yaml", ".\\flows\\a b.yaml"] {
+            assert_eq!(quarantine_key(same), "flows/a b.yaml");
+        }
+        assert_eq!(quarantine_key("flows/a  b.yaml"), "flows/a  b.yaml");
+        assert_eq!(quarantine_key(".flows/a.yaml"), ".flows/a.yaml");
+    }
 
     #[test]
     fn reads_lines_with_comments_and_json() {

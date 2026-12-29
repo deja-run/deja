@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::records::{
-    BatchGoalOutcomeRecord, make_cancelled_goal_record, make_error_goal_record,
+    BatchGoalOutcomeRecord, failed_in_flow, make_cancelled_goal_record, make_error_goal_record,
     make_report_goal_record, persist_per_goal_internal_report, store_goal_record,
 };
 use super::{BatchGoal, SuiteBatch, SuiteHeal, Verification};
@@ -1277,7 +1277,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             &ctx.redaction,
         );
 
-        let rec = make_report_goal_record(
+        let mut rec = make_report_goal_record(
             &bg,
             report,
             Some(immutable_report_rel),
@@ -1286,6 +1286,10 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             shard.runtime.as_deref(),
             &ctx.redaction,
         );
+        rec.failed_in_flow = attempts_raw
+            .iter()
+            .filter(|attempt| !attempt.passed)
+            .all(failed_in_flow);
         store_goal_record(&ctx, bg.index, rec).await;
         shard.goals_executed.fetch_add(1, Ordering::SeqCst);
     }

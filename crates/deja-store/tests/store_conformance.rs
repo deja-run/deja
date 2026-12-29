@@ -4327,17 +4327,28 @@ fn goal_histories_count_runs_and_judge_speed_by_passed_ones() {
     assert_eq!((stable.flaky, stable.recent_flaky), (5, 0));
     assert_eq!((stable.recent_passed, stable.consecutive_passes), (20, 20));
 
-    // Several stores: by time, whatever order they are read in, and each run once.
+    // Several stores: by time, whatever order they are read in.
     let other =
         SqliteWalkStore::open_writable(SqliteStoreOptions::new(ws.path()).with_store_id("other"))
             .unwrap();
     record(&other, "Check Out", 4, Failed, 1);
     let first = store.list_run_events(&ios_events()).unwrap();
     let second = other.list_run_events(&ios_events()).unwrap();
-    let merged = goal_histories([second, first.clone(), first].concat());
+    let merged = goal_histories([second, first].concat());
     let checkout = &merged["check out"];
     assert_eq!((checkout.passed, checkout.failed), (3, 2));
     assert_eq!(checkout.consecutive_passes, 1);
+
+    // Runs of two stores can have the same id, time and payload, and still both count.
+    let [left, right] = ["left", "right"].map(|id| {
+        let options = SqliteStoreOptions::new(ws.path()).with_store_id(id);
+        let store = SqliteWalkStore::open_writable(options).unwrap();
+        record(&store, "twin", 7, Passed, 70);
+        store.list_run_events(&ios_events()).unwrap()
+    });
+    assert_eq!(left, right);
+    let twin = &goal_histories([left, right].concat())["twin"];
+    assert_eq!((twin.passed, twin.consecutive_passes), (2, 2));
 }
 
 #[test]

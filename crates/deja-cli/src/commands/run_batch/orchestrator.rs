@@ -38,6 +38,7 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run::{RunPlan, plan_execution};
+use crate::commands::store_files::distinct_open_stores;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
 use crate::exit_codes::{
@@ -196,7 +197,8 @@ async fn read_goal_histories(
             ..RunEventFilter::default()
         };
         let mut events = Vec::new();
-        for store in &stores {
+        let stores: Vec<&SqliteWalkStore> = stores.iter().map(Arc::as_ref).collect();
+        for store in distinct_open_stores(&config.workspace_root, &stores)? {
             if cancelled.is_cancelled() {
                 return Err(StoreError::Cancelled);
             }
@@ -1241,7 +1243,7 @@ pub(super) async fn run_batch_inner(
     let mut goal_results: Vec<BatchGoalResult> = Vec::with_capacity(final_records.len());
 
     for rec in final_records {
-        if is_quarantined_failure(&rec.result) {
+        if is_quarantined_failure(&rec) {
             *counts.quarantined.get_or_insert(0) += 1;
             goal_exit_codes.push(EXIT_OK);
         } else {

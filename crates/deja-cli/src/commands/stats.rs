@@ -3,16 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::{DEFAULT_BUDGET_PCT, MIN_BASELINE_RUNS, p95};
 use deja_core::normalize_goal;
 use deja_store::{
-    RunEventFilter, RunEventStatus, SQLITE_MEMORY_PATH, SqliteStoreOptions, SqliteWalkStore,
-    StoreError, StoredRunEvent, canonical_metadata_target, parse_rfc3339_utc, store_metadata_path,
-    validate_store_id,
+    RunEventFilter, RunEventStatus, SqliteStoreOptions, SqliteWalkStore, StoreError,
+    StoredRunEvent, parse_rfc3339_utc, validate_store_id,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -20,11 +18,11 @@ use serde_json::json;
 use crate::CliDeps;
 use crate::cli::StatsArgs;
 use crate::commands::budgets::{BudgetPolicy, BudgetResult, BudgetStatus, Budgets, passed_ms};
+use crate::commands::store_files::distinct_store_ids;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::{
     EXIT_BUDGET_EXCEEDED, EXIT_OK, EXIT_USAGE_OR_CONFIG, exit_code_for_store_error,
 };
-use crate::fs_safe::FileIdentity;
 use crate::output::RedactionContext;
 
 const STATS_SCHEMA_VERSION: u32 = 1;
@@ -232,71 +230,6 @@ pub fn run(
     }
 }
 
-/// A store to read, and what tells whether another store id names the same database.
-struct StoreFile {
-    id: String,
-    options: SqliteStoreOptions,
-    path: PathBuf,
-    /// Equal for hard links. `None` where the platform cannot tell.
-    file: Option<FileIdentity>,
-    /// The write-ahead log, if it holds anything. SQLite finds it by the database's path, so each
-    /// hard link has its own.
-    wal: Option<FileIdentity>,
-}
-
-impl StoreFile {
-    fn new(base: &SqliteStoreOptions, id: String) -> Result<Self, StoreError> {
-        let relative = store_metadata_path(SQLITE_MEMORY_PATH, Some(&id))?;
-        let path = canonical_metadata_target(&base.workspace_root, Path::new(&relative))?.path;
-        let path = fs::canonicalize(&path).unwrap_or(path);
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        let identity = |path: &Path| {
-            let meta = fs::symlink_metadata(path).ok()?;
-            (meta.is_file() && meta.len() > 0).then(|| FileIdentity::from_metadata(&meta))
-        };
-        Ok(Self {
-            options: base.clone().with_store_id(&id),
-            id,
-            file: identity(&path).filter(|_| cfg!(unix)),
-            wal: identity(Path::new(&wal)),
-            path,
-        })
-    }
-
-    fn is_same_database(&self, other: &Self) -> bool {
-        self.path == other.path || (self.file.is_some() && self.file == other.file)
-    }
-}
-
-/// The stores named by `ids`, each database once: ids can differ only by case or lead to hard links.
-/// Of two hard links, keeps the one whose write-ahead log can hold runs the database does not.
-fn distinct_stores(
-    base: &SqliteStoreOptions,
-    ids: Vec<String>,
-) -> Result<Vec<SqliteStoreOptions>, StoreError> {
-    let mut stores: Vec<StoreFile> = Vec::new();
-    for id in ids {
-        let store = StoreFile::new(base, id)?;
-        let Some(kept) = stores.iter_mut().find(|kept| kept.is_same_database(&store)) else {
-            stores.push(store);
-            continue;
-        };
-        if store.wal.is_none() || store.wal == kept.wal {
-            continue;
-        }
-        if kept.wal.is_some() {
-            return Err(StoreError::InvalidWalkMemory(format!(
-                "stores `{}` and `{}` are links to one database, but each has its own `-wal` file \
-                 with changes; read them one at a time",
-                kept.id, store.id
-            )));
-        }
-        *kept = store;
-    }
-    Ok(stores.into_iter().map(|store| store.options).collect())
-}
-
 fn read_events(
     args: &StatsArgs,
     config: &LoadedConfig,
@@ -320,7 +253,10 @@ fn read_events(
     let options = if ids.is_empty() {
         vec![base]
     } else {
-        distinct_stores(&base, ids)?
+        distinct_store_ids(&base, ids)?
+            .into_iter()
+            .map(|id| base.clone().with_store_id(id))
+            .collect()
     };
     let mut labels = Vec::new();
     let mut events = Vec::new();

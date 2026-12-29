@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deja_core::{FlowClosure, StaleBuildPolicy, validate_forbidden_values};
+use deja_core::{FlowClosure, StaleBuildPolicy, normalize_goal, validate_forbidden_values};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_driver_web::{ScreenSize, WebViewport, validate_http_url};
@@ -16,9 +16,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::commands::audit::AuditSettings;
-use crate::commands::budgets::{BudgetPolicy, Budgets, written_goal_key};
+use crate::commands::budgets::{BudgetPolicy, Budgets};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::NetSession;
+use crate::commands::quarantine::quarantine_key;
 use crate::fs_safe::{lexical_normalize, read_to_string_nofollow_bounded};
 use crate::glob::compile_glob;
 use crate::net_proxy::{NET_PROXY_ENV, NET_PROXY_URL_ENV};
@@ -1064,7 +1065,8 @@ fn parse_budgets(obj: &serde_json::Map<String, Value>) -> Result<BudgetPolicy, C
                 "`budgets` key {goal:?} contains unsafe control, line-break, bidi, or zero-width characters"
             )));
         }
-        let key = written_goal_key(goal)
+        let key = normalize_goal(goal)
+            .map(|goal| goal.key)
             .map_err(|err| ConfigError(format!("invalid `budgets` key {goal:?}: {err}")))?;
         let field = |name: &str| format!("budgets.{goal}.{name}");
         let Some(limits) = limits.as_object() else {
@@ -1126,7 +1128,10 @@ pub(crate) fn check_flow_name(entry: &str) -> Result<(), String> {
             "entry contains unsafe control, line-break, bidi, or zero-width characters: {entry:?}"
         ));
     }
-    written_goal_key(entry).map(drop)
+    if quarantine_key(entry).trim().is_empty() {
+        return Err("a flow path must not be empty".to_string());
+    }
+    Ok(())
 }
 
 fn parse_affected_sources(

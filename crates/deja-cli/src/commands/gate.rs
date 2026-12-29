@@ -26,6 +26,7 @@ use crate::commands::audit::{BASELINE_DAYS, SECS_PER_DAY};
 use crate::commands::budgets::{BudgetPolicy, BudgetResult, BudgetStatus, passed_ms};
 use crate::commands::exec_common::{GoalTargetFilter, parse_goals_file_for_target};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::store_files::distinct_open_stores;
 use crate::config::{
     CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, LoadedConfig, load_config,
 };
@@ -564,6 +565,7 @@ fn evaluate(
                 match evaluate_gate(&store_refs, goals, &gate_identity, &gate_opts) {
                     Ok(results) => {
                         let performance = match check_budgets(
+                            &config.workspace_root,
                             &store_refs,
                             &results,
                             &gate_identity,
@@ -716,6 +718,7 @@ fn to_evidence_goal(
 /// The time budget of every goal in `results`, or `None` for a goal without one. The latest passed run
 /// on this build is compared with the passed runs of any build in the [`BASELINE_DAYS`] before it.
 fn check_budgets(
+    workspace_root: &Path,
     stores: &[&SqliteWalkStore],
     results: &[StoreGateGoalResult],
     identity: &GateIdentity,
@@ -733,7 +736,7 @@ fn check_budgets(
         ..RunEventFilter::default()
     };
     let mut events = Vec::new();
-    for store in stores {
+    for store in distinct_open_stores(workspace_root, stores)? {
         events.extend(store.list_run_events(&filter)?);
     }
     // The same runtimes that count for the outcome.

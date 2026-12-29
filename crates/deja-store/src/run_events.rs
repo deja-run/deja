@@ -200,18 +200,17 @@ pub fn median(values: &[u64]) -> Option<u64> {
     })
 }
 
-/// Puts runs read from several stores in the order they happened, each once: two store ids can lead to
-/// the same database.
-pub fn sort_run_events(events: &mut Vec<StoredRunEvent>) {
+/// Puts runs read from several stores in the order they happened. Read each database only once: runs of
+/// two databases can be equal, so nothing here can tell a run that was read twice.
+pub fn sort_run_events(events: &mut [StoredRunEvent]) {
     // As text, `00:00:00Z` is after `00:00:00.5Z`.
     events.sort_by_cached_key(|run| {
         let at = parse_rfc3339_utc(&run.event.created_at);
         (at, run.id, run.goal_key.clone())
     });
-    events.dedup();
 }
 
-/// The history of every goal in `events`, by goal key. `events` may come from several stores.
+/// The history of every goal in `events`, by goal key. `events` may come from several databases.
 #[must_use]
 pub fn goal_histories(mut events: Vec<StoredRunEvent>) -> BTreeMap<String, GoalHistory> {
     sort_run_events(&mut events);

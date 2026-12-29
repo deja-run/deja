@@ -23,7 +23,6 @@ use deja_flow::{
 
 use crate::CliDeps;
 use crate::cli::{AuditArgs, NetFlags, Platform, RunArgs, TestArgs, TestOrder, WatchArgs};
-use crate::commands::budgets::written_goal_key;
 use crate::commands::exec_common::{
     collect_config_manifest_protected_paths, emit_early_exec_error, parse_env_args,
     parse_tag_filter, validate_distinct_outputs, validate_early_output_path,
@@ -31,7 +30,7 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
-use crate::commands::quarantine::read_quarantine;
+use crate::commands::quarantine::{quarantine_key, read_quarantine};
 use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
@@ -485,7 +484,7 @@ fn plan(
             ));
         }
         flows.push(SuiteBatchFlow {
-            quarantined: written_goal_key(&name).is_ok_and(|key| quarantined.contains(&key)),
+            quarantined: quarantined.contains(&quarantine_key(&name)),
             name,
             path: flow.path.clone(),
         });
@@ -610,12 +609,12 @@ fn quarantined_goals(
         .flows
         .iter()
         .map(|flow| workspace_relative_display(&config.workspace_root, &flow.path))
-        .filter_map(|name| written_goal_key(&name).ok())
+        .map(|name| quarantine_key(&name))
         .collect();
     let mut keys = BTreeSet::new();
     for entry in entries {
-        let key = written_goal_key(&entry)?;
-        if !known.contains(&key) && !config.workspace_root.join(entry.trim()).exists() {
+        let key = quarantine_key(&entry);
+        if !known.contains(&key) && !config.workspace_root.join(&entry).exists() {
             warn(format!(
                 "deja warning: quarantine entry {entry:?} is not a flow of this suite; use the flow's path from the workspace root"
             ));

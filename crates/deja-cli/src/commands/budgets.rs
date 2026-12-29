@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use deja_core::audit::{baseline_p95, exceeds_baseline};
-use deja_core::normalize_goal;
 use deja_store::{RunEventStatus, StoredRunEvent, median};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +24,7 @@ impl Budgets {
 pub struct BudgetPolicy {
     /// For goals without a limit of their own.
     pub general: Budgets,
-    /// By goal key. Each limit that is set here wins over the general one.
+    /// By goal key, as written: a flow path may start with `./`. Each limit that is set here wins over the general one.
     pub per_goal: BTreeMap<String, Budgets>,
 }
 
@@ -35,21 +34,18 @@ impl BudgetPolicy {
     }
 
     pub(crate) fn for_goal(&self, goal_key: &str) -> Budgets {
-        let own = self.per_goal.get(goal_key).copied().unwrap_or_default();
+        // A goal can be named `./checkout` itself, so the exact key comes first.
+        let own = self
+            .per_goal
+            .get(goal_key)
+            .or_else(|| self.per_goal.get(&format!("./{goal_key}")))
+            .copied()
+            .unwrap_or_default();
         Budgets {
             max_duration_ms: own.max_duration_ms.or(self.general.max_duration_ms),
             regression_pct: own.regression_pct.or(self.general.regression_pct),
         }
     }
-}
-
-/// The key of a goal or flow path that a person wrote down, in the config or a quarantine file. A flow
-/// path may start with `./`.
-pub(crate) fn written_goal_key(raw: &str) -> Result<String, String> {
-    let raw = raw.trim();
-    normalize_goal(raw.strip_prefix("./").unwrap_or(raw))
-        .map(|goal| goal.key)
-        .map_err(|err| err.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,11 +164,24 @@ mod tests {
     }
 
     #[test]
-    fn written_goals_match_the_goals_of_runs() {
-        assert_eq!(
-            written_goal_key(" ./flows/Login.yaml "),
-            written_goal_key("flows/Login.yaml")
-        );
-        assert!(written_goal_key(" ").is_err());
+    fn a_dot_slash_is_ignored_only_without_an_exact_goal() {
+        let max = |ms| Budgets {
+            max_duration_ms: Some(ms),
+            regression_pct: None,
+        };
+        let policy = BudgetPolicy {
+            general: Budgets::default(),
+            per_goal: BTreeMap::from([
+                ("./checkout".to_string(), max(1)),
+                ("./both".to_string(), max(2)),
+                ("both".to_string(), max(3)),
+                ("plain".to_string(), max(4)),
+            ]),
+        };
+        assert_eq!(policy.for_goal("./checkout"), max(1));
+        assert_eq!(policy.for_goal("checkout"), max(1));
+        assert_eq!(policy.for_goal("./both"), max(2));
+        assert_eq!(policy.for_goal("both"), max(3));
+        assert_eq!(policy.for_goal("./plain"), Budgets::default());
     }
 }

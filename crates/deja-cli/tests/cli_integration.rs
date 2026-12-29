@@ -4756,6 +4756,9 @@ type AsyncGoalHook = Arc<
         + Sync,
 >;
 
+/// What the next `ensure_session` calls return. All later ones succeed.
+type SessionScript = Arc<Mutex<std::collections::VecDeque<Result<(), DriverError>>>>;
+
 #[derive(Clone)]
 struct BatchMockDriver {
     device: String,
@@ -4766,6 +4769,7 @@ struct BatchMockDriver {
     fail_goals: Arc<Mutex<std::collections::HashSet<String>>>,
     flaky_goals_seen: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     on_goal: Option<AsyncGoalHook>,
+    session_script: SessionScript,
 }
 
 impl BatchMockDriver {
@@ -4776,6 +4780,7 @@ impl BatchMockDriver {
         fail_goals: Arc<Mutex<std::collections::HashSet<String>>>,
         flaky_goals_seen: Arc<Mutex<std::collections::HashMap<String, usize>>>,
         on_goal: Option<AsyncGoalHook>,
+        session_script: SessionScript,
     ) -> Self {
         Self {
             device,
@@ -4789,6 +4794,7 @@ impl BatchMockDriver {
             fail_goals,
             flaky_goals_seen,
             on_goal,
+            session_script,
         }
     }
 }
@@ -4807,7 +4813,8 @@ impl PlatformDriver for BatchMockDriver {
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
-            Ok(())
+            let next = self.session_script.lock().unwrap().pop_front();
+            next.unwrap_or(Ok(()))
         })
     }
 
@@ -5058,6 +5065,7 @@ struct BatchMockFactory {
     fail_wiring_devices: BTreeMap<String, String>,
     /// How many ports each device already uses for something else.
     taken_ports: Mutex<BTreeMap<String, usize>>,
+    session_script: SessionScript,
 }
 
 struct MockProxyGuard {
@@ -5097,6 +5105,7 @@ impl BatchMockFactory {
             wired_ports: Arc::new(Mutex::new(Vec::new())),
             fail_wiring_devices: BTreeMap::new(),
             taken_ports: Mutex::new(BTreeMap::new()),
+            session_script: SessionScript::default(),
         }
     }
 
@@ -5246,6 +5255,7 @@ impl DriverFactory for BatchMockFactory {
                 Arc::clone(&self.fail_goals),
                 Arc::clone(&self.flaky_goals_seen),
                 self.on_goal.clone(),
+                Arc::clone(&self.session_script),
             )) as Box<dyn PlatformDriver>)
         })
     }
@@ -16091,6 +16101,72 @@ async fn a_quarantined_flow_that_cannot_run_still_fails_the_suite() {
 }
 
 #[tokio::test]
+async fn a_quarantined_flow_without_a_session_still_fails_the_suite() {
+    let ws = TempWs::new("suite-quarantine-session");
+    let quarantine = json!({"quarantine": ["suite/a.yaml"]});
+    write_suite(&ws, &["a", "b"], quarantine);
+    let transport = || DriverError::Transport {
+        operation: "session".to_string(),
+        detail: "device went away".to_string(),
+        transient: false,
+    };
+    let timeout = || DriverError::Timeout {
+        operation: "ensure session".to_string(),
+        elapsed_ms: 5,
+        detail: String::new(),
+    };
+    // The first session is the one of the device, before any flow.
+    for (script, flags, expected) in [
+        (vec![Ok(()), Err(transport())], &["--fail-fast"][..], 1),
+        (vec![Ok(()), Err(timeout())], &[], 1),
+        // The retry passes, but no failure of the flow itself was seen.
+        (vec![Ok(()), Err(transport())], &["--retries", "1"], 7),
+    ] {
+        let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+        factory.session_script.lock().unwrap().extend(script);
+        let (code, report, _) = test_json(&ws, &factory, flags).await;
+        assert_eq!(code, expected, "{flags:?}: {report}");
+        let goal = &report["goals"][0];
+        assert_eq!(goal["exitCode"], expected, "{report}");
+        assert_eq!(goal["quarantined"], true);
+        assert!(goal["report"].is_object(), "{report}");
+        assert_eq!(report["counts"].get("quarantined"), None, "{report}");
+        let typed = typed(&factory);
+        assert_eq!(typed.is_empty(), flags == ["--fail-fast"], "{typed:?}");
+    }
+
+    // The flow starts, but asks for something the driver cannot do.
+    ws.write(
+        "suite/a.yaml",
+        &format!("appId: {TEST_APP_ID}\n---\n- launchApp\n- setAirplaneMode: enabled\n"),
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let (code, report, _) = test_json(&ws, &factory, &[]).await;
+    assert_eq!(code, 1, "{report}");
+}
+
+#[tokio::test]
+async fn quarantine_tells_paths_apart_by_their_spaces() {
+    let ws = TempWs::new("suite-quarantine-spaces");
+    let quarantine = json!({"quarantine": [".\\Suite\\a b.yaml"]});
+    write_suite(&ws, &["a b", "a  b"], quarantine);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    factory.add_failing_goal("a b");
+    factory.add_failing_goal("a  b");
+    // Both have the same goal key, so they cannot be in one run.
+    let mut seen = Vec::new();
+    for shard in ["1/2", "2/2"] {
+        let (code, report, stderr) = test_json(&ws, &factory, &["--shard", shard]).await;
+        assert!(!stderr.contains("is not a flow"), "{stderr}");
+        let goal = report["goals"][0]["goal"].as_str().unwrap().to_string();
+        seen.push((goal, code));
+    }
+    seen.sort();
+    let expected = [("suite/a  b.yaml", 1), ("suite/a b.yaml", 0)];
+    assert_eq!(seen, expected.map(|(goal, code)| (goal.to_string(), code)));
+}
+
+#[tokio::test]
 async fn a_stable_quarantined_flow_is_ready_to_leave() {
     let ws = TempWs::new("suite-quarantine-ready");
     write_suite(&ws, &["a"], json!({"quarantine": ["suite/a.yaml"]}));
@@ -16249,10 +16325,11 @@ async fn stats_regressions_use_the_budgets_of_the_config() {
 
 /// Validates `goal` on the current build, so that the gate is open for it.
 fn seed_validation(ws: &TempWs, goal: &str) {
+    let name = goal.trim_start_matches("./");
     let build = ws.path.join("build/App.bin");
     let fp = fingerprint_file(&ws.path, &build).unwrap();
     let flow = ws.write(
-        &format!("flows/{goal}.yaml"),
+        &format!("flows/{name}.yaml"),
         &format!("appId: {TEST_APP_ID}\n---\n- assertVisible: Done\n"),
     );
     let store = SqliteWalkStore::open_writable(SqliteStoreOptions::new(&ws.path)).unwrap();
@@ -16346,6 +16423,72 @@ async fn gate_closes_for_a_slow_goal_only_when_asked() {
     let (code, report, _) = gate(&["--budget-ms", "1"]).await;
     assert_eq!(code, 10);
     assert_eq!(report["goals"][1]["performance"]["status"], "no-passed-run");
+}
+
+#[tokio::test]
+async fn budgets_apply_to_a_goal_that_starts_with_dot_slash() {
+    let ws = TempWs::new("budgets-dot-slash");
+    let slow = json!({"budgets": {"./checkout": {"maxDurationMs": 100}}});
+    write_suite_config(&ws, slow);
+    seed_validation(&ws, "./checkout");
+    ws.write("goals.txt", "./checkout\n");
+    seed_runs(&ws, None, "./checkout", &[("passed", 101)]);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let stats = ["deja", "stats", "--regressions"];
+    let gate = ["deja", "gate", "--goals", "goals.txt", "--enforce-budgets"];
+    for argv in [&stats[..], &gate[..]] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 10, "{argv:?}: {}{}", out.stdout, out.stderr);
+    }
+    // The exact key wins over the one without `./`.
+    let both = json!({"budgets": {
+        "./checkout": {"maxDurationMs": 101}, "checkout": {"maxDurationMs": 1},
+    }});
+    write_suite_config(&ws, both);
+    for argv in [&stats[..], &gate[..]] {
+        let (code, out) = run_deja(&ws, &factory, argv).await;
+        assert_eq!(code, 0, "{argv:?}: {}{}", out.stdout, out.stderr);
+    }
+}
+
+/// Two databases can have equal rows, for example from two CI jobs.
+#[cfg(unix)]
+#[tokio::test]
+async fn gate_budgets_count_the_runs_of_every_database_once() {
+    let ws = TempWs::new("gate-budgets-stores");
+    write_suite_config(&ws, json!({}));
+    seed_validation(&ws, "checkout");
+    ws.write("goals.txt", "checkout\n");
+    seed_runs(&ws, None, "checkout", &[("passed", 100); 4]);
+    let memory = ws.path.join(".deja/memory");
+    let db = |id: &str| {
+        let dir = memory.join("stores").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("walks.sqlite")
+    };
+    fs::copy(memory.join("walks.sqlite"), db("one")).unwrap();
+    fs::copy(db("one"), db("equal")).unwrap();
+    fs::hard_link(db("one"), db("link")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (other, earlier) in [("link", 3), ("equal", 7)] {
+        let argv = [
+            "deja",
+            "gate",
+            "--goals",
+            "goals.txt",
+            "--json",
+            "--budget-ms",
+            "100",
+            "--store",
+            "one",
+            "--store",
+            other,
+        ];
+        let (_, out) = run_deja(&ws, &factory, &argv).await;
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let runs = &report["goals"][0]["performance"]["baselineRuns"];
+        assert_eq!(runs, &json!(earlier), "{other}: {report}");
+    }
 }
 
 #[tokio::test]
