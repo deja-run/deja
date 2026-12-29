@@ -92,6 +92,10 @@ pre {
 .node:hover { background: var(--select); }
 .node .id { color: var(--accent); }
 .dim { color: var(--dim); }
+#screen { cursor: crosshair; }
+.node { cursor: pointer; }
+.node[aria-current="true"] { background: var(--select); outline: 1px solid var(--accent); }
+/*__DEJA_INSPECTOR_CSS__*/
 @media (max-width: 1050px) {
   body { height: auto; }
   main { grid-template-columns: minmax(0, 1fr); }
@@ -116,6 +120,7 @@ pre {
       <div id="screen">
         <img id="shot" alt="">
         <div id="boxes"></div>
+        <div id="picked" class="dj-picked" hidden></div>
         <div id="target"><div id="ring"></div></div>
       </div>
       <p id="empty" class="dim">Nothing was captured for this step.</p>
@@ -133,25 +138,35 @@ pre {
     <div class="toolbar" role="tablist">
       <button id="tab-info" type="button" role="tab" aria-controls="panel-info">Step</button>
       <button id="tab-tree" type="button" role="tab" aria-controls="panel-tree">Hierarchy</button>
+      <button id="tab-timing" type="button" role="tab" aria-controls="panel-timing">Timing</button>
+      <button id="tab-network" type="button" role="tab" aria-controls="panel-network">Network</button>
       <button id="tab-crash" type="button" role="tab" aria-controls="panel-crash">Crash report</button>
     </div>
     <div id="panel-info" class="panel" role="tabpanel" aria-labelledby="tab-info"></div>
     <div id="panel-tree" class="panel" role="tabpanel" aria-labelledby="tab-tree">
+      <div id="snippets"></div>
       <input id="search" type="search" placeholder="Search type, id, label or value" aria-label="Search hierarchy">
       <div id="tree"></div>
     </div>
+    <div id="panel-timing" class="panel" role="tabpanel" aria-labelledby="tab-timing"></div>
+    <div id="panel-network" class="panel" role="tabpanel" aria-labelledby="tab-network"></div>
     <div id="panel-crash" class="panel" role="tabpanel" aria-labelledby="tab-crash"><pre id="crash"></pre></div>
   </section>
 </main>
 <script id="deja-trace-data" type="application/json">__DEJA_TRACE_DATA__</script>
 <script id="deja-trace-images" type="application/json">__DEJA_TRACE_IMAGES__</script>
+<script id="deja-trace-snippets" type="application/json">__DEJA_TRACE_SNIPPETS__</script>
+<script id="deja-trace-network" type="application/json">__DEJA_TRACE_NETWORK__</script>
 <script>
 "use strict";
+/*__DEJA_INSPECTOR_JS__*/
 (() => {
   const byId = (id) => document.getElementById(id);
   const read = (id) => JSON.parse(byId(id).textContent);
   const trace = read("deja-trace-data");
   const images = new Map(Object.entries(read("deja-trace-images")));
+  const snippets = read("deja-trace-snippets");
+  const network = read("deja-trace-network");
   const steps = trace.steps;
   const GLYPHS = { passed: "✓", failed: "✕", skipped: "–" };
   const PLAY_INTERVAL_MS = 1000;
@@ -173,6 +188,8 @@ pre {
   let filter = "all";
   let visible = [];
   let current = -1;
+  /** The selected element of the screen, or -1. */
+  let picked = -1;
   let timer = null;
   let rows = new Map();
 
@@ -261,12 +278,7 @@ pre {
 
   // Screen
   const shot = byId("shot");
-  const place = (element, frame, tree) => {
-    element.style.left = `${(frame.x / tree.viewportWidth) * 100}%`;
-    element.style.top = `${(frame.y / tree.viewportHeight) * 100}%`;
-    element.style.width = `${(frame.width / tree.viewportWidth) * 100}%`;
-    element.style.height = `${(frame.height / tree.viewportHeight) * 100}%`;
-  };
+  const { place } = DejaInspector;
   const renderScreen = () => {
     const step = steps[current];
     const tree = step?.hierarchy;
@@ -313,6 +325,15 @@ pre {
     if (!images.has(step.screenshot)) return step.hierarchy ? "No screenshot; layout from the hierarchy" : "";
     return "Screen after the step";
   };
+  byId("screen").addEventListener("click", (event) => {
+    const at = DejaInspector.nodeAtClick(steps[current]?.hierarchy, event, byId("screen"));
+    if (at < 0) return;
+    pause();
+    // A filter could hide the element.
+    byId("search").value = "";
+    showTab("tree");
+    pick(at);
+  });
   shot.addEventListener("load", renderScreen);
   shot.addEventListener("error", () => { shot.hidden = true; renderScreen(); });
   new ResizeObserver(renderScreen).observe(byId("stage"));
@@ -357,11 +378,13 @@ pre {
     }
     const query = byId("search").value.trim().toLowerCase();
     let shown = 0;
-    for (const node of tree.nodes) {
+    for (const [at, node] of tree.nodes.entries()) {
       const text = [node.type, node.id, node.label, node.value].filter(Boolean).join("\n").toLowerCase();
       if (query && !text.includes(query)) continue;
       shown += 1;
       const row = panel.appendChild(make("div", "node"));
+      row.addEventListener("click", () => { pause(); pick(at); });
+      if (at === picked) row.setAttribute("aria-current", "true");
       row.style.marginLeft = `${query ? 0 : Math.min(node.depth, 24) * 10}px`;
       row.append(make("span", "dim", node.type || "Element"));
       if (node.id) row.append(" ", make("span", "id", `#${node.id}`));
@@ -382,13 +405,31 @@ pre {
     panel.append(make("p", "dim", tree.truncated ? `${total} (the tree was cut short)` : total));
   };
   byId("search").addEventListener("input", renderTree);
+  const pick = (at) => {
+    picked = at;
+    const tree = steps[current]?.hierarchy;
+    const frame = tree?.nodes[at]?.frame;
+    byId("picked").hidden = !frame;
+    if (frame) place(byId("picked"), frame, tree);
+    byId("snippets").replaceChildren(...(tree ? [DejaInspector.snippetBox(tree, at, snippets[current])] : []));
+    renderTree();
+    byId("tree").querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+  };
+  const renderTiming = () => {
+    const step = steps[current];
+    byId("panel-timing").replaceChildren(DejaInspector.waterfall(steps, step, (other) => { pause(); show(steps.indexOf(other)); }));
+    byId("panel-timing").querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+    byId("panel-network").replaceChildren(DejaInspector.networkPanel(network, step, steps));
+    byId("panel-network").querySelector(".dj-now")?.scrollIntoView({ block: "nearest" });
+  };
+  const TABS = ["info", "tree", "timing", "network", "crash"];
   const showTab = (name) => {
-    for (const tab of ["info", "tree", "crash"]) {
+    for (const tab of TABS) {
       byId(`tab-${tab}`).setAttribute("aria-selected", String(tab === name));
       byId(`panel-${tab}`).hidden = tab !== name;
     }
   };
-  for (const tab of ["info", "tree", "crash"]) {
+  for (const tab of TABS) {
     byId(`tab-${tab}`).addEventListener("click", () => showTab(tab));
   }
   byId("tab-crash").hidden = !trace.crashReport;
@@ -412,7 +453,13 @@ pre {
     byId("play").disabled = visible.length < 2;
     showScreen();
     renderInfo();
-    renderTree();
+    pick(-1);
+    renderTiming();
+  };
+  /** Selects a step also if the filter hides it. */
+  const show = (at) => {
+    if (!visible.includes(at)) byId("filters").children[0].click();
+    select(at);
   };
   const move = (by) => {
     const next = visible[visible.indexOf(current) + by];
@@ -437,7 +484,7 @@ pre {
   byId("scrub").addEventListener("input", (event) => { pause(); select(visible[Number(event.target.value)]); });
   document.addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey || event.target === byId("search")) return;
-    const by = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[event.key];
+    const by = { ArrowDown: 1, ArrowRight: 1, j: 1, ArrowUp: -1, ArrowLeft: -1, k: -1 }[event.key];
     if (!by) return;
     event.preventDefault();
     pause();

@@ -14,8 +14,8 @@ use crate::cli::AuditArgs;
 use crate::output::CliRunReport;
 
 /// How far back runs count towards the baseline; the same as the default of `deja stats --days`.
-const BASELINE_DAYS: i64 = 30;
-const SECS_PER_DAY: i64 = 86_400;
+pub(crate) const BASELINE_DAYS: i64 = 30;
+pub(crate) const SECS_PER_DAY: i64 = 86_400;
 
 /// What to audit, from the command line.
 #[derive(Debug, Clone, PartialEq)]

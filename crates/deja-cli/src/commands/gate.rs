@@ -12,16 +12,21 @@ use deja_core::{
 use deja_driver_web::WebViewport;
 use deja_flow::FlowFrontmatter;
 use deja_store::{
-    ConsumerFlows, ConsumerFlowsOptions, SqliteStoreOptions, SqliteWalkStore, StoreGateGoalResult,
-    StoreGateOptions, evaluate_gate, now_iso8601, store_gate_passed, validate_store_id,
+    ConsumerFlows, ConsumerFlowsOptions, RunEventFilter, RunEventStatus, SqliteStoreOptions,
+    SqliteWalkStore, StoreError, StoreGateGoalResult, StoreGateOptions, StoredRunEvent,
+    evaluate_gate, now_iso8601, parse_rfc3339_utc, sort_run_events, store_gate_passed,
+    validate_store_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::CliDeps;
 use crate::cli::GateArgs;
+use crate::commands::audit::{BASELINE_DAYS, SECS_PER_DAY};
+use crate::commands::budgets::{BudgetPolicy, BudgetResult, BudgetStatus, passed_ms};
 use crate::commands::exec_common::{GoalTargetFilter, parse_goals_file_for_target};
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::store_files::distinct_open_stores;
 use crate::config::{
     CommandCapability, DEFAULT_CONFIG_PATH, LoadConfigOptions, LoadedConfig, load_config,
 };
@@ -51,6 +56,9 @@ struct GateEvidenceGoal {
     report_path: Option<String>,
     #[serde(default)]
     source_stores: Vec<String>,
+    /// The time budget of this goal, if one was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    performance: Option<BudgetResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +153,23 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
             return EXIT_USAGE_OR_CONFIG;
         }
     };
+
+    let mut budgets = BudgetPolicy::default();
+    if args.enforce_budgets || args.budget_ms.is_some() || args.max_regression_pct.is_some() {
+        budgets.clone_from(&config.budgets);
+        budgets.general.max_duration_ms = args.budget_ms;
+        budgets.general.regression_pct = args.max_regression_pct.or(budgets.general.regression_pct);
+        if budgets.is_empty() {
+            invalidate_prior_gate_evidence_early(args, explicit_config, deps);
+            emit_gate_error(
+                deps,
+                json_mode,
+                "NO_BUDGETS",
+                "`--enforce-budgets` needs `budgets` or `defaultMaxRegressionPct` in deja.config.json",
+            );
+            return EXIT_USAGE_OR_CONFIG;
+        }
+    }
 
     for w in &config.warnings {
         deps.output.writeln_stderr(w);
@@ -243,8 +268,26 @@ pub fn run(args: &GateArgs, explicit_config: Option<&Path>, json_mode: bool, dep
         store_ids: &store_ids,
         label: args.label.as_deref(),
         runtime: args.runtime.as_deref(),
+        budgets: &budgets,
     };
     let (doc, exit_code) = evaluate(&config, &request, &redaction);
+    let unchecked = doc
+        .goals
+        .iter()
+        .filter(|goal| goal.outcome == GateOutcome::Passed)
+        .filter_map(|goal| goal.performance.as_ref())
+        .filter(|result| {
+            matches!(
+                result.status,
+                BudgetStatus::NoBaseline | BudgetStatus::NoPassedRun
+            )
+        })
+        .count();
+    if unchecked > 0 {
+        deps.output.writeln_stderr(&format!(
+            "deja warning: {unchecked} goal(s) have too few recorded runs to check every budget; that does not close the gate"
+        ));
+    }
     finalize_and_write_evidence(
         deps,
         json_mode,
@@ -263,6 +306,8 @@ struct GateRequest<'a> {
     store_ids: &'a [String],
     label: Option<&'a str>,
     runtime: Option<&'a str>,
+    /// Empty to check no time budgets, which also leaves them out of the evidence.
+    budgets: &'a BudgetPolicy,
 }
 
 /// The goals that `deja_gate` asks for.
@@ -307,6 +352,7 @@ pub(crate) fn evaluate_without_evidence(
         store_ids,
         label: None,
         runtime,
+        budgets: &BudgetPolicy::default(),
     };
     let (document, exit_code) = evaluate(&config, &request, &redaction);
     let value = serde_json::to_value(document).expect("gate evidence serializes");
@@ -375,6 +421,7 @@ fn evaluate(
         store_ids,
         label,
         runtime,
+        budgets,
     } = request;
     let build_path = config
         .build_path
@@ -517,18 +564,45 @@ fn evaluate(
 
                 match evaluate_gate(&store_refs, goals, &gate_identity, &gate_opts) {
                     Ok(results) => {
+                        let performance = match check_budgets(
+                            &config.workspace_root,
+                            &store_refs,
+                            &results,
+                            &gate_identity,
+                            &gate_opts,
+                            budgets,
+                        ) {
+                            Ok(performance) => performance,
+                            Err(err) => {
+                                return document(
+                                    "error",
+                                    Some(fp),
+                                    Vec::new(),
+                                    Some(err.to_string()),
+                                    EXIT_GATE_ERROR,
+                                );
+                            }
+                        };
+                        let too_slow = performance
+                            .iter()
+                            .flatten()
+                            .any(|result| result.status == BudgetStatus::Exceeded);
                         let has_invalid = results.iter().any(|r| r.outcome == GateOutcome::Invalid);
                         let passed = store_gate_passed(&results);
                         let (verdict, code) = if has_invalid {
                             ("error".to_string(), EXIT_GATE_ERROR)
-                        } else if passed {
+                        } else if passed && !too_slow {
                             ("passed".to_string(), EXIT_OK)
                         } else {
                             ("closed".to_string(), EXIT_GATE_CLOSED)
                         };
                         let entries = results
                             .into_iter()
-                            .map(|r| to_evidence_goal(r, &fp, &scanned.report_paths, redaction))
+                            .zip(performance)
+                            .map(|(r, performance)| GateEvidenceGoal {
+                                performance,
+                                ..to_evidence_goal(r, &fp, &scanned.report_paths, redaction)
+                            })
                             .collect();
                         (verdict, code, Some(fp), entries, None)
                     }
@@ -637,7 +711,67 @@ fn to_evidence_goal(
         detail: r.detail,
         report_path,
         source_stores: r.source_stores,
+        performance: None,
     }
+}
+
+/// The time budget of every goal in `results`, or `None` for a goal without one. The latest passed run
+/// on this build is compared with the passed runs of any build in the [`BASELINE_DAYS`] before it.
+fn check_budgets(
+    workspace_root: &Path,
+    stores: &[&SqliteWalkStore],
+    results: &[StoreGateGoalResult],
+    identity: &GateIdentity,
+    options: &StoreGateOptions<'_>,
+    budgets: &BudgetPolicy,
+) -> Result<Vec<Option<BudgetResult>>, StoreError> {
+    if budgets.is_empty() {
+        return Ok(results.iter().map(|_| None).collect());
+    }
+    let filter = RunEventFilter {
+        app_id: &identity.app_id,
+        platform: &identity.platform,
+        adapter: identity.adapter.as_deref(),
+        browser: identity.browser.as_deref(),
+        ..RunEventFilter::default()
+    };
+    let mut events = Vec::new();
+    for store in distinct_open_stores(workspace_root, stores)? {
+        events.extend(store.list_run_events(&filter)?);
+    }
+    // The same runtimes that count for the outcome.
+    events.retain(|run| {
+        let ran_on = run.event.runtime.as_deref().unwrap_or("");
+        options.runtime.is_none_or(|wanted| ran_on == wanted)
+            && options
+                .runtime_suffix
+                .is_none_or(|suffix| ran_on.ends_with(suffix))
+    });
+    sort_run_events(&mut events);
+    let secs =
+        |run: &StoredRunEvent| parse_rfc3339_utc(&run.event.created_at).map_or(0, |(secs, _)| secs);
+    let check = |result: &StoreGateGoalResult| {
+        let limits = budgets.for_goal(&result.goal_key);
+        if limits.is_empty() {
+            return None;
+        }
+        let runs: Vec<&StoredRunEvent> = events
+            .iter()
+            .filter(|run| run.goal_key == result.goal_key)
+            .collect();
+        let latest = runs.iter().rposition(|run| {
+            run.event.status == RunEventStatus::Passed
+                && run.build_fingerprint == identity.build_fingerprint
+        });
+        let earlier = latest.map_or_else(Vec::new, |at| {
+            let since = secs(runs[at]) - BASELINE_DAYS * SECS_PER_DAY;
+            let recent = runs[..at].iter().filter(|run| secs(run) >= since);
+            passed_ms(recent.copied())
+        });
+        let latest_ms = latest.map(|at| runs[at].event.duration_ms);
+        Some(BudgetResult::new(latest_ms, &earlier, limits))
+    };
+    Ok(results.iter().map(check).collect())
 }
 
 fn fingerprint_build_readonly(
@@ -737,8 +871,53 @@ pub fn render_gate_table_from_json(val: &Value) -> Result<String, String> {
                 "{goal}\t{outcome}\t{validated_at}\t{stores}\t{detail}\n"
             ));
         }
+        render_budgets(goals, &mut out);
     }
     Ok(out)
+}
+
+/// Adds a second table if the evidence has time budgets. Without any, it must add nothing: the text of
+/// older evidence is compared byte for byte.
+fn render_budgets(goals: &[Value], out: &mut String) {
+    let checked: Vec<(&Value, &Value)> = goals
+        .iter()
+        .filter_map(|goal| Some((goal, goal.get("performance")?)))
+        .collect();
+    if checked.is_empty() {
+        return;
+    }
+    out.push_str(
+        "\nGOAL\tBUDGET\tLATEST\tBASELINE_P95\tBASELINE_MEDIAN\tBASELINE_RUNS\tCHANGE\tLIMIT\n",
+    );
+    for (goal, result) in checked {
+        let ms = |field: &str| result.get(field).and_then(Value::as_u64);
+        let shown = |value: Option<u64>| value.map_or("-".to_string(), |ms| format!("{ms} ms"));
+        // Two decimals look the same after a float went through JSON.
+        let percent = |field: &str| {
+            let value = result.get(field).and_then(Value::as_f64)?;
+            let text = format!("{value:+.2}");
+            let text = text.trim_end_matches('0').trim_end_matches('.');
+            Some(format!("{text}%"))
+        };
+        let limits: Vec<String> = [
+            ms("maxDurationMs").map(|max| format!("{max} ms")),
+            percent("maxRegressionPct"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            single_line(goal.get("goal").and_then(Value::as_str).unwrap_or("")),
+            result.get("status").and_then(Value::as_str).unwrap_or("-"),
+            shown(ms("latestDurationMs")),
+            shown(ms("baselineP95Ms")),
+            shown(ms("baselineMedianMs")),
+            ms("baselineRuns").unwrap_or(0),
+            percent("changePct").unwrap_or_else(|| "-".to_string()),
+            limits.join(", "),
+        ));
+    }
 }
 
 #[derive(Default)]
@@ -901,5 +1080,91 @@ fn emit_gate_error(deps: &CliDeps, json_mode: bool, code: &str, message: &str) {
     } else {
         deps.output
             .writeln_stderr(&format!("deja gate error: {message}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence() -> Value {
+        json!({
+            "schemaVersion": 1,
+            "kind": "deja-gate-evidence",
+            "verdict": "closed",
+            "evaluatedAt": "2026-12-01T10:00:00.000Z",
+            "label": "deadbeef",
+            "runtime": "ios-27.2",
+            "stores": ["sim-1", "sim-2"],
+            "identity": {
+                "appId": "dev.deja.app",
+                "platform": "ios",
+                "flowSchemaVersion": "maestro/v1",
+                "buildFingerprint": "abc123",
+            },
+            "goals": [
+                {
+                    "goal": "checkout",
+                    "goalKey": "checkout",
+                    "outcome": "passed",
+                    "validatedAt": "2026-12-01T09:00:00.000Z",
+                    "flowSha256": "f1",
+                    "closureSha256": null,
+                    "sourceStores": ["sim-1", "sim-2"],
+                },
+                {
+                    "goal": "login",
+                    "goalKey": "login",
+                    "outcome": "not-run",
+                    "validatedAt": null,
+                    "flowSha256": null,
+                    "closureSha256": null,
+                    "detail": "no validation on this build",
+                    "sourceStores": [],
+                },
+            ],
+        })
+    }
+
+    const TABLE: &str = "Déjà release gate: closed\n\
+        Evaluated at: 2026-12-01T10:00:00.000Z\n\
+        App: dev.deja.app (ios)\n\
+        Build fingerprint: abc123\n\
+        Label: deadbeef\n\
+        Runtime: ios-27.2\n\
+        Stores: sim-1, sim-2\n\
+        \n\
+        GOAL\tOUTCOME\tVALIDATED_AT\tSTORES\tDETAIL\n\
+        checkout\tpassed\t2026-12-01T09:00:00.000Z\tsim-1,sim-2\t-\n\
+        login\tnot-run\t-\t-\tno validation on this build\n";
+
+    /// Older evidence is only replaced if its text is exactly what this version renders.
+    #[test]
+    fn evidence_without_budgets_keeps_its_exact_text_and_fields() {
+        let old = evidence();
+        assert_eq!(render_gate_table_from_json(&old).unwrap(), TABLE);
+        let document: GateEvidenceDocument = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(document).unwrap(), old);
+    }
+
+    #[test]
+    fn budgets_add_a_table_that_survives_json() {
+        let mut document: GateEvidenceDocument = serde_json::from_value(evidence()).unwrap();
+        let limits = crate::commands::budgets::Budgets {
+            max_duration_ms: Some(5_000),
+            regression_pct: Some(12.345_678_901_234_567),
+        };
+        let result = BudgetResult::new(Some(150), &[100, 90, 80], limits);
+        document.goals[0].performance = Some(result);
+        let value = serde_json::to_value(&document).unwrap();
+        let text = render_gate_table_from_json(&value).unwrap();
+        let expected = format!(
+            "{TABLE}\nGOAL\tBUDGET\tLATEST\tBASELINE_P95\tBASELINE_MEDIAN\tBASELINE_RUNS\tCHANGE\tLIMIT\n\
+             checkout\texceeded\t150 ms\t100 ms\t90 ms\t3\t+50%\t5000 ms, +12.35%\n"
+        );
+        assert_eq!(text, expected);
+        let read: Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        assert_eq!(render_gate_table_from_json(&read).unwrap(), text);
     }
 }

@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+use deja_core::FailureCategory;
 use deja_flow::{BatchJunitAttemptSummary, BatchJunitCase, BatchJunitCaseStatus};
 
 use super::BatchGoal;
 use super::worker::WorkerSharedContext;
-use crate::commands::exec_common::write_internal_reports;
+use crate::commands::exec_common::{ExecutedAttempt, write_internal_reports};
 use crate::exit_codes::{
     EXIT_EXPLORATION_REJECTED, EXIT_FAILURE, EXIT_FLAKY, EXIT_INVALID_MEMORY, EXIT_MANIFEST_DRIFT,
     EXIT_OK, EXIT_STORE_LOCKED, EXIT_USAGE_OR_CONFIG, exit_code_for_cancel_signal,
@@ -15,13 +16,18 @@ use crate::exit_codes::{
 };
 use crate::output::{
     BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire,
-    failure_checkpoint_detail, outcome_wire_name,
+    failure_checkpoint_detail, outcome_wire_name, quarantine_hint,
 };
+
+/// Why `--smart-retry` did not retry a flow.
+const NEVER_PASSED: &str = "no prior pass in history — skipped smart retry";
 
 #[derive(Debug, Clone)]
 pub(super) struct BatchGoalOutcomeRecord {
     pub(super) result: BatchGoalResult,
     pub(super) junit_case: BatchJunitCase,
+    /// Every failed attempt got to run its flow, see [`failed_in_flow`]. `false` without an attempt.
+    pub(super) failed_in_flow: bool,
 }
 
 /// Compute the exact prioritized exit code for a batch run:
@@ -104,6 +110,53 @@ pub(super) fn derive_batch_outcome(
     }
 }
 
+/// Whether a failed attempt says something about the flow or the app. It does not if the flow never got
+/// to a step, for example because the driver had no session, or if the runner or the device failed.
+pub(super) fn failed_in_flow(attempt: &ExecutedAttempt) -> bool {
+    !attempt.timing.steps.is_empty()
+        && attempt
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.category != FailureCategory::Runner)
+}
+
+/// Whether a quarantined flow ran and failed or was flaky, which does not count. An error that kept it
+/// from running, such as a lost device or a broken store, still does.
+pub(super) fn is_quarantined_failure(rec: &BatchGoalOutcomeRecord) -> bool {
+    rec.result.quarantined
+        && rec.failed_in_flow
+        && matches!(rec.result.exit_code, EXIT_FAILURE | EXIT_FLAKY)
+}
+
+/// Adds what earlier runs mean for this result, and labels its JUnit case.
+pub(super) fn annotate_goal_record(rec: &mut BatchGoalOutcomeRecord, bg: &BatchGoal) {
+    let result = &mut rec.result;
+    let failed_at_first = result
+        .report
+        .as_ref()
+        .and_then(|report| report.core.execution.as_ref())
+        .is_some_and(|first| !first.passed);
+    if bg.never_passed && failed_at_first && !result.passed {
+        result.retry_skipped = Some(NEVER_PASSED.to_string());
+    }
+    if bg.quarantined && result.outcome == "passed" {
+        result.consecutive_passes = Some(bg.earlier_passes + 1);
+    }
+    let mut property = |name: &str, value: String| {
+        let property = (name.to_string(), value);
+        rec.junit_case.properties.push(property);
+    };
+    if result.quarantined {
+        property("quarantined", "true".to_string());
+    }
+    if let Some(hint) = quarantine_hint(result) {
+        property("quarantine-hint", hint);
+    }
+    if let Some(reason) = &result.retry_skipped {
+        property("retry-skipped", reason.clone());
+    }
+}
+
 pub(super) async fn store_goal_record(
     ctx: &WorkerSharedContext,
     index: usize,
@@ -111,6 +164,7 @@ pub(super) async fn store_goal_record(
 ) {
     if !rec.result.passed
         && rec.result.exit_code != EXIT_FLAKY
+        && !is_quarantined_failure(&rec)
         && ctx.suite.as_ref().is_some_and(|s| !s.continue_on_failure)
     {
         ctx.stopped.store(true, Ordering::SeqCst);
@@ -189,6 +243,7 @@ pub(super) fn make_report_goal_record(
         device: Some(device.to_string()),
         error_type: None,
         attempts,
+        properties: Vec::new(),
     };
 
     let errors = report.core.errors.clone();
@@ -213,8 +268,12 @@ pub(super) fn make_report_goal_record(
             report: Some(report),
             errors,
             checkpoint,
+            quarantined: bg.quarantined,
+            consecutive_passes: None,
+            retry_skipped: None,
         },
         junit_case,
+        failed_in_flow: false,
     }
 }
 
@@ -247,6 +306,9 @@ pub(super) fn make_cancelled_goal_record(
             report: None,
             errors: vec![safe_detail.clone()],
             checkpoint: None,
+            quarantined: bg.quarantined,
+            consecutive_passes: None,
+            retry_skipped: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),
@@ -257,7 +319,9 @@ pub(super) fn make_cancelled_goal_record(
             device: Some(device.to_string()),
             error_type: Some("Cancelled".to_string()),
             attempts: Vec::new(),
+            properties: Vec::new(),
         },
+        failed_in_flow: false,
     }
 }
 
@@ -286,6 +350,9 @@ pub(super) fn make_skipped_goal_record(
             report: None,
             errors: vec![reason.clone()],
             checkpoint: None,
+            quarantined: bg.quarantined,
+            consecutive_passes: None,
+            retry_skipped: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),
@@ -296,7 +363,9 @@ pub(super) fn make_skipped_goal_record(
             device: None,
             error_type: None,
             attempts: Vec::new(),
+            properties: Vec::new(),
         },
+        failed_in_flow: false,
     }
 }
 
@@ -331,6 +400,9 @@ pub(super) fn make_error_goal_record(
             report: None,
             errors: vec![safe_detail.clone()],
             checkpoint: None,
+            quarantined: bg.quarantined,
+            consecutive_passes: None,
+            retry_skipped: None,
         },
         junit_case: BatchJunitCase {
             goal: bg.goal.text.clone(),
@@ -341,6 +413,8 @@ pub(super) fn make_error_goal_record(
             device,
             error_type: Some(error_type.to_string()),
             attempts: Vec::new(),
+            properties: Vec::new(),
         },
+        failed_in_flow: false,
     }
 }

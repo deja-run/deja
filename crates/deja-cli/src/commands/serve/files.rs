@@ -165,7 +165,16 @@ impl DejaDir {
 
     /// The contents of a JSON file.
     pub(super) fn read_json<T: DeserializeOwned>(&self, relative: &str) -> Option<T> {
-        serde_json::from_slice(&self.read(relative, MAX_JSON_BYTES).ok()?).ok()
+        self.read_json_within(relative, MAX_JSON_BYTES)
+    }
+
+    /// Like [`Self::read_json`], with another limit.
+    pub(super) fn read_json_within<T: DeserializeOwned>(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Option<T> {
+        serde_json::from_slice(&self.read(relative, max_bytes).ok()?).ok()
     }
 
     /// Runs `read` on a directory. Its result only counts if the path still leads to the same directory

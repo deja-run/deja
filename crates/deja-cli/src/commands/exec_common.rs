@@ -1240,7 +1240,8 @@ pub fn save_run_trace(
     let Some(trace) = evidence.trace() else {
         return;
     };
-    match trace.save(report, workspace_root, redaction) {
+    let requests = deps.net.as_ref().and_then(|net| net.log.as_deref());
+    match trace.save(report, workspace_root, redaction, requests) {
         Ok(path) => {
             deps.output
                 .writeln_stderr(&redaction.redact_str(&format!("deja note: trace: {path}")));
@@ -1825,6 +1826,7 @@ mod tests {
                 allows_checkpoints,
                 is_replay: signature.starts_with("replay:"),
                 ca: None,
+                log: None,
                 failure: None,
             })));
             config

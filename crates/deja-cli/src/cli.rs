@@ -20,6 +20,7 @@ Core loop (every day, for people and coding agents):
   verify       Run the required goals on this build and write a receipt
   graph        Show the known screens and the actions between them
   trace        Look at a recorded run step by step
+  report       Write a saved run as one offline HTML file
 
 Walk memory and CI gates:
   remember     Run a reviewed flow and save it only on a full pass
@@ -121,6 +122,9 @@ pub enum Commands {
 
     /// Build an HTML viewer from a saved run, or summarize its steps.
     Trace(TraceArgs),
+
+    /// Write one offline HTML report about a saved run of one or many flows.
+    Report(ReportArgs),
 
     /// Show pass and flake rates, durations, and the steps that fail most, from recorded runs.
     Stats(StatsArgs),
@@ -688,6 +692,20 @@ pub struct TestArgs {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=10))]
     pub retries: Option<u8>,
 
+    /// Retry a failed flow only if it has passed before on this target, by default once. A flow that
+    /// never passed fails at once. `--retries` sets the most retries.
+    #[arg(long)]
+    pub smart_retry: bool,
+
+    /// Which flows start first, by their recorded runs. `--shard` picks its flows before this.
+    #[arg(long, value_enum, value_name = "ORDER", default_value_t = TestOrder::Default)]
+    pub order: TestOrder,
+
+    /// Flows whose failures do not fail the suite: a file with one flow path per line (`#` starts a
+    /// comment) or a JSON array. Adds to `quarantine` in deja.config.json.
+    #[arg(long, value_name = "PATH")]
+    pub quarantine: Option<PathBuf>,
+
     /// Restore verified app-state checkpoints instead of replaying a shared clean-launch prefix.
     #[arg(long, conflicts_with = "no_checkpoints")]
     pub checkpoints: bool,
@@ -716,6 +734,11 @@ pub struct TestArgs {
     #[arg(long, value_name = "PATH")]
     pub markdown_summary: Option<PathBuf>,
 
+    /// Write a self-contained HTML report to this path: all flows with steps, errors and the
+    /// screenshots of failures. It works offline, for example as a CI artifact.
+    #[arg(long, value_name = "PATH")]
+    pub html_report: Option<PathBuf>,
+
     #[command(flatten)]
     pub audit: AuditArgs,
 
@@ -738,6 +761,20 @@ pub struct TestArgs {
 
     #[command(flatten)]
     pub watch: WatchArgs,
+}
+
+/// Which flows of a suite start first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TestOrder {
+    /// The order of the suite.
+    #[default]
+    Default,
+    /// Shortest median duration first, flows that never passed last.
+    FastestFirst,
+    /// Most flaky runs among the last 20 first.
+    FlakyFirst,
+    /// Flows whose last run failed first, then those whose last run was flaky.
+    FailedFirst,
 }
 
 /// Watch options of `deja test`.
@@ -1026,6 +1063,11 @@ pub struct StatsArgs {
     /// passed runs before it.
     #[arg(long, value_name = "PCT", value_parser = parse_percent)]
     pub budget_regression_pct: Option<f64>,
+
+    /// Exit 10 if a goal got slower: more than `--budget-regression-pct`, or `defaultMaxRegressionPct`,
+    /// or 25 percent. Also checks the `budgets` of deja.config.json, which win for their goals.
+    #[arg(long)]
+    pub regressions: bool,
 }
 
 /// Arguments for `deja bench`.
@@ -1249,6 +1291,23 @@ pub struct InspectArgs {
     pub summary: bool,
 }
 
+/// Arguments for `deja report`.
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// A JSON report of `deja test` or `deja run`, or a directory with a `batch-latest.json` or
+    /// `latest.json`, such as `.deja/reports`.
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+
+    /// HTML file to write.
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+
+    /// Heading of the report.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+}
+
 /// Arguments for `deja trace <subcommand>`.
 #[derive(Debug, Args)]
 pub struct TraceArgs {
@@ -1330,6 +1389,20 @@ pub struct GateArgs {
     /// Optional runtime isolation filter (for example `ios-27.2`).
     #[arg(long, value_name = "VERSION")]
     pub runtime: Option<String>,
+
+    /// Close the gate if the passed run of a goal on this build took longer than this.
+    #[arg(long, value_name = "MS")]
+    pub budget_ms: Option<u64>,
+
+    /// Close the gate if the passed run of a goal on this build took this many percent longer than the
+    /// p95 of the passed runs before it.
+    #[arg(long, value_name = "PCT", value_parser = parse_percent)]
+    pub max_regression_pct: Option<f64>,
+
+    /// Also enforce the `budgets` and `defaultMaxRegressionPct` of deja.config.json. The other two
+    /// budget options do this too.
+    #[arg(long)]
+    pub enforce_budgets: bool,
 }
 
 /// Arguments for `deja doctor`.

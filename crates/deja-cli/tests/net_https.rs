@@ -4,13 +4,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deja_cli::net_ca::CertAuthority;
 use deja_cli::net_proxy::{
-    NetFault, NetMode, NetProxy, NetProxyOptions, load_cassette, save_cassette,
+    NetFault, NetLog, NetMode, NetProxy, NetProxyOptions, load_cassette, save_cassette,
 };
 use deja_cli::output::RedactionContext;
+use deja_core::{NetworkCassette, NetworkEventMode as Mode};
 use reqwest::{Certificate, Client, Method, Proxy, Response};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -102,6 +103,7 @@ impl Lab {
             ),
             ca: Some(Arc::clone(&self.ca)),
             server_roots: vec![self.server_ca.cert_der().clone()],
+            log: None,
         }
     }
 
@@ -279,6 +281,77 @@ async fn https_is_recorded_without_secrets_and_replayed_without_a_server() {
         assert_eq!(outcome.misses, [format!("GET {}", lab.url("/other"))]);
     }
     assert_eq!(lab.hits(), hits);
+}
+
+#[tokio::test]
+async fn requests_are_logged_for_traces_with_their_time_and_without_secrets() {
+    let lab = Lab::new("log").await;
+    let started = Instant::now();
+    let mut cassette = None;
+    let fault = ["GET:/broken=503"];
+    for (mode, expected) in [
+        (NetMode::Passthrough, Mode::Passthrough),
+        (NetMode::Record, Mode::Record),
+        (
+            NetMode::Replay(NetworkCassette::new(String::new(), Vec::new())),
+            Mode::Replay,
+        ),
+    ] {
+        let mode = match (mode, cassette.take()) {
+            (NetMode::Replay(_), Some(recorded)) => NetMode::Replay(recorded),
+            (mode, _) => mode,
+        };
+        let log = Arc::new(NetLog::new(
+            false,
+            lab.options(NetMode::Passthrough, &[]).redaction,
+        ));
+        let mut options = lab.options(mode, &fault);
+        options.log = Some(Arc::clone(&log));
+        let proxy = NetProxy::start(options).await.unwrap();
+        let app = client(&proxy, lab.ca.cert_der());
+        checkout(&app, &lab).await.text().await.unwrap();
+        let broken = app.get(lab.url("/broken")).send().await.unwrap();
+        broken.text().await.unwrap();
+        drop(app);
+        let outcome = proxy.stop().await;
+
+        let redaction = RedactionContext::new(
+            &lab.root,
+            None,
+            &["checkout".to_string()],
+            &Default::default(),
+        );
+        let network = log.since(started, &redaction);
+        let seen: Vec<_> = network
+            .events
+            .iter()
+            .map(|event| (event.seq, event.method.as_str(), event.status, event.mode))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, "POST", Some(201), expected),
+                (2, "GET", Some(503), Mode::Fault)
+            ]
+        );
+        let json = serde_json::to_string(&network).unwrap();
+        // What the trace knows is redacted too.
+        for secret in ["url-secret", "auth-secret", "fixture-pass", "checkout"] {
+            assert!(!json.contains(secret), "{secret} in {json}");
+        }
+        assert!(json.contains("access_token=REDACTED&step=1"), "{json}");
+        let [first, second] = &network.events[..] else {
+            unreachable!()
+        };
+        assert!(second.started_at_ms >= first.started_at_ms + first.duration_ms.saturating_sub(1));
+        assert!(log.since(Instant::now(), &redaction).events.is_empty());
+
+        if expected == Mode::Record {
+            let recorded = outcome.cassette.unwrap();
+            assert!(recorded.entries[0].started_at_ms.is_some());
+            cassette = Some(recorded);
+        }
+    }
 }
 
 #[tokio::test]

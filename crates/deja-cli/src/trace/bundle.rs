@@ -1,5 +1,5 @@
 //! Collects the steps of one run while it executes, and saves them as a trace bundle: `trace.json`,
-//! one PNG per step, and `trace.html`.
+//! one PNG per step, `trace.html`, and `network.json` if the run used the proxy of `deja net`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,8 +16,9 @@ use tracing::debug;
 
 use super::html::{is_png, load_images, render_html};
 use super::load::MAX_INPUT_BYTES;
-use super::{TRACE_HTML, TRACE_JSON, redact_document, shorten};
+use super::{NETWORK_JSON, TRACE_HTML, TRACE_JSON, redact_document, shorten};
 use crate::fs_safe::read_to_string_nofollow_bounded;
+use crate::net_proxy::NetLog;
 use crate::output::{
     CliRunReport, RedactionContext, outcome_wire_name, workspace_relative_display,
 };
@@ -157,12 +158,14 @@ impl RunTrace {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Writes the bundle for the run that `report` describes and returns the path of `trace.html`.
+    /// Writes the bundle for the run that `report` describes and returns the path of `trace.html`. `requests`
+    /// are those of the proxy, also from before this run.
     pub fn save(
         &self,
         report: &CliRunReport,
         workspace_root: &Path,
         redaction: &RedactionContext,
+        requests: Option<&NetLog>,
     ) -> io::Result<String> {
         let mut state = std::mem::take(&mut *self.state());
         // Scripts can have learned secrets in one attempt that another attempt already showed.
@@ -209,10 +212,17 @@ impl RunTrace {
 
         let json = serialize_within(&mut doc, self.limits.json_bytes)?;
         self.files.create(TRACE_JSON, &json)?;
+        let network = requests
+            .map(|log| log.since(self.started, &redaction))
+            .filter(|network| !network.events.is_empty());
+        if let Some(network) = &network {
+            self.files
+                .create(NETWORK_JSON, &serde_json::to_vec(network)?)?;
+        }
         let dir = self.files.dir();
         let images = load_images(&doc, dir, |_| true);
-        self.files
-            .create(TRACE_HTML, render_html(&doc, &images).as_bytes())?;
+        let html = render_html(&doc, &images, network.as_ref());
+        self.files.create(TRACE_HTML, html.as_bytes())?;
         self.files.keep();
         Ok(workspace_relative_display(
             workspace_root,
@@ -426,9 +436,14 @@ impl StepTraceSink for AttemptTrace {
 mod tests {
     use std::fs;
 
-    use super::super::load::load;
+    use deja_core::{NetworkCassette, NetworkEventMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::super::load::{load, load_network};
     use super::super::test_support::{TempDir, document};
     use super::*;
+    use crate::net_proxy::{NetMode, NetProxy, NetProxyOptions};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -576,6 +591,165 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn requests_are_saved_next_to_the_steps() {
+        let ws = TempDir::new();
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        run.attempt(1).record(step(0));
+        let redaction = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
+        let log = Arc::new(NetLog::new(false, redaction.clone()));
+        run.save(&report(), &ws.0, &redaction, Some(&log)).unwrap();
+        let dir = ws.0.join("t/run");
+        assert!(!dir.join(NETWORK_JSON).exists(), "there were no requests");
+
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "other.json"));
+        run.attempt(1).record(step(0));
+        let proxy = NetProxy::start(NetProxyOptions {
+            mode: NetMode::Replay(NetworkCassette::new(String::new(), Vec::new())),
+            faults: Vec::new(),
+            port: 0,
+            redaction: redaction.clone(),
+            ca: None,
+            server_roots: Vec::new(),
+            log: Some(Arc::clone(&log)),
+        })
+        .await
+        .unwrap();
+        let mut app = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        app.write_all(b"GET http://shop.example/cart?token=abc HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        app.read_to_end(&mut Vec::new()).await.unwrap();
+        proxy.stop().await;
+        run.save(&report(), &ws.0, &redaction, Some(&log)).unwrap();
+        let dir = ws.0.join("t/other");
+        let network = load_network(&dir).unwrap();
+        assert_eq!(network.events.len(), 1);
+        assert_eq!(
+            network.events[0].url,
+            "http://shop.example/cart?token=REDACTED"
+        );
+        assert_eq!(network.events[0].status, Some(502));
+        let html = fs::read_to_string(dir.join(TRACE_HTML)).unwrap();
+        assert!(html.contains("shop.example/cart"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(dir.join(NETWORK_JSON)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    /// Only the run knows the secret, which starts before the place where a long URL is cut.
+    #[tokio::test]
+    async fn a_secret_at_the_end_of_a_shortened_url_leaves_nothing_behind() {
+        let ws = TempDir::new();
+        let secret = "zq7-run-only-secret-value-91";
+        let known = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
+        let redaction = RedactionContext::new(&ws.0, None, &[secret.to_string()], &BTreeMap::new());
+        let log = Arc::new(NetLog::new(false, known.clone()));
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        run.attempt(1).record(step(0));
+        let proxy = NetProxy::start(NetProxyOptions {
+            mode: NetMode::Replay(NetworkCassette::new(String::new(), Vec::new())),
+            faults: Vec::new(),
+            port: 0,
+            redaction: known,
+            ca: None,
+            server_roots: Vec::new(),
+            log: Some(Arc::clone(&log)),
+        })
+        .await
+        .unwrap();
+        let start = "http://shop.example/";
+        // Where the text is cut in the page, and where a URL is too long to be kept.
+        for limit in [2_048, 8 * 1024] {
+            for shown in [1, 4, secret.len() - 1] {
+                let path = "a".repeat(limit - start.len() - shown);
+                let request = format!(
+                    "GET {start}{path}{secret} HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n\r\n"
+                );
+                let mut app = TcpStream::connect(("127.0.0.1", proxy.port()))
+                    .await
+                    .unwrap();
+                app.write_all(request.as_bytes()).await.unwrap();
+                app.read_to_end(&mut Vec::new()).await.unwrap();
+            }
+        }
+        proxy.stop().await;
+        run.save(&report(), &ws.0, &redaction, Some(&log)).unwrap();
+        let dir = ws.0.join("t/run");
+        let events = load_network(&dir).unwrap().events;
+        assert_eq!(events.len(), 6);
+        for event in &events[..3] {
+            let rest = event.url.strip_prefix(start).unwrap();
+            let rest = rest.trim_start_matches('a').trim_end_matches('…');
+            assert!("REDACTED".starts_with(rest), "{rest}");
+        }
+        assert!(events[3..].iter().all(|event| event.url.starts_with('[')));
+        for file in [NETWORK_JSON, TRACE_HTML] {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!text.contains("zq7") && !text.contains("aaz"), "{file}");
+        }
+    }
+
+    /// The shorter value is a part of the longer one or overlaps it, and each side knows only one of them.
+    #[tokio::test]
+    async fn overlapping_secrets_of_the_run_and_the_proxy_leave_nothing_behind() {
+        let ws = TempDir::new();
+        let context = |secret: &str| {
+            RedactionContext::new(&ws.0, None, &[secret.to_string()], &BTreeMap::new())
+        };
+        let long = "kq1-wv2-xj3-zp4";
+        // In the middle, at the start, past the end, and the other way around.
+        for (name, run_secret, proxy_secret, path) in [
+            ("middle", "wv2-xj3", long, long),
+            ("start", "kq1-wv2", long, long),
+            ("past", "zp4-yh5", long, "kq1-wv2-xj3-zp4-yh5"),
+            ("proxy", long, "wv2-xj3", long),
+        ] {
+            let log = Arc::new(NetLog::new(false, context(proxy_secret)));
+            let trace = Arc::new(RunTrace::new(
+                &ws.0,
+                &ws.0.join("t"),
+                &format!("{name}.json"),
+            ));
+            trace.attempt(1).record(step(0));
+            let url = format!("http://shop.example/{path}/cart?next={path}");
+            drop(log.begin(Instant::now(), "GET", &url, NetworkEventMode::Replay));
+            trace
+                .save(&report(), &ws.0, &context(run_secret), Some(&log))
+                .unwrap();
+            let dir = ws.0.join("t").join(name);
+            let event = load_network(&dir).unwrap().events.remove(0);
+            assert_eq!(
+                event.url, "http://shop.example/REDACTED/cart?next=REDACTED",
+                "{name}"
+            );
+            for file in [NETWORK_JSON, TRACE_HTML] {
+                let text = fs::read_to_string(dir.join(file)).unwrap();
+                for part in ["kq1", "wv2", "xj3", "zp4", "yh5"] {
+                    assert!(!text.contains(part), "{name}: {part} in {file}");
+                }
+            }
+        }
+    }
+
+    fn report() -> CliRunReport {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "identity": {
+                "goal": "checkout", "appId": "dev.deja.shop", "platform": "ios",
+                "buildFingerprint": "a".repeat(64), "flowSchemaVersion": "maestro/v1",
+            },
+            "command": "run", "goalKey": "checkout", "cacheStatus": "hit", "outcome": "failed",
+            "passed": false, "startedAt": "2026-01-01T00:00:00Z", "endedAt": "", "durationMs": 1,
+            "modelCallBasis": "", "repairCount": 0, "artifacts": [], "diffs": [], "errors": [],
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn a_huge_trace_can_be_opened_again() {
         let ws = TempDir::new();
@@ -591,18 +765,8 @@ mod tests {
             }
             sink.record(step);
         }
-        let report = serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "identity": {
-                "goal": "checkout", "appId": "dev.deja.shop", "platform": "ios",
-                "buildFingerprint": "a".repeat(64), "flowSchemaVersion": "maestro/v1",
-            },
-            "command": "run", "goalKey": "checkout", "cacheStatus": "hit", "outcome": "failed",
-            "passed": false, "startedAt": "2026-01-01T00:00:00Z", "endedAt": "", "durationMs": 1,
-            "modelCallBasis": "", "repairCount": 0, "artifacts": [], "diffs": [], "errors": [],
-        }))
-        .unwrap();
         let redaction = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
-        run.save(&report, &ws.0, &redaction).unwrap();
+        run.save(&report(), &ws.0, &redaction, None).unwrap();
 
         let dir = ws.0.join("t/run");
         let size = fs::metadata(dir.join(TRACE_JSON)).unwrap().len();

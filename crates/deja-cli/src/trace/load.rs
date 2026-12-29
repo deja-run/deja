@@ -4,20 +4,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use deja_core::{
-    ArtifactKind, FailureCategory, RUN_TRACE_KIND, RUN_TRACE_SCHEMA_VERSION, RunTraceDocument,
-    StepTraceError, StepTraceRecord, StepTraceStatus, WALK_RESULT_SCHEMA_VERSION,
+    ArtifactKind, FailureCategory, NetworkTimeline, RUN_TRACE_KIND, RUN_TRACE_SCHEMA_VERSION,
+    RunTraceDocument, StepTraceError, StepTraceRecord, StepTraceStatus, WALK_RESULT_SCHEMA_VERSION,
 };
 use deja_flow::{UiHierarchy, summarize_hierarchy};
 use serde_json::Value;
 
 use super::bundle::document_for;
 use super::html::{canonical_parent, is_safe_screenshot_path};
-use super::{TRACE_HTML, TRACE_JSON};
-use crate::fs_safe::{is_symlink_or_escapes, read_to_string_nofollow_bounded};
+use super::{NETWORK_JSON, TRACE_HTML, TRACE_JSON};
+use crate::fs_safe::{confined_path, read_to_string_nofollow_bounded};
 use crate::output::CliRunReport;
 
 /// Every `trace.json` that is written must stay within this too.
 pub(super) const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// For `network.json`.
+pub(crate) const MAX_NETWORK_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CRASH_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const EVIDENCE_PREFIX: &str = "failure-attempt-";
 
@@ -91,8 +93,21 @@ fn load_dir(dir: &Path) -> Result<LoadedTrace, String> {
     })
 }
 
+/// The requests in the trace bundle `dir`. `None` if it has none that this version can read. They must be
+/// redacted before use, like the trace.
+#[must_use]
+pub fn load_network(dir: &Path) -> Option<NetworkTimeline> {
+    let text = read_to_string_nofollow_bounded(&dir.join(NETWORK_JSON), MAX_NETWORK_BYTES).ok()?;
+    serde_json::from_str(&text)
+        .ok()
+        .filter(NetworkTimeline::is_supported)
+}
+
 /// `dir` of the result is empty if the report refers to no evidence.
-fn load_report(report: &CliRunReport, workspace_root: &Path) -> Result<LoadedTrace, String> {
+pub(crate) fn load_report(
+    report: &CliRunReport,
+    workspace_root: &Path,
+) -> Result<LoadedTrace, String> {
     // Existing directory of an artifact, without following a path out of the workspace.
     let directory = |kinds: &[ArtifactKind]| {
         report
@@ -101,9 +116,8 @@ fn load_report(report: &CliRunReport, workspace_root: &Path) -> Result<LoadedTra
             .iter()
             .filter(|artifact| kinds.contains(&artifact.kind))
             .find_map(|artifact| {
-                let path = workspace_root.join(&artifact.path);
-                let is_safe = matches!(is_symlink_or_escapes(workspace_root, &path), Ok(false));
-                canonical_parent(&path).ok().filter(|_| is_safe)
+                let path = confined_path(workspace_root, Path::new(&artifact.path)).ok()?;
+                canonical_parent(&path).ok()
             })
     };
     if let Some(dir) = directory(&[ArtifactKind::Trace])

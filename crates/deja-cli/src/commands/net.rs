@@ -26,8 +26,8 @@ use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
 use crate::net_ca::{CA_CERT_FILE, CA_KEY_FILE, CertAuthority, DEFAULT_CA_DIR};
 use crate::net_proxy::{
-    NetFault, NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette, load_cassette,
-    save_cassette,
+    NetFault, NetLog, NetMode, NetOutcome, NetProxy, NetProxyOptions, OriginalCassette,
+    load_cassette, save_cassette,
 };
 use crate::output::RedactionContext;
 
@@ -35,7 +35,7 @@ use crate::output::RedactionContext;
 const MAX_PROXY_PORTS: usize = 5;
 
 /// The network of one `deja run` or `deja test`, as the rest of the run sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NetSession {
     pub proxy_url: String,
     /// Describes what the app gets from the network. Part of every checkpoint key.
@@ -46,6 +46,8 @@ pub struct NetSession {
     pub is_replay: bool,
     /// The CA of the proxy, with `--https`.
     pub ca: Option<NetCa>,
+    /// The requests so far, for traces.
+    pub log: Option<Arc<NetLog>>,
     /// Why there is no proxy. The command then reports this like its own errors, also in its JUnit file,
     /// and runs nothing.
     pub failure: Option<String>,
@@ -166,6 +168,8 @@ pub struct NetRequest<'a> {
     pub junit: Option<&'a Path>,
     /// Other files that the command writes, and the directory of `--trace`.
     pub outputs: Vec<Option<&'a Path>>,
+    /// Whether the command records traces, which then also show its requests.
+    pub traced: bool,
     pub json_mode: bool,
     pub summary: bool,
 }
@@ -273,6 +277,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         env,
         junit,
         outputs,
+        traced,
         json_mode,
         summary,
     } = request;
@@ -343,6 +348,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             allows_checkpoints: false,
             is_replay: false,
             ca: None,
+            log: None,
             failure: Some(redaction.redact_str(message)),
         }));
         Ok(Some(ActiveNet {
@@ -424,6 +430,8 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         Err(err) => return failed(redaction, &err),
     };
 
+    // Without a trace, nobody asks for the requests.
+    let log = traced.then(|| Arc::new(NetLog::new(targets.len() > 1, redaction.clone())));
     let start = async || {
         NetProxy::start(NetProxyOptions {
             mode: plan.mode.clone(),
@@ -432,6 +440,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             redaction: redaction.clone(),
             ca: ca.clone(),
             server_roots: Vec::new(),
+            log: log.clone(),
         })
         .await
         .map_err(|err| format!("cannot start the network proxy: {err}"))
@@ -519,6 +528,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
             spki_sha256: ca.spki_sha256(),
             cert_der: ca.cert_der().to_vec(),
         }),
+        log,
         failure: None,
     }));
     // The address of the proxy is a launch argument of the browser, so a warm one is of no use. An Android
@@ -708,6 +718,7 @@ async fn proxy(
         redaction: redaction.clone(),
         ca: ca.clone(),
         server_roots: Vec::new(),
+        log: None,
     })
     .await
     .map_err(|err| format!("cannot listen on 127.0.0.1:{}: {err}", args.port))?;

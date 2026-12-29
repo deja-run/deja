@@ -1,6 +1,5 @@
 //! Plans a batch, starts one worker per device, and merges what they report.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,20 +11,21 @@ use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
 use deja_flow::{BatchJunitCase, FlowFrontmatter};
 use deja_store::{
-    ConsumerFlows, SqliteStoreOptions, SqliteWalkStore, StoreError, now_iso8601, validate_store_id,
+    ConsumerFlows, GoalHistory, RunEventFilter, SqliteStoreOptions, SqliteWalkStore, StoreError,
+    goal_histories, now_iso8601, validate_store_id,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::records::{
-    BatchGoalOutcomeRecord, compute_batch_exit_code, derive_batch_outcome, make_error_goal_record,
-    make_skipped_goal_record,
+    BatchGoalOutcomeRecord, annotate_goal_record, compute_batch_exit_code, derive_batch_outcome,
+    is_quarantined_failure, make_error_goal_record, make_skipped_goal_record,
 };
 use super::worker::{SharedQueueState, WorkerShard, WorkerSharedContext, run_shard_worker};
-use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification};
+use super::{BatchGoal, SuiteBatch, SuiteBatchFlow, Verification, order_rank};
 use crate::CliDeps;
-use crate::cli::RunArgs;
+use crate::cli::{RunArgs, TestOrder};
 use crate::commands::changed_from::{ChangedFromError, resolve_and_select_goals};
 use crate::commands::exec_common::{
     GoalTargetFilter, INSTALLED_APP_FINGERPRINT, allocate_batch_id,
@@ -37,7 +37,9 @@ use crate::commands::exec_common::{
     write_internal_batch_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
+use crate::commands::store_files::distinct_open_stores;
 use crate::commands::test_suite::resolve_remote_devices;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
@@ -52,7 +54,7 @@ use crate::output::{
     BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
     RedactionContext, SelectionReason, emit_summary, format_batch_status_summary_line,
     format_cli_summary_line, junit_artifact, prepare_safe_junit, print_human_batch_report,
-    write_batch_junit,
+    workspace_relative_display, write_batch_junit,
 };
 use crate::trace::resolve_trace_root;
 
@@ -179,6 +181,42 @@ pub(super) async fn scan_duration_medians_cancellable(
         }
     }
     Ok(medians)
+}
+
+/// What the runs in all of `stores` say about each goal of this target. `Err(None)` if cancelled.
+async fn read_goal_histories(
+    stores: &[Arc<SqliteWalkStore>],
+    config: &Arc<LoadedConfig>,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, GoalHistory>, Option<StoreError>> {
+    let (stores, config, cancelled) = (stores.to_vec(), Arc::clone(config), cancel.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        let filter = RunEventFilter {
+            app_id: &config.app_id,
+            platform: &config.platform,
+            adapter: config.adapter.as_deref(),
+            browser: config.browser.as_deref(),
+            ..RunEventFilter::default()
+        };
+        let mut events = Vec::new();
+        let stores: Vec<&SqliteWalkStore> = stores.iter().map(Arc::as_ref).collect();
+        for store in distinct_open_stores(&config.workspace_root, &stores)? {
+            if cancelled.is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+            events.extend(store.list_run_events(&filter)?);
+        }
+        Ok(goal_histories(events))
+    });
+    let result = read.await.unwrap_or_else(|err| {
+        Err(StoreError::Io(std::io::Error::other(format!(
+            "run history task failed: {err}"
+        ))))
+    });
+    if cancel.is_cancelled() {
+        return Err(None);
+    }
+    result.map_err(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,6 +421,13 @@ pub(super) async fn run_batch_inner(
     }
     if let Some(mpath) = suite.as_ref().and_then(|suite| suite.markdown.as_deref()) {
         implicit_protected.push(("--markdown-summary", mpath));
+    }
+    let quarantine_file = suite.as_ref().and_then(|s| s.quarantine_file.as_deref());
+    if let Some(qpath) = quarantine_file {
+        implicit_protected.push(("--quarantine", qpath));
+    }
+    if let Some(hpath) = suite.as_ref().and_then(|suite| suite.html.as_deref()) {
+        implicit_protected.push(("--html-report", hpath));
     }
     let shard_store_id_refs: Vec<Option<&str>> =
         shard_specs.iter().map(|s| s.store_id.as_deref()).collect();
@@ -858,11 +903,24 @@ pub(super) async fn run_batch_inner(
     // Pool all integrity-verified historical `duration_ms` samples across EVERY shard store inside
     // a cancellable `spawn_blocking` task so LPT uses the exact pooled median while remaining
     // promptly interruptible on cancellation.
-    // A suite keeps the order its author gave it.
+    // A suite keeps the order its author gave it, unless `--order` asks for another one. That is applied
+    // here, after `--shard`, so that CI jobs with different histories still split the suite the same way.
     let mut aggregated_medians: BTreeMap<String, u64> = BTreeMap::new();
-    if !cancelled_during_setup && !zero_selected && suite.is_none() {
-        match scan_duration_medians_cancellable(&opened_stores, &deps.cancel).await {
-            Ok(medians) => aggregated_medians = medians,
+    let mut histories: BTreeMap<String, GoalHistory> = BTreeMap::new();
+    if !cancelled_during_setup && !zero_selected {
+        let read = match suite {
+            Some(ref suite) if suite.needs_history() => {
+                read_goal_histories(&opened_stores, &config, &deps.cancel)
+                    .await
+                    .map(|found| histories = found)
+            }
+            Some(_) => Ok(()),
+            None => scan_duration_medians_cancellable(&opened_stores, &deps.cancel)
+                .await
+                .map(|medians| aggregated_medians = medians),
+        };
+        match read {
+            Ok(()) => {}
             Err(None) => {
                 cancelled_during_setup = true;
             }
@@ -885,13 +943,35 @@ pub(super) async fn run_batch_inner(
         }
     }
 
-    // Build ordered input goals + LPT work queue: `(Reverse(historical_median_ms), index)`.
+    let retries = args
+        .retries
+        .map(usize::from)
+        .or(if args.rerun_failed { Some(1) } else { None })
+        .unwrap_or_else(|| usize::from(config.retries));
+    let smart_retry = suite.as_ref().is_some_and(|suite| suite.smart_retry);
+    let order = suite.as_ref().map_or(TestOrder::Default, |s| s.order);
+
+    // Build ordered input goals + LPT work queue: see `BatchGoal::schedule_key`.
     let mut input_goals: Vec<BatchGoal> = selected_goals_with_reasons
         .into_iter()
         .enumerate()
         .map(|(index, (goal, selection_reason))| {
             let historical_median_ms = aggregated_medians.get(&goal.key).copied();
+            let history = histories.get(&goal.key);
+            let never_passed =
+                smart_retry && history.is_none_or(|runs| runs.passed + runs.flaky == 0);
             BatchGoal {
+                order_rank: order_rank(order, history),
+                max_extra_retries: match (smart_retry, never_passed) {
+                    (false, _) => retries,
+                    (true, false) => retries.max(1),
+                    (true, true) => 0,
+                },
+                never_passed,
+                quarantined: suite
+                    .as_ref()
+                    .is_some_and(|suite| suite.flows[index].quarantined),
+                earlier_passes: history.map_or(0, |runs| runs.consecutive_passes),
                 index,
                 goal,
                 historical_median_ms,
@@ -902,7 +982,7 @@ pub(super) async fn run_batch_inner(
         .collect();
 
     let mut lpt_sorted = input_goals.clone();
-    lpt_sorted.sort_by_key(|g| (Reverse(g.historical_median_ms), g.index));
+    lpt_sorted.sort_by_key(BatchGoal::schedule_key);
     let scheduled_order: Vec<String> = lpt_sorted.iter().map(|g| g.goal.text.clone()).collect();
 
     // Resolve runtime ONCE per shard via `driver_factory.resolve_runtime`.
@@ -1014,12 +1094,6 @@ pub(super) async fn run_batch_inner(
         let extra_protected_arc = Arc::new(extra_protected_owned);
         let batch_screenshot_root = Arc::new(config.workspace_root.join(&batch_screenshots_rel));
 
-        let max_extra_retries = args
-            .retries
-            .map(usize::from)
-            .or(if args.rerun_failed { Some(1) } else { None })
-            .unwrap_or_else(|| usize::from(config.retries));
-
         let mut handles = Vec::with_capacity(opened_shards.len());
         for (shard_idx, shard) in opened_shards.iter().enumerate() {
             let worker_ctx = WorkerSharedContext {
@@ -1030,7 +1104,6 @@ pub(super) async fn run_batch_inner(
                 build_fingerprint: Arc::clone(&build_fingerprint),
                 build_fingerprint_ms,
                 args_verify: args.verify,
-                max_extra_retries,
                 effective_junit: effective_junit.clone(),
                 explicit_report: explicit_report.clone(),
                 manifest_protected: Arc::clone(&manifest_protected),
@@ -1084,7 +1157,8 @@ pub(super) async fn run_batch_inner(
     let mut locked_results = results.lock().await;
     let mut final_records: Vec<BatchGoalOutcomeRecord> = Vec::with_capacity(total_goals);
     for bg in &input_goals {
-        if let Some(rec) = locked_results[bg.index].take() {
+        if let Some(mut rec) = locked_results[bg.index].take() {
+            annotate_goal_record(&mut rec, bg);
             final_records.push(rec);
         } else if cancelled {
             final_records.push(make_skipped_goal_record(
@@ -1177,7 +1251,12 @@ pub(super) async fn run_batch_inner(
     let mut goal_results: Vec<BatchGoalResult> = Vec::with_capacity(final_records.len());
 
     for rec in final_records {
-        goal_exit_codes.push(rec.result.exit_code);
+        if is_quarantined_failure(&rec) {
+            *counts.quarantined.get_or_insert(0) += 1;
+            goal_exit_codes.push(EXIT_OK);
+        } else {
+            goal_exit_codes.push(rec.result.exit_code);
+        }
         match rec.result.outcome.as_str() {
             "repaired" => {
                 counts.passed += 1;
@@ -1290,21 +1369,70 @@ pub(super) async fn run_batch_inner(
         report.passed = report.exit_code == EXIT_OK && !cancelled;
     };
 
-    if let Some(ref suite) = suite
-        && let Some(ref mpath) = suite.markdown
-    {
+    // The files that the user asked for. If one cannot be written, those before it are written again, so that
+    // all of them, the internal reports, stdout and the exit code agree on the outcome.
+    let mut requested = Vec::new();
+    if let Some(ref suite) = suite {
         suite.markdown_handled.store(true, Ordering::SeqCst);
-        let text = render_markdown_summary(&batch_report, &redaction);
-        if let Err(err) = write_atomic_nofollow_excl(mpath, text.as_bytes()) {
-            let msg = redaction.redact_str(&format!(
-                "failed to write --markdown-summary {}: {err}",
-                mpath.display()
-            ));
-            fail_artifact(&mut batch_report, msg);
+        suite.html_handled.store(true, Ordering::SeqCst);
+        requested.extend(suite.markdown.as_deref().map(BatchOutput::Markdown));
+    }
+    requested.extend(explicit_report.as_deref().map(BatchOutput::Report));
+    if let Some(ref suite) = suite {
+        requested.extend(suite.html.as_deref().map(BatchOutput::Html));
+    }
+    let mut page = None;
+    let mut next = 0;
+    while let Some(output) = requested.get(next) {
+        let written = match output {
+            BatchOutput::Markdown(path) => {
+                let text = render_markdown_summary(&batch_report, &redaction);
+                write_atomic_nofollow_excl(path, text.as_bytes()).map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write --markdown-summary {path}: {err}")
+                })
+            }
+            BatchOutput::Report(path) if refused_report.load(Ordering::SeqCst) => Err(format!(
+                "refusing to write --report over a protected flow closure path: {}",
+                path.display()
+            )),
+            BatchOutput::Report(path) => redaction
+                .redact_batch_report(&batch_report)
+                .and_then(|json| serde_json::to_string_pretty(&json))
+                .map_err(std::io::Error::from)
+                .and_then(|text| write_atomic_nofollow_excl(path, format!("{text}\n").as_bytes()))
+                .map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write explicit --report {path}: {err}")
+                }),
+            BatchOutput::Html(path) => {
+                let root = &config.workspace_root;
+                let written = write_batch_page(path, root, &batch_report, &redaction);
+                let result = written.as_ref().map(drop).map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write --html-report {path}: {err}")
+                });
+                page = written.ok().map(|page| (page, *path));
+                result
+            }
+        };
+        match written {
+            Ok(()) => next += 1,
+            Err(msg) => {
+                fail_artifact(&mut batch_report, redaction.redact_str(&msg));
+                requested.remove(next);
+                next = 0;
+            }
         }
     }
+    if let Some((page, path)) = page {
+        note_omitted(&page, deps);
+        let shown = workspace_relative_display(&config.workspace_root, path);
+        let note = format!("deja note: HTML report: {shown}");
+        deps.output.writeln_stderr(&redaction.redact_str(&note));
+    }
 
-    let mut redacted_json = match redaction.redact_batch_report(&batch_report) {
+    let redacted_json = match redaction.redact_batch_report(&batch_report) {
         Ok(val) => val,
         Err(err) => {
             deps.output.writeln_stderr(&format!(
@@ -1317,37 +1445,6 @@ pub(super) async fn run_batch_inner(
             };
         }
     };
-
-    // Attempt explicit `--report` write BEFORE emitting stdout JSON / human output and BEFORE
-    // persisting internal reports so any write error is accurately reflected in `batch_report`
-    // (`errors`, `exitCode`, `passed`, `outcome`) and matches the process exit code!
-    if let Some(ref rpath) = explicit_report {
-        let write_err_msg = if refused_report.load(Ordering::SeqCst) {
-            Some(redaction.redact_str(&format!(
-                "refusing to write --report over a protected flow closure path: {}",
-                rpath.display()
-            )))
-        } else {
-            let mut text = serde_json::to_string_pretty(&redacted_json)
-                .expect("redacted batch JSON serializes");
-            text.push('\n');
-            write_atomic_nofollow_excl(rpath, text.as_bytes())
-                .err()
-                .map(|err| {
-                    redaction.redact_str(&format!(
-                        "failed to write explicit --report {}: {err}",
-                        rpath.display()
-                    ))
-                })
-        };
-
-        if let Some(msg) = write_err_msg {
-            fail_artifact(&mut batch_report, msg);
-            if let Ok(updated) = redaction.redact_batch_report(&batch_report) {
-                redacted_json = updated;
-            }
-        }
-    }
 
     if let Err(err) =
         write_internal_batch_reports(&config.workspace_root, &immutable_batch_rel, &redacted_json)
@@ -1392,6 +1489,13 @@ pub(super) async fn run_batch_inner(
     }
 
     batch_report.exit_code
+}
+
+/// A file that the user asked for, other than the JUnit file.
+enum BatchOutput<'a> {
+    Markdown(&'a Path),
+    Report(&'a Path),
+    Html(&'a Path),
 }
 
 fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<ShardSpec>, String> {

@@ -184,6 +184,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja verify` | Run the required goals on this build and write a receipt (`--check` checks one) | `v0.5.0` |
 | `deja graph <show\|path\|diff\|clear>` | Show the screens and actions that runs recorded | `v0.5.0` |
 | `deja trace <build\|inspect>` | Look at a recorded run step by step, in one HTML file or as a summary | `v0.5.0` |
+| `deja report <report> --out <file>` | Write a saved run of one or many flows as one offline HTML file | next release |
 
 **Walk memory and CI gates:**
 

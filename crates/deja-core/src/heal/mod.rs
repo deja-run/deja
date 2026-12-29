@@ -5,6 +5,7 @@
 mod guard;
 mod matcher;
 mod patch;
+mod snippet;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use guard::validate_assertion_locked_patch;
 pub use matcher::rank_selector_candidates;
 use patch::Spelling;
 pub use patch::{propose_deterministic_selector_patch, propose_deterministic_selector_patch_with};
+pub use snippet::{NodeSnippet, node_snippets};
 pub use steps::{selector_of_step, step_index_at_line, step_strings};
 
 /// Default edit budget of a repair, in steps.
