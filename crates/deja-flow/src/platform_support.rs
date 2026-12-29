@@ -38,7 +38,12 @@ pub fn find_unsupported_step(closure: &FlowClosure, platform: &str) -> Option<Un
         };
         let mut subflows = Vec::new();
         let header = &flow.header;
-        for steps in [&header.on_flow_start, &flow.steps, &header.on_flow_complete] {
+        for steps in [
+            &header.on_flow_start,
+            &flow.steps,
+            &header.on_flow_failure,
+            &header.on_flow_complete,
+        ] {
             if let Some(command) = first_unsupported(steps, platform, &mut subflows) {
                 return Some(UnsupportedStep {
                     source: (*source).to_string(),

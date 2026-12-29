@@ -204,6 +204,10 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         let immutable_report_rel = allocate_report_rel_path(RunCommand::Run);
         let identity = make_walk_identity(&ctx.config, &bg.goal, (*ctx.build_fingerprint).clone());
 
+        // What the flow runs with. Everything else about the run is in `ctx.config`.
+        let case = ctx.suite.as_ref().map(|suite| &suite.flows[bg.index]);
+        let run_config =
+            case.map_or_else(|| Arc::clone(&ctx.config), |case| case.config(&ctx.config));
         let planned = match ctx.suite {
             Some(ref suite) => suite.flows[bg.index].plan(&ctx.config.workspace_root),
             None if ctx.verification.is_some() => Verification::plan(
@@ -372,7 +376,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             continue;
         }
 
-        if let Err(msg) = validate_run_app_id_confinement(&closure, &ctx.config) {
+        if let Err(msg) = validate_run_app_id_confinement(&closure, &run_config) {
             clear_attaching_shard(&ctx, shard.shard_idx).await;
             let rec = make_error_goal_record(
                 &bg,
@@ -637,7 +641,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
             .join(format!("goal-{}-attempt-1", bg.index));
         let first_attempt = execute_single_attempt(
             driver_ref,
-            &ctx.config,
+            &run_config,
             &closure,
             timeout_ms,
             AttemptOutput {
@@ -693,7 +697,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
                 let retry_shot_dir = ctx
                     .batch_screenshot_root
                     .join(format!("goal-{}-attempt-{attempt}", bg.index));
-                let retry_config = retry_config(&ctx.config, &attempts_raw);
+                let retry_config = retry_config(&run_config, &attempts_raw);
                 let retry_attempt = execute_single_attempt(
                     driver_ref,
                     &retry_config,
@@ -825,6 +829,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         if let Some(ref suite) = ctx.suite
             && let Some(ref heal) = suite.heal
             && !is_flaky
+            && case.is_some_and(|case| case.row_env.is_empty())
             && first.failure.as_ref().is_some_and(|f| f.repair_eligible)
         {
             let result = heal_suite_flow(
@@ -909,7 +914,7 @@ pub(super) async fn run_shard_worker(shard: WorkerShard, ctx: WorkerSharedContex
         let mut recorded_for_new_build = false;
         let persist_res: Result<(), StoreError> = match &exec_plan.mode {
             // Neither a pass nor a failure: `deja gate` and the manifest only know the default values.
-            _ if ctx.config.is_ad_hoc() => Ok(()),
+            _ if run_config.is_ad_hoc() => Ok(()),
             ExecMode::ManifestVerify { flow_rel } => {
                 if final_passed {
                     let Some(_manifest_guard) =

@@ -17,7 +17,8 @@ use deja_driver_ios::{IosDriverError, validate_bundle_id, validate_udid};
 use deja_driver_web::validate_http_url;
 use deja_explore::ModelChooser;
 use deja_flow::{
-    EnvStack, Suite, SuiteOptions, TagFilter, WorkspaceConfigError, closure_env,
+    DEFAULT_MAX_ROWS, DataRow, EnvStack, FlowData, MAX_ROWS, RowSelector, Suite, SuiteFlow,
+    SuiteOptions, TagFilter, WorkspaceConfigError, closure_env_for_each, name_rows, run_overrides,
     validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
 };
 
@@ -143,6 +144,7 @@ async fn run(
     let suite_path = absolute(&args.path);
     let config_yaml = args.config_yaml.as_ref().map(absolute);
     let quarantine = args.quarantine.as_ref().map(absolute);
+    let data_file = args.data.as_ref().map(absolute);
     let outputs = Outputs {
         junit: args.junit.as_ref().map(absolute),
         report: args.report.as_ref().map(absolute),
@@ -153,6 +155,7 @@ async fn run(
         Some(suite_path.as_path()),
         config_yaml.as_deref(),
         quarantine.as_deref(),
+        data_file.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -284,6 +287,7 @@ struct ParsedFlags {
     env: BTreeMap<String, String>,
     tags: TagFilter,
     shard: Option<(usize, usize)>,
+    rows: Vec<RowSelector>,
 }
 
 fn parse_flags(args: &TestArgs) -> Result<ParsedFlags, Refusal> {
@@ -310,7 +314,158 @@ fn parse_flags(args: &TestArgs) -> Result<ParsedFlags, Refusal> {
             ));
         }
     }
-    Ok(ParsedFlags { env, tags, shard })
+    if args.data.is_some() && args.heal {
+        return Err(usage(
+            "`--heal` cannot be used with `--data`: a repair for one row could break the flow for the others",
+        ));
+    }
+    let rows = args.row.iter().map(|row| RowSelector::parse(row));
+    let rows = rows
+        .collect::<Result<_, _>>()
+        .map_err(|err| usage(err.to_string()))?;
+    Ok(ParsedFlags {
+        env,
+        tags,
+        shard,
+        rows,
+    })
+}
+
+/// The rows of the `--data` file at `path`. Errors never show a value.
+fn load_rows(path: &Path, max_rows: u32) -> Result<Vec<DataRow>, Refusal> {
+    let refuse = |message: String| ("INVALID_DATA", message);
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let parse = if extension.eq_ignore_ascii_case("csv") {
+        FlowData::from_csv
+    } else if extension.eq_ignore_ascii_case("json") {
+        FlowData::from_json
+    } else {
+        return Err(refuse(format!(
+            "`--data` must be a `.csv` or `.json` file (got {})",
+            path.display()
+        )));
+    };
+    let text = read_to_string_nofollow_bounded(path, MAX_FILE_BYTES)
+        .map_err(|err| refuse(format!("cannot read `--data` {}: {err}", path.display())))?;
+    parse(&text)
+        .and_then(|data| data.rows(max_rows as usize))
+        .map_err(|err| refuse(format!("`--data` {}: {err}", path.display())))
+}
+
+fn row_vars(rows: &[DataRow]) -> impl Iterator<Item = (&String, &String)> {
+    rows.iter().flatten()
+}
+
+/// The runs of the flows in `suite`: one for each row of a flow that has rows, and one for any other flow.
+#[allow(clippy::too_many_arguments)]
+fn expand_rows(
+    suite: &Suite,
+    args: &TestArgs,
+    selectors: &[RowSelector],
+    file_rows: Option<&[DataRow]>,
+    selection: &Selection,
+    quarantined: &BTreeSet<String>,
+    config: &LoadedConfig,
+    redaction: &RedactionContext,
+    deps: &CliDeps,
+) -> Result<Vec<SuiteBatchFlow>, Refusal> {
+    let mut cases = Vec::with_capacity(suite.flows.len());
+    let mut skipped = 0;
+    let mut has_rows = false;
+    let mut unused: Vec<bool> = vec![true; selectors.len()];
+    for flow in &suite.flows {
+        if selection
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.contains(&flow.path))
+        {
+            continue;
+        }
+        let flow_name = workspace_relative_display(&config.workspace_root, &flow.path);
+        if has_unsafe_control_or_bidi_char(&flow_name) {
+            return Err((
+                "INVALID_SUITE",
+                format!(
+                    "flow path contains unsafe control, line-break, bidi, or zero-width characters: {flow_name:?}"
+                ),
+            ));
+        }
+        // An entry names the flow, so it covers all of its rows.
+        let is_quarantined = quarantined.contains(&quarantine_key(&flow_name));
+        let inline = flow.frontmatter.data.as_ref();
+        let rows = match (file_rows, inline) {
+            (Some(_), Some(_)) => {
+                return Err(usage(format!(
+                    "{flow_name} has rows of its own (`data` or `matrix`), so it cannot run with `--data`; remove one of them, or leave the flow out"
+                )));
+            }
+            (Some(rows), None) => rows.to_vec(),
+            (None, Some(data)) => data
+                .rows(args.max_rows as usize)
+                .map_err(|err| ("INVALID_DATA", format!("{flow_name}: {err}")))?,
+            (None, None) if selectors.is_empty() => {
+                cases.push(SuiteBatchFlow {
+                    name: flow_name.clone(),
+                    flow_name,
+                    path: flow.path.clone(),
+                    row_env: DataRow::new(),
+                    inline_data: None,
+                    quarantined: is_quarantined,
+                });
+                continue;
+            }
+            (None, None) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        has_rows = true;
+        // Named before any is left out, so that a row has the same name in every shard.
+        let names = name_rows(&rows, |name| redaction.redact_str(name) == name);
+        let mut selected = BTreeSet::new();
+        for (selector, unused) in selectors.iter().zip(&mut unused) {
+            let found = selector
+                .find(&rows, &names)
+                .map_err(|err| usage(format!("{flow_name}: {err}")))?;
+            if let Some(index) = found {
+                selected.insert(index);
+                *unused = false;
+            }
+        }
+        for (index, (row, name)) in rows.into_iter().zip(names).enumerate() {
+            if selectors.is_empty() || selected.contains(&index) {
+                cases.push(SuiteBatchFlow {
+                    name: format!("{flow_name}[{name}]"),
+                    flow_name: flow_name.clone(),
+                    path: flow.path.clone(),
+                    row_env: row,
+                    // Shares the rows with the other cases.
+                    inline_data: inline.cloned(),
+                    quarantined: is_quarantined,
+                });
+            }
+        }
+    }
+    // With `--watch`, the flow with that row may just not be affected by a change.
+    if selection.only.is_none() {
+        if !selectors.is_empty() && !has_rows {
+            return Err(usage(
+                "`--row` needs `--data`, or a flow with `data` or `matrix` in its header",
+            ));
+        }
+        if let Some(i) = unused.iter().position(|unused| *unused) {
+            return Err(usage(format!(
+                "`--row {}` matches no row; use a number from 1, or the `name` or `case` of a row",
+                args.row[i].trim()
+            )));
+        }
+    }
+    if skipped > 0 {
+        deps.output.writeln_stderr(&format!(
+            "deja note: `--row` leaves out {skipped} flow(s) that have no rows"
+        ));
+    }
+    Ok(cases)
 }
 
 /// `--platform` never selects a platform. It only makes sure that the config is the right one.
@@ -338,7 +493,16 @@ fn plan(
         env: env_overrides,
         tags,
         shard,
+        rows: row_selectors,
     } = parse_flags(args)?;
+    let data_file = args
+        .data
+        .as_ref()
+        .map(|path| lexical_normalize(&deps.cwd.join(path)));
+    let file_rows = data_file
+        .as_deref()
+        .map(|path| load_rows(path, args.max_rows))
+        .transpose()?;
     let mut config = load_config(&LoadConfigOptions {
         cwd: &deps.cwd,
         explicit_config,
@@ -364,7 +528,11 @@ fn plan(
         deps.home_dir.as_deref(),
         &config.forbidden_values,
         &deps.env,
-        config.env.iter().chain(&env_overrides),
+        config
+            .env
+            .iter()
+            .chain(&env_overrides)
+            .chain(row_vars(file_rows.as_deref().unwrap_or_default())),
     ));
     for warning in &config.warnings {
         deps.output
@@ -412,10 +580,11 @@ fn plan(
     config.audit = args.audit.settings();
     config.attach_net(deps.net.clone());
 
-    // Every flow counts here, also those that tags or `--shard` leave out below.
-    let mut inputs = SuiteInputs::collect(&suite, &config, |flow| {
+    // Every flow and row counts here, also those that tags, `--row` or `--shard` leave out below.
+    let mut inputs = SuiteInputs::collect(&suite, &config, file_rows.as_deref(), |flow| {
         collect_flow_closure(&config.workspace_root, flow)
     });
+    inputs.protected.extend(data_file.clone());
     let quarantine_file = args
         .quarantine
         .as_ref()
@@ -463,31 +632,27 @@ fn plan(
     .map_err(|msg| ("INVALID_QUARANTINE", msg))?;
     suite.select(&tags).map_err(suite_error)?;
 
-    check_suite_app(&suite, &config).map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
-
-    let mut flows = Vec::with_capacity(suite.flows.len());
-    for flow in &suite.flows {
-        if selection
-            .only
-            .as_ref()
-            .is_some_and(|only| !only.contains(&flow.path))
-        {
-            continue;
-        }
-        let name = workspace_relative_display(&config.workspace_root, &flow.path);
-        if has_unsafe_control_or_bidi_char(&name) {
-            return Err((
-                "INVALID_SUITE",
-                format!(
-                    "flow path contains unsafe control, line-break, bidi, or zero-width characters: {name:?}"
-                ),
-            ));
-        }
-        flows.push(SuiteBatchFlow {
-            quarantined: quarantined.contains(&quarantine_key(&name)),
-            name,
-            path: flow.path.clone(),
-        });
+    let mut flows = expand_rows(
+        &suite,
+        args,
+        &row_selectors,
+        file_rows.as_deref(),
+        selection,
+        &quarantined,
+        &config,
+        &redaction,
+        deps,
+    )?;
+    // The hooks see the variables of the row.
+    let rows: BTreeSet<&DataRow> = flows.iter().map(|flow| &flow.row_env).collect();
+    for row in rows {
+        let overrides = run_overrides(row, &config.env_overrides);
+        check_suite_app(&suite, &config, &overrides).map_err(|msg| ("APP_ID_CONFINEMENT", msg))?;
+    }
+    if args.heal && flows.iter().any(|flow| !flow.row_env.is_empty()) {
+        deps.output.writeln_stderr(
+            "deja note: `--heal` does not repair flows with `data` or `matrix`, because a repair for one row could break the others",
+        );
     }
 
     let selected_flows = flows.len();
@@ -519,7 +684,7 @@ fn plan(
     if let Some(approval) = &selection.approval {
         approval
             .check_config(&config)
-            .and_then(|()| approval.check_members(flows.iter().map(|flow| flow.name.as_str())))
+            .and_then(|()| approval.check_members(flows.iter().map(|flow| flow.flow_name.as_str())))
             .map_err(|message| (FLOW_CHANGED, message))?;
         // Every flow is checked again once its files are read.
         config.approval = Some(Arc::clone(approval));
@@ -581,6 +746,7 @@ fn plan(
         redaction,
         flows,
         protected: inputs.protected.into_iter().collect(),
+        data_file,
         continue_on_failure,
         markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
@@ -632,6 +798,9 @@ pub(crate) fn new_test_args(path: PathBuf) -> TestArgs {
         include_tags: Vec::new(),
         exclude_tags: Vec::new(),
         env: Vec::new(),
+        data: None,
+        row: Vec::new(),
+        max_rows: DEFAULT_MAX_ROWS as u32,
         platform: None,
         app_id: None,
         installed_app: false,
@@ -777,6 +946,11 @@ pub(crate) fn watched_suite(
     );
     let load = |redaction: &mut RedactionContext| -> Result<WatchedSuite, Refusal> {
         let tags = parse_flags(args)?.tags;
+        let data_file = args.data.as_ref().map(absolute);
+        let file_rows = data_file
+            .as_deref()
+            .map(|path| load_rows(path, args.max_rows))
+            .transpose()?;
         let mut config = load_config(&LoadConfigOptions {
             cwd: &deps.cwd,
             explicit_config,
@@ -794,7 +968,11 @@ pub(crate) fn watched_suite(
             deps.home_dir.as_deref(),
             &config.forbidden_values,
             &deps.env,
-            config.env.iter().chain(&config.env_overrides),
+            config
+                .env
+                .iter()
+                .chain(&config.env_overrides)
+                .chain(row_vars(file_rows.as_deref().unwrap_or_default())),
         );
         let invalid = |err: WorkspaceConfigError| ("INVALID_SUITE", err.to_string());
         let path = absolute(&args.path);
@@ -810,12 +988,16 @@ pub(crate) fn watched_suite(
             sources.collect()
         };
         let mut flow_env = BTreeSet::new();
+        for (name, value) in row_vars(file_rows.as_deref().unwrap_or_default()) {
+            flow_env.insert((name.clone(), value.clone()));
+        }
         let mut flows = BTreeMap::new();
         for flow in &suite.flows {
             let closure = collect_flow_closure(&config.workspace_root, &flow.path).ok();
             flow_env.extend(flow.frontmatter.env.clone());
             if let Some(closure) = &closure {
-                flow_env.extend(closure_env(closure, &config.env, &config.env_overrides));
+                let overrides = all_overrides(flow, file_rows.as_deref(), &config.env_overrides);
+                flow_env.extend(closure_env_for_each(closure, &config.env, &overrides));
             }
             flows.insert(
                 flow.path.clone(),
@@ -853,6 +1035,7 @@ pub(crate) fn watched_suite(
         let mut shared = BTreeSet::from([config.config_path.clone()]);
         shared.extend(suite.config_path.clone());
         shared.extend(args.quarantine.as_ref().map(absolute));
+        shared.extend(data_file);
         if let Some(hooks) = &suite.hooks {
             shared.extend(files(&hooks.closure));
         }
@@ -921,10 +1104,33 @@ pub(crate) fn resolve_devices(
     Ok(devices)
 }
 
-/// The workspace `appId` and hooks must stay with the app under test, like every flow.
-pub(crate) fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<(), String> {
+/// The command-line variables of every run that `flow` can have: without a row, and with each one.
+fn all_overrides(
+    flow: &SuiteFlow,
+    file_rows: Option<&[DataRow]>,
+    cli: &BTreeMap<String, String>,
+) -> Vec<BTreeMap<String, String>> {
+    let inline = flow.frontmatter.data.as_ref();
+    // A flow with more rows never runs.
+    let inline = inline.and_then(|data| data.rows(MAX_ROWS).ok());
+    let rows = file_rows
+        .into_iter()
+        .flatten()
+        .chain(inline.iter().flatten());
+    std::iter::once(cli.clone())
+        .chain(rows.map(|row| run_overrides(row, cli)))
+        .collect()
+}
+
+/// The workspace `appId` and hooks must stay with the app under test, like every flow. `overrides` are the
+/// variables of the run that win over all others.
+pub(crate) fn check_suite_app(
+    suite: &Suite,
+    config: &LoadedConfig,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
     if let Some(ref app_id) = suite.config.app_id {
-        let resolved = EnvStack::with_overrides(config.env.clone(), config.env_overrides.clone())
+        let resolved = EnvStack::with_overrides(config.env.clone(), overrides.clone())
             .interpolate(app_id)
             .map_err(|err| err.to_string())?;
         if resolved != config.app_id {
@@ -935,12 +1141,7 @@ pub(crate) fn check_suite_app(suite: &Suite, config: &LoadedConfig) -> Result<()
         }
     }
     if let Some(ref hooks) = suite.hooks {
-        validate_workspace_hooks_app_id_confinement(
-            hooks,
-            &config.app_id,
-            &config.env,
-            &config.env_overrides,
-        )?;
+        validate_workspace_hooks_app_id_confinement(hooks, &config.app_id, &config.env, overrides)?;
     }
     Ok(())
 }
@@ -958,11 +1159,13 @@ pub(crate) struct SuiteInputs {
 }
 
 impl SuiteInputs {
-    /// Looks at all flows of `suite` and its hooks. `load` lists the files of one flow; they come with
+    /// Looks at all flows of `suite`, with all their rows, and its hooks. `file_rows` are those of `--data`.
+    /// `load` lists the files of one flow; they come with
     /// their contents, so each result is dropped before the next flow is loaded.
     pub(crate) fn collect<C: Borrow<FlowClosure>>(
         suite: &Suite,
         config: &LoadedConfig,
+        file_rows: Option<&[DataRow]>,
         mut load: impl FnMut(&Path) -> Result<C, CoreError>,
     ) -> Self {
         let mut inputs = Self::default();
@@ -970,21 +1173,36 @@ impl SuiteInputs {
         for env in [&suite.config.env, base, overrides] {
             inputs.env.extend(env.clone());
         }
+        for row in file_rows.into_iter().flatten() {
+            inputs.env.extend(row.clone());
+        }
         inputs.protected.extend(suite.config_path.clone());
         if let Some(ref hooks) = suite.hooks {
             inputs.protect(&hooks.closure, config);
             inputs
                 .env
-                .extend(workspace_hooks_env(hooks, base, overrides));
+                .extend(workspace_hooks_env(hooks, base, [overrides]));
         }
         for flow in &suite.flows {
+            if let Some(ref data) = flow.frontmatter.data {
+                let pairs = data.pairs();
+                let pairs = pairs.map(|(name, value)| (name.to_string(), value.to_string()));
+                inputs.env.extend(pairs);
+            }
+            let overrides = all_overrides(flow, file_rows, overrides);
+            if let Some(ref hooks) = suite.hooks {
+                let vars = workspace_hooks_env(hooks, base, &overrides);
+                inputs.env.extend(vars);
+            }
             inputs.protected.insert(flow.path.clone());
             inputs.env.extend(flow.frontmatter.env.clone());
             match load(&flow.path) {
                 Ok(closure) => {
                     let closure = closure.borrow();
                     inputs.protect(closure, config);
-                    inputs.env.extend(closure_env(closure, base, overrides));
+                    inputs
+                        .env
+                        .extend(closure_env_for_each(closure, base, &overrides));
                 }
                 // The flow fails on its own later, if it is selected.
                 Err(_) => {
@@ -1153,7 +1371,7 @@ mod tests {
 
         let alive = Cell::new(0);
         let mut loads = 0;
-        let inputs = SuiteInputs::collect(&suite, &config, |flow| {
+        let inputs = SuiteInputs::collect(&suite, &config, None, |flow| {
             assert_eq!(alive.get(), 0, "the previous closure is still in memory");
             alive.set(1);
             loads += 1;

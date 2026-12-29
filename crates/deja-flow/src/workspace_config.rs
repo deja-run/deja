@@ -15,10 +15,11 @@ use deja_core::{
 use regex::Regex;
 use thiserror::Error;
 
+use crate::data::FlowData;
 use crate::executor::read_bounded_file;
 use crate::parser::{
-    FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_flow,
-    parse_string_list, yaml_to_bool,
+    FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_string_list,
+    parse_workspace_hooks, yaml_to_bool,
 };
 
 /// Names Maestro reserves for the workspace config; never treated as flows.
@@ -69,7 +70,7 @@ pub struct WorkspaceConfig {
     pub env: BTreeMap<String, String>,
     /// App for flows that do not name one.
     pub app_id: Option<String>,
-    /// Holds only the workspace `onFlowStart` and `onFlowComplete` steps.
+    /// Holds only the workspace `onFlowStart`, `onFlowFailure` and `onFlowComplete` steps.
     pub hooks: ParsedFlow,
     /// Top-level keys Déjà does not use.
     pub ignored_keys: Vec<String>,
@@ -103,19 +104,18 @@ impl WorkspaceConfig {
                     config.app_id =
                         optional_non_empty_string(value, key).map_err(|err| err.to_string())?;
                 }
-                "onFlowStart" | "onFlowComplete" => has_hooks = true,
+                "onFlowStart" | "onFlowFailure" | "onFlowComplete" => has_hooks = true,
                 // Déjà always runs flows in a fixed order.
                 "local" => {}
                 _ => config.ignored_keys.push(key.clone()),
             }
         }
         if has_hooks {
-            // Together with an empty command list the config is a flow whose header has the hooks,
-            // so they are parsed, and rejected, exactly like a flow's own.
-            let flow = parse_flow(&format!("{yaml}\n---\n[]\n")).map_err(|err| err.to_string())?;
+            let flow = parse_workspace_hooks(yaml).map_err(|err| err.to_string())?;
             config.hooks = ParsedFlow {
                 header: FlowHeader {
                     on_flow_start: flow.header.on_flow_start,
+                    on_flow_failure: flow.header.on_flow_failure,
                     on_flow_complete: flow.header.on_flow_complete,
                     ..FlowHeader::default()
                 },
@@ -128,7 +128,9 @@ impl WorkspaceConfig {
 
     fn has_hooks(&self) -> bool {
         let header = &self.hooks.header;
-        !header.on_flow_start.is_empty() || !header.on_flow_complete.is_empty()
+        !header.on_flow_start.is_empty()
+            || !header.on_flow_failure.is_empty()
+            || !header.on_flow_complete.is_empty()
     }
 }
 
@@ -195,6 +197,8 @@ pub struct FlowFrontmatter {
     /// `appId`, or the `url` of a web flow.
     pub app_id: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// `data` or `matrix`.
+    pub data: Option<FlowData>,
 }
 
 impl FlowFrontmatter {
@@ -207,7 +211,10 @@ impl FlowFrontmatter {
         let [YamlValue::Map(entries), ..] = docs.as_slice() else {
             return Ok(Self::default());
         };
-        let mut out = Self::default();
+        let mut out = Self {
+            data: FlowData::from_header(entries).map_err(|err| err.to_string())?,
+            ..Self::default()
+        };
         let mut url = None;
         for (key, value) in entries {
             if matches!(value, YamlValue::Null) {
@@ -1225,6 +1232,18 @@ mod tests {
         dir.write("s/c.yaml", "tags: [core\n---\n- launchApp\n");
         let err = dir.plan("s", &["core"], &[]).unwrap_err();
         assert!(err.to_string().contains("c.yaml"), "{err}");
+    }
+
+    #[test]
+    fn data_and_matrix_mean_nothing_in_a_workspace_config() {
+        for unrelated in ["data: foo", "matrix: 3", "data: [{A: 1}]\nmatrix: {A: [1]}"] {
+            let yaml = format!("onFlowStart:\n  - back\n{unrelated}\n");
+            let config = WorkspaceConfig::parse(&yaml).unwrap();
+            assert_eq!(config.hooks.header.on_flow_start.len(), 1, "{yaml}");
+            assert_eq!(config.hooks.header.data, None, "{yaml}");
+            // `Suite::discover` warns about these.
+            assert_eq!(config.ignored_keys[0], unrelated.split(':').next().unwrap());
+        }
     }
 
     #[test]
