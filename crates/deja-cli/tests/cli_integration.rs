@@ -10350,15 +10350,40 @@ async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_at
             "out/report.json",
             "--markdown-summary",
             "out/summary.md",
+            "--html-report",
+            "out/report.html",
         ],
     )
     .await;
     assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
 
+    let html = fs::read_to_string(ws.path.join("out/report.html")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(ws.path.join("out/report.html")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+    let start = "<script id=\"deja-report-data\" type=\"application/json\">";
+    let (_, data) = html.split_once(start).unwrap();
+    let data: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(
+        data["counts"],
+        json!({"total": 3, "passed": 1, "flaky": 1, "failed": 1, "skipped": 0})
+    );
+    // The failed attempt of the flaky flow is there as well.
+    let flaky = &data["flows"][1];
+    assert_eq!(flaky["attempts"][0]["passed"], false);
+    assert_eq!(flaky["images"].as_array().unwrap().len(), 1, "{flaky}");
+    assert_eq!(
+        data["flows"][2]["failures"][0]["place"],
+        "suite/login.yaml:5"
+    );
+
     let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
     let report = fs::read_to_string(ws.path.join("out/report.json")).unwrap();
     let markdown = fs::read_to_string(ws.path.join("out/summary.md")).unwrap();
-    for text in [&junit, &report, &markdown, &out.stdout, &out.stderr] {
+    for text in [&junit, &report, &markdown, &html, &out.stdout, &out.stderr] {
         assert!(!text.contains("tok-cli-9f8e7d6c5b"), "{text}");
         assert!(!text.contains("configured-secret-1"), "{text}");
         assert!(!text.contains(&*ws.path.to_string_lossy()), "{text}");
@@ -10457,6 +10482,16 @@ async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
             &["suite", "--junit", "o.xml", "--markdown-summary", "o.xml"],
             "same path",
         ),
+        (
+            &["suite", "--html-report", "o.html", "--report", "o.html"],
+            "same path",
+        ),
+        (
+            &["suite", "--html-report", "o.html", "--junit", "./o.html"],
+            "same path",
+        ),
+        (&["suite", "--html-report", "suite/a.yaml"], "refusing"),
+        (&["suite", "--html-report", "report.json"], ".html"),
         (&["suite", "--markdown-summary", "suite/a.yaml"], "refusing"),
         (&["suite", "--report", "deja.config.json"], "refusing"),
         (&["../"], "outside"),
@@ -15291,6 +15326,7 @@ async fn outputs_cannot_replace_the_ca() {
             &["test", "flows", "--junit", file][..],
             &["test", "flows", "--report", file],
             &["test", "flows", "--markdown-summary", file],
+            &["test", "flows", "--html-report", file],
             &["test", "flows", &trace],
             &["test", "flows", "-e", "broken", "--junit", file],
             &["run", "a", "--junit", file],
@@ -15386,6 +15422,7 @@ async fn a_checkpoint_belongs_to_the_ca_it_was_made_with() {
             env: &[],
             junit: None,
             outputs: Vec::new(),
+            traced: false,
             json_mode: false,
             summary: false,
         };

@@ -4,18 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
-use deja_core::{RunTraceDocument, StepTraceStatus};
-use serde::Serialize;
+use deja_core::{
+    NetworkTimeline, NodeSnippet, RunTraceDocument, StepTraceRecord, StepTraceStatus, node_snippets,
+};
 
 use crate::fs_safe::{is_symlink_or_escapes, open_read_nofollow};
+use crate::page::{compose, fill, script_json};
 
-const TEMPLATE: &str = include_str!("viewer.html");
 const DATA_SLOT: &str = "__DEJA_TRACE_DATA__";
 const IMAGES_SLOT: &str = "__DEJA_TRACE_IMAGES__";
+const SNIPPETS_SLOT: &str = "__DEJA_TRACE_SNIPPETS__";
+const NETWORK_SLOT: &str = "__DEJA_TRACE_NETWORK__";
 
 /// Limit for all embedded screenshots together, as base64 text.
-const MAX_EMBEDDED_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_EMBEDDED_BYTES: usize = 32 * 1024 * 1024;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_DATA_URI: &str = "data:image/png;base64,";
 
@@ -98,37 +102,61 @@ fn load_images_within(
         if is_symlink_or_escapes(bundle_dir, &path).unwrap_or(true) {
             continue;
         }
-        let Ok(mut file) = open_read_nofollow(&path) else {
-            continue;
-        };
-        let size = file.metadata().map_or(u64::MAX, |meta| meta.len());
-        let fits = size
-            .div_ceil(3)
-            .checked_mul(4)
-            .and_then(|size| usize::try_from(size).ok())
-            .is_some_and(|size| size + PNG_DATA_URI.len() <= left);
-        // Never more than what `fits` was decided on, even if the file grows meanwhile.
-        let limit = if fits { size } else { PNG_MAGIC.len() as u64 };
-        let mut bytes = Vec::new();
-        if file.by_ref().take(limit).read_to_end(&mut bytes).is_err() || !is_png(&bytes) {
-            continue;
-        }
-        let source = if fits {
-            let uri = format!("{PNG_DATA_URI}{}", base64(&bytes));
-            left -= uri.len();
-            images.embedded += 1;
-            uri
-        } else if may_link(name) {
-            images.linked += 1;
-            relative_url(name)
-        } else {
-            omitted.insert(name);
-            continue;
+        let source = match embed_png(&path, &mut left) {
+            EmbeddedPng::Uri(uri) => {
+                images.embedded += 1;
+                uri
+            }
+            EmbeddedPng::TooLarge if may_link(name) => {
+                images.linked += 1;
+                relative_url(name)
+            }
+            EmbeddedPng::TooLarge => {
+                omitted.insert(name);
+                continue;
+            }
+            EmbeddedPng::Unusable => continue,
         };
         images.sources.insert(name.to_string(), source);
     }
     images.omitted = omitted.len();
     images
+}
+
+/// What became of a file that should go into a page.
+#[derive(Debug)]
+pub(crate) enum EmbeddedPng {
+    /// A `data:` URI.
+    Uri(String),
+    TooLarge,
+    /// Missing, a symbolic link, or no PNG.
+    Unusable,
+}
+
+/// Reads `path` for a page that has room for `left` more bytes, and takes what it needs from `left`.
+/// A file that does not fit is not read. The caller checks where `path` leads.
+pub(crate) fn embed_png(path: &Path, left: &mut usize) -> EmbeddedPng {
+    let Ok(mut file) = open_read_nofollow(path) else {
+        return EmbeddedPng::Unusable;
+    };
+    let size = file.metadata().map_or(u64::MAX, |meta| meta.len());
+    let fits = size
+        .div_ceil(3)
+        .checked_mul(4)
+        .and_then(|size| usize::try_from(size).ok())
+        .is_some_and(|size| size + PNG_DATA_URI.len() <= *left);
+    // Never more than what `fits` was decided on, even if the file grows meanwhile.
+    let limit = if fits { size } else { PNG_MAGIC.len() as u64 };
+    let mut bytes = Vec::new();
+    if file.by_ref().take(limit).read_to_end(&mut bytes).is_err() || !is_png(&bytes) {
+        return EmbeddedPng::Unusable;
+    }
+    if !fits {
+        return EmbeddedPng::TooLarge;
+    }
+    let uri = format!("{PNG_DATA_URI}{}", base64(&bytes));
+    *left -= uri.len();
+    EmbeddedPng::Uri(uri)
 }
 
 /// Whether a `screenshot` from a `trace.json` is a plain relative path to a PNG.
@@ -175,32 +203,37 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// JSON that is safe inside a `<script>` element. In JSON these characters occur only in strings, so
-/// escaping them does not change the value.
-fn script_json(value: &impl Serialize) -> String {
-    let json = serde_json::to_string(value).expect("trace data serializes");
-    let mut out = String::with_capacity(json.len());
-    for ch in json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
-        }
-    }
-    out
+/// The page, without data.
+#[must_use]
+pub fn viewer_page() -> &'static str {
+    static PAGE: LazyLock<String> = LazyLock::new(|| compose(include_str!("viewer.html")));
+    &PAGE
 }
 
-/// `doc` must be redacted.
+/// `doc` and `network` must be redacted.
 #[must_use]
-pub fn render_html(doc: &RunTraceDocument, images: &TraceImages) -> String {
-    // Only the template is searched for slots, never the data.
-    let (head, rest) = TEMPLATE.split_once(DATA_SLOT).expect("data slot");
-    let (middle, tail) = rest.split_once(IMAGES_SLOT).expect("images slot");
-    let (data, images) = (script_json(doc), script_json(&images.sources));
-    [head, &data, middle, &images, tail].concat()
+pub fn render_html(
+    doc: &RunTraceDocument,
+    images: &TraceImages,
+    network: Option<&NetworkTimeline>,
+) -> String {
+    let slots = [
+        (DATA_SLOT, script_json(doc)),
+        (IMAGES_SLOT, script_json(&images.sources)),
+        (SNIPPETS_SLOT, script_json(&step_snippets(doc))),
+        (NETWORK_SLOT, script_json(&network)),
+    ];
+    fill(viewer_page(), &slots)
+}
+
+/// For each step of `doc`, which must be redacted, the snippets for the elements of its screen.
+#[must_use]
+pub fn step_snippets(doc: &RunTraceDocument) -> Vec<Vec<NodeSnippet>> {
+    let of_step = |step: &StepTraceRecord| step.hierarchy.as_ref().map(node_snippets);
+    doc.steps
+        .iter()
+        .map(|step| of_step(step).unwrap_or_default())
+        .collect()
 }
 
 /// Canonical directory that `file` is in.
@@ -212,18 +245,12 @@ pub(crate) fn canonical_parent(file: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::super::test_support::{TempDir, document};
     use super::*;
+    use crate::page::test_support::{assert_self_contained, embedded};
 
     fn png(len: usize) -> Vec<u8> {
         let mut bytes = PNG_MAGIC.to_vec();
         bytes.resize(len, 7);
         bytes
-    }
-
-    /// The JSON in the script element `id`.
-    fn embedded(html: &str, id: &str) -> serde_json::Value {
-        let start = format!("<script id=\"{id}\" type=\"application/json\">");
-        let (_, rest) = html.split_once(&start).expect("script element");
-        serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap()
     }
 
     #[test]
@@ -232,8 +259,8 @@ mod tests {
             "</script><img src=x onerror=alert(1)>&\u{2028}\u{2029}<!--__DEJA_TRACE_IMAGES__";
         let mut doc = document(2);
         doc.map_text(|_| hostile.to_string());
-        let empty = render_html(&document(0), &TraceImages::default());
-        let html = render_html(&doc, &TraceImages::default());
+        let empty = render_html(&document(0), &TraceImages::default(), None);
+        let html = render_html(&doc, &TraceImages::default(), None);
         for text in ["<img src=x", "\u{2028}", "\u{2029}", "alert(1)>"] {
             assert!(!html.contains(text), "{text:?}");
         }
@@ -248,24 +275,7 @@ mod tests {
 
     #[test]
     fn the_viewer_is_self_contained_and_never_parses_markup() {
-        for text in [
-            "http:",
-            "https:",
-            "//cdn",
-            "src=\"",
-            "href=\"",
-            "@import",
-            "url(",
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "fetch(",
-        ] {
-            assert!(!TEMPLATE.contains(text), "{text}");
-        }
-        assert!(TEMPLATE.contains("default-src 'none'"));
+        assert_self_contained(viewer_page());
     }
 
     #[test]

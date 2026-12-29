@@ -84,6 +84,10 @@ pub struct CassetteEntry {
     pub response_body_base64: String,
     /// How long the server took. Only information: a replay does not wait.
     pub duration_ms: u64,
+    /// When the request arrived, in milliseconds since the recording began. Only information, too.
+    /// Older cassettes do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
 }
 
 impl CassetteEntry {
@@ -567,6 +571,7 @@ impl CassetteRedactor<'_> {
             response_headers: self.headers(exchange.response_headers.iter().copied()),
             response_body_base64: base64_encode(&self.body(exchange.response_body)),
             duration_ms: exchange.duration_ms,
+            started_at_ms: exchange.started_at_ms,
         }
     }
 }
@@ -582,6 +587,85 @@ pub struct Exchange<'a> {
     pub response_headers: &'a [(&'a str, &'a str)],
     pub response_body: &'a [u8],
     pub duration_ms: u64,
+    /// See [`CassetteEntry::started_at_ms`].
+    pub started_at_ms: Option<u64>,
+}
+
+/// `schemaVersion` of [`NetworkTimeline`].
+pub const NETWORK_TIMELINE_SCHEMA_VERSION: u32 = 1;
+/// `kind` of [`NetworkTimeline`].
+pub const NETWORK_TIMELINE_KIND: &str = "deja-network";
+
+/// What the proxy did with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkEventMode {
+    /// Sent to the server, for a recording.
+    Record,
+    /// Answered from a cassette, or refused because it is not in there.
+    Replay,
+    /// Sent to the server.
+    Passthrough,
+    /// Answered or delayed by a fault rule.
+    Fault,
+}
+
+/// One request that went through the proxy: when, and what became of it. Never a header or a body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkEvent {
+    /// 1-based, in the order in which the requests arrived.
+    pub seq: u64,
+    /// Milliseconds from the start of the trace, like `startedAtMs` of its steps.
+    pub started_at_ms: u64,
+    pub duration_ms: u64,
+    pub method: String,
+    /// Redacted.
+    pub url: String,
+    /// `None` if there was no answer yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub mode: NetworkEventMode,
+}
+
+/// `network.json` of a trace: the requests during a run, next to its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkTimeline {
+    pub schema_version: u32,
+    pub kind: String,
+    /// Whether flows on other devices used the same proxy at the same time. Their requests are in here
+    /// too, since nobody can tell them apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Requests that were left out because there were too many.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
+    pub events: Vec<NetworkEvent>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Signature required by serde.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl NetworkTimeline {
+    #[must_use]
+    pub fn new(events: Vec<NetworkEvent>, dropped: u64, shared: bool) -> Self {
+        Self {
+            schema_version: NETWORK_TIMELINE_SCHEMA_VERSION,
+            kind: NETWORK_TIMELINE_KIND.to_string(),
+            shared,
+            dropped,
+            events,
+        }
+    }
+
+    /// Whether this build can read it.
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        self.schema_version == NETWORK_TIMELINE_SCHEMA_VERSION && self.kind == NETWORK_TIMELINE_KIND
+    }
 }
 
 /// Whether the value of this header must never be stored.
@@ -807,6 +891,7 @@ mod tests {
                 response_headers: &[],
                 response_body: response,
                 duration_ms: 1,
+                started_at_ms: None,
             })
         })
     }
@@ -1041,6 +1126,7 @@ mod tests {
                 ],
                 response_body: b"{\"name\":\"fixture-pass\"}",
                 duration_ms: 3,
+                started_at_ms: Some(17),
             })
         });
         let body = String::from_utf8(entry.response_body().unwrap()).unwrap();
@@ -1060,6 +1146,46 @@ mod tests {
         );
         assert_eq!(entry.response_headers[2].value, "//h/home");
         assert_eq!(NetworkCassette::parse(&json).unwrap().entries, [entry]);
+    }
+
+    #[test]
+    fn the_start_of_a_request_is_optional() {
+        let old = entry("GET", "http://h/feed", b"", b"one");
+        let cassette = |entry: &CassetteEntry| {
+            NetworkCassette::new("t".into(), vec![entry.clone()])
+                .to_json()
+                .unwrap()
+        };
+        let json = cassette(&old);
+        assert!(!json.contains("startedAtMs"), "{json}");
+        assert_eq!(
+            NetworkCassette::parse(&json).unwrap().entries,
+            std::slice::from_ref(&old)
+        );
+        let new = CassetteEntry {
+            started_at_ms: Some(1500),
+            ..old
+        };
+        let json = cassette(&new);
+        assert!(json.contains("\"startedAtMs\": 1500"), "{json}");
+        assert_eq!(NetworkCassette::parse(&json).unwrap().entries, [new]);
+    }
+
+    #[test]
+    fn a_timeline_round_trips_and_knows_its_version() {
+        let json = r#"{"schemaVersion":1,"kind":"deja-network","events":[
+            {"seq":1,"startedAtMs":5,"durationMs":2,"method":"GET","url":"http://h/","status":200,"mode":"replay"},
+            {"seq":2,"startedAtMs":6,"durationMs":1,"method":"GET","url":"http://h/x","mode":"passthrough"}]}"#;
+        let timeline: NetworkTimeline = serde_json::from_str(json).unwrap();
+        assert!(timeline.is_supported());
+        assert_eq!(timeline.events[1].status, None);
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_value(&timeline).unwrap(), value);
+        let other = NetworkTimeline {
+            schema_version: 2,
+            ..timeline
+        };
+        assert!(!other.is_supported());
     }
 
     #[test]

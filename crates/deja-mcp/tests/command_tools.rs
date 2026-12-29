@@ -716,6 +716,7 @@ fn cassette(url: &str) -> String {
         response_headers: vec![header("Content-Type", "text/plain")],
         response_body_base64: "Ym9keS10ZXh0".to_string(),
         duration_ms: 12,
+        started_at_ms: None,
     };
     NetworkCassette::new("2026-01-02T03:04:05Z".to_string(), vec![entry])
         .to_json()

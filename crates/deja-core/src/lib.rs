@@ -80,10 +80,11 @@ pub use graph::{
 };
 pub use heal::{
     CandidateElement, ChangedStep, DEFAULT_MAX_CHANGED_STEPS, DEFAULT_MIN_CONFIDENCE,
-    HealGuardConfig, HealGuardError, HealPatchAudit, NormalizedBounds, ScoredCandidate,
-    SelectorQuery, StepChangeKind, propose_deterministic_selector_patch,
-    propose_deterministic_selector_patch_with, rank_selector_candidates, selector_of_step,
-    step_index_at_line, step_strings, validate_assertion_locked_patch,
+    HealGuardConfig, HealGuardError, HealPatchAudit, NodeSnippet, NormalizedBounds,
+    ScoredCandidate, SelectorQuery, StepChangeKind, node_snippets,
+    propose_deterministic_selector_patch, propose_deterministic_selector_patch_with,
+    rank_selector_candidates, selector_of_step, step_index_at_line, step_strings,
+    validate_assertion_locked_patch,
 };
 pub use manifest::{
     LaunchArgumentValue, MANIFEST_HASH_VERSION, ManifestOwnerRules, ManifestProfile, ManifestWalk,
@@ -94,7 +95,8 @@ pub use manifest::{
 pub use network::{
     CASSETTE_SCHEMA_VERSION, CassetteEntry, CassetteHeader, CassetteRedactor, CassetteRequest,
     Exchange, FaultAction, FaultRule, MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES,
-    NetworkCassette, NetworkError, match_cassette_entry, match_fault_rule,
+    NETWORK_TIMELINE_KIND, NETWORK_TIMELINE_SCHEMA_VERSION, NetworkCassette, NetworkError,
+    NetworkEvent, NetworkEventMode, NetworkTimeline, match_cassette_entry, match_fault_rule,
 };
 pub use observation::ObservationSource;
 pub use receipt::{

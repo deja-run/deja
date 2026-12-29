@@ -142,6 +142,16 @@ impl Ws {
             trace.to_string(),
         );
         ws.write(&format!(".deja/reports/traces/{RUN}/0001.png"), PNG);
+        let network = json!({
+            "schemaVersion": 1, "kind": "deja-network", "shared": false, "dropped": 0,
+            "events": [{"seq": 1, "startedAtMs": 5, "durationMs": 20, "method": "GET",
+                "url": format!("https://api.example.com/{SECRET}?token=hunter2-url&page=1"),
+                "status": 200, "mode": "replay"}],
+        });
+        ws.write(
+            &format!(".deja/reports/traces/{RUN}/network.json"),
+            network.to_string(),
+        );
         for run in [RUN, "test-1700000000001-1-1"] {
             let failure = json!({
                 "schemaVersion": 1, "attempt": 1, "command": "tapOn", "durationMs": 40,
@@ -471,6 +481,14 @@ fn dashboard_and_api_answer_with_redacted_data() {
     assert_eq!(trace["trace"]["logs"][0], XSS);
     assert_eq!(trace["fixPacket"]["category"], "selector-drift");
     assert!(trace["fixMarkdown"].as_str().is_some());
+    let request = &trace["network"]["events"][0];
+    assert_eq!(
+        (&request["seq"], &request["mode"]),
+        (&json!(1), &json!("replay"))
+    );
+    let url = request["url"].as_str().unwrap();
+    assert!(url.ends_with("?token=REDACTED&page=1"), "{url}");
+    assert_eq!(trace["snippets"], json!([[]]));
     // The evidence of a failure alone becomes a trace as well.
     let failure = server.get("/api/traces/test-1700000000001-1-1").json();
     for (data, name) in [(&trace, "0001.png"), (&failure, "failure-attempt-1.png")] {
@@ -523,6 +541,15 @@ fn nothing_outside_the_deja_directory_is_read() {
     link("outside.png", ".deja/reports/link.png");
     link("outside", ".deja/reports/linked");
     link("outside", ".deja/reports/traces/linked");
+    let request = json!({
+        "schemaVersion": 1, "kind": "deja-network", "shared": false, "dropped": 0,
+        "events": [{"seq": 1, "startedAtMs": 0, "durationMs": 1, "method": "GET",
+            "url": format!("https://example.com/{marker}"), "status": 200, "mode": "record"}],
+    });
+    ws.write("outside/network.json", request.to_string());
+    let sidecar = format!(".deja/reports/traces/{RUN}/network.json");
+    fs::remove_file(ws.0.join(&sidecar)).unwrap();
+    link("outside/network.json", &sidecar);
     fs::create_dir_all(ws.0.join(".deja/reports/traces/inner")).unwrap();
     link(
         "outside/trace.json",
@@ -571,6 +598,9 @@ fn nothing_outside_the_deja_directory_is_read() {
         assert!(!text.contains(marker), "{path}: {text}");
         assert!(!text.contains(ws.0.to_str().unwrap()), "{path}: {text}");
     }
+    // A trace without the requests that a link leads to.
+    let trace = server.get(&format!("/api/traces/{RUN}")).json();
+    assert_eq!(trace["network"], Value::Null);
     let list = server.get("/api/traces").text();
     assert!(!list.contains(marker) && !list.contains("linked"), "{list}");
 }

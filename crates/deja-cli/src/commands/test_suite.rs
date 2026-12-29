@@ -30,7 +30,10 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
-use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
+use crate::commands::report::{is_html, note_omitted, render_error, write_batch_page, write_page};
+use crate::commands::run_batch::{
+    SuiteBatch, SuiteBatchFlow, SuiteHeal, compute_batch_exit_code, run_suite,
+};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
@@ -52,14 +55,16 @@ struct Outputs {
     junit: Option<PathBuf>,
     report: Option<PathBuf>,
     markdown: Option<PathBuf>,
+    html: Option<PathBuf>,
 }
 
 impl Outputs {
-    fn labelled(&self) -> [(&'static str, Option<&Path>); 3] {
+    fn labelled(&self) -> [(&'static str, Option<&Path>); 4] {
         [
             ("--junit", self.junit.as_deref()),
             ("--report", self.report.as_deref()),
             ("--markdown-summary", self.markdown.as_deref()),
+            ("--html-report", self.html.as_deref()),
         ]
     }
 }
@@ -107,8 +112,10 @@ pub async fn run_once(
         outputs: vec![
             args.report.as_deref(),
             args.markdown_summary.as_deref(),
+            args.html_report.as_deref(),
             args.trace.as_ref().and_then(Option::as_deref),
         ],
+        traced: args.trace.is_some(),
         json_mode,
         summary: false,
     };
@@ -143,6 +150,7 @@ async fn run(
         junit: args.junit.as_ref().map(absolute),
         report: args.report.as_ref().map(absolute),
         markdown: args.markdown_summary.as_ref().map(absolute),
+        html: args.html_report.as_ref().map(absolute),
     };
 
     let inputs: Vec<&Path> = [Some(suite_path.as_path()), config_yaml.as_deref()]
@@ -185,6 +193,9 @@ async fn run(
             if let Some(ref path) = outputs.markdown {
                 write_error_markdown(path, &msg, &redaction, deps);
             }
+            if let Some(ref path) = outputs.html {
+                write_error_html(path, &msg, &redaction, deps);
+            }
             return emit_early_exec_error(
                 deps,
                 "test",
@@ -200,6 +211,7 @@ async fn run(
         }
     };
 
+    let reports_before = batch_reports(&suite.config.workspace_root);
     let exit_code = run_suite(
         &run_args,
         json_mode,
@@ -215,7 +227,64 @@ async fn run(
         let msg = format!("see the log for the error (exit code {exit_code})");
         write_error_markdown(path, &msg, &redaction, deps);
     }
-    exit_code
+    let Some(ref path) = outputs.html else {
+        return exit_code;
+    };
+    let root = &suite.config.workspace_root;
+    let mut new_reports = batch_reports(root);
+    new_reports.retain(|report| !reports_before.contains(report));
+    let Some(report) = new_reports.first() else {
+        let msg = format!("see the log for the error (exit code {exit_code})");
+        write_error_html(path, &msg, &redaction, deps);
+        return exit_code;
+    };
+    match write_batch_page(path, root, report, &redaction) {
+        Ok(page) => {
+            note_omitted(&page, deps);
+            let shown = workspace_relative_display(root, path);
+            deps.output
+                .writeln_stderr(&redaction.redact_str(&format!("deja note: HTML report: {shown}")));
+            exit_code
+        }
+        Err(err) => {
+            deps.output.writeln_stderr(&redaction.redact_str(&format!(
+                "deja error: failed to write --html-report {}: {err}",
+                path.display()
+            )));
+            // Like for the other outputs that were asked for.
+            compute_batch_exit_code(
+                deps.cancel.is_cancelled(),
+                deps.cancel_signal.load(Ordering::SeqCst),
+                true,
+                &[],
+            )
+        }
+    }
+}
+
+/// The reports that batches of this process wrote, relative to `root`. Another process can run flows in the
+/// same workspace, so `batch-latest.json` may not be about this run.
+fn batch_reports(root: &Path) -> BTreeSet<PathBuf> {
+    let reports = Path::new(".deja/reports");
+    let own = format!("-{}-", std::process::id());
+    let entries = fs::read_dir(root.join(reports)).into_iter().flatten();
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            name.starts_with("batch-run-") && name.ends_with(".json") && name.contains(&own)
+        })
+        .map(|name| reports.join(name))
+        .collect()
+}
+
+fn write_error_html(path: &Path, msg: &str, redaction: &RedactionContext, deps: &CliDeps) {
+    if let Err(err) = write_page(path, &render_error(msg, redaction)) {
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja warning: failed to write --html-report {}: {err}",
+            path.display()
+        )));
+    }
 }
 
 fn write_error_markdown(path: &Path, msg: &str, redaction: &RedactionContext, deps: &CliDeps) {
@@ -254,9 +323,21 @@ fn check_outputs_early(
     inputs: &[&Path],
     deps: &CliDeps,
 ) -> Result<(), Refusal> {
-    let [junit, report, markdown] = outputs.labelled();
-    for (first, second) in [(junit, report), (junit, markdown), (report, markdown)] {
-        validate_distinct_outputs(first, second).map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
+    let labelled = outputs.labelled();
+    for (at, first) in labelled.iter().enumerate() {
+        for second in &labelled[at + 1..] {
+            validate_distinct_outputs(*first, *second)
+                .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
+        }
+    }
+    if let Some(path) = outputs.html.as_deref().filter(|path| !is_html(path)) {
+        return Err((
+            "OUTPUT_PATH_REFUSED",
+            format!(
+                "refusing to write --html-report to {}: it must be an .html file",
+                path.display()
+            ),
+        ));
     }
     for (flag, path) in outputs.labelled() {
         let Some(path) = path else { continue };
@@ -594,6 +675,7 @@ pub(crate) fn new_test_args(path: PathBuf) -> TestArgs {
         junit: None,
         report: None,
         markdown_summary: None,
+        html_report: None,
         trace: None,
         heal: false,
         apply_heal: false,
@@ -795,7 +877,12 @@ pub(crate) fn watched_suite(
         if let Some(hooks) = &suite.hooks {
             shared.extend(files(&hooks.closure));
         }
-        let outputs = [&args.junit, &args.report, &args.markdown_summary];
+        let outputs = [
+            &args.junit,
+            &args.report,
+            &args.markdown_summary,
+            &args.html_report,
+        ];
         let trace = args.trace.as_ref().and_then(Option::as_ref);
         let outputs = outputs.into_iter().flatten().chain(trace).map(absolute);
         Ok(WatchedSuite {
@@ -989,6 +1076,7 @@ fn check_outputs(
     for (flag, other) in [
         ("--report", &outputs.report),
         ("--markdown-summary", &outputs.markdown),
+        ("--html-report", &outputs.html),
     ] {
         validate_distinct_outputs((junit_flag, junit.as_deref()), (flag, other.as_deref()))
             .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
@@ -1014,6 +1102,7 @@ fn check_outputs(
             .map(|()| path)
     };
     accepted.markdown = accept("--markdown-summary", outputs.markdown);
+    accepted.html = accept("--html-report", outputs.html);
     accepted.report = accept("--report", outputs.report);
     accepted.junit = accept(junit_flag, junit);
     if let Some(path) = accepted.junit.as_deref()

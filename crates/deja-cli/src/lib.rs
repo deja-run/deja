@@ -15,6 +15,7 @@ pub mod markdown_summary;
 pub mod net_ca;
 pub mod net_proxy;
 pub mod output;
+pub mod page;
 pub mod private_files;
 pub mod receipt_signing;
 pub mod repo_check;
@@ -174,6 +175,7 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
                 env: &args.env,
                 junit: args.junit.as_deref(),
                 outputs: vec![args.report.as_deref(), trace_dir(&args.trace)],
+                traced: args.trace.is_some(),
                 json_mode: cli.json,
                 summary: args.summary,
             };
@@ -226,6 +228,9 @@ pub async fn run_cli(cli: Cli, deps: &CliDeps) -> u8 {
         }
         Some(Commands::Trace(ref args)) => {
             commands::trace::run(args, explicit_config, cli.json, effective_deps)
+        }
+        Some(Commands::Report(ref args)) => {
+            commands::report::run(args, explicit_config, cli.json, effective_deps)
         }
         Some(Commands::Stats(ref args)) => {
             commands::stats::run(args, explicit_config, cli.json, effective_deps)

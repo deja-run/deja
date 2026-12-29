@@ -16,8 +16,8 @@ use crate::fs_safe::{
 };
 use crate::output::{RedactionContext, failure_category_wire, workspace_relative_display};
 use crate::trace::html::{canonical_parent, load_images, render_html};
-use crate::trace::load::{LoadedTrace, load};
-use crate::trace::{confine_output_path, redact_document};
+use crate::trace::load::{LoadedTrace, load, load_network};
+use crate::trace::{confine_output_path, redact_document, redact_network};
 
 const SLOWEST_STEPS: usize = 5;
 
@@ -121,7 +121,11 @@ impl Context<'_> {
         let names = names.collect();
         redact_document(&mut loaded.doc, &self.redaction);
         images.use_generated_keys(&mut loaded.doc, names);
-        let html = render_html(&loaded.doc, &images);
+        let mut network = load_network(&loaded.dir);
+        if let Some(network) = &mut network {
+            redact_network(network, &self.redaction);
+        }
+        let html = render_html(&loaded.doc, &images, network.as_ref());
         write_atomic_nofollow_excl_with_mode(&out, html.as_bytes(), Some(0o600))
             .map_err(write_error)?;
 

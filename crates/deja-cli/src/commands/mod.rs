@@ -25,6 +25,7 @@ mod mcp_runner;
 pub mod migrate;
 pub mod net;
 pub mod remember;
+pub mod report;
 pub mod run;
 pub mod run_batch;
 pub mod runner;
