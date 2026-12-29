@@ -30,10 +30,8 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
-use crate::commands::report::{is_html, note_omitted, render_error, write_batch_page, write_page};
-use crate::commands::run_batch::{
-    SuiteBatch, SuiteBatchFlow, SuiteHeal, compute_batch_exit_code, run_suite,
-};
+use crate::commands::report::{is_html, render_error, write_page};
+use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
 use crate::fs_safe::{
@@ -211,7 +209,6 @@ async fn run(
         }
     };
 
-    let reports_before = batch_reports(&suite.config.workspace_root);
     let exit_code = run_suite(
         &run_args,
         json_mode,
@@ -227,55 +224,13 @@ async fn run(
         let msg = format!("see the log for the error (exit code {exit_code})");
         write_error_markdown(path, &msg, &redaction, deps);
     }
-    let Some(ref path) = outputs.html else {
-        return exit_code;
-    };
-    let root = &suite.config.workspace_root;
-    let mut new_reports = batch_reports(root);
-    new_reports.retain(|report| !reports_before.contains(report));
-    let Some(report) = new_reports.first() else {
+    if let Some(ref path) = suite.html
+        && !suite.html_handled.load(Ordering::SeqCst)
+    {
         let msg = format!("see the log for the error (exit code {exit_code})");
         write_error_html(path, &msg, &redaction, deps);
-        return exit_code;
-    };
-    match write_batch_page(path, root, report, &redaction) {
-        Ok(page) => {
-            note_omitted(&page, deps);
-            let shown = workspace_relative_display(root, path);
-            deps.output
-                .writeln_stderr(&redaction.redact_str(&format!("deja note: HTML report: {shown}")));
-            exit_code
-        }
-        Err(err) => {
-            deps.output.writeln_stderr(&redaction.redact_str(&format!(
-                "deja error: failed to write --html-report {}: {err}",
-                path.display()
-            )));
-            // Like for the other outputs that were asked for.
-            compute_batch_exit_code(
-                deps.cancel.is_cancelled(),
-                deps.cancel_signal.load(Ordering::SeqCst),
-                true,
-                &[],
-            )
-        }
     }
-}
-
-/// The reports that batches of this process wrote, relative to `root`. Another process can run flows in the
-/// same workspace, so `batch-latest.json` may not be about this run.
-fn batch_reports(root: &Path) -> BTreeSet<PathBuf> {
-    let reports = Path::new(".deja/reports");
-    let own = format!("-{}-", std::process::id());
-    let entries = fs::read_dir(root.join(reports)).into_iter().flatten();
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            name.starts_with("batch-run-") && name.ends_with(".json") && name.contains(&own)
-        })
-        .map(|name| reports.join(name))
-        .collect()
+    exit_code
 }
 
 fn write_error_html(path: &Path, msg: &str, redaction: &RedactionContext, deps: &CliDeps) {
@@ -642,6 +597,8 @@ fn plan(
         continue_on_failure,
         markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
+        html: reporting.outputs.html.clone(),
+        html_handled: AtomicBool::new(false),
         report,
         heal,
     };

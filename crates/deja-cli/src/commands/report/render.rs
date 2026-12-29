@@ -8,9 +8,8 @@ use deja_core::{ArtifactKind, RunArtifact, StepTraceRecord, StepTraceStatus};
 use serde::Serialize;
 
 use super::{Source, read_run_report};
-use crate::fs_safe::is_symlink_or_escapes;
 use crate::output::{
-    BatchGoalResult, CliRunReport, RedactionContext, failure_category_wire,
+    BatchGoalResult, CliBatchRunReport, CliRunReport, RedactionContext, failure_category_wire,
     format_batch_status_summary_line, format_cli_summary_line, healed_note, outcome_wire_name,
 };
 use crate::page::{compose, fill, script_json};
@@ -184,6 +183,7 @@ struct Image {
     kind: ImageKind,
     /// In the images of the page. A generated one, since a file name can hold a secret.
     key: String,
+    /// Relative to the root of the report.
     #[serde(skip)]
     path: PathBuf,
 }
@@ -228,69 +228,100 @@ pub fn render(
     title: Option<&str>,
     max_image_bytes: usize,
 ) -> Rendered {
-    let clean = Cleaner(redaction);
-    let title = clean.name(title.unwrap_or("Déjà test report"));
-    let mut page = match source {
-        Source::Batch(report) => {
-            let flows: Vec<Flow> = report
-                .goals
-                .iter()
-                .map(|entry| batch_flow(entry, &report.build_fingerprint, root, &clean))
-                .collect();
-            let mut about = about(&clean, &report.platform, &report.app_id);
-            about.push(("Build", build(&clean, &report.build_fingerprint)));
-            if let Some(suite) = &report.suite {
-                about.push(("Suite", clean.name(&suite.path)));
-                if let Some(shard) = &suite.shard {
-                    about.push(("Shard", clean.name(shard)));
-                }
-            }
-            if !report.devices.is_empty() {
-                about.push(("Devices", clean.name(&report.devices.join(", "))));
-            }
-            // They are not among the flows.
-            if let Some(count) = report
-                .counts
-                .skipped_by_selection
-                .filter(|count| *count > 0)
-            {
-                about.push(("Not affected", count.to_string()));
-            }
-            about.push(("Started", clean.name(&report.started_at)));
-            Page {
-                title,
-                outcome: clean.name(&report.outcome),
-                status: Status::of(&report.outcome, report.passed),
-                duration_ms: report.duration_ms,
-                counts: Counts::of(&flows),
-                about,
-                errors: clean.messages(&report.errors),
-                omitted_images: 0,
-                flows,
-            }
-        }
+    match source {
+        Source::Batch(report) => render_batch(report, root, redaction, title, max_image_bytes),
         Source::Run(report) => {
-            let flow = run_flow(report, root, &clean);
-            let run = &report.core;
-            let mut about = about(&clean, &run.identity.platform, &run.identity.app_id);
-            about.push(("Build", build(&clean, &run.identity.build_fingerprint)));
-            if let Some(runtime) = &report.runtime {
-                about.push(("Runtime", clean.name(runtime)));
-            }
-            about.push(("Started", clean.name(&run.started_at)));
-            Page {
-                title,
-                outcome: flow.outcome.clone(),
-                status: flow.status,
-                duration_ms: run.duration_ms,
-                counts: Counts::of(std::slice::from_ref(&flow)),
-                about,
-                errors: Vec::new(),
-                omitted_images: 0,
-                flows: vec![flow],
-            }
+            let page = run_page(report, root, &Cleaner(redaction), title);
+            with_images(page, root, max_image_bytes)
         }
-    };
+    }
+}
+
+/// Like [`render`], for the report of a batch.
+pub(super) fn render_batch(
+    report: &CliBatchRunReport,
+    root: &Path,
+    redaction: &RedactionContext,
+    title: Option<&str>,
+    max_image_bytes: usize,
+) -> Rendered {
+    let page = batch_page(report, root, &Cleaner(redaction), title);
+    with_images(page, root, max_image_bytes)
+}
+
+fn page_title(title: Option<&str>, clean: &Cleaner<'_>) -> String {
+    clean.name(title.unwrap_or("Déjà test report"))
+}
+
+fn batch_page(
+    report: &CliBatchRunReport,
+    root: &Path,
+    clean: &Cleaner<'_>,
+    title: Option<&str>,
+) -> Page {
+    let title = page_title(title, clean);
+    let flows: Vec<Flow> = report
+        .goals
+        .iter()
+        .map(|entry| batch_flow(entry, &report.build_fingerprint, root, clean))
+        .collect();
+    let mut about = about(clean, &report.platform, &report.app_id);
+    about.push(("Build", build(clean, &report.build_fingerprint)));
+    if let Some(suite) = &report.suite {
+        about.push(("Suite", clean.name(&suite.path)));
+        if let Some(shard) = &suite.shard {
+            about.push(("Shard", clean.name(shard)));
+        }
+    }
+    if !report.devices.is_empty() {
+        about.push(("Devices", clean.name(&report.devices.join(", "))));
+    }
+    // They are not among the flows.
+    if let Some(count) = report
+        .counts
+        .skipped_by_selection
+        .filter(|count| *count > 0)
+    {
+        about.push(("Not affected", count.to_string()));
+    }
+    about.push(("Started", clean.name(&report.started_at)));
+    Page {
+        title,
+        outcome: clean.name(&report.outcome),
+        status: Status::of(&report.outcome, report.passed),
+        duration_ms: report.duration_ms,
+        counts: Counts::of(&flows),
+        about,
+        errors: clean.messages(&report.errors),
+        omitted_images: 0,
+        flows,
+    }
+}
+
+fn run_page(report: &CliRunReport, root: &Path, clean: &Cleaner<'_>, title: Option<&str>) -> Page {
+    let title = page_title(title, clean);
+    let flow = run_flow(report, root, clean);
+    let run = &report.core;
+    let mut about = about(clean, &run.identity.platform, &run.identity.app_id);
+    about.push(("Build", build(clean, &run.identity.build_fingerprint)));
+    if let Some(runtime) = &report.runtime {
+        about.push(("Runtime", clean.name(runtime)));
+    }
+    about.push(("Started", clean.name(&run.started_at)));
+    Page {
+        title,
+        outcome: flow.outcome.clone(),
+        status: flow.status,
+        duration_ms: run.duration_ms,
+        counts: Counts::of(std::slice::from_ref(&flow)),
+        about,
+        errors: Vec::new(),
+        omitted_images: 0,
+        flows: vec![flow],
+    }
+}
+
+fn with_images(mut page: Page, root: &Path, max_image_bytes: usize) -> Rendered {
     let (images, omitted) = load_images(&mut page.flows, root, max_image_bytes);
     page.omitted_images = omitted;
     finish(&page, &images)
@@ -476,11 +507,7 @@ fn run_flow(report: &CliRunReport, root: &Path, clean: &Cleaner<'_>) -> Flow {
                 .collect(),
             notes: clean.messages(&audit.notes),
         }),
-        images: run
-            .artifacts
-            .iter()
-            .filter_map(|artifact| image(artifact, root))
-            .collect(),
+        images: run.artifacts.iter().filter_map(image).collect(),
         visible: report
             .visible_context
             .iter()
@@ -516,7 +543,7 @@ fn steps_of(report: &CliRunReport, root: &Path) -> (Vec<StepTraceRecord>, u64) {
 }
 
 /// A picture among the evidence of a failed attempt.
-fn image(artifact: &RunArtifact, root: &Path) -> Option<Image> {
+fn image(artifact: &RunArtifact) -> Option<Image> {
     let attempt = artifact.attempt.filter(|_| !artifact.unavailable)?;
     let kind = match artifact.kind {
         ArtifactKind::Diff => ImageKind::Diff,
@@ -530,7 +557,7 @@ fn image(artifact: &RunArtifact, root: &Path) -> Option<Image> {
         attempt,
         kind,
         key: String::new(),
-        path: root.join(&artifact.path),
+        path: PathBuf::from(&artifact.path),
     })
 }
 
@@ -549,10 +576,7 @@ fn load_images(
     let images = by_status.into_iter().flat_map(|flow| &mut flow.images);
     for (number, image) in (1..).zip(images) {
         image.key = format!("image-{number}");
-        if is_symlink_or_escapes(root, &image.path).unwrap_or(true) {
-            continue;
-        }
-        match embed_png(&image.path, &mut left) {
+        match embed_png(root, &image.path, &mut left) {
             EmbeddedPng::Uri(uri) => {
                 sources.insert(image.key.clone(), uri);
             }

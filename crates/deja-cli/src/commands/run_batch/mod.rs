@@ -67,6 +67,10 @@ pub(crate) struct SuiteBatch {
     pub(crate) markdown: Option<PathBuf>,
     /// Set once the batch engine has taken care of `markdown`.
     pub(crate) markdown_handled: AtomicBool,
+    /// For `--html-report`.
+    pub(crate) html: Option<PathBuf>,
+    /// Like `markdown_handled`.
+    pub(crate) html_handled: AtomicBool,
     pub(crate) report: SuiteReport,
     pub(crate) heal: Option<SuiteHeal>,
 }

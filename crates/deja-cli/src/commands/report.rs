@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use deja_core::WALK_RESULT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
+use self::render::render_batch;
 pub use self::render::{Rendered, render, render_error, report_page};
 use crate::CliDeps;
 use crate::cli::ReportArgs;
 use crate::commands::inspect::load_optional_static_config;
 use crate::exit_codes::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::fs_safe::{
-    ensure_confined_parent_dir, is_symlink_or_escapes, lexical_normalize, path_inside,
+    confined_path, ensure_confined_parent_dir, lexical_normalize, path_inside,
     read_to_string_nofollow_bounded, write_atomic_nofollow_excl_with_mode,
 };
 use crate::output::{
@@ -62,10 +63,7 @@ impl Source {
 
 /// The report of one run, which another report names by its `reportPath`.
 fn read_run_report(root: &Path, relative: &str) -> Result<CliRunReport, String> {
-    let path = root.join(relative);
-    if is_symlink_or_escapes(root, &path).unwrap_or(true) {
-        return Err("the path leaves the workspace".to_string());
-    }
+    let path = confined_path(root, Path::new(relative)).map_err(|err| err.to_string())?;
     match Source::read(&path)? {
         Source::Run(report) => Ok(*report),
         Source::Batch(_) => Err("this is the report of several runs".to_string()),
@@ -110,16 +108,15 @@ pub(crate) fn is_html(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
 }
 
-/// Writes the page of the batch report at `report`, relative to `workspace_root`, to `out`.
+/// Writes the page of the batch `report`, which need not be redacted, to `out`.
 pub(crate) fn write_batch_page(
     out: &Path,
     workspace_root: &Path,
-    report: &Path,
+    report: &CliBatchRunReport,
     redaction: &RedactionContext,
-) -> Result<Rendered, String> {
-    let source = Source::read(&workspace_root.join(report))?;
-    let page = render(&source, workspace_root, redaction, None, MAX_EMBEDDED_BYTES);
-    write_page(out, &page.html).map_err(|err| err.to_string())?;
+) -> std::io::Result<Rendered> {
+    let page = render_batch(report, workspace_root, redaction, None, MAX_EMBEDDED_BYTES);
+    write_page(out, &page.html)?;
     Ok(page)
 }
 

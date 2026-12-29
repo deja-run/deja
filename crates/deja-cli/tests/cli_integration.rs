@@ -10448,6 +10448,80 @@ async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_at
     assert_eq!(code, 7, "{}{}", out.stdout, out.stderr);
 }
 
+fn html_report_data(ws: &TempWs, path: &str) -> Value {
+    let html = fs::read_to_string(ws.path.join(path)).unwrap();
+    let start = "<script id=\"deja-report-data\" type=\"application/json\">";
+    let (_, data) = html.split_once(start).unwrap();
+    serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_html_report_does_not_need_the_saved_batch_report() {
+    let ws = TempWs::new("html-no-reports");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    // Reports are never written through a link, so none can be saved.
+    let elsewhere = TempWs::new("html-no-reports-elsewhere");
+    fs::create_dir_all(ws.path.join(".deja")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere.path, ws.path.join(".deja/reports")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "suite", "--html-report", "out/r.html"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("failed to write batch report artifact"),
+        "{}",
+        out.stderr
+    );
+    let data = html_report_data(&ws, "out/r.html");
+    assert_eq!(
+        (&data["outcome"], &data["counts"]["passed"]),
+        (&json!("passed"), &json!(1))
+    );
+    assert_eq!(data["errors"], json!([]));
+    assert_eq!(data["flows"][0]["goal"], "suite/a.yaml");
+}
+
+#[tokio::test]
+async fn an_html_report_that_cannot_be_written_fails_the_batch_everywhere() {
+    let ws = TempWs::new("html-unwritable");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    ws.write("not_a_dir", "blocking file");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--html-report",
+        "not_a_dir/r.html",
+        "--report",
+        "report.json",
+        "--markdown-summary",
+        "summary.md",
+        "--json",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"], "the flow did run");
+    let read = |path: &str| fs::read_to_string(ws.path.join(path)).unwrap();
+    for text in [
+        out.stdout.clone(),
+        read("report.json"),
+        read(".deja/reports/batch-latest.json"),
+    ] {
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["exitCode"], 2);
+        assert_eq!(report["passed"], false);
+        assert_eq!(report["outcome"], "error");
+        let error = report["errors"][0].as_str().unwrap();
+        assert!(error.contains("failed to write --html-report"), "{error}");
+        assert_eq!(report["goals"][0]["passed"], true);
+    }
+    assert!(read("summary.md").starts_with("## Déjà test: error"));
+}
+
 #[tokio::test]
 async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
     let ws = TempWs::new("suite-usage");

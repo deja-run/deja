@@ -51,48 +51,109 @@ impl NodeSnippet {
 /// Snippets for the elements of `tree` that have an `id` or a text, in the order of its nodes. The `id`
 /// is preferred, since it does not change with the language.
 ///
-/// The count takes the dots of an `id` literally, although they match any character: they are written
-/// without a backslash, like everywhere else.
+/// A selector is a pattern, so the value is escaped. Only the dots of an `id` stay as they are, like everyone
+/// writes them, unless they would find another element of the screen.
 #[must_use]
 pub fn node_snippets(tree: &TraceHierarchy) -> Vec<NodeSnippet> {
-    let mut ids: HashMap<&str, usize> = HashMap::new();
-    let mut texts: HashMap<&str, usize> = HashMap::new();
-    for node in &tree.nodes {
-        if let Some(id) = &node.id {
-            *ids.entry(id).or_default() += 1;
-        }
+    let ids = Values::new(tree.nodes.iter().flat_map(|node| {
+        let id = node.id.as_deref();
+        // On Android, `save` also finds `com.example:id/save`. Other platforms have no such ids.
+        let name = id
+            .and_then(|id| id.split_once(":id/"))
+            .map(|(_, name)| name);
+        [id, name].into_iter().flatten()
+    }));
+    let texts = Values::new(tree.nodes.iter().flat_map(|node| {
         // `text` finds the label and the value of an element.
-        if let Some(label) = &node.label {
-            *texts.entry(label).or_default() += 1;
-        }
-        if let Some(value) = &node.value
-            && node.label.as_ref() != Some(value)
-        {
-            *texts.entry(value).or_default() += 1;
-        }
-    }
+        let label = node.label.as_deref();
+        let value = node.value.as_deref().filter(|value| label != Some(value));
+        [label, value].into_iter().flatten()
+    }));
     let snippet = |(at, node): (usize, &TraceNode)| {
         let usable = |key: &'static str, value: &Option<String>| {
             let value = value.as_deref().filter(|value| is_usable(value))?;
-            let pattern = selector_for(key, value, Spelling::Backslash);
-            (pattern.len() <= MAX_SELECTOR_BYTES).then(|| (key, value.to_string(), pattern))
+            let known = if key == "id" { &ids } else { &texts };
+            let (pattern, matches) = known.pattern_for(key, value);
+            (pattern.len() <= MAX_SELECTOR_BYTES).then_some((key, pattern, matches))
         };
-        let (key, value, pattern) = usable("id", &node.id)
+        let (key, pattern, matches) = usable("id", &node.id)
             .or_else(|| usable("text", &node.label))
             .or_else(|| usable("text", &node.value))?;
-        let known = if key == "id" { &ids } else { &texts };
-        let count = |value: &str| known.get(value).copied().unwrap_or(0);
-        // A selector also finds an element that is called like the pattern itself.
-        let lookalikes = if pattern == value { 0 } else { count(&pattern) };
         Some(NodeSnippet {
             node: at,
             key,
             selector: quote_plain(&pattern),
-            matches: count(&value) + lookalikes,
+            matches,
             input: is_text_input(node).then(|| input_for(node)),
         })
     };
     tree.nodes.iter().enumerate().filter_map(snippet).collect()
+}
+
+/// What a kind of selector can find on a screen.
+struct Values<'a> {
+    /// How many elements have each value.
+    counts: HashMap<&'a str, usize>,
+    /// The different values by their number of characters.
+    by_length: HashMap<usize, Vec<&'a str>>,
+}
+
+impl<'a> Values<'a> {
+    fn new(values: impl Iterator<Item = &'a str>) -> Self {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for value in values {
+            *counts.entry(value).or_default() += 1;
+        }
+        let mut by_length: HashMap<usize, Vec<&str>> = HashMap::new();
+        for value in counts.keys() {
+            by_length
+                .entry(value.chars().count())
+                .or_default()
+                .push(value);
+        }
+        Self { counts, by_length }
+    }
+
+    fn count(&self, value: &str) -> usize {
+        self.counts.get(value).copied().unwrap_or(0)
+    }
+
+    /// The most readable pattern for `value` that finds nothing else, and how many elements it finds.
+    fn pattern_for(&self, key: &str, value: &str) -> (String, usize) {
+        let readable = selector_for(key, value, Spelling::Backslash);
+        if readable == value && !self.has_dot_match(value) {
+            return (readable, self.count(value));
+        }
+        // As a text, dots are escaped too. A selector also finds an element that is called like the pattern
+        // itself, but hardly both spellings.
+        Spelling::ALL
+            .map(|spelling| {
+                let pattern = selector_for("text", value, spelling);
+                let lookalikes = if pattern == value {
+                    0
+                } else {
+                    self.count(&pattern)
+                };
+                (pattern, self.count(value) + lookalikes)
+            })
+            .into_iter()
+            .min_by_key(|(_, matches)| *matches)
+            .expect("there are two spellings")
+    }
+
+    /// Whether `pattern`, in which only dots are special, finds another value. This is much faster than a
+    /// regular expression for each element of each step.
+    fn has_dot_match(&self, pattern: &str) -> bool {
+        let finds = |value: &str| {
+            let mut pairs = pattern.chars().zip(value.chars());
+            value != pattern && pairs.all(|(dot, ch)| dot == ch || dot == '.' && ch != '\n')
+        };
+        pattern.contains('.')
+            && self
+                .by_length
+                .get(&pattern.chars().count())
+                .is_some_and(|values| values.iter().any(|value| finds(value)))
+    }
 }
 
 fn is_usable(value: &str) -> bool {
@@ -122,6 +183,7 @@ fn input_for(node: &TraceNode) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::patch::SelectorPattern;
     use super::*;
     use crate::yaml::{YamlValue, parse_yaml_documents};
 
@@ -215,12 +277,51 @@ mod tests {
     }
 
     #[test]
-    fn a_lookalike_of_the_pattern_is_not_unique() {
+    fn a_lookalike_of_the_pattern_gets_another_spelling() {
         let found = snippets(vec![
             node("Button", "", "Room (new)", ""),
             node("Button", "", r"Room \(new\)", ""),
         ]);
-        assert_eq!((found[0].matches, found[1].matches), (2, 1));
+        assert_eq!((found[0].matches, found[1].matches), (1, 1));
+        assert_eq!(found[0].selector, r#""Room \\x28new\\x29""#);
+    }
+
+    #[test]
+    fn the_dots_of_an_id_do_not_find_other_elements() {
+        let ids = [
+            "checkout.save",
+            "checkoutXsave",
+            "cart.save",
+            "cart.save",
+            "cart-save",
+            "com.example:id/pay",
+            "com.example:id/user.name",
+            "user_name",
+            "pay",
+        ];
+        let found = snippets(ids.map(|id| node("Button", id, "", "")).to_vec());
+        let matches: Vec<_> = found.iter().map(|s| s.matches).collect();
+        // The name alone finds an Android id as well.
+        assert_eq!(matches, [1, 1, 2, 2, 1, 1, 1, 1, 2]);
+        // A dot is only escaped where that matters.
+        let step = found[0].step("tapOn");
+        let value = parameters(&step, "tapOn");
+        let selector = value.get("id").and_then(YamlValue::as_str).unwrap();
+        assert_eq!(selector, r"checkout\.save");
+        assert_eq!(found[5].selector, "\"com.example:id/pay\"");
+
+        // The counts are what the executor's rules give.
+        for snippet in &found {
+            let step = snippet.step("tapOn");
+            let value = parameters(&step, "tapOn");
+            let raw = value.get("id").and_then(YamlValue::as_str).unwrap();
+            let pattern = SelectorPattern::new(raw);
+            let name = |id: &'static str| id.split_once(":id/").map(|(_, name)| name);
+            let finds = |id: &&&'static str| {
+                pattern.matches(id) || name(id).is_some_and(|name| pattern.matches(name))
+            };
+            assert_eq!(ids.iter().filter(finds).count(), snippet.matches, "{raw}");
+        }
     }
 
     #[test]

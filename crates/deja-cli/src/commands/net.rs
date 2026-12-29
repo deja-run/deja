@@ -425,7 +425,7 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
     };
 
     // Without a trace, nobody asks for the requests.
-    let log = traced.then(|| Arc::new(NetLog::new(targets.len() > 1)));
+    let log = traced.then(|| Arc::new(NetLog::new(targets.len() > 1, redaction.clone())));
     let start = async || {
         NetProxy::start(NetProxyOptions {
             mode: plan.mode.clone(),

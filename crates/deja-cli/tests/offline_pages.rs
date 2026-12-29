@@ -370,6 +370,59 @@ fn unsafe_inputs_images_and_outputs_are_refused() {
     assert!(!outside.0.join("a.html").exists() && !ws.0.join("a.html").exists());
 }
 
+/// `link/../x` names a file next to the target of the link, although it looks like the harmless `x`.
+#[cfg(unix)]
+#[test]
+fn a_link_followed_by_a_parent_does_not_lead_out_of_the_workspace() {
+    let (ws, outside) = (Ws::new("parent"), Ws::new("parent-outside"));
+    fs::create_dir(outside.0.join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.0.join("sub"), ws.0.join("link")).unwrap();
+    let marker = "outside-marker";
+    let mut foreign = run_report("pay", "failed");
+    foreign["errors"] = json!([marker]);
+    let step = json!({
+        "schemaVersion": 1, "attempt": 1, "command": marker, "durationMs": 40,
+        "failedStep": {"stepIndex": 1, "command": marker, "kind": "selector_not_found"},
+        "failureCategory": "selector", "errorCode": "selector_not_found", "errorMessage": marker,
+    });
+    let files = [
+        ("shot.png", png(60)),
+        ("run.json", foreign.to_string().into_bytes()),
+        (
+            "failure-attempt-1-trace.json",
+            step.to_string().into_bytes(),
+        ),
+    ];
+    for (name, bytes) in files {
+        outside.write(name, &bytes);
+        // What a check of the shortened path would see.
+        ws.write(
+            name,
+            if name == "shot.png" {
+                png(50)
+            } else {
+                b"{}".to_vec()
+            },
+        );
+        assert_eq!(fs::read(ws.0.join("link/..").join(name)).unwrap(), bytes);
+    }
+
+    let mut report = run_report("pay", "failed");
+    report["artifacts"] = json!([
+        {"kind": "failure-screenshot", "path": "link/../shot.png", "attempt": 1},
+        {"kind": "failure-trace", "path": "link/../failure-attempt-1-trace.json", "attempt": 1},
+    ]);
+    let mut batch = batch(&[report.clone(), report]);
+    let goal = batch["goals"][1].as_object_mut().unwrap();
+    goal.remove("report");
+    goal.insert("reportPath".to_string(), json!("link/../run.json"));
+    ws.write("batch.json", batch.to_string());
+    let (html, data) = ws.report("batch.json");
+    assert_eq!(embedded(&html, "deja-report-images"), json!({}));
+    assert!(!html.contains(marker));
+    assert_eq!(data["flows"][1]["errors"], json!([]));
+}
+
 #[test]
 fn the_trace_viewer_finds_elements_and_requests() {
     let node = |kind: &str, id: &str, [x, y, width, height]: [f64; 4]| {

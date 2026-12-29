@@ -597,7 +597,7 @@ mod tests {
         let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
         run.attempt(1).record(step(0));
         let redaction = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
-        let log = Arc::new(NetLog::new(false));
+        let log = Arc::new(NetLog::new(false, redaction.clone()));
         run.save(&report(), &ws.0, &redaction, Some(&log)).unwrap();
         let dir = ws.0.join("t/run");
         assert!(!dir.join(NETWORK_JSON).exists(), "there were no requests");
@@ -639,6 +639,59 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let meta = fs::metadata(dir.join(NETWORK_JSON)).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    /// Only the run knows the secret, which starts before the place where a long URL is cut.
+    #[tokio::test]
+    async fn a_secret_at_the_end_of_a_shortened_url_leaves_nothing_behind() {
+        let ws = TempDir::new();
+        let secret = "zq7-run-only-secret-value-91";
+        let known = RedactionContext::new(&ws.0, None, &[], &BTreeMap::new());
+        let redaction = RedactionContext::new(&ws.0, None, &[secret.to_string()], &BTreeMap::new());
+        let log = Arc::new(NetLog::new(false, known.clone()));
+        let run = Arc::new(RunTrace::new(&ws.0, &ws.0.join("t"), "run.json"));
+        run.attempt(1).record(step(0));
+        let proxy = NetProxy::start(NetProxyOptions {
+            mode: NetMode::Replay(NetworkCassette::new(String::new(), Vec::new())),
+            faults: Vec::new(),
+            port: 0,
+            redaction: known,
+            ca: None,
+            server_roots: Vec::new(),
+            log: Some(Arc::clone(&log)),
+        })
+        .await
+        .unwrap();
+        let start = "http://shop.example/";
+        // Where the text is cut in the page, and where a URL is too long to be kept.
+        for limit in [2_048, 8 * 1024] {
+            for shown in [1, 4, secret.len() - 1] {
+                let path = "a".repeat(limit - start.len() - shown);
+                let request = format!(
+                    "GET {start}{path}{secret} HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n\r\n"
+                );
+                let mut app = TcpStream::connect(("127.0.0.1", proxy.port()))
+                    .await
+                    .unwrap();
+                app.write_all(request.as_bytes()).await.unwrap();
+                app.read_to_end(&mut Vec::new()).await.unwrap();
+            }
+        }
+        proxy.stop().await;
+        run.save(&report(), &ws.0, &redaction, Some(&log)).unwrap();
+        let dir = ws.0.join("t/run");
+        let events = load_network(&dir).unwrap().events;
+        assert_eq!(events.len(), 6);
+        for event in &events[..3] {
+            let rest = event.url.strip_prefix(start).unwrap();
+            let rest = rest.trim_start_matches('a').trim_end_matches('…');
+            assert!("REDACTED".starts_with(rest), "{rest}");
+        }
+        assert!(events[3..].iter().all(|event| event.url.starts_with('[')));
+        for file in [NETWORK_JSON, TRACE_HTML] {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!text.contains("zq7") && !text.contains("aaz"), "{file}");
         }
     }
 

@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::bundle::document_for;
 use super::html::{canonical_parent, is_safe_screenshot_path};
 use super::{NETWORK_JSON, TRACE_HTML, TRACE_JSON};
-use crate::fs_safe::{is_symlink_or_escapes, read_to_string_nofollow_bounded};
+use crate::fs_safe::{confined_path, read_to_string_nofollow_bounded};
 use crate::output::CliRunReport;
 
 /// Every `trace.json` that is written must stay within this too.
@@ -116,9 +116,8 @@ pub(crate) fn load_report(
             .iter()
             .filter(|artifact| kinds.contains(&artifact.kind))
             .find_map(|artifact| {
-                let path = workspace_root.join(&artifact.path);
-                let is_safe = matches!(is_symlink_or_escapes(workspace_root, &path), Ok(false));
-                canonical_parent(&path).ok().filter(|_| is_safe)
+                let path = confined_path(workspace_root, Path::new(&artifact.path)).ok()?;
+                canonical_parent(&path).ok()
             })
     };
     if let Some(dir) = directory(&[ArtifactKind::Trace])

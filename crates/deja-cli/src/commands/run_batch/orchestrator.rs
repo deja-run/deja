@@ -37,6 +37,7 @@ use crate::commands::exec_common::{
     write_internal_batch_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
@@ -51,7 +52,7 @@ use crate::output::{
     BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
     RedactionContext, SelectionReason, emit_summary, format_batch_status_summary_line,
     format_cli_summary_line, junit_artifact, prepare_safe_junit, print_human_batch_report,
-    write_batch_junit,
+    workspace_relative_display, write_batch_junit,
 };
 use crate::trace::resolve_trace_root;
 
@@ -379,6 +380,9 @@ pub(super) async fn run_batch_inner(
     }
     if let Some(mpath) = suite.as_ref().and_then(|suite| suite.markdown.as_deref()) {
         implicit_protected.push(("--markdown-summary", mpath));
+    }
+    if let Some(hpath) = suite.as_ref().and_then(|suite| suite.html.as_deref()) {
+        implicit_protected.push(("--html-report", hpath));
     }
     let shard_store_id_refs: Vec<Option<&str>> =
         shard_specs.iter().map(|s| s.store_id.as_deref()).collect();
@@ -1285,6 +1289,28 @@ pub(super) async fn run_batch_inner(
         report.outcome = derive_batch_outcome(cancelled, report.exit_code, &report.goals);
         report.passed = report.exit_code == EXIT_OK && !cancelled;
     };
+
+    // Before the other reports, so that all of them say if this one could not be written.
+    if let Some(ref suite) = suite
+        && let Some(ref hpath) = suite.html
+    {
+        suite.html_handled.store(true, Ordering::SeqCst);
+        match write_batch_page(hpath, &config.workspace_root, &batch_report, &redaction) {
+            Ok(page) => {
+                note_omitted(&page, deps);
+                let shown = workspace_relative_display(&config.workspace_root, hpath);
+                let note = format!("deja note: HTML report: {shown}");
+                deps.output.writeln_stderr(&redaction.redact_str(&note));
+            }
+            Err(err) => {
+                let msg = redaction.redact_str(&format!(
+                    "failed to write --html-report {}: {err}",
+                    hpath.display()
+                ));
+                fail_artifact(&mut batch_report, msg);
+            }
+        }
+    }
 
     if let Some(ref suite) = suite
         && let Some(ref mpath) = suite.markdown

@@ -148,6 +148,43 @@ pub fn is_symlink_or_escapes(canonical_root: &Path, path: &Path) -> io::Result<b
     }
 }
 
+/// The path to open for `path`, which is relative to `canonical_root` or below it. Unlike
+/// [`is_symlink_or_escapes`], this refuses every `..` and every symbolic link on the way, so the path that was
+/// checked and the one that is opened cannot lead to different files. Whatever does not exist yet is accepted;
+/// open the result with [`open_read_nofollow`].
+pub fn confined_path(canonical_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let refuse = |why: &str| {
+        let message = format!("{why}: {}", path.display());
+        Err(io::Error::new(ErrorKind::PermissionDenied, message))
+    };
+    let Ok(relative) = path.strip_prefix(canonical_root).or_else(|err| {
+        if path.is_absolute() {
+            Err(err)
+        } else {
+            Ok(path)
+        }
+    }) else {
+        return refuse("path escapes its directory");
+    };
+    let mut confined = canonical_root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => confined.push(name),
+            Component::CurDir => continue,
+            _ => return refuse("path escapes its directory"),
+        }
+        match fs::symlink_metadata(&confined) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return refuse("refusing to follow symbolic link");
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(confined)
+}
+
 /// Verify that `target.parent()` stays confined inside `canonical_root` before creating any
 /// missing directories, then re-verify canonical confinement after creation.
 pub fn ensure_confined_parent_dir(canonical_root: &Path, target: &Path) -> io::Result<PathBuf> {
@@ -1380,6 +1417,30 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_confined_path_has_no_links_and_no_parents() {
+        let base = std::env::temp_dir().join(format!("deja-confined-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("root/dir")).unwrap();
+        fs::create_dir_all(base.join("outside/sub")).unwrap();
+        let root = fs::canonicalize(base.join("root")).unwrap();
+        let ok = |path: &str| confined_path(&root, Path::new(path)).ok();
+        assert_eq!(ok("dir/./new/x"), Some(root.join("dir/new/x")));
+        let below = root.join("dir/x");
+        assert_eq!(confined_path(&root, &below).unwrap(), below);
+        for path in ["dir/../dir/x", "../root/dir", "/etc/passwd"] {
+            assert_eq!(ok(path), None, "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("outside/sub"), root.join("link")).unwrap();
+            for path in ["link", "link/x", "link/../dir/x"] {
+                assert_eq!(ok(path), None, "{path}");
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn open_read_and_write_atomic_refuse_symlinks() {
         use std::os::unix::fs::symlink;

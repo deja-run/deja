@@ -1045,7 +1045,8 @@ move through the steps.
 
 - **Click an element** on the screen or in the hierarchy to get steps for it: `tapOn`, `assertVisible`, and
   `inputText` for a text field, each with a Copy button. The selector is the `id`, or else the text. A badge says
-  whether it is unique on that screen or how many elements it matches. Of overlapping elements, a click selects the smallest.
+  whether it is unique on that screen or how many elements it matches. Characters that mean something in a pattern are
+  escaped; the dots of an `id` only if they would match another element. Of overlapping elements, a click selects the smallest.
 - **Timing** shows all steps on one time axis.
 - **Network** lists the requests and marks those that overlap with the selected step.
 
@@ -1058,7 +1059,7 @@ What to know about a trace:
 - Tracing makes extra device calls after each step, so a run takes longer. That time is not part of a
   step's `durationMs`, but it does count towards the flow timeout. Without `--trace` there are no extra calls.
 - `network.json` has `seq`, `startedAtMs`, `durationMs`, `method`, `url`, `status` and `mode` (`record`, `replay`,
-  `passthrough` or `fault`) of up to 2,000 requests, and no headers or bodies. Its times count from the start of the trace,
+  `passthrough` or `fault`) of up to 2,000 requests, and no headers or bodies. A URL of more than 8 KiB is left out. Its times count from the start of the trace,
   like those of the steps. If several devices share the proxy, `shared` is `true` and requests of other flows are in it too.
 - A screenshot that cannot be taken is left out, and a trace that cannot be saved only gives a warning.
   Neither changes the result. A cancelled run leaves no trace.

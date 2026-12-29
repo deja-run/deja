@@ -301,7 +301,10 @@ async fn requests_are_logged_for_traces_with_their_time_and_without_secrets() {
             (NetMode::Replay(_), Some(recorded)) => NetMode::Replay(recorded),
             (mode, _) => mode,
         };
-        let log = Arc::new(NetLog::new(false));
+        let log = Arc::new(NetLog::new(
+            false,
+            lab.options(NetMode::Passthrough, &[]).redaction,
+        ));
         let mut options = lab.options(mode, &fault);
         options.log = Some(Arc::clone(&log));
         let proxy = NetProxy::start(options).await.unwrap();

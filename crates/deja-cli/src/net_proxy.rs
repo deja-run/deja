@@ -42,6 +42,7 @@ use crate::fs_safe::{
 };
 use crate::net_ca::CertAuthority;
 use crate::output::RedactionContext;
+use crate::trace::shorten;
 
 /// Tells flows and apps the address of the proxy.
 pub const NET_PROXY_ENV: &str = "DEJA_NET_PROXY";
@@ -72,7 +73,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_LOGGED_REQUESTS: usize = 10_000;
 /// How many requests go into the timeline of one trace.
 const MAX_TIMELINE_EVENTS: usize = 2_000;
-const MAX_LOGGED_URL_CHARS: usize = 2_048;
+/// A longer URL is not kept at all: a part of it could hold a part of a secret, which nobody would recognize.
+const MAX_LOGGED_URL_BYTES: usize = 8 * 1024;
+const LONG_URL: &str = "[URL left out: too long]";
+/// Of a redacted URL in a timeline.
+const MAX_TIMELINE_URL_CHARS: usize = 2_048;
 
 /// Headers that belong to one connection and are never passed on.
 const HOP_BY_HOP: &[&str] = &[
@@ -169,37 +174,47 @@ impl fmt::Display for NetFault {
     }
 }
 
-/// The latest requests of a proxy: when each arrived and what became of it. Everything in here is redacted.
-#[derive(Debug)]
+/// The latest requests of a proxy: when each arrived and what became of it. The URLs in here are not redacted yet, since a run
+/// can know more secrets than the proxy; [`NetLog::since`] does that.
 pub struct NetLog {
     /// Whether several devices use the proxy at the same time.
     shared: bool,
+    /// What the proxy hides, besides what the run hides.
+    redaction: RedactionContext,
     requests: Mutex<LoggedRequests>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct LoggedRequests {
     /// Of the first one in `list`.
     first_id: u64,
     list: VecDeque<LoggedRequest>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LoggedRequest {
     started: Instant,
     /// `None` while the request is open.
     ended: Option<Instant>,
     method: String,
-    url: String,
+    /// As it was requested. `None` if it was too long.
+    url: Option<String>,
     status: Option<u16>,
     mode: NetworkEventMode,
 }
 
+impl fmt::Debug for NetLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetLog").finish_non_exhaustive()
+    }
+}
+
 impl NetLog {
     #[must_use]
-    pub fn new(shared: bool) -> Self {
+    pub fn new(shared: bool, redaction: RedactionContext) -> Self {
         Self {
             shared,
+            redaction,
             requests: Mutex::default(),
         }
     }
@@ -210,7 +225,7 @@ impl NetLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// `url` must be redacted. The request counts as open until the result is dropped.
+    /// `url` is not redacted yet. The request counts as open until the result is dropped.
     fn begin(
         self: &Arc<Self>,
         started: Instant,
@@ -228,7 +243,7 @@ impl NetLog {
             started,
             ended: None,
             method: method.to_string(),
-            url: url.chars().take(MAX_LOGGED_URL_CHARS).collect(),
+            url: (url.len() <= MAX_LOGGED_URL_BYTES).then(|| url.to_string()),
             status: None,
             mode,
         });
@@ -238,15 +253,23 @@ impl NetLog {
         }
     }
 
-    /// The requests that arrived after `start`, from which their times count. `redaction` can know more
-    /// secrets than the proxy did.
+    /// The requests that arrived after `start`, from which their times count. Text is redacted
+    /// before it is cut.
     #[must_use]
     pub fn since(&self, start: Instant, redaction: &RedactionContext) -> NetworkTimeline {
         let now = Instant::now();
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        let redactor = CassetteRedactor {
-            redactor: &redaction.redactor,
-            provider: &redaction.provider,
+        // The run goes first: it sees the whole text, without gaps from what the proxy knows.
+        let redact_url = |url: &str| {
+            [redaction, &self.redaction]
+                .into_iter()
+                .fold(url.to_string(), |url, context| {
+                    let redactor = CassetteRedactor {
+                        redactor: &context.redactor,
+                        provider: &context.provider,
+                    };
+                    redactor.url(&url)
+                })
         };
         let logged: Vec<LoggedRequest> = {
             let requests = self.requests();
@@ -262,7 +285,10 @@ impl NetLog {
                 started_at_ms: millis(one.started - start),
                 duration_ms: millis(one.ended.unwrap_or(now).duration_since(one.started)),
                 method: redaction.redact_str(&one.method),
-                url: redactor.url(&one.url),
+                url: one.url.map_or_else(
+                    || LONG_URL.to_string(),
+                    |url| shorten(&redact_url(&url), MAX_TIMELINE_URL_CHARS),
+                ),
                 status: one.status,
                 mode: one.mode,
             })
@@ -1086,8 +1112,7 @@ impl Shared {
             NetMode::Record => NetworkEventMode::Record,
             NetMode::Replay(_) => NetworkEventMode::Replay,
         };
-        let url = self.redactor().url(target);
-        Some(log.begin(Instant::now(), method, &url, mode))
+        Some(log.begin(Instant::now(), method, target, mode))
     }
 
     /// Answers one request. `server` is set inside a decrypted tunnel.

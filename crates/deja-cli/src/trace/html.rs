@@ -10,7 +10,7 @@ use deja_core::{
     NetworkTimeline, NodeSnippet, RunTraceDocument, StepTraceRecord, StepTraceStatus, node_snippets,
 };
 
-use crate::fs_safe::{is_symlink_or_escapes, open_read_nofollow};
+use crate::fs_safe::{confined_path, open_read_nofollow};
 use crate::page::{compose, fill, script_json};
 
 const DATA_SLOT: &str = "__DEJA_TRACE_DATA__";
@@ -98,11 +98,7 @@ fn load_images_within(
         {
             continue;
         }
-        let path = bundle_dir.join(name);
-        if is_symlink_or_escapes(bundle_dir, &path).unwrap_or(true) {
-            continue;
-        }
-        let source = match embed_png(&path, &mut left) {
+        let source = match embed_png(bundle_dir, Path::new(name), &mut left) {
             EmbeddedPng::Uri(uri) => {
                 images.embedded += 1;
                 uri
@@ -133,10 +129,11 @@ pub(crate) enum EmbeddedPng {
     Unusable,
 }
 
-/// Reads `path` for a page that has room for `left` more bytes, and takes what it needs from `left`.
-/// A file that does not fit is not read. The caller checks where `path` leads.
-pub(crate) fn embed_png(path: &Path, left: &mut usize) -> EmbeddedPng {
-    let Ok(mut file) = open_read_nofollow(path) else {
+/// Reads `path` below `root`, which is canonical, for a page that has room for `left` more bytes, and takes
+/// what it needs from `left`. A file that does not fit is not read.
+pub(crate) fn embed_png(root: &Path, path: &Path, left: &mut usize) -> EmbeddedPng {
+    let opened = confined_path(root, path).and_then(|path| open_read_nofollow(&path));
+    let Ok(mut file) = opened else {
         return EmbeddedPng::Unusable;
     };
     let size = file.metadata().map_or(u64::MAX, |meta| meta.len());
