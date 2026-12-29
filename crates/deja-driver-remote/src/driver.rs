@@ -541,7 +541,11 @@ impl PlatformDriver for RemoteDriver {
         opts: &'a LaunchOptions,
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
-        let options = opts.clone();
+        let mut options = opts.clone();
+        // The executor puts every flow variable here, also passwords. Only iOS can pass them to an app.
+        if self.platform != "ios" {
+            options.env.clear();
+        }
         self.run(Some(app_id), RemoteAction::LaunchApp { options }, cancel)
     }
 
@@ -900,8 +904,19 @@ impl PlatformDriver for RemoteDriver {
             let hierarchy = match response.hierarchy.filter(|_| req.return_hierarchy) {
                 None => None,
                 Some(hierarchy) => {
-                    match self.accept_hierarchy(operation, hierarchy, request.known_hash.is_some())
-                    {
+                    // The message of serde can quote the screen, so it is left out.
+                    let accepted = serde_json::from_value(hierarchy)
+                        .map_err(|_| {
+                            self.transport.broken(
+                                operation,
+                                "the runner sent a hierarchy that does not fit the protocol",
+                            )
+                        })
+                        .and_then(|hierarchy| {
+                            let sent_hash = request.known_hash.is_some();
+                            self.accept_hierarchy(operation, hierarchy, sent_hash)
+                        });
+                    match accepted {
                         Ok(hierarchy) => Some(hierarchy),
                         Err(err) => {
                             hierarchy_error = Some(err.to_string());

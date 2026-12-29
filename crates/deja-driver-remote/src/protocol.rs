@@ -9,6 +9,7 @@ use deja_flow::{
     UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorRequest,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "deja-remote-driver/v1";
 
@@ -321,8 +322,9 @@ pub struct ActResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// A [`WireHierarchy`]. It is decoded on its own, so that a bad one does not hide that the action ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hierarchy: Option<WireHierarchy>,
+    pub hierarchy: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy_error: Option<String>,
     /// Only for `checkAppCrash`: the crash that was found.

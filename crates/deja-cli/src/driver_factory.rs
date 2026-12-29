@@ -2188,7 +2188,6 @@ impl DoctorProbes for RealDoctorProbes {
     }
 }
 
-/// The runtime of an online device, or why Déjà cannot use it.
 /// Whether the runner answers, accepts the token, and speaks our protocol.
 async fn probe_remote(platform: &str, remote: &RemoteConfig) -> DoctorCheck {
     let connected = async {
@@ -2198,10 +2197,17 @@ async fn probe_remote(platform: &str, remote: &RemoteConfig) -> DoctorCheck {
             .await
             .map_err(|err| err.to_string())?;
         let names: Vec<&str> = driver.capabilities().iter().map(|c| c.as_str()).collect();
-        Ok::<_, String>(format!(
+        let mut detail = format!(
             "connected to the remote {platform} runner ({})",
             names.join(", ")
-        ))
+        );
+        // The runner may keep the device for this session until it hears that the session is over.
+        if let Err(err) = driver.shutdown().await {
+            detail.push_str(&format!(
+                "; it did not end the session of this check: {err}"
+            ));
+        }
+        Ok::<_, String>(detail)
     };
     let (status, detail, remediation) = match connected.await {
         Ok(detail) => (DoctorCheckStatus::Ready, detail, None),
@@ -2223,6 +2229,7 @@ async fn probe_remote(platform: &str, remote: &RemoteConfig) -> DoctorCheck {
     }
 }
 
+/// The runtime of an online device, or why Déjà cannot use it.
 async fn probe_android_api_level(
     adb: &Adb,
     serial: &str,

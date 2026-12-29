@@ -49,7 +49,9 @@ What is different with `remote`:
 - Déjà never sends a request twice. After a timeout, an action may still have run.
 - If the client closes the connection, the runner should stop what it is doing for that request.
 - Déjà refuses JSON answers over 16 MiB and screenshots over 32 MiB.
-- Flows can type passwords and pass variables to the app, so the runner receives these. It should not log bodies.
+- Flows can type passwords, so the runner receives these. It should not log bodies.
+- On iOS, `launchApp` also sends every variable of the flow in `env`, as launch variables for the app. On Android and Web, an
+  app cannot receive them, so `env` is always empty.
 
 ## Handshake
 
@@ -115,7 +117,7 @@ Déjà always sends the first two.
 ```
 
 - `nodes` is always needed, also if it is empty, except with `"unchanged": true`. Without it, the answer is an error. The
-  same is true for `/waitForSelector`. In `/act`, it only counts as a `hierarchyError`, because the action has run.
+  same is true for `/waitForSelector`. In `/act`, a bad hierarchy only counts as a `hierarchyError`, because the action has run.
 - `frame` and taps use the same units.
 - `truncated: true` means that elements are missing. Such a screen never proves that something is gone.
 - `hierarchyHash` is optional. If its value equals `knownHash`, the answer can be `"unchanged": true` without `nodes`.
@@ -156,7 +158,7 @@ Only `action` is always there. `appId` is missing for `clearKeychain`, `addMedia
 | `openLink` | `url`, `autoVerify?`, `browser?` |
 | `addMedia` | `files: [{ name, contentBase64 }]`, up to 32 MiB together. `name` has no directory |
 | `checkAppCrash` | `sinceEpochMs`, `clientEpochMs` |
-| `shutdown` | none. The session ends, and the runner can free the device |
+| `shutdown` | none. The session ends, and the runner can free the device. `deja doctor` sends it too, after its check |
 
 The answer:
 

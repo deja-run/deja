@@ -816,3 +816,52 @@ async fn a_failed_shutdown_is_reported() {
     assert!(matches!(err, DriverError::Transport { .. }), "{err:?}");
     assert!(err.to_string().contains("action failed"), "{err}");
 }
+
+#[tokio::test]
+async fn only_ios_apps_get_the_flow_variables() {
+    const PASSWORD: &str = "hunter2-password";
+    let options = LaunchOptions {
+        env: [("PASSWORD".to_string(), PASSWORD.to_string())].into(),
+        ..LaunchOptions::default()
+    };
+    for (platform, app_id, expected) in [
+        ("web", "http://127.0.0.1:4174/", json!({})),
+        ("android", APP_ID, json!({})),
+        ("ios", APP_ID, json!({ "PASSWORD": PASSWORD })),
+    ] {
+        let runner = MockRunner::start(shop_on(platform, &CAPABILITIES)).await;
+        RemoteDriver::new(RemoteDriverConfig::new(&runner.url, platform))
+            .unwrap()
+            .launch_app(app_id, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        let request = runner.requests().pop().unwrap();
+        assert_eq!(request.name(), "launchApp");
+        assert_eq!(
+            request.body["action"]["options"]["env"], expected,
+            "{platform}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_screen_does_not_hide_that_the_action_ran() {
+    for screen in [
+        json!({ "nodes": [{ "frame": { "x": "bad" } }] }),
+        json!("no object"),
+    ] {
+        let runner =
+            runner(move |_| Response::json(200, &json!({ "ok": true, "hierarchy": screen }))).await;
+        let driver = driver(&runner);
+        let cancel = CancellationToken::new();
+        let outcome = driver.act_and_observe(&tap(true), &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy.is_none());
+        let error = outcome.hierarchy_error.unwrap();
+        assert!(error.contains("does not fit the protocol"), "{error}");
+        assert!(!error.contains("bad"), "{error}");
+        // Nobody asked for this screen, so it does not matter.
+        let outcome = driver.act_and_observe(&tap(false), &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy_error.is_none());
+        assert_eq!(runner.names().iter().filter(|n| *n == "tap").count(), 2);
+    }
+}
