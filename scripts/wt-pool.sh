@@ -109,6 +109,7 @@ unsaved_work() {
 }
 
 # Drops all unsaved work, for release --force. Never moves a branch, and keeps target/.
+# A single -f for clean, so that git leaves other repositories inside the slot alone.
 discard_work() {
   local slot="$1"
   git -C "$slot" rebase --quit >/dev/null 2>&1 || true
@@ -116,7 +117,7 @@ discard_work() {
   # Detach first: a reset would otherwise act on the branch that is checked out.
   git -C "$slot" checkout --quiet --force --detach HEAD >&2
   git -C "$slot" reset --quiet --hard HEAD >&2
-  git -C "$slot" clean -ffdq --exclude=/target >&2
+  git -C "$slot" clean -fdq --exclude=/target >&2
 }
 
 # Numbers of all slots that have a worktree or a lock, in order.
@@ -132,14 +133,25 @@ slot_numbers() {
   done | sort -nu
 }
 
-is_running() { [[ "$1" =~ ^[1-9][0-9]*$ ]] && ps -p "$1" >/dev/null 2>&1; }
+# Whether the process may still run. Not with ps, which a sandbox can block. Only "no such process" is a
+# no: any other error, such as a missing permission to signal it, means that there is a process.
+is_running() {
+  local error
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+  if error="$(LC_ALL=C; export LC_ALL; kill -0 "$1" 2>&1)"; then return 0; fi
+  [[ "$error" != *[Nn]"o such process"* ]]
+}
 
 # The shell that called this script. In $(...) the parent is a copy of that shell, which ends at once.
 # A copy has the same command line as its own parent, so go up while they are equal.
 calling_shell() {
-  local pid="$PPID" up
-  while up="$(ps -o ppid= -p "$pid" | tr -d ' ')" && [[ "$up" =~ ^[0-9]+$ ]] && ((up > 1)); do
-    [[ "$(ps -ww -o args= -p "$pid")" == "$(ps -ww -o args= -p "$up")" ]] || break
+  local pid="$PPID" up args
+  if ! ps -o ppid= -p "$pid" >/dev/null 2>&1; then
+    say "ps does not work here, so the owner may be wrong (use --owner-pid)"
+  fi
+  while up="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" && [[ "$up" =~ ^[0-9]+$ ]] && ((up > 1)); do
+    args="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || break
+    [[ -n "$args" && "$args" == "$(ps -ww -o args= -p "$up" 2>/dev/null)" ]] || break
     pid="$up"
   done
   echo "$pid"
@@ -269,6 +281,8 @@ cmd_release() {
     if [[ -n "$reason" ]]; then
       ((force)) || die "$target has $reason (use --force to drop them)"
       discard_work "$slot"
+      reason="$(unsaved_work "$slot")"
+      if [[ -n "$reason" ]]; then say "$target still has $reason, so acquire will skip it"; fi
     fi
   fi
   free_slot "$i"
@@ -320,6 +334,22 @@ lease_in_use() {
   fi
 }
 
+# Deletes a slot that has no unsaved work, with its target/. Fails, and says why, if it has to stay.
+delete_slot() {
+  local slot="$1" name nested
+  name="$(basename "$slot")"
+  if [[ -d "$slot/target" && ! -L "$slot/target" ]]; then
+    nested="$(find "$slot/target" -name .git -print -quit)" \
+      || { say "keeping $name: cannot read all of target/"; return 1; }
+    if [[ -n "$nested" ]]; then say "keeping $name: target/ has a git repository in it"; return 1; fi
+    # Git refuses to remove a worktree with untracked files, and target/ is one if no rule ignores it.
+    if [[ "$(git -C "$slot" status --porcelain --untracked-files=normal -- target)" == "?? target/" ]]; then
+      rm -rf "$slot/target"
+    fi
+  fi
+  git -C "$MAIN_REPO_ROOT" worktree remove "$slot" >&2 || { say "keeping $name: git cannot remove it"; return 1; }
+}
+
 # Runs under the slot lock. "seen" is the lease from before the wait for that lock.
 prune_slot() {
   local i="$1" hours="$2" all="$3" seen="$4" slot lock reason
@@ -338,8 +368,7 @@ prune_slot() {
   if ((all)) && [[ -e "$slot" ]]; then
     reason="$(unsaved_work "$slot" free)"
     if [[ -n "$reason" ]]; then say "keeping pool-$i: it has $reason"; return; fi
-    git -C "$MAIN_REPO_ROOT" worktree remove "$slot" >&2 || { say "keeping pool-$i"; return; }
-    say "deleted pool-$i"
+    if delete_slot "$slot"; then say "deleted pool-$i"; fi
   fi
 }
 
@@ -368,7 +397,7 @@ self_test() {
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
-  local clone="$TEST_DIR/repo" pool="$TEST_DIR/deja-wt" first second third a b head log
+  local clone="$TEST_DIR/repo" pool="$TEST_DIR/deja-wt" first second third a b i head log
   local tool="$clone/scripts/wt-pool.sh"
   check() { local what="$1"; shift; "$@" || die "self-test failed: $what"; }
   refuses() { ! "$@" >/dev/null 2>&1; }
@@ -461,7 +490,7 @@ $pool/pool-3" ]
   lock_slot 2
   DEJA_WT_STALE_HOURS=0 "$tool" prune 2>"$log" 9>&- &
   b=$!
-  for ((a = 0; a < 100; a++)); do
+  for ((i = 0; i < 100; i++)); do
     if grep -q "waiting for pool-2" "$log"; then break; fi
     sleep 0.1
   done
@@ -508,6 +537,47 @@ precious" ]
   check "acquire skips commits that are only local" refuses "$tool" acquire task/ten --slots 2 --no-fetch
   check "the branch with them stays checked out" \
     [ "$(git -C "$pool/pool-2" symbolic-ref --short HEAD)" = own/two ]
+
+  export DEJA_WT_POOL_DIR="$TEST_DIR/pool3"
+  pool="$DEJA_WT_POOL_DIR"
+  first="$("$tool" acquire task/nested --no-fetch)"
+  git init --quiet "$first/nested"
+  echo kept >"$first/nested/file"
+  git -C "$first/nested" add file
+  git -C "$first/nested" commit --quiet -m nested
+  echo dropped >"$first/untracked"
+  "$tool" release pool-1 --force 2>/dev/null
+  check "release --force drops untracked files" [ ! -e "$first/untracked" ]
+  check "release --force keeps a nested repository" [ "$(git -C "$first/nested" show HEAD:file)" = kept ]
+  check "release --force keeps the files of a nested repository" [ "$(cat "$first/nested/file")" = kept ]
+  rm -rf "$first/nested"
+
+  # A sandbox can block ps.
+  mkdir "$TEST_DIR/bin"
+  printf '#!/bin/sh\necho "ps: Operation not permitted" >&2\nexit 1\n' >"$TEST_DIR/bin/ps"
+  chmod +x "$TEST_DIR/bin/ps"
+  check "acquire works without ps" \
+    env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps --no-fetch --owner-pid "$$" >/dev/null
+  check "acquire records the given owner" grep -qx "pid=$$" "$pool/.pool-1.lock/meta"
+  env PATH="$TEST_DIR/bin:$PATH" DEJA_WT_STALE_HOURS=0 "$tool" prune 2>/dev/null
+  check "prune without ps keeps the lease of a running owner" [ -d "$pool/.pool-1.lock" ]
+  check "acquire without ps needs no --owner-pid" \
+    env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-2 --no-fetch >/dev/null 2>&1
+  check "acquire without ps refuses an owner that is gone" refuses \
+    env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-3 --no-fetch --owner-pid "$a"
+  check "a process of another user counts as running" is_running 1
+  "$tool" release pool-1 2>/dev/null
+  "$tool" release pool-2 2>/dev/null
+
+  # No .gitignore in this repository has target/.
+  mkdir "$pool/pool-1/target" "$pool/pool-2/target"
+  echo cache >"$pool/pool-1/target/cache"
+  git init --quiet "$pool/pool-2/target/nested"
+  "$tool" prune --all 2>/dev/null
+  check "prune --all deletes a slot whose target/ is not ignored" [ ! -e "$pool/pool-1" ]
+  check "prune --all unregisters the slot" refuses grep -q "$pool/pool-1\$" \
+    <(git -C "$clone" worktree list --porcelain)
+  check "prune --all keeps a repository in target/" [ -d "$pool/pool-2/target/nested/.git" ]
   echo "wt-pool: self-test passed"
 }
 
