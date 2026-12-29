@@ -10,11 +10,12 @@
 
 - [ ] I read [CONTRIBUTING.md](https://github.com/deja-run/deja/blob/main/CONTRIBUTING.md), and this change does one thing
 - [ ] Tests cover the behavior change
-- [ ] Docs and `CHANGELOG.md` are up to date
+- [ ] Docs are up to date, and `CHANGELOG.d/<slug>.md` describes the change (`CHANGELOG.md` is not edited)
 - [ ] No secrets, personal data or local home paths
 - [ ] These pass locally:
 
 ```sh
+scripts/changelog-assemble.sh --check
 cargo fmt --all -- --check
 cargo fetch --locked
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings

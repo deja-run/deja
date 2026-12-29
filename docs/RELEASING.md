@@ -28,7 +28,9 @@ without these scripts leaves out `install.sh` and `deja.rb`, and posts only the 
 
 ## Cut a release (only when Sean asks)
 
-1. Set `[workspace.package].version` in root `Cargo.toml`. In `CHANGELOG.md`, move the
+1. Set `[workspace.package].version` in root `Cargo.toml`. Run `scripts/changelog-assemble.sh --apply`,
+   which merges the [changelog fragments](../CHANGELOG.d/README.md) into `[Unreleased]` in
+   `CHANGELOG.md` and deletes them (`--preview` only prints the result). Then move the
    `[Unreleased]` entries to a `## [<version>] - <date>` section and update the links at the end of
    the file. Merge both to `main` through a pull request. Preview the release notes with
    `scripts/release-notes.sh <version> <commit>`.
@@ -67,10 +69,11 @@ Chromium. It checks:
 - a warm `run` with `outcome=passed cache=hit model_calls=0` in `deja-summary v=1`
 - `list`, `inspect`, `gate` on the exact build, and `gate` refusing after the build changes
 
-The [Release smoke workflow](../.github/workflows/release-smoke.yml) runs the same test on pull
-requests and `main` pushes that touch the release path, so the gate is proven before any tag exists. Ordinary code
-pull requests test `darwin-arm64` and `linux-x64`. Pushes to `main`, manual runs, and pull requests that change
-dependencies, drivers, packaging or the release files test all four targets.
+The [Release smoke workflow](../.github/workflows/release-smoke.yml) runs the same test on all four
+targets, so the gate is proven before any tag exists. It runs on pushes to `main` that touch code or the release path, on
+manual dispatch, and on pull requests that change dependencies, drivers, packaging or the release files. Routine Rust
+pull requests run only `Rust checks` (Ubuntu, macOS and live Web E2E), so look at the run on `main` before you tag.
+[`CI.md`](CI.md) has the exact paths.
 
 ## Windows
 

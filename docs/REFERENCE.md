@@ -2411,6 +2411,7 @@ Déjà was formerly called WalkCache.
 ## Development
 
 ```sh
+scripts/changelog-assemble.sh --check
 cargo fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --offline --workspace --all-features
@@ -2447,11 +2448,25 @@ the head of the pull request is no longer the reviewed commit:
 ```sh
 scripts/cross-review.sh --pr 123                                  # review only; prints where the file is
 scripts/cross-review.sh --pr 123 --post --receipt-dir . --fallback-claude
+scripts/cross-review.sh --pr 123 --commit <sha>                   # only the changes of one commit, not with --base
 ```
 
 `--receipt-dir` needs `--post`, and records the reviewed SHA in `build/cross-review-pr-<N>.sha` once the review is
-posted. `--fallback-claude` uses `claude-worker`
-only if Codex is unavailable. After you change either script, run it with `--self-test`.
+posted. With `--commit`, it also needs that commit to be the head of the pull request. `--fallback-claude` uses `claude-worker`
+only if Codex is unavailable. Codex runs without `RUSTC_WRAPPER`, because `sccache` fails in its read-only sandbox.
+
+#### Changelog fragments
+
+Pull requests add a file to [`CHANGELOG.d/`](../CHANGELOG.d/README.md) instead of editing `CHANGELOG.md`, so that parallel
+ones do not conflict. [`scripts/changelog-assemble.sh`](../scripts/changelog-assemble.sh) checks and merges them:
+
+```sh
+scripts/changelog-assemble.sh --check          # validates the fragments; CI runs this too
+scripts/changelog-assemble.sh --preview        # prints the merged changelog
+scripts/changelog-assemble.sh --apply          # for a release: updates CHANGELOG.md and deletes the fragments
+```
+
+After you change one of these three scripts, run it with `--self-test`.
 
 The legacy TypeScript/Bun packages and optional read-only Vite viewer were retired in `DEJA-75`.
 
