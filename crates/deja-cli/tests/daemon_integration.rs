@@ -797,6 +797,7 @@ fn sample_ctx(platform: &str, device: &str, app_id: &str) -> DriverContext {
         env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     }
 }
 
@@ -2149,6 +2150,7 @@ async fn regression_r1_f1_mcp_releases_daemon_lease_after_tool_call_while_stayin
                 env: ctx.env.clone(),
                 staged_build: None,
                 resolved_runtime: ctx.resolved_runtime.clone(),
+                remote: None,
             }
         }
     }

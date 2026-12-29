@@ -47,13 +47,14 @@ use crate::output::OutputSink;
 pub use crate::commands::guide::EMBEDDED_AGENT_GUIDE_MD;
 
 /// Linked workspace crates verifying `deja-cli` stays the sole composition root.
-pub const LINKED_WORKSPACE_CRATES: [&str; 8] = [
+pub const LINKED_WORKSPACE_CRATES: [&str; 9] = [
     deja_core::CRATE_NAME,
     deja_store::CRATE_NAME,
     deja_flow::CRATE_NAME,
     deja_driver_ios::CRATE_NAME,
     deja_driver_android::CRATE_NAME,
     deja_driver_web::CRATE_NAME,
+    deja_driver_remote::CRATE_NAME,
     deja_explore::CRATE_NAME,
     deja_mcp::CRATE_NAME,
 ];

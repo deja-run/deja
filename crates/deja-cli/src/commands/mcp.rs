@@ -14,7 +14,7 @@ use crate::CliDeps;
 use crate::cli::McpArgs;
 use crate::commands::exec_common::without_net_proxy;
 use crate::commands::mcp_runner::CliCommandRunner;
-use crate::config::{CommandCapability, LoadConfigOptions, load_config};
+use crate::config::{CommandCapability, LoadConfigOptions, RemoteConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactory, DriverFactoryError};
 use crate::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use crate::output::RedactionContext;
@@ -25,6 +25,7 @@ use crate::script_http::ReqwestScriptHttpClient;
 struct CliMcpDriverFactory {
     inner: Arc<dyn DriverFactory>,
     deja_home: Option<PathBuf>,
+    remote: Option<RemoteConfig>,
     server_cancel: CancellationToken,
 }
 
@@ -48,7 +49,9 @@ impl CliMcpDriverFactory {
             env: without_net_proxy(ctx.env.clone()),
             staged_build: None,
             resolved_runtime: ctx.resolved_runtime.clone(),
+            remote: None,
         }
+        .with_remote(self.remote.as_ref())
     }
 }
 
@@ -223,6 +226,7 @@ where
     let factory: Arc<dyn McpDriverFactory> = Arc::new(CliMcpDriverFactory {
         inner: Arc::clone(&deps.driver_factory),
         deja_home,
+        remote: config.remote.clone(),
         server_cancel: deps.cancel.clone(),
     });
 

@@ -6,7 +6,7 @@ it keeps. For commands, options and file formats, see the [reference](REFERENCE.
 
 ## Crates
 
-The workspace has nine crates. An arrow means "depends on":
+The workspace has ten crates. An arrow means "depends on":
 
 ```text
 deja-cli -----------------------> every other crate
@@ -16,6 +16,7 @@ deja-mcp ---> deja-explore --+--> deja-store --+
 deja-driver-ios -----+       +--> deja-flow ---+
 deja-driver-android -+----------> deja-flow
 deja-driver-web -----+
+deja-driver-remote --+
 ```
 
 | Crate | Responsibility | May depend on |
@@ -26,6 +27,7 @@ deja-driver-web -----+
 | `deja-driver-ios` | `xcrun simctl`, the embedded Swift `DejaXCTestRunner`, `.ips` crash reports | `deja-core`, `deja-flow` |
 | `deja-driver-android` | `adb` and an embedded UiAutomator agent (preview) | `deja-core`, `deja-flow` |
 | `deja-driver-web` | Chromium over one Chrome DevTools Protocol WebSocket | `deja-core`, `deja-flow` |
+| `deja-driver-remote` | A device on another machine, over the [remote driver protocol](REMOTE_DRIVER.md) | `deja-core`, `deja-flow` |
 | `deja-explore` | Recording and exploring the UI graph, self-heal, failure diagnosis, receipt checks, optional model access | `deja-core`, `deja-store`, `deja-flow` |
 | `deja-mcp` | MCP server over stdio | `deja-core`, `deja-store`, `deja-flow`, `deja-explore` |
 | `deja-cli` | Commands, configuration, reports, the warm daemon, and the wiring of concrete drivers | all |
@@ -76,6 +78,10 @@ command that needs a missing one fails instead of being skipped.
 `deja daemon` keeps drivers warm between commands. It listens on a Unix socket that only the current user can open. One
 client at a time holds a device, and a driver that was interrupted is thrown away. `--no-daemon` runs the driver in the
 CLI process.
+
+With `remote` in the config, the device belongs to a runner on another machine. `RemoteDriver` speaks the versioned HTTP
+protocol in [Remote driver protocol](REMOTE_DRIVER.md). It is another `PlatformDriver`, so flows, memory and the gate work as with a local
+device. The daemon is not used, and nothing is built or installed from here.
 
 ## Identity and lookup
 

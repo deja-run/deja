@@ -9,6 +9,7 @@ use std::sync::Arc;
 use deja_core::{FlowClosure, StaleBuildPolicy, normalize_goal, validate_forbidden_values};
 use deja_driver_android::validate_serial;
 use deja_driver_ios::{IosDriverError, validate_udid};
+use deja_driver_remote::{DEFAULT_REQUEST_TIMEOUT, RedactedToken, validate_remote_url};
 use deja_driver_web::{ScreenSize, WebViewport, validate_http_url};
 use deja_store::{check_flows_dir, check_manifest_path};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,22 @@ pub struct McpConfig {
     pub explore: bool,
 }
 
+/// The device name of a remote runner, unless the project gives it another one.
+pub const REMOTE_DEVICE: &str = "remote";
+
+/// The `remote` section: the device is on another machine, behind `docs/REMOTE_DRIVER.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    pub url: String,
+    pub bearer_token_env: Option<String>,
+    /// `None` also if the variable is not set and the command does not drive a device.
+    pub bearer_token: Option<RedactedToken>,
+    pub timeout_ms: u64,
+    pub allow_insecure_http: bool,
+    /// The `allowRemoteUrl` of the project, which is not a field of `remote`.
+    pub allow_remote_url: bool,
+}
+
 /// Loaded, validated Déjà configuration.
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
@@ -156,6 +173,8 @@ pub struct LoadedConfig {
     pub allow_remote_url: bool,
     /// Optional semantic lookup settings.
     pub semantic: Option<SemanticConfig>,
+    /// The device runner to use instead of this machine.
+    pub remote: Option<RemoteConfig>,
     /// Optional MCP settings.
     pub mcp: Option<McpConfig>,
     /// `budgets` and `defaultMaxRegressionPct`. They fail nothing until a command is told to use them.
@@ -699,6 +718,14 @@ pub fn parse_config(
         }
     }
 
+    let remote = parse_remote(obj.get("remote"), allow_remote_url, opts)?;
+    // Hides the token in everything that a command prints or saves.
+    if let Some(token) = remote.as_ref().and_then(|r| r.bearer_token.as_ref())
+        && seen_forbidden.insert(token.expose().to_string())
+    {
+        forbidden_values.push(token.expose().to_string());
+    }
+
     validate_forbidden_values(&forbidden_values).map_err(|err| ConfigError(err.to_string()))?;
 
     // `junit`
@@ -801,12 +828,13 @@ pub fn parse_config(
             ));
         }
     };
-    let device = resolve_device(opts.device_override, opts.env, config_device.as_deref())?;
+    let device = resolve_device(opts.device_override, opts.env, config_device.as_deref())?
+        .or_else(|| remote.as_ref().map(|_| REMOTE_DEVICE.to_string()));
 
     // Only `deja test` stores nothing that is bound to a build, so only it can go without one.
     let installed_app = installed_app_flag
         || (matches!(opts.capability, CommandCapability::Test { .. })
-            && platform == "ios"
+            && (platform == "ios" || remote.is_some())
             && build_path.is_none());
     let build_path = if installed_app { None } else { build_path };
 
@@ -815,6 +843,7 @@ pub fn parse_config(
         CommandCapability::Standalone | CommandCapability::Doctor | CommandCapability::Static => {
             // NEVER require `buildPath` on disk or `device`!
             if opts.capability == CommandCapability::Doctor
+                && remote.is_none()
                 && platform == "ios"
                 && let Some(ref udid) = device
             {
@@ -829,6 +858,7 @@ pub fn parse_config(
                 }
             }
             if opts.capability == CommandCapability::Doctor
+                && remote.is_none()
                 && platform == "android"
                 && let Some(ref serial) = device
             {
@@ -837,6 +867,7 @@ pub fn parse_config(
                 })?;
             }
             if opts.capability == CommandCapability::Doctor
+                && remote.is_none()
                 && platform == "web"
                 && let Some(ref dev) = device
                 && dev != "chromium"
@@ -877,7 +908,9 @@ pub fn parse_config(
                         .to_string(),
                 ));
             };
-            if platform == "ios" {
+            if remote.is_some() {
+                // The runner has the device, so its name does not have to be one of this machine.
+            } else if platform == "ios" {
                 let _ = validate_udid(dev).map_err(|err| {
                     ConfigError(match err {
                         IosDriverError::PhysicalDevice(message) => message,
@@ -939,6 +972,7 @@ pub fn parse_config(
         screen_size,
         allow_remote_url,
         semantic,
+        remote,
         mcp,
         budgets,
         quarantine,
@@ -1000,6 +1034,96 @@ pub(crate) fn is_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
             || trimmed.eq_ignore_ascii_case("true")
             || trimmed.eq_ignore_ascii_case("yes")
     })
+}
+
+/// Checks the `remote` section. No error repeats a value from it, since a secret may be in the wrong
+/// place.
+fn parse_remote(
+    raw: Option<&Value>,
+    allow_remote_url: bool,
+    opts: &LoadConfigOptions<'_>,
+) -> Result<Option<RemoteConfig>, ConfigError> {
+    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
+        return Ok(None);
+    };
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ConfigError("`remote` must be a JSON object".to_string()))?;
+    for key in obj.keys() {
+        match key.as_str() {
+            "url" | "bearerTokenEnv" | "timeoutMs" | "allowInsecureHttp" => {}
+            "bearerToken" | "token" | "authorization" => {
+                return Err(ConfigError(format!(
+                    "`remote.{key}` is refused, because a secret must not be in deja.config.json: put the token in an environment variable, name it in `remote.bearerTokenEnv`, and replace a token that was already committed"
+                )));
+            }
+            _ => {
+                return Err(ConfigError(
+                    "`remote` has an unknown field (known: url, bearerTokenEnv, timeoutMs, allowInsecureHttp)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let allow_insecure_http = match obj.get("allowInsecureHttp") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(allow)) => *allow,
+        Some(_) => {
+            return Err(ConfigError(
+                "`remote.allowInsecureHttp` must be a boolean".to_string(),
+            ));
+        }
+    };
+    let url = req_non_empty_string(obj, "url")
+        .map_err(|_| ConfigError("`remote.url` must be a non-empty string".to_string()))?;
+    let url = validate_remote_url(&url, allow_insecure_http)
+        .map_err(|err| ConfigError(format!("invalid `remote.url`: {err}")))?
+        .to_string();
+    let timeout_ms = match obj.get("timeoutMs") {
+        None | Some(Value::Null) => DEFAULT_REQUEST_TIMEOUT.as_millis() as u64,
+        Some(value) => parse_positive_u64(value, "remote.timeoutMs")?,
+    };
+    let is_name = |name: &String| {
+        !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let bearer_token_env = opt_non_empty_string(obj, "bearerTokenEnv")
+        .ok()
+        .filter(|name| name.as_ref().is_none_or(is_name))
+        .ok_or_else(|| {
+            ConfigError(
+                "`remote.bearerTokenEnv` must be the name of an environment variable, not the token itself"
+                    .to_string(),
+            )
+        })?;
+    let mut bearer_token = None;
+    if let Some(name) = &bearer_token_env {
+        match opts.env.get(name).map(|token| token.trim()) {
+            Some(token) if !token.is_empty() => {
+                bearer_token = Some(RedactedToken::new(token).map_err(|err| {
+                    ConfigError(format!("the value of {name} cannot be used: {err}"))
+                })?);
+            }
+            _ if matches!(
+                opts.capability,
+                CommandCapability::Execute | CommandCapability::Test { .. }
+            ) =>
+            {
+                return Err(ConfigError(format!(
+                    "the environment variable {name}, which `remote.bearerTokenEnv` names, is not set"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(RemoteConfig {
+        url,
+        bearer_token_env,
+        bearer_token,
+        timeout_ms,
+        allow_insecure_http,
+        allow_remote_url,
+    }))
 }
 
 /// Resolve device with strict precedence `--device` > `DEJA_DEVICE` > `config.device` (`DEJA-48`).
@@ -1628,6 +1752,102 @@ mod tests {
         .expect_err("maestro.executable must fail closed");
         assert!(err.to_string().contains("no longer supported"));
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn remote_config_takes_its_token_only_from_the_environment() {
+        const TOKEN: &str = "remote-token-123";
+        let ws = temp_ws("remote");
+        let cfg = ws.join("deja.config.json");
+        let load = |remote: &str, env: &[(&str, &str)], capability| {
+            fs::write(
+                &cfg,
+                format!(r#"{{"platform":"ios","appId":"dev.deja.app","remote":{remote}}}"#),
+            )
+            .unwrap();
+            let env = env
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            load_config(&LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: Some(&cfg),
+                capability,
+                device_override: None,
+                build_override: None,
+                env: &env,
+            })
+        };
+        let test = CommandCapability::Test {
+            installed_app: false,
+        };
+        let full = r#"{"url":"https://runner.example.com","bearerTokenEnv":"DEJA_REMOTE_TOKEN","timeoutMs":5000}"#;
+        let config = load(full, &[("DEJA_REMOTE_TOKEN", TOKEN)], test).unwrap();
+        // Neither a simulator nor a build of this machine is needed.
+        assert_eq!(config.device.as_deref(), Some(REMOTE_DEVICE));
+        assert!(config.installed_app);
+        let remote = config.remote.as_ref().unwrap();
+        assert_eq!(remote.bearer_token.as_ref().unwrap().expose(), TOKEN);
+        assert_eq!(remote.timeout_ms, 5_000);
+        assert!(!format!("{remote:?}").contains(TOKEN));
+        // So that reports hide it as well.
+        assert_eq!(config.forbidden_values, [TOKEN]);
+
+        // Commands without a device, such as `deja gate`, work without the token.
+        let config = load(full, &[], CommandCapability::Static).unwrap();
+        assert_eq!(config.remote.unwrap().bearer_token, None);
+        let err = load(full, &[], test).unwrap_err().to_string();
+        assert!(err.contains("DEJA_REMOTE_TOKEN"), "{err}");
+
+        for (remote, expected) in [
+            (r#""https://runner.example.com""#, "must be a JSON object"),
+            (r#"{}"#, "`remote.url`"),
+            (
+                r#"{"url":"https://r.example","bearerToken":"remote-token-123"}"#,
+                "a secret must not be in deja.config.json",
+            ),
+            (
+                r#"{"url":"https://r.example","bearerTokenEnv":"remote-token-123"}"#,
+                "not the token itself",
+            ),
+            (
+                r#"{"url":"https://r.example","remote-token-123":true}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"url":"https://me:remote-token-123@r.example"}"#,
+                "user name, password",
+            ),
+            (r#"{"url":"http://runner.example.com"}"#, "plain http://"),
+            (r#"{"url":"ws://runner.example.com"}"#, "https://"),
+            (r#"{"url":"https://r.example","timeoutMs":0}"#, "timeoutMs"),
+        ] {
+            let err = load(remote, &[], CommandCapability::Static)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{remote}: {err}");
+            assert!(!err.contains(TOKEN), "{err}");
+        }
+        for remote in [
+            r#"{"url":"http://127.0.0.1:9000"}"#,
+            r#"{"url":"http://localhost:9000"}"#,
+            r#"{"url":"http://runner.example.com","allowInsecureHttp":true}"#,
+        ] {
+            assert!(load(remote, &[], test).is_ok(), "{remote}");
+        }
+
+        // Without `remote`, a device is still required.
+        assert_eq!(
+            load("null", &[], CommandCapability::Static).unwrap().remote,
+            None
+        );
+        assert!(
+            load("null", &[], test)
+                .unwrap_err()
+                .to_string()
+                .contains("target device")
+        );
         let _ = fs::remove_dir_all(&ws);
     }
 

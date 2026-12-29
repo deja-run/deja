@@ -6,6 +6,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `remote` in `deja.config.json` drives a device on another machine, over the versioned HTTP protocol in [`docs/REMOTE_DRIVER.md`](docs/REMOTE_DRIVER.md). The bearer token comes only from an environment variable, and plain `http://` works only on this machine unless you allow it. Déjà has the client side only. Without `remote`, nothing changes. (DEJA-87)
 - `deja test --smart-retry` retries a failed flow only if it has passed before. A flow that never passed fails at once, and the report says why it was not retried.
 - `deja test --order fastest-first`, `flaky-first` or `failed-first` starts flows by their recorded runs. `--shard` still splits the suite the same way on every machine.
 - `deja test --quarantine <file>`, or `quarantine` in the config, names flows whose failures do not fail the suite. They still run and are labelled in every report, which also says when a flow has passed 5 times in a row, with all of its rows, and can leave.

@@ -1872,7 +1872,8 @@ impl DriverFactory for DaemonDriverFactory {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
             }
-            if is_no_daemon_env(&ctx.env) {
+            // A remote runner keeps its own device warm, and its token must not reach the daemon.
+            if ctx.remote.is_some() || is_no_daemon_env(&ctx.env) {
                 return self.inner.create(ctx, cancel).await;
             }
             // Validate locally BEFORE connecting/spawning so invalid configs fail closed exit 2

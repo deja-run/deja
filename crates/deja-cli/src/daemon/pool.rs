@@ -1166,6 +1166,7 @@ mod tests {
             env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         }
     }
 
