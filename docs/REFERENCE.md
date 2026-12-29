@@ -2292,6 +2292,36 @@ cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-ch
 clean-checkout commands and artifact scans, and why real device runs remain separately
 evidenced local integration gates. CI makes no device, model, or iOS simulator claim.
 
+#### Warm worktrees and cross-review
+
+[`scripts/wt-pool.sh`](../scripts/wt-pool.sh) lends out sibling worktrees (`pool-1` to `pool-4`, in `deja-wt/`
+next to the primary checkout or in `DEJA_WT_POOL_DIR`). Each slot keeps its `target/`, so builds stay incremental:
+
+```sh
+cd "$(scripts/wt-pool.sh acquire my-branch)"   # new branch from a fetched origin/main (or --base <ref>)
+scripts/wt-pool.sh status
+scripts/wt-pool.sh release pool-1              # refuses unsaved work without --force; keeps target/
+scripts/wt-pool.sh prune                       # frees stale leases; --all also deletes free slots
+```
+
+`acquire` skips slots with unsaved work and worktrees that the script did not make. A lease is stale when its owner
+process is gone, it is older than 24 hours (`DEJA_WT_STALE_HOURS`), and the worktree is clean. The owner is the
+calling shell. If that shell ends before the task, as it does for most agents, pass `--owner-pid <PID>` or set
+`DEJA_WT_OWNER_PID` to a process that lives as long as the task.
+
+[`scripts/cross-review.sh`](../scripts/cross-review.sh) runs `codex review` on the pushed head of a pull request in
+a detached checkout, and replaces local paths in the result. It refuses to post if a secret pattern, a URL with a password or a home path is left, or if
+the head of the pull request is no longer the reviewed commit:
+
+```sh
+scripts/cross-review.sh --pr 123                                  # review only; prints where the file is
+scripts/cross-review.sh --pr 123 --post --receipt-dir . --fallback-claude
+```
+
+`--receipt-dir` needs `--post`, and records the reviewed SHA in `build/cross-review-pr-<N>.sha` once the review is
+posted. `--fallback-claude` uses `claude-worker`
+only if Codex is unavailable. After you change either script, run it with `--self-test`.
+
 The legacy TypeScript/Bun packages and optional read-only Vite viewer were retired in `DEJA-75`.
 
 ## Repository guide and evidence workflow

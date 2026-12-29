@@ -68,7 +68,9 @@ Chromium. It checks:
 - `list`, `inspect`, `gate` on the exact build, and `gate` refusing after the build changes
 
 The [Release smoke workflow](../.github/workflows/release-smoke.yml) runs the same test on pull
-requests that touch the release path, so the gate is proven before any tag exists.
+requests and `main` pushes that touch the release path, so the gate is proven before any tag exists. Ordinary code
+pull requests test `darwin-arm64` and `linux-x64`. Pushes to `main`, manual runs, and pull requests that change
+dependencies, drivers, packaging or the release files test all four targets.
 
 ## Windows
 
