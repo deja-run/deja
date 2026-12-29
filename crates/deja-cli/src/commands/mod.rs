@@ -27,6 +27,7 @@ pub mod migrate;
 pub mod net;
 pub(crate) mod quarantine;
 pub mod remember;
+pub mod report;
 pub mod run;
 pub mod run_batch;
 pub mod runner;

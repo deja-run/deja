@@ -389,6 +389,15 @@ impl RedactionContext {
         Self::new(workspace_root, home_dir, &hidden, env_vars)
     }
 
+    /// Hides what either of the two contexts hides, also where their values overlap.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        Self {
+            redactor: self.redactor.union(&other.redactor),
+            provider: self.provider.union(&other.provider),
+        }
+    }
+
     /// Redact an arbitrary text string through both configured and provider-key redactors.
     #[must_use]
     pub fn redact_str(&self, text: &str) -> String {

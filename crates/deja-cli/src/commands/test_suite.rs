@@ -32,6 +32,7 @@ use crate::commands::exec_common::{
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::net::{self, NetRequest};
 use crate::commands::quarantine::{quarantine_key, read_quarantine};
+use crate::commands::report::{is_html, render_error, write_page};
 use crate::commands::run_batch::{SuiteBatch, SuiteBatchFlow, SuiteHeal, run_suite};
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::exit_codes::EXIT_USAGE_OR_CONFIG;
@@ -54,14 +55,16 @@ struct Outputs {
     junit: Option<PathBuf>,
     report: Option<PathBuf>,
     markdown: Option<PathBuf>,
+    html: Option<PathBuf>,
 }
 
 impl Outputs {
-    fn labelled(&self) -> [(&'static str, Option<&Path>); 3] {
+    fn labelled(&self) -> [(&'static str, Option<&Path>); 4] {
         [
             ("--junit", self.junit.as_deref()),
             ("--report", self.report.as_deref()),
             ("--markdown-summary", self.markdown.as_deref()),
+            ("--html-report", self.html.as_deref()),
         ]
     }
 }
@@ -109,10 +112,12 @@ pub async fn run_once(
         outputs: vec![
             args.report.as_deref(),
             args.markdown_summary.as_deref(),
+            args.html_report.as_deref(),
             args.trace.as_ref().and_then(Option::as_deref),
             // Only read, but a cassette must not replace it either.
             args.quarantine.as_deref(),
         ],
+        traced: args.trace.is_some(),
         json_mode,
         summary: false,
     };
@@ -149,6 +154,7 @@ async fn run(
         junit: args.junit.as_ref().map(absolute),
         report: args.report.as_ref().map(absolute),
         markdown: args.markdown_summary.as_ref().map(absolute),
+        html: args.html_report.as_ref().map(absolute),
     };
 
     let inputs: Vec<&Path> = [
@@ -196,6 +202,9 @@ async fn run(
             if let Some(ref path) = outputs.markdown {
                 write_error_markdown(path, &msg, &redaction, deps);
             }
+            if let Some(ref path) = outputs.html {
+                write_error_html(path, &msg, &redaction, deps);
+            }
             return emit_early_exec_error(
                 deps,
                 "test",
@@ -226,7 +235,22 @@ async fn run(
         let msg = format!("see the log for the error (exit code {exit_code})");
         write_error_markdown(path, &msg, &redaction, deps);
     }
+    if let Some(ref path) = suite.html
+        && !suite.html_handled.load(Ordering::SeqCst)
+    {
+        let msg = format!("see the log for the error (exit code {exit_code})");
+        write_error_html(path, &msg, &redaction, deps);
+    }
     exit_code
+}
+
+fn write_error_html(path: &Path, msg: &str, redaction: &RedactionContext, deps: &CliDeps) {
+    if let Err(err) = write_page(path, &render_error(msg, redaction)) {
+        deps.output.writeln_stderr(&redaction.redact_str(&format!(
+            "deja warning: failed to write --html-report {}: {err}",
+            path.display()
+        )));
+    }
 }
 
 fn write_error_markdown(path: &Path, msg: &str, redaction: &RedactionContext, deps: &CliDeps) {
@@ -265,9 +289,21 @@ fn check_outputs_early(
     inputs: &[&Path],
     deps: &CliDeps,
 ) -> Result<(), Refusal> {
-    let [junit, report, markdown] = outputs.labelled();
-    for (first, second) in [(junit, report), (junit, markdown), (report, markdown)] {
-        validate_distinct_outputs(first, second).map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
+    let labelled = outputs.labelled();
+    for (at, first) in labelled.iter().enumerate() {
+        for second in &labelled[at + 1..] {
+            validate_distinct_outputs(*first, *second)
+                .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
+        }
+    }
+    if let Some(path) = outputs.html.as_deref().filter(|path| !is_html(path)) {
+        return Err((
+            "OUTPUT_PATH_REFUSED",
+            format!(
+                "refusing to write --html-report to {}: it must be an .html file",
+                path.display()
+            ),
+        ));
     }
     for (flag, path) in outputs.labelled() {
         let Some(path) = path else { continue };
@@ -750,6 +786,8 @@ fn plan(
         continue_on_failure,
         markdown: reporting.outputs.markdown.clone(),
         markdown_handled: AtomicBool::new(false),
+        html: reporting.outputs.html.clone(),
+        html_handled: AtomicBool::new(false),
         report,
         heal,
         order: args.order,
@@ -823,6 +861,7 @@ pub(crate) fn new_test_args(path: PathBuf) -> TestArgs {
         junit: None,
         report: None,
         markdown_summary: None,
+        html_report: None,
         trace: None,
         heal: false,
         apply_heal: false,
@@ -1039,7 +1078,12 @@ pub(crate) fn watched_suite(
         if let Some(hooks) = &suite.hooks {
             shared.extend(files(&hooks.closure));
         }
-        let outputs = [&args.junit, &args.report, &args.markdown_summary];
+        let outputs = [
+            &args.junit,
+            &args.report,
+            &args.markdown_summary,
+            &args.html_report,
+        ];
         let trace = args.trace.as_ref().and_then(Option::as_ref);
         let outputs = outputs.into_iter().flatten().chain(trace).map(absolute);
         Ok(WatchedSuite {
@@ -1268,6 +1312,7 @@ fn check_outputs(
     for (flag, other) in [
         ("--report", &outputs.report),
         ("--markdown-summary", &outputs.markdown),
+        ("--html-report", &outputs.html),
     ] {
         validate_distinct_outputs((junit_flag, junit.as_deref()), (flag, other.as_deref()))
             .map_err(|msg| ("OUTPUT_PATH_COLLISION", msg))?;
@@ -1293,6 +1338,7 @@ fn check_outputs(
             .map(|()| path)
     };
     accepted.markdown = accept("--markdown-summary", outputs.markdown);
+    accepted.html = accept("--html-report", outputs.html);
     accepted.report = accept("--report", outputs.report);
     accepted.junit = accept(junit_flag, junit);
     if let Some(path) = accepted.junit.as_deref()

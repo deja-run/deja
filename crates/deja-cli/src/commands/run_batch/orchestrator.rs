@@ -37,6 +37,7 @@ use crate::commands::exec_common::{
     write_internal_batch_reports,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
+use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::commands::store_files::distinct_open_stores;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -52,7 +53,7 @@ use crate::output::{
     BatchCounts, BatchGoalResult, BatchSelectionSummary, BatchShardSummary, CliBatchRunReport,
     RedactionContext, SelectionReason, emit_summary, format_batch_status_summary_line,
     format_cli_summary_line, junit_artifact, prepare_safe_junit, print_human_batch_report,
-    write_batch_junit,
+    workspace_relative_display, write_batch_junit,
 };
 use crate::trace::resolve_trace_root;
 
@@ -423,6 +424,9 @@ pub(super) async fn run_batch_inner(
     let quarantine_file = suite.as_ref().and_then(|s| s.quarantine_file.as_deref());
     if let Some(qpath) = quarantine_file {
         implicit_protected.push(("--quarantine", qpath));
+    }
+    if let Some(hpath) = suite.as_ref().and_then(|suite| suite.html.as_deref()) {
+        implicit_protected.push(("--html-report", hpath));
     }
     let shard_store_id_refs: Vec<Option<&str>> =
         shard_specs.iter().map(|s| s.store_id.as_deref()).collect();
@@ -1364,21 +1368,70 @@ pub(super) async fn run_batch_inner(
         report.passed = report.exit_code == EXIT_OK && !cancelled;
     };
 
-    if let Some(ref suite) = suite
-        && let Some(ref mpath) = suite.markdown
-    {
+    // The files that the user asked for. If one cannot be written, those before it are written again, so that
+    // all of them, the internal reports, stdout and the exit code agree on the outcome.
+    let mut requested = Vec::new();
+    if let Some(ref suite) = suite {
         suite.markdown_handled.store(true, Ordering::SeqCst);
-        let text = render_markdown_summary(&batch_report, &redaction);
-        if let Err(err) = write_atomic_nofollow_excl(mpath, text.as_bytes()) {
-            let msg = redaction.redact_str(&format!(
-                "failed to write --markdown-summary {}: {err}",
-                mpath.display()
-            ));
-            fail_artifact(&mut batch_report, msg);
+        suite.html_handled.store(true, Ordering::SeqCst);
+        requested.extend(suite.markdown.as_deref().map(BatchOutput::Markdown));
+    }
+    requested.extend(explicit_report.as_deref().map(BatchOutput::Report));
+    if let Some(ref suite) = suite {
+        requested.extend(suite.html.as_deref().map(BatchOutput::Html));
+    }
+    let mut page = None;
+    let mut next = 0;
+    while let Some(output) = requested.get(next) {
+        let written = match output {
+            BatchOutput::Markdown(path) => {
+                let text = render_markdown_summary(&batch_report, &redaction);
+                write_atomic_nofollow_excl(path, text.as_bytes()).map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write --markdown-summary {path}: {err}")
+                })
+            }
+            BatchOutput::Report(path) if refused_report.load(Ordering::SeqCst) => Err(format!(
+                "refusing to write --report over a protected flow closure path: {}",
+                path.display()
+            )),
+            BatchOutput::Report(path) => redaction
+                .redact_batch_report(&batch_report)
+                .and_then(|json| serde_json::to_string_pretty(&json))
+                .map_err(std::io::Error::from)
+                .and_then(|text| write_atomic_nofollow_excl(path, format!("{text}\n").as_bytes()))
+                .map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write explicit --report {path}: {err}")
+                }),
+            BatchOutput::Html(path) => {
+                let root = &config.workspace_root;
+                let written = write_batch_page(path, root, &batch_report, &redaction);
+                let result = written.as_ref().map(drop).map_err(|err| {
+                    let path = path.display();
+                    format!("failed to write --html-report {path}: {err}")
+                });
+                page = written.ok().map(|page| (page, *path));
+                result
+            }
+        };
+        match written {
+            Ok(()) => next += 1,
+            Err(msg) => {
+                fail_artifact(&mut batch_report, redaction.redact_str(&msg));
+                requested.remove(next);
+                next = 0;
+            }
         }
     }
+    if let Some((page, path)) = page {
+        note_omitted(&page, deps);
+        let shown = workspace_relative_display(&config.workspace_root, path);
+        let note = format!("deja note: HTML report: {shown}");
+        deps.output.writeln_stderr(&redaction.redact_str(&note));
+    }
 
-    let mut redacted_json = match redaction.redact_batch_report(&batch_report) {
+    let redacted_json = match redaction.redact_batch_report(&batch_report) {
         Ok(val) => val,
         Err(err) => {
             deps.output.writeln_stderr(&format!(
@@ -1391,37 +1444,6 @@ pub(super) async fn run_batch_inner(
             };
         }
     };
-
-    // Attempt explicit `--report` write BEFORE emitting stdout JSON / human output and BEFORE
-    // persisting internal reports so any write error is accurately reflected in `batch_report`
-    // (`errors`, `exitCode`, `passed`, `outcome`) and matches the process exit code!
-    if let Some(ref rpath) = explicit_report {
-        let write_err_msg = if refused_report.load(Ordering::SeqCst) {
-            Some(redaction.redact_str(&format!(
-                "refusing to write --report over a protected flow closure path: {}",
-                rpath.display()
-            )))
-        } else {
-            let mut text = serde_json::to_string_pretty(&redacted_json)
-                .expect("redacted batch JSON serializes");
-            text.push('\n');
-            write_atomic_nofollow_excl(rpath, text.as_bytes())
-                .err()
-                .map(|err| {
-                    redaction.redact_str(&format!(
-                        "failed to write explicit --report {}: {err}",
-                        rpath.display()
-                    ))
-                })
-        };
-
-        if let Some(msg) = write_err_msg {
-            fail_artifact(&mut batch_report, msg);
-            if let Ok(updated) = redaction.redact_batch_report(&batch_report) {
-                redacted_json = updated;
-            }
-        }
-    }
 
     if let Err(err) =
         write_internal_batch_reports(&config.workspace_root, &immutable_batch_rel, &redacted_json)
@@ -1466,6 +1488,13 @@ pub(super) async fn run_batch_inner(
     }
 
     batch_report.exit_code
+}
+
+/// A file that the user asked for, other than the JUnit file.
+enum BatchOutput<'a> {
+    Markdown(&'a Path),
+    Report(&'a Path),
+    Html(&'a Path),
 }
 
 fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<ShardSpec>, String> {

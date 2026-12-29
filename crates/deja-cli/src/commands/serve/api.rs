@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deja_core::audit::p95;
-use deja_core::{RunTraceDocument, UiTransitionGraph, format_fix_markdown};
+use deja_core::{NetworkTimeline, RunTraceDocument, UiTransitionGraph, format_fix_markdown};
 use deja_explore::{diagnose_failure, load_failure};
 use deja_flow::redact_junit_with_redactors;
 use deja_store::{
@@ -20,7 +20,9 @@ use super::http::Response;
 use crate::commands::stats::{goal_stats, median, rate};
 use crate::config::LoadedConfig;
 use crate::output::RedactionContext;
-use crate::trace::{TRACE_JSON, load, redact_document};
+use crate::trace::html::step_snippets;
+use crate::trace::load::MAX_NETWORK_BYTES;
+use crate::trace::{NETWORK_JSON, TRACE_JSON, load, redact_document, redact_network};
 
 const API_SCHEMA_VERSION: u32 = 1;
 const SECS_PER_DAY: i64 = 86_400;
@@ -392,6 +394,13 @@ impl Api {
             step.screenshot = step.screenshot.take().filter(|name| self.is_public(name));
         }
         redact_document(&mut doc, &self.redaction);
+        let mut network: Option<NetworkTimeline> = self
+            .files
+            .read_json_within(&format!("{parent}/{id}/{NETWORK_JSON}"), MAX_NETWORK_BYTES)
+            .filter(NetworkTimeline::is_supported);
+        if let Some(network) = &mut network {
+            redact_network(network, &self.redaction);
+        }
 
         let root = &self.config.workspace_root;
         let failure = self.files.with_dir(&format!("{FAILURES}/{id}"), |dir| {
@@ -404,6 +413,9 @@ impl Api {
         Ok(json!({
             "id": id,
             "artifactBase": format!("{parent}/{id}"),
+            // The evidence of a failure alone does not say what it ran on.
+            "snippets": step_snippets(&doc, doc.platform.as_deref().or(Some(&self.config.platform))),
+            "network": network,
             "trace": doc,
             "fixMarkdown": packet.as_ref().map(format_fix_markdown),
             "fixPacket": packet,

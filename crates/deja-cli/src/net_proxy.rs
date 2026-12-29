@@ -10,7 +10,7 @@
 //!
 //! A replay never opens a connection to a server: what is not in the cassette gets a `502`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use deja_core::network::{is_token, path_and_query};
 use deja_core::{
     CassetteEntry, CassetteRedactor, CassetteRequest, Exchange, FaultAction, FaultRule,
-    MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES, NetworkCassette, match_cassette_entry,
+    MAX_CASSETTE_BODY_BYTES, MAX_CASSETTE_ENTRIES, NetworkCassette, NetworkEvent, NetworkEventMode,
+    NetworkTimeline, match_cassette_entry,
 };
 use deja_store::now_iso8601;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -41,6 +42,7 @@ use crate::fs_safe::{
 };
 use crate::net_ca::CertAuthority;
 use crate::output::RedactionContext;
+use crate::trace::shorten;
 
 /// Tells flows and apps the address of the proxy.
 pub const NET_PROXY_ENV: &str = "DEJA_NET_PROXY";
@@ -66,6 +68,16 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long open requests may take to finish when the proxy stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// How many requests a [`NetLog`] remembers. The oldest go first.
+const MAX_LOGGED_REQUESTS: usize = 10_000;
+/// How many requests go into the timeline of one trace.
+const MAX_TIMELINE_EVENTS: usize = 2_000;
+/// A longer URL is not kept at all: a part of it could hold a part of a secret, which nobody would recognize.
+const MAX_LOGGED_URL_BYTES: usize = 8 * 1024;
+const LONG_URL: &str = "[URL left out: too long]";
+/// Of a redacted URL in a timeline.
+const MAX_TIMELINE_URL_CHARS: usize = 2_048;
 
 /// Headers that belong to one connection and are never passed on.
 const HOP_BY_HOP: &[&str] = &[
@@ -162,6 +174,154 @@ impl fmt::Display for NetFault {
     }
 }
 
+/// The latest requests of a proxy: when each arrived and what became of it. The URLs in here are not redacted yet, since a run
+/// can know more secrets than the proxy; [`NetLog::since`] does that.
+pub struct NetLog {
+    /// Whether several devices use the proxy at the same time.
+    shared: bool,
+    /// What the proxy hides, besides what the run hides.
+    redaction: RedactionContext,
+    requests: Mutex<LoggedRequests>,
+}
+
+#[derive(Default)]
+struct LoggedRequests {
+    /// Of the first one in `list`.
+    first_id: u64,
+    list: VecDeque<LoggedRequest>,
+}
+
+#[derive(Clone)]
+struct LoggedRequest {
+    started: Instant,
+    /// `None` while the request is open.
+    ended: Option<Instant>,
+    method: String,
+    /// As it was requested. `None` if it was too long.
+    url: Option<String>,
+    status: Option<u16>,
+    mode: NetworkEventMode,
+}
+
+impl fmt::Debug for NetLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetLog").finish_non_exhaustive()
+    }
+}
+
+impl NetLog {
+    #[must_use]
+    pub fn new(shared: bool, redaction: RedactionContext) -> Self {
+        Self {
+            shared,
+            redaction,
+            requests: Mutex::default(),
+        }
+    }
+
+    fn requests(&self) -> MutexGuard<'_, LoggedRequests> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `url` is not redacted yet. The request counts as open until the result is dropped.
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        started: Instant,
+        method: &str,
+        url: &str,
+        mode: NetworkEventMode,
+    ) -> OpenRequest {
+        let mut requests = self.requests();
+        if requests.list.len() == MAX_LOGGED_REQUESTS {
+            requests.list.pop_front();
+            requests.first_id += 1;
+        }
+        let id = requests.first_id + requests.list.len() as u64;
+        requests.list.push_back(LoggedRequest {
+            started,
+            ended: None,
+            method: method.to_string(),
+            url: (url.len() <= MAX_LOGGED_URL_BYTES).then(|| url.to_string()),
+            status: None,
+            mode,
+        });
+        OpenRequest {
+            log: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// The requests that arrived after `start`, from which their times count. Text is redacted
+    /// before it is cut.
+    #[must_use]
+    pub fn since(&self, start: Instant, redaction: &RedactionContext) -> NetworkTimeline {
+        let now = Instant::now();
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        // Together, since a value that the run hides can be a part of one that the proxy hides.
+        let redaction = redaction.union(&self.redaction);
+        let redactor = CassetteRedactor {
+            redactor: &redaction.redactor,
+            provider: &redaction.provider,
+        };
+        let logged: Vec<LoggedRequest> = {
+            let requests = self.requests();
+            let arrived = requests.list.iter().filter(|one| one.started >= start);
+            arrived.cloned().collect()
+        };
+        let dropped = logged.len().saturating_sub(MAX_TIMELINE_EVENTS);
+        let events = (1..)
+            .zip(logged)
+            .take(MAX_TIMELINE_EVENTS)
+            .map(|(seq, one)| NetworkEvent {
+                seq,
+                started_at_ms: millis(one.started - start),
+                duration_ms: millis(one.ended.unwrap_or(now).duration_since(one.started)),
+                method: redaction.redact_str(&one.method),
+                url: one.url.map_or_else(
+                    || LONG_URL.to_string(),
+                    |url| shorten(&redactor.url(&url), MAX_TIMELINE_URL_CHARS),
+                ),
+                status: one.status,
+                mode: one.mode,
+            })
+            .collect();
+        NetworkTimeline::new(events, dropped as u64, self.shared)
+    }
+}
+
+/// A request in a [`NetLog`] that has no complete answer yet.
+#[derive(Debug)]
+pub(crate) struct OpenRequest {
+    log: Arc<NetLog>,
+    id: u64,
+}
+
+impl OpenRequest {
+    fn update(&self, change: impl FnOnce(&mut LoggedRequest)) {
+        let mut requests = self.log.requests();
+        let at = self.id.checked_sub(requests.first_id);
+        if let Some(request) = at.and_then(|at| requests.list.get_mut(at as usize)) {
+            change(request);
+        }
+    }
+
+    fn status(&self, status: u16) {
+        self.update(|request| request.status = Some(status));
+    }
+
+    fn mode(&self, mode: NetworkEventMode) {
+        self.update(|request| request.mode = mode);
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        self.update(|request| request.ended = Some(Instant::now()));
+    }
+}
+
 /// Where answers come from when no fault rule gives one.
 #[derive(Debug, Clone)]
 pub enum NetMode {
@@ -185,6 +345,8 @@ pub struct NetProxyOptions {
     pub ca: Option<Arc<CertAuthority>>,
     /// Certificates that servers may use besides the ones that this computer trusts.
     pub server_roots: Vec<CertificateDer<'static>>,
+    /// Gets every request, for the traces of a run.
+    pub log: Option<Arc<NetLog>>,
 }
 
 /// What the proxy did.
@@ -242,6 +404,8 @@ struct Shared {
     redaction: RedactionContext,
     ca: Option<Arc<CertAuthority>>,
     client: Client,
+    log: Option<Arc<NetLog>>,
+    started: Instant,
     /// How long a server may pause in the middle of an answer to a recording.
     idle_timeout: Duration,
     state: Mutex<State>,
@@ -287,6 +451,8 @@ impl NetProxy {
             redaction: options.redaction,
             ca: options.ca,
             client,
+            log: options.log,
+            started: Instant::now(),
             idle_timeout,
             state: Mutex::default(),
         });
@@ -932,6 +1098,17 @@ impl Shared {
         stats.requests
     }
 
+    /// Adds a request to the log, if there is one. `target` is not redacted yet.
+    fn log_request(&self, method: &str, target: &str) -> Option<OpenRequest> {
+        let log = self.log.as_ref()?;
+        let mode = match self.mode {
+            NetMode::Passthrough => NetworkEventMode::Passthrough,
+            NetMode::Record => NetworkEventMode::Record,
+            NetMode::Replay(_) => NetworkEventMode::Replay,
+        };
+        Some(log.begin(Instant::now(), method, target, mode))
+    }
+
     /// Answers one request. `server` is set inside a decrypted tunnel.
     async fn handle(
         &self,
@@ -943,6 +1120,7 @@ impl Shared {
         if request.method == "CONNECT" && server.is_none() {
             return self.tunnel(connection, request, false).await;
         }
+        let arrived = Instant::now();
         let is_head = request.method == "HEAD";
         let url = match server {
             Some(server) => tunnelled_url(request, server).map(Some),
@@ -960,12 +1138,23 @@ impl Shared {
             .as_ref()
             .map_or(request.target.as_str(), |url| path_and_query(url.as_str()));
 
+        let logged = self.log_request(&request.method, url.as_ref().map_or(path, Url::as_str));
+        let log_status = |status: u16| {
+            if let Some(logged) = &logged {
+                logged.status(status);
+            }
+        };
+
         let rule = self
             .faults
             .iter()
             .find(|fault| fault.matches(&request.method, url.as_ref(), path))
             .map(|fault| &fault.rule);
+        if let Some(logged) = logged.as_ref().filter(|_| rule.is_some()) {
+            logged.mode(NetworkEventMode::Fault);
+        }
         if let Some(answer) = self.fault(rule).await {
+            log_status(answer.status);
             let keep_alive = request.keep_alive && !is_offline(rule);
             return answer
                 .readable_by(request)
@@ -974,12 +1163,12 @@ impl Shared {
         }
 
         if let NetMode::Replay(cassette) = &self.mode {
-            return self
-                .replay(cassette, request, url.as_ref(), path)
-                .send(connection, is_head, request.keep_alive)
-                .await;
+            let answer = self.replay(cassette, request, url.as_ref(), path);
+            log_status(answer.status);
+            return answer.send(connection, is_head, request.keep_alive).await;
         }
         let Some(url) = url else {
+            log_status(StatusCode::BAD_REQUEST.as_u16());
             return Answer::diagnostic(
                 StatusCode::BAD_REQUEST,
                 "bad-request",
@@ -988,7 +1177,8 @@ impl Shared {
             .send(connection, is_head, request.keep_alive)
             .await;
         };
-        self.forward(connection, request, url, position).await
+        self.forward(connection, request, url, position, arrived, &log_status)
+            .await
     }
 
     /// The absolute URL that a request asks for, or `None` when it was sent to the proxy itself.
@@ -1099,8 +1289,10 @@ impl Shared {
         connection: &mut Connection,
         request: &Request,
         reason: &str,
+        log_status: &(dyn Fn(u16) + Sync),
     ) -> io::Result<KeepAlive> {
         self.state().stats.upstream_errors += 1;
+        log_status(StatusCode::BAD_GATEWAY.as_u16());
         Answer::diagnostic(StatusCode::BAD_GATEWAY, "upstream-error", reason)
             .send(connection, request.method == "HEAD", request.keep_alive)
             .await
@@ -1112,6 +1304,8 @@ impl Shared {
         request: &Request,
         url: Url,
         position: u64,
+        arrived: Instant,
+        log_status: &(dyn Fn(u16) + Sync),
     ) -> io::Result<KeepAlive> {
         let started = Instant::now();
         let is_recording = matches!(self.mode, NetMode::Record);
@@ -1121,12 +1315,17 @@ impl Shared {
             .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok());
         if address.is_some_and(is_blocked) {
             return self
-                .upstream_failed(connection, request, "this address is not allowed")
+                .upstream_failed(
+                    connection,
+                    request,
+                    "this address is not allowed",
+                    log_status,
+                )
                 .await;
         }
         let Ok(method) = Method::from_bytes(request.method.as_bytes()) else {
             return self
-                .upstream_failed(connection, request, "the method is invalid")
+                .upstream_failed(connection, request, "the method is invalid", log_status)
                 .await;
         };
         let upgrade = websocket_upgrade(request);
@@ -1159,16 +1358,24 @@ impl Shared {
                 } else {
                     "the server could not be reached"
                 };
-                return self.upstream_failed(connection, request, reason).await;
+                return self
+                    .upstream_failed(connection, request, reason, log_status)
+                    .await;
             }
             Err(_) => {
                 return self
-                    .upstream_failed(connection, request, "the server did not answer in time")
+                    .upstream_failed(
+                        connection,
+                        request,
+                        "the server did not answer in time",
+                        log_status,
+                    )
                     .await;
             }
         };
 
         let status = response.status().as_u16();
+        log_status(status);
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
@@ -1217,7 +1424,12 @@ impl Shared {
                     }
                     _ => {
                         return self
-                            .upstream_failed(connection, request, "the server broke off its answer")
+                            .upstream_failed(
+                                connection,
+                                request,
+                                "the server broke off its answer",
+                                log_status,
+                            )
                             .await;
                     }
                 }
@@ -1229,7 +1441,9 @@ impl Shared {
                 .filter(|(name, _)| is_head || !name.eq_ignore_ascii_case("content-length"))
                 .collect();
             let duration = started.elapsed();
-            self.record(position, request, &url, status, &headers, &body, duration);
+            self.record(
+                position, request, &url, status, &headers, &body, arrived, duration,
+            );
             return Answer {
                 status,
                 headers,
@@ -1284,6 +1498,7 @@ impl Shared {
         status: u16,
         headers: &[(String, String)],
         body: &[u8],
+        arrived: Instant,
         duration: Duration,
     ) {
         fn borrowed<'a>(
@@ -1300,6 +1515,7 @@ impl Shared {
             response_headers: &borrowed(headers.iter()),
             response_body: body,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            started_at_ms: u64::try_from(arrived.duration_since(self.started).as_millis()).ok(),
         });
         let mut state = self.state();
         // A placeholder can be longer than what it hides, so ask the entry itself.
@@ -1324,12 +1540,21 @@ impl Shared {
         request: &Request,
         established: bool,
     ) -> io::Result<KeepAlive> {
+        let logged = self.log_request("CONNECT", &request.target);
+        let log_status = |status: u16| {
+            if let Some(logged) = &logged {
+                logged.status(status);
+            }
+        };
         let server = tunnel_server(&request.target);
         let rule = self
             .faults
             .iter()
             .find(|fault| fault.matches_tunnel(server.as_ref()))
             .map(|fault| &fault.rule);
+        if let Some(logged) = logged.as_ref().filter(|_| rule.is_some()) {
+            logged.mode(NetworkEventMode::Fault);
+        }
         let mut refusal = self.fault(rule).await;
         if refusal.is_none() && matches!(self.mode, NetMode::Replay(_)) {
             let target = self.redactor().url(&request.target);
@@ -1337,6 +1562,7 @@ impl Shared {
             refusal = Some(Self::miss_answer());
         }
         if let Some(refusal) = refusal {
+            log_status(refusal.status);
             if !established {
                 refusal.send(connection, false, false).await?;
             }
@@ -1351,14 +1577,21 @@ impl Shared {
         });
         let Ok(Ok(mut upstream)) = opened.await else {
             if established {
+                log_status(StatusCode::BAD_GATEWAY.as_u16());
                 self.state().stats.upstream_errors += 1;
                 return Ok(false);
             }
             return self
-                .upstream_failed(connection, request, "the server could not be reached")
+                .upstream_failed(
+                    connection,
+                    request,
+                    "the server could not be reached",
+                    &log_status,
+                )
                 .await
                 .map(|_| false);
         };
+        log_status(StatusCode::OK.as_u16());
         self.state().stats.tunnelled += 1;
         if !established {
             connection.write_all(ESTABLISHED).await?;
@@ -1549,6 +1782,7 @@ mod tests {
             redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
             ca: None,
             server_roots: Vec::new(),
+            log: None,
         };
         let proxy = NetProxy::start_with(options, Duration::from_millis(100))
             .await
@@ -1579,6 +1813,7 @@ mod tests {
             redaction: RedactionContext::new(Path::new("/work"), None, &[], &Default::default()),
             ca: None,
             server_roots: Vec::new(),
+            log: None,
         })
         .await
         .unwrap();
