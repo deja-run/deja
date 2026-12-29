@@ -19,7 +19,8 @@
 #
 # The owner is the shell that calls acquire, also from cd "$(scripts/wt-pool.sh acquire ...)". If that
 # shell ends before the task does, name a process that lives longer with --owner-pid or
-# DEJA_WT_OWNER_PID, for example --owner-pid $$. Without one, the lease is safe until it is too old.
+# DEJA_WT_OWNER_PID, for example --owner-pid $$. Otherwise the lease is safe only until it is too old.
+# Where ps does not work, for example in a sandbox, acquire needs one of the two.
 #
 # Every change of a slot happens under a lock of the operating system on .pool-<i>.op-lock. It ends with
 # the process, so it cannot become stale. The empty file stays. Needs git and perl.
@@ -133,25 +134,30 @@ slot_numbers() {
   done | sort -nu
 }
 
-# Whether the process may still run. Not with ps, which a sandbox can block. Only "no such process" is a
-# no: any other error, such as a missing permission to signal it, means that there is a process.
+# Process numbers are signed 32-bit integers. 0 and larger numbers mean something else to kill.
+is_pid() { [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && (($1 <= 2147483647)); }
+
+# Whether the process runs. Not with ps, which a sandbox can block. A process that this account may not
+# signal runs too.
 is_running() {
   local error
-  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+  is_pid "$1" || return 1
   if error="$(LC_ALL=C; export LC_ALL; kill -0 "$1" 2>&1)"; then return 0; fi
-  [[ "$error" != *[Nn]"o such process"* ]]
+  [[ "$error" == *"peration not permitted"* ]]
 }
 
 # The shell that called this script. In $(...) the parent is a copy of that shell, which ends at once.
-# A copy has the same command line as its own parent, so go up while they are equal.
+# A copy has the same command line as its own parent, so go up while they are equal. Fails without ps.
 calling_shell() {
-  local pid="$PPID" up args
-  if ! ps -o ppid= -p "$pid" >/dev/null 2>&1; then
-    say "ps does not work here, so the owner may be wrong (use --owner-pid)"
-  fi
-  while up="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" && [[ "$up" =~ ^[0-9]+$ ]] && ((up > 1)); do
-    args="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || break
-    [[ -n "$args" && "$args" == "$(ps -ww -o args= -p "$up" 2>/dev/null)" ]] || break
+  local pid="$PPID" up args up_args
+  while true; do
+    up="$(ps -o ppid= -p "$pid" 2>/dev/null)" || return 1
+    up="${up//[[:space:]]/}"
+    is_pid "$up" || return 1
+    if ((up == 1)); then break; fi
+    args="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || return 1
+    up_args="$(ps -ww -o args= -p "$up" 2>/dev/null)" || return 1
+    if [[ "$args" != "$up_args" ]]; then break; fi
     pid="$up"
   done
   echo "$pid"
@@ -165,7 +171,7 @@ cmd_acquire() {
     case "$1" in
       --base) [[ $# -ge 2 ]] || usage; base="$2"; shift 2 ;;
       --slots) [[ $# -ge 2 ]] || usage; slots="$2"; shift 2 ;;
-      --owner-pid) [[ $# -ge 2 ]] || usage; owner="$2"; shift 2 ;;
+      --owner-pid) [[ $# -ge 2 && -n "$2" ]] || usage; owner="$2"; shift 2 ;;
       --no-fetch) fetch=0; shift ;;
       -*) usage ;;
       *) [[ -z "$branch" ]] || usage; branch="$1"; shift ;;
@@ -173,7 +179,13 @@ cmd_acquire() {
   done
   [[ -n "$branch" ]] || usage
   [[ "$slots" =~ ^[1-9][0-9]*$ ]] || die "--slots needs a positive number"
-  [[ -n "$owner" ]] || owner="$(calling_shell)"
+  if [[ -z "$owner" ]]; then
+    owner="$(calling_shell)" || {
+      say "cannot find the calling shell, because ps does not work here: pass --owner-pid <PID> or set DEJA_WT_OWNER_PID"
+      exit 2
+    }
+  fi
+  is_pid "$owner" || { say "the owner is not a process number from 1 to 2147483647: $owner"; exit 2; }
   is_running "$owner" || die "the owner is not a running process: $owner"
   git check-ref-format "refs/heads/$branch" || die "not a valid branch name: $branch"
 
@@ -334,18 +346,30 @@ lease_in_use() {
   fi
 }
 
+# Prints the first git repository, bare or not, inside the slot. Fails if a directory cannot be read.
+nested_repository() {
+  local slot="$1" found entry dir
+  found="$(find "$slot" -mindepth 2 \( -name .git -o -name HEAD \) -print)" || return 1
+  while IFS= read -r entry; do
+    dir="$(dirname "$entry")"
+    if [[ "$entry" == */.git ]] || [[ -n "$entry" && -d "$dir/objects" && -d "$dir/refs" ]]; then
+      echo "${dir#"$slot"/}"
+      return
+    fi
+  done <<<"$found"
+}
+
 # Deletes a slot that has no unsaved work, with its target/. Fails, and says why, if it has to stay.
+# Git would delete ignored files without a question, so repositories anywhere in the slot count.
 delete_slot() {
   local slot="$1" name nested
   name="$(basename "$slot")"
-  if [[ -d "$slot/target" && ! -L "$slot/target" ]]; then
-    nested="$(find "$slot/target" -name .git -print -quit)" \
-      || { say "keeping $name: cannot read all of target/"; return 1; }
-    if [[ -n "$nested" ]]; then say "keeping $name: target/ has a git repository in it"; return 1; fi
-    # Git refuses to remove a worktree with untracked files, and target/ is one if no rule ignores it.
-    if [[ "$(git -C "$slot" status --porcelain --untracked-files=normal -- target)" == "?? target/" ]]; then
-      rm -rf "$slot/target"
-    fi
+  nested="$(nested_repository "$slot")" || { say "keeping $name: cannot read all of it"; return 1; }
+  if [[ -n "$nested" ]]; then say "keeping $name: $nested is a git repository"; return 1; fi
+  # Git refuses to remove a worktree with untracked files, and target/ is one if no rule ignores it.
+  if [[ -d "$slot/target" && ! -L "$slot/target" ]] \
+    && [[ "$(git -C "$slot" status --porcelain --untracked-files=normal -- target)" == "?? target/" ]]; then
+    rm -rf "$slot/target"
   fi
   git -C "$MAIN_REPO_ROOT" worktree remove "$slot" >&2 || { say "keeping $name: git cannot remove it"; return 1; }
 }
@@ -561,19 +585,43 @@ precious" ]
   check "acquire records the given owner" grep -qx "pid=$$" "$pool/.pool-1.lock/meta"
   env PATH="$TEST_DIR/bin:$PATH" DEJA_WT_STALE_HOURS=0 "$tool" prune 2>/dev/null
   check "prune without ps keeps the lease of a running owner" [ -d "$pool/.pool-1.lock" ]
-  check "acquire without ps needs no --owner-pid" \
-    env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-2 --no-fetch >/dev/null 2>&1
+  exits_2() {
+    local status=0
+    "$@" >/dev/null 2>"$TEST_DIR/err" || status=$?
+    [[ "$status" == 2 ]]
+  }
+  check "acquire without ps needs an owner" exits_2 \
+    env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-2 --no-fetch
+  check "acquire without ps names --owner-pid" grep -q -e "--owner-pid <PID>" "$TEST_DIR/err"
+  check "a refused acquire takes no slot" [ ! -e "$pool/.pool-2.lock" -a ! -e "$pool/pool-2" ]
+  check "acquire without ps reads DEJA_WT_OWNER_PID" env DEJA_WT_OWNER_PID="$$" \
+    PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-2 --no-fetch >/dev/null
   check "acquire without ps refuses an owner that is gone" refuses \
     env PATH="$TEST_DIR/bin:$PATH" "$tool" acquire task/no-ps-3 --no-fetch --owner-pid "$a"
+  for i in 0 -1 x 2147483648 4294967296 18446744073709551617; do
+    check "acquire refuses owner $i" exits_2 "$tool" acquire task/bad-owner --no-fetch --owner-pid "$i"
+    check "owner $i does not count as running" refuses is_running "$i"
+  done
   check "a process of another user counts as running" is_running 1
   "$tool" release pool-1 2>/dev/null
   "$tool" release pool-2 2>/dev/null
+  "$tool" acquire task/bare --slots 3 --no-fetch >/dev/null
+  "$tool" acquire task/bare-2 --slots 3 --no-fetch >/dev/null
+  "$tool" acquire task/bare-3 --slots 3 --no-fetch >/dev/null
+  "$tool" release pool-1 2>/dev/null
+  "$tool" release pool-2 2>/dev/null
+  "$tool" release pool-3 2>/dev/null
 
   # No .gitignore in this repository has target/.
   mkdir "$pool/pool-1/target" "$pool/pool-2/target"
   echo cache >"$pool/pool-1/target/cache"
   git init --quiet "$pool/pool-2/target/nested"
-  "$tool" prune --all 2>/dev/null
+  mkdir "$pool/pool-3/target"
+  git clone --quiet --bare "$clone" "$pool/pool-3/target/cache/bare" 2>/dev/null
+  "$tool" prune --all 2>"$log"
+  check "prune --all keeps a bare repository in target/" \
+    [ "$(git -C "$pool/pool-3/target/cache/bare" rev-parse main)" = "$head" ]
+  check "prune --all says why" grep -q "keeping pool-3: target/cache/bare is a git repository" "$log"
   check "prune --all deletes a slot whose target/ is not ignored" [ ! -e "$pool/pool-1" ]
   check "prune --all unregisters the slot" refuses grep -q "$pool/pool-1\$" \
     <(git -C "$clone" worktree list --porcelain)
