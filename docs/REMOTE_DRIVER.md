@@ -55,13 +55,16 @@ What is different with `remote`:
 
 ## Handshake
 
-`GET /health`, at the start of every flow:
+`GET /health`, at the start of every flow and in `deja doctor`:
 
 ```json
 { "ok": true, "protocolVersion": "deja-remote-driver/v1", "platform": "ios" }
 ```
 
-`GET /capabilities`, once per session. `sessionId` is optional:
+`/health` is stateless. It must not open a session, reserve the device or change a run that is going on. It checks the token
+like every other request. `deja doctor` only sends this one request, so it is safe while a test uses the same runner.
+
+`GET /capabilities`, once per session. The runner may reserve the device here. `sessionId` is optional:
 
 ```json
 {
@@ -158,7 +161,7 @@ Only `action` is always there. `appId` is missing for `clearKeychain`, `addMedia
 | `openLink` | `url`, `autoVerify?`, `browser?` |
 | `addMedia` | `files: [{ name, contentBase64 }]`, up to 32 MiB together. `name` has no directory |
 | `checkAppCrash` | `sinceEpochMs`, `clientEpochMs` |
-| `shutdown` | none. The session ends, and the runner can free the device. `deja doctor` sends it too, after its check |
+| `shutdown` | none. The session ends, and the runner can free the device |
 
 The answer:
 

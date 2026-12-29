@@ -14,7 +14,7 @@ use deja_cli::config::{CommandCapability, LoadConfigOptions, load_config};
 use deja_cli::output::{CapturedOutput, OutputSink};
 use deja_cli::{CliDeps, run_cli_from_args};
 use serde_json::{Value, json};
-use support::{APP_ID, CAPABILITIES, MockRunner, Request, Response, shop, shop_on};
+use support::{APP_ID, CAPABILITIES, MockRunner, Request, shop, shop_on};
 use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "remote-token-123";
@@ -184,8 +184,8 @@ async fn doctor_checks_the_runner_instead_of_this_machine() {
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("remote-runner"), "{output}");
     assert!(!output.contains("xcode"), "{output}");
-    // The device is free again.
-    assert_eq!(runner.names(), ["/health", "/capabilities", "shutdown"]);
+    // No session was opened or ended, since a test may be using the device.
+    assert_eq!(runner.names(), ["/health"]);
     drop(runner);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let (code, output) = workspace.run(&["doctor"]).await;
@@ -307,18 +307,4 @@ async fn devices_gives_a_remote_batch_its_own_store() {
     assert_eq!(code, 0, "{output}");
     let (code, output) = workspace.run(&batch).await;
     assert_eq!(code, 0, "{output}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn doctor_calls_a_runner_healthy_that_cannot_end_the_session() {
-    let answer = shop(&CAPABILITIES);
-    let runner = MockRunner::start(move |request| match request.name().as_str() {
-        "shutdown" => Response::error(500, "internal", "still busy"),
-        _ => answer(request),
-    })
-    .await;
-    let workspace = Workspace::new("doctor-busy", &runner, &json!({}));
-    let (code, output) = workspace.run(&["doctor"]).await;
-    assert_eq!(code, 0, "{output}");
-    assert!(output.contains("did not end the session"), "{output}");
 }

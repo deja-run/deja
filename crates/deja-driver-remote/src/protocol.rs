@@ -9,7 +9,7 @@ use deja_flow::{
     UiHierarchy, UiNode, UiPoint, UiSize, WaitSelectorRequest,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 pub const PROTOCOL_VERSION: &str = "deja-remote-driver/v1";
 
@@ -316,15 +316,16 @@ impl WireHierarchy {
 
 /// Answer of `POST /act`. An action that ran but whose screen could not be read is `ok` with a
 /// `hierarchy_error`, so that nobody repeats it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
-    /// A [`WireHierarchy`]. It is decoded on its own, so that a bad one does not hide that the action ran.
+    /// A [`WireHierarchy`], kept as text and only decoded if it is needed, so that a bad one does not
+    /// hide that the action ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hierarchy: Option<Value>,
+    pub hierarchy: Option<Box<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy_error: Option<String>,
     /// Only for `checkAppCrash`: the crash that was found.

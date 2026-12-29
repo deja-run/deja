@@ -865,3 +865,61 @@ async fn a_malformed_screen_does_not_hide_that_the_action_ran() {
         assert_eq!(runner.names().iter().filter(|n| *n == "tap").count(), 2);
     }
 }
+
+#[tokio::test]
+async fn numbers_and_keys_of_a_bad_screen_do_not_hide_that_the_action_ran() {
+    for screen in [
+        r#"{ "density": 1e400, "nodes": [] }"#,
+        r#"{ "nodes": [], "nodes": [] }"#,
+    ] {
+        let runner = runner(move |_| {
+            let body = format!(r#"{{ "ok": true, "hierarchy": {screen} }}"#);
+            Response::bytes("application/json", body.into_bytes())
+        })
+        .await;
+        let driver = driver(&runner);
+        let cancel = CancellationToken::new();
+        // Alone, nobody looks at the screen.
+        driver
+            .tap_point(APP_ID, UiPoint::new(1.0, 2.0), &cancel)
+            .await
+            .unwrap();
+        let outcome = driver.act_and_observe(&tap(true), &cancel).await.unwrap();
+        assert!(outcome.action_ok && outcome.hierarchy.is_none(), "{screen}");
+        let error = outcome.hierarchy_error.unwrap();
+        assert!(error.contains("does not fit the protocol"), "{error}");
+        assert_eq!(runner.names().iter().filter(|n| *n == "tap").count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_health_probe_opens_no_session() {
+    let cancel = CancellationToken::new();
+    let healthy = MockRunner::start(shop(&CAPABILITIES)).await;
+    let probed = driver(&healthy);
+    probed.probe_health(&cancel).await.unwrap();
+    assert_eq!(probed.session_attach_count(), Some(0));
+    // Without a session, there is nothing to end.
+    probed.shutdown().await.unwrap();
+    assert_eq!(healthy.names(), ["/health"]);
+    assert_eq!(
+        healthy.requests()[0].headers["authorization"],
+        format!("Bearer {TOKEN}")
+    );
+
+    let health_with = |ok: bool, version: &str, platform: &str| {
+        Response::json(
+            200,
+            &json!({ "ok": ok, "protocolVersion": version, "platform": platform }),
+        )
+    };
+    for answer in [
+        health_with(false, VERSION, "ios"),
+        health_with(true, "deja-remote-driver/v2", "ios"),
+        health_with(true, VERSION, "android"),
+        Response::error(401, "invalid_argument", "bad token"),
+    ] {
+        let runner = MockRunner::start(move |_| answer.clone()).await;
+        assert!(driver(&runner).probe_health(&cancel).await.is_err());
+    }
+}

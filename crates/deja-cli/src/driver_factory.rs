@@ -2192,22 +2192,12 @@ impl DoctorProbes for RealDoctorProbes {
 async fn probe_remote(platform: &str, remote: &RemoteConfig) -> DoctorCheck {
     let connected = async {
         let driver = remote_driver(platform, remote, u64::MAX).map_err(|err| err.to_string())?;
+        // Never opens or ends a session, since another run may be using the device.
         driver
-            .ensure_session(&CancellationToken::new())
+            .probe_health(&CancellationToken::new())
             .await
             .map_err(|err| err.to_string())?;
-        let names: Vec<&str> = driver.capabilities().iter().map(|c| c.as_str()).collect();
-        let mut detail = format!(
-            "connected to the remote {platform} runner ({})",
-            names.join(", ")
-        );
-        // The runner may keep the device for this session until it hears that the session is over.
-        if let Err(err) = driver.shutdown().await {
-            detail.push_str(&format!(
-                "; it did not end the session of this check: {err}"
-            ));
-        }
-        Ok::<_, String>(detail)
+        Ok::<_, String>(format!("the remote {platform} runner is ready"))
     };
     let (status, detail, remediation) = match connected.await {
         Ok(detail) => (DoctorCheckStatus::Ready, detail, None),

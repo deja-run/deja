@@ -174,7 +174,9 @@ impl RemoteDriver {
         Err(self.transport.broken(operation, detail))
     }
 
-    async fn check_health(&self, cancel: &CancellationToken) -> Result<(), DriverError> {
+    /// Asks `GET /health` whether the runner can be used: that it answers, accepts the token, is ready,
+    /// speaks this protocol and drives this platform. Opens no session, so it does not disturb a run.
+    pub async fn probe_health(&self, cancel: &CancellationToken) -> Result<(), DriverError> {
         let health: HealthResponse = self.handshake("remote_health", "health", cancel).await?;
         self.check_platform("remote_health", &health.platform)?;
         if !health.ok {
@@ -191,7 +193,7 @@ impl RemoteDriver {
         if let Some(session) = self.session.get() {
             return Ok(session);
         }
-        self.check_health(cancel).await?;
+        self.probe_health(cancel).await?;
         let operation = "remote_capabilities";
         let answer: CapabilitiesResponse =
             self.handshake(operation, "capabilities", cancel).await?;
@@ -528,7 +530,7 @@ impl PlatformDriver for RemoteDriver {
         Box::pin(async move {
             self.is_shut_down.store(false, Ordering::Release);
             if self.session.get().is_some() {
-                self.check_health(cancel).await
+                self.probe_health(cancel).await
             } else {
                 self.session(cancel).await.map(drop)
             }
@@ -905,7 +907,7 @@ impl PlatformDriver for RemoteDriver {
                 None => None,
                 Some(hierarchy) => {
                     // The message of serde can quote the screen, so it is left out.
-                    let accepted = serde_json::from_value(hierarchy)
+                    let accepted = serde_json::from_str(hierarchy.get())
                         .map_err(|_| {
                             self.transport.broken(
                                 operation,
