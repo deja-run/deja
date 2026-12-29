@@ -41,6 +41,7 @@ The retired prototype ran on Maestro 2.12. Its evidence is kept with the [Androi
 | `list` | List valid local walks; does not invoke a runner, explorer, or model. |
 | `inspect <report>` | Print a saved, redacted report. Inspecting a failed result returns its original failure class. |
 | `trace build <input> [--out <file.html>]`, `trace inspect <input>` | Make an HTML viewer from a saved run, or summarize its steps. See [Step traces](#step-traces---trace-and-deja-trace). |
+| `report <input> --out <file.html> [--title <title>]` | Write one offline HTML page about a saved run of one or many flows. See [HTML report](#html-report---html-report-and-deja-report). |
 | `stats [--goal <name>] [--days <n>] [--limit <n>] [--store <id>...] [--budget-ms <n>] [--budget-regression-pct <n>]` | Read-only pass and flake rates, durations and the steps that fail most. Can fail on slow goals. See [Run statistics](#run-statistics). |
 | `serve [--bind <ip:port>] [--open] [--token <secret>]` | Read-only web dashboard of runs, the UI graph, traces and screenshots. See [Dashboard](#dashboard-deja-serve). |
 | `runner cache-key`, `runner warmup` | Print the key of the iOS runner build, or build it ahead of time. See [Build the iOS runner ahead of time](#build-the-ios-runner-ahead-of-time). |
@@ -206,6 +207,7 @@ its repair is remembered with the flow's path as the goal.
 | `--audit <list>`, `--audit-strict` | See [Audit accessibility, layout and speed](#audit-accessibility-layout-and-speed---audit). |
 | `--trace[=<dir>]` | Record every step for an HTML viewer. See [Step traces](#step-traces---trace-and-deja-trace). |
 | `--watch`, `--watch-path <path>`, `--watch-debounce-ms <ms>` | Run again when files change. See [Watch mode](#watch-mode). |
+| `--html-report <path>` | Write an offline HTML page about all flows. See [HTML report](#html-report---html-report-and-deja-report). The path must end in `.html`, and the rules of the next row apply. |
 | `--junit`, `--report`, `--markdown-summary` | Write JUnit XML, the JSON report, or a Markdown summary. The paths must differ and may not be files of the suite, also not of a flow that tags or `--shard` leave out. The same goes for `junit` in `deja.config.json`. Existing files are replaced. |
 
 The Markdown summary has the pass, flaky and fail counts, the duration, and a table with the status,
@@ -1090,6 +1092,7 @@ directory, `.deja/reports/traces/<report name>/`:
 | --- | --- |
 | `trace.html` | The viewer. One file that needs no network and no other file, so it also works as a CI artifact |
 | `trace.json` | The same data for tools (`schemaVersion` 1) |
+| `network.json` | The requests of the run, if it used a [network option](#network-record-replay-and-faults) and there were any |
 | `attempt-<n>-step-<m>.png` | One screenshot per step |
 
 The run prints the path of `trace.html`, and the report lists it in `artifacts` with `kind` `trace`.
@@ -1105,12 +1108,24 @@ The viewer has a list of steps with a filter, the screenshot with a mark where t
 searchable UI hierarchy, the error, and the crash report if there is one. The arrow keys, `j` and `k`
 move through the steps.
 
+- **Click an element** on the screen or in the hierarchy to get steps for it: `tapOn`, `assertVisible`, and
+  `inputText` for a text field, each with a Copy button. The selector is the `id`, or else the text. A badge says
+  whether it is unique on that screen or how many elements it matches. Characters that mean something in a pattern are
+  escaped; the dots of an `id` only if they could match another element. Of overlapping elements, a click selects the smallest.
+- **Timing** shows all steps on one time axis.
+- **Network** lists the requests and marks those that overlap with the selected step.
+
+What to know about a trace:
+
 - **Tap steps show the screen right before the tap**, so the mark is on the element it was meant for.
   A swipe is marked where it starts. All other steps show the screen after them.
 - `status` is `passed`, `failed` or `skipped`. A step is skipped if it is optional and its failure was
   ignored, or if the `when` condition of its `runFlow` was false. `startedAtMs` counts from the start of the trace.
 - Tracing makes extra device calls after each step, so a run takes longer. That time is not part of a
   step's `durationMs`, but it does count towards the flow timeout. Without `--trace` there are no extra calls.
+- `network.json` has `seq`, `startedAtMs`, `durationMs`, `method`, `url`, `status` and `mode` (`record`, `replay`,
+  `passthrough` or `fault`) of up to 2,000 requests, and no headers or bodies. A URL of more than 8 KiB is left out. Its times count from the start of the trace,
+  like those of the steps. If several devices share the proxy, `shared` is `true` and requests of other flows are in it too.
 - A screenshot that cannot be taken is left out, and a trace that cannot be saved only gives a warning.
   Neither changes the result. A cancelled run leaves no trace.
 - `trace.json` is never larger than the 64 MiB that `deja trace` reads. A larger trace loses the UI hierarchies
@@ -1127,6 +1142,37 @@ without `--trace`, they show what is known: the steps with their times, and the 
 attempt. `--out` must be an `.html` file in the workspace or in the directory of the input, which is also
 the default place. A report of several flows is refused; use the `reportPath` of one of them.
 Exit codes: `0`, or `2` if the input cannot be used or the output is refused.
+
+### HTML report: `--html-report` and `deja report`
+
+```sh
+deja test .maestro --html-report artifacts/report.html
+deja report .deja/reports --out report.html --title "Nightly"
+```
+
+Both write one HTML file about a whole run. It needs no network and no other file, so it works as a CI artifact.
+
+It has the totals, the platform, app and build, filters by status, a search, and a card for each flow with:
+
+- the errors, the failed steps and all attempts
+- the steps on one time axis
+- the findings of [`--audit`](#audit-accessibility-layout-and-speed---audit)
+- the screenshots of failed attempts. For `assertScreenshot`, the changed pixels lie over the screen, and a slider fades them
+- the `deja-summary` line
+
+`deja report` takes the JSON report of a run of one or many flows, or a directory. In a directory it uses
+`batch-latest.json`, or else `latest.json`. Paths in a report count from the directory that has `.deja/reports`, so
+you can copy `.deja` to another computer and make the page there. Files that are missing, outside that directory or behind
+a symbolic link are left out.
+
+- All text is redacted before it is shortened and written. **The screenshots are not redacted.** Check them before you share the file.
+- The file is readable only by you (`0600`).
+- It holds up to 32 MiB of pictures, those of failed flows first, then of flaky ones. It says how many did not fit.
+- `--out` must be an `.html` file in the workspace or in the directory of the input.
+- If `--html-report` cannot be written, `deja test` exits with `2`. If the suite cannot be run, the page says why, as for
+  the [Markdown summary](#run-a-maestro-suite-deja-test).
+
+Exit codes of `deja report`: `0`, or `2` if the input cannot be used or the output is refused.
 
 ### Run statistics
 
@@ -1330,8 +1376,9 @@ nothing from elsewhere. It runs until Ctrl-C or `SIGTERM`.
 - **Overview:** pass and flake rate, P50 and P95 duration, flaky goals, recent failures and runs, counted as in
   [`deja stats`](#run-statistics).
 - **UI graph:** every known screen, the actions that lead on, how often they work, and the elements no run has used yet.
-- **Traces & fixes:** the steps of each trace or failed run with screenshot, tap point and hierarchy, and what
-  [`deja fix`](#explain-a-failure-deja-fix) says about the failure.
+- **Traces & fixes:** the steps of each trace or failed run with screenshot, tap point, hierarchy, times and requests, and
+  what [`deja fix`](#explain-a-failure-deja-fix) says about the failure. As in the [trace viewer](#step-traces---trace-and-deja-trace),
+  a click on an element gives steps for it, and the left and right arrow keys move through the steps.
 - **Screenshots:** two sets side by side, or their difference. Sets come from `deja shots`, in `.deja/shots`,
   `.deja/reports/shots` or a directory directly below one of them. Traces can be compared too.
 - **JUnit:** the files that recent runs wrote with [`--junit`](#junit-and-summary-output-for-ci-hosts), as text.
@@ -1354,7 +1401,7 @@ API, which is open to your own scripts. It only answers `GET` and `HEAD`:
 | `/api/runs?days=30&status=failed&limit=50&offset=0` | Runs, newest first. A passed run has its change in duration since the pass before. |
 | `/api/graph` | The graph as in `deja graph show`, as JSON and Mermaid, and the unused elements of each screen |
 | `/api/traces?limit=50&offset=0` | Runs with a trace or failure evidence |
-| `/api/traces/<id>` | The trace, made from the evidence if there is none, and the `deja fix` packet |
+| `/api/traces/<id>` | The trace, made from the evidence if there is none, the `deja fix` packet, `snippets` with selectors for the elements of each step, and `network` with the requests or `null` |
 | `/api/shots` | Screenshot sets |
 | `/api/junit` | The JUnit files of the configured app and platform that can be shown, last written first, each with the run report that has its digest. `isCurrent` is `false`, `outcome` is `unknown`, and `goal` and `passed` are `null` if no report does, because the file was changed later. Reports of older versions have no digest; there the time and the result have to fit, and they only count if no digest does. A file that a run of another app or platform wrote last is not listed. |
 | `/api/junit/<report>` | The JUnit file that the run report `.deja/reports/<report>.json` recorded, as `{ path, isCurrent, xml }`, or `404` if a run of another app or platform wrote it last |
@@ -1661,7 +1708,8 @@ the answers come in the recorded order, and then the last one repeats. Anything 
 header `X-Deja-Net: cassette-miss`. With several `--devices`, that order depends on which flow runs first.
 
 **What a cassette holds** (`schemaVersion` 1): method, URL, headers, the SHA-256 of the request body, and the
-status, headers, body and duration of the answer. Before anything is stored, Déjà removes the values of
+status, headers, body and duration of the answer. `startedAtMs` is the time since the recording started, and is
+missing in older cassettes. Before anything is stored, Déjà removes the values of
 `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization` and other headers with a
 secret-like name, credentials and secret-like parameters in URLs, and the secrets it knows from
 `deja.config.json`, `-e` and the environment, also in text bodies. It does not look for secrets in the `env`

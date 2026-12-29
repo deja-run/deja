@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Déjà test report</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f5f6f8; --panel: #ffffff; --line: #d9dde3; --text: #1b1f26; --dim: #5b6472;
+  --accent: #2459d6; --select: #e4ebfd; --stage: #e9ecf1;
+  --pass: #17723c; --fail: #bd2130; --flaky: #8a5300; --skip: #6d6250; --hit: #d6007a;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #14171c; --panel: #1c2027; --line: #333a45; --text: #e7eaef; --dim: #a0a9b8;
+  --accent: #8fb0ff; --select: #28344f; --stage: #0f1115;
+  --pass: #5fd08a; --fail: #ff8087; --flaky: #f0b45c; --skip: #c7b48f; --hit: #ff5db1;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+button { cursor: pointer; }
+button[aria-pressed="true"] { background: var(--select); border-color: var(--accent); color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+h1 { flex: 1; font-size: 18px; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 13px; margin: 18px 0 6px; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+.badge { border: 1px solid; border-radius: 99px; padding: 1px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.passed { color: var(--pass); } .failed { color: var(--fail); } .flaky { color: var(--flaky); } .skipped { color: var(--skip); }
+.dim { color: var(--dim); }
+#cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.card strong { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+#about { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 14px 0; }
+#about div { display: flex; gap: 5px; }
+dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
+#toolbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0; background: var(--bg); }
+#search { flex: 1; min-width: 180px; }
+.flow { margin-bottom: 8px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--skip); border-radius: 8px; }
+.flow.is-passed { border-left-color: var(--pass); } .flow.is-failed { border-left-color: var(--fail); } .flow.is-flaky { border-left-color: var(--flaky); }
+.flow summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 14px; cursor: pointer; }
+.flow summary .goal { flex: 1; min-width: 200px; font-weight: 600; overflow-wrap: anywhere; }
+.flow summary .time { font-variant-numeric: tabular-nums; }
+.body { padding: 0 14px 14px; border-top: 1px solid var(--line); }
+pre { margin: 0 0 6px; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.error pre, pre.error { border-left: 3px solid var(--fail); }
+.shots { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+figure { margin: 0; max-width: 320px; }
+figure img { display: block; max-width: 100%; max-height: 560px; border: 1px solid var(--line); border-radius: 6px; }
+figcaption { margin-bottom: 4px; color: var(--dim); font-size: 12px; }
+.overlay { position: relative; }
+.overlay img + img { position: absolute; inset: 0; width: 100%; height: 100%; }
+figure input[type="range"] { width: 100%; padding: 0; accent-color: var(--accent); }
+ul { margin: 0; padding-left: 18px; }
+li { overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 500; color: var(--dim); }
+th, td { padding: 5px 12px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.summary-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; }
+/*__DEJA_INSPECTOR_CSS__*/
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <span id="outcome" class="badge"></span>
+  <button id="theme" type="button"></button>
+</header>
+<main>
+  <section id="cards" aria-label="Summary"></section>
+  <dl id="about"></dl>
+  <div id="problems"></div>
+  <div id="toolbar">
+    <span id="filters" role="group" aria-label="Filter by status"></span>
+    <input id="search" type="search" placeholder="Search flows, errors and steps" aria-label="Search flows, errors and steps">
+    <button id="expand" type="button">Expand all</button>
+  </div>
+  <div id="flows"></div>
+  <p id="none" class="dim" role="status" hidden>No flow matches.</p>
+</main>
+<script id="deja-report-data" type="application/json">__DEJA_REPORT_DATA__</script>
+<script id="deja-report-images" type="application/json">__DEJA_REPORT_IMAGES__</script>
+<script>
+"use strict";
+/*__DEJA_INSPECTOR_JS__*/
+(() => {
+  const { el, duration, copyButton, waterfall } = DejaInspector;
+  const byId = (id) => document.getElementById(id);
+  const read = (id) => JSON.parse(byId(id).textContent);
+  const report = read("deja-report-data");
+  const images = new Map(Object.entries(read("deja-report-images")));
+  const GLYPHS = { passed: "✓", failed: "✕", flaky: "~", skipped: "–" };
+  const badge = (status, text) => el("span", `badge ${status}`, `${GLYPHS[status]} ${text}`);
+
+  // Header
+  document.title = report.title;
+  byId("title").textContent = report.title;
+  byId("outcome").textContent = report.outcome;
+  byId("outcome").classList.add(report.status);
+  const { counts } = report;
+  byId("cards").append(...[
+    ["Total", counts.total, ""], ["Passed", counts.passed, "passed"], ["Flaky", counts.flaky, "flaky"],
+    ["Failed", counts.failed, "failed"], ["Skipped", counts.skipped, "skipped"], ["Duration", duration(report.durationMs), ""],
+  ].map(([name, value, status]) => el("div", "card", el("span", "dim", name), el("strong", value ? status : "", value))));
+  byId("about").append(...report.about.map(([name, value]) => el("div", "", el("dt", "", name), el("dd", "", value))));
+  if (report.omittedImages) {
+    byId("problems").append(el("p", "dim", `${report.omittedImages} images did not fit in this file and were left out. They are next to the other evidence of each flow.`));
+  }
+  byId("problems").append(...report.errors.map((error) => el("pre", "error", error)));
+
+  // Flows
+  const list = (items) => el("ul", "", ...items.map((item) => el("li", "", item)));
+  const block = (title, ...content) => el("section", "", el("h2", "", title), ...content);
+  const table = (heads, rows) => el("div", "scroll", el("table", "",
+    el("thead", "", el("tr", "", ...heads.map((head) => el("th", "", head)))),
+    el("tbody", "", ...rows.map((row) => el("tr", "", ...row.map((cell) => el("td", "", cell)))))));
+  const KINDS = { screenshot: "Screen at the failure", current: "Compared screen", diff: "Changed pixels" };
+  const picture = (image) => {
+    const element = el("img");
+    element.alt = `${KINDS[image.kind]}, attempt ${image.attempt}`;
+    element.src = images.get(image.key);
+    return element;
+  };
+  const shots = (flow) => {
+    const shown = flow.images.filter((image) => images.has(image.key));
+    const figures = shown.map((image) => {
+      const caption = el("figcaption", "", `${KINDS[image.kind]} · attempt ${image.attempt}`);
+      const current = image.kind === "diff" && shown.find((other) => other.kind === "current" && other.attempt === image.attempt);
+      if (!current) return el("figure", "", caption, picture(image));
+      const changes = picture(image);
+      const slider = el("input");
+      slider.type = "range";
+      slider.min = "0";
+      slider.max = "100";
+      slider.value = "60";
+      slider.setAttribute("aria-label", "How visible the changed pixels are");
+      const fade = () => { changes.style.opacity = String(slider.value / 100); };
+      slider.addEventListener("input", fade);
+      fade();
+      return el("figure", "", caption, el("div", "overlay", picture(current), changes), slider);
+    });
+    const missing = flow.images.length - shown.length;
+    return [figures.length ? el("div", "shots", ...figures) : null,
+      missing ? el("p", "dim", `${missing} images are not in this file: they did not fit or could not be read.`) : null];
+  };
+  const attempts = (flow) => table(["Attempt", "Result", "Duration", "Failure", "Step"], flow.attempts.map((attempt) => [
+    attempt.attempt, badge(attempt.passed ? "passed" : "failed", attempt.passed ? "passed" : "failed"),
+    duration(attempt.durationMs), attempt.category, attempt.step]));
+  const audit = ({ findings, errorCount, warningCount, notes }) => block(`Audit (errors: ${errorCount}, warnings: ${warningCount})`,
+    findings.length ? table(["Severity", "Rule", "Step", "Element", "Finding", "Fix"],
+      findings.map((one) => [one.severity, one.ruleId, one.step, one.element, one.summary, one.remediation])) : el("p", "dim", "No findings."),
+    notes.length ? list(notes) : null);
+  const body = (flow) => el("div", "body",
+    flow.errors.length ? block("What failed", ...flow.errors.map((error) => el("pre", "error", error))) : null,
+    flow.failures.length ? block("Failed steps", ...flow.failures.map((failure) => el("div", "",
+      el("p", "", `Attempt ${failure.attempt}: ${failure.command}`, failure.category ? ` · ${failure.category}` : "", failure.place ? ` · ${failure.place}` : ""),
+      failure.message ? el("pre", "error", failure.message) : null))) : null,
+    flow.images.length ? block("Screenshots", ...shots(flow)) : null,
+    flow.attempts.length > 1 ? block("Attempts", attempts(flow)) : null,
+    flow.steps.length ? block("Steps", flow.droppedSteps ? el("p", "dim", `${flow.droppedSteps} steps are not listed.`) : null, waterfall(flow.steps)) : null,
+    flow.audit ? audit(flow.audit) : null,
+    flow.visible.length ? block("Visible on the screen", list(flow.visible)) : null,
+    flow.notes.length ? block("Notes", list(flow.notes)) : null,
+    flow.evidence.length ? block("Evidence", list(flow.evidence)) : null,
+    block("Summary line", el("div", "summary-line", el("pre", "", flow.summary), copyButton("Copy", flow.summary))));
+
+  const cards = report.flows.map((flow) => {
+    const card = el("details", `flow is-${flow.status}`, el("summary", "", badge(flow.status, flow.outcome),
+      el("span", "goal", flow.goal),
+      flow.attempts.length > 1 ? el("span", "dim", `${flow.attempts.length} attempts`) : null,
+      flow.category ? el("span", "dim", flow.category) : null,
+      flow.device ? el("span", "dim", flow.device) : null,
+      el("span", "dim time", duration(flow.durationMs))));
+    // Built when it is first opened, so that a report of many flows opens fast.
+    let isBuilt = false;
+    const open = (isOpen) => {
+      if (isOpen && !isBuilt) card.append(body(flow));
+      isBuilt ||= isOpen;
+      card.open = isOpen;
+    };
+    card.addEventListener("toggle", () => { if (card.open) open(true); });
+    const text = [flow.goal, flow.outcome, flow.category, flow.device, ...flow.errors,
+      ...flow.failures.flatMap((failure) => [failure.command, failure.message, failure.place]),
+      ...flow.steps.map((step) => step.command)].filter(Boolean).join("\n").toLowerCase();
+    return { flow, card, open, text };
+  });
+  byId("flows").append(...cards.map(({ card }) => card));
+  cards.find(({ flow }) => flow.status === "failed")?.open(true);
+
+  // Filters
+  let status = "all";
+  const isShown = ({ flow, text }) => (status === "all" || flow.status === status)
+    && text.includes(byId("search").value.trim().toLowerCase());
+  const refresh = () => {
+    for (const entry of cards) entry.card.hidden = !isShown(entry);
+    byId("none").hidden = cards.some(isShown);
+    for (const chip of chips) chip.setAttribute("aria-pressed", String(chip.dataset.status === status));
+  };
+  const chips = ["all", "failed", "flaky", "passed", ...(counts.skipped ? ["skipped"] : [])].map((name) => {
+    const chip = el("button", "", `${name[0].toUpperCase()}${name.slice(1)} ${name === "all" ? counts.total : counts[name]}`);
+    chip.type = "button";
+    chip.dataset.status = name;
+    chip.addEventListener("click", () => { status = name; refresh(); });
+    return chip;
+  });
+  byId("filters").append(...chips.flatMap((chip) => [chip, " "]));
+  byId("search").addEventListener("input", refresh);
+  let isExpanded = false;
+  byId("expand").addEventListener("click", () => {
+    isExpanded = !isExpanded;
+    for (const entry of cards.filter(isShown)) entry.open(isExpanded);
+    byId("expand").textContent = isExpanded ? "Collapse all" : "Expand all";
+  });
+  refresh();
+
+  // Theme
+  const root = document.documentElement;
+  const setTheme = (theme) => {
+    root.dataset.theme = theme;
+    byId("theme").textContent = theme === "dark" ? "Light theme" : "Dark theme";
+  };
+  setTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  byId("theme").addEventListener("click", () => setTheme(root.dataset.theme === "dark" ? "light" : "dark"));
+})();
+</script>
+</body>
+</html>

@@ -9,7 +9,7 @@ use crate::canonical_json::{canonical_json, js_number_to_string};
 use crate::yaml::{YamlValue, parse_yaml_documents};
 
 /// Longest `id` or text that the executor accepts in a selector.
-const MAX_SELECTOR_BYTES: usize = 4096;
+pub(super) const MAX_SELECTOR_BYTES: usize = 4096;
 
 /// Every attempt parses the whole file again.
 const MAX_EDIT_ATTEMPTS: usize = 64;
@@ -493,7 +493,7 @@ impl ScalarEdit<'_> {
 }
 
 /// Without quotes if that is safe.
-fn quote_plain(value: &str) -> String {
+pub(super) fn quote_plain(value: &str) -> String {
     let is_word = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ' ' | '.');
     let reserved = ["true", "false", "null", "yes", "no", "on", "off", "y", "n"];
     let safe = value.starts_with(|ch: char| ch.is_ascii_alphabetic())
@@ -515,6 +515,6 @@ fn quote_single(value: &str) -> String {
 }
 
 /// A JSON string is also a YAML string.
-fn quote_double(value: &str) -> String {
+pub(super) fn quote_double(value: &str) -> String {
     serde_json::Value::from(value).to_string()
 }

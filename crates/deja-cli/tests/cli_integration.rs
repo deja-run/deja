@@ -10350,15 +10350,40 @@ async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_at
             "out/report.json",
             "--markdown-summary",
             "out/summary.md",
+            "--html-report",
+            "out/report.html",
         ],
     )
     .await;
     assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
 
+    let html = fs::read_to_string(ws.path.join("out/report.html")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(ws.path.join("out/report.html")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+    let start = "<script id=\"deja-report-data\" type=\"application/json\">";
+    let (_, data) = html.split_once(start).unwrap();
+    let data: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(
+        data["counts"],
+        json!({"total": 3, "passed": 1, "flaky": 1, "failed": 1, "skipped": 0})
+    );
+    // The failed attempt of the flaky flow is there as well.
+    let flaky = &data["flows"][1];
+    assert_eq!(flaky["attempts"][0]["passed"], false);
+    assert_eq!(flaky["images"].as_array().unwrap().len(), 1, "{flaky}");
+    assert_eq!(
+        data["flows"][2]["failures"][0]["place"],
+        "suite/login.yaml:5"
+    );
+
     let junit = fs::read_to_string(ws.path.join("out/junit.xml")).unwrap();
     let report = fs::read_to_string(ws.path.join("out/report.json")).unwrap();
     let markdown = fs::read_to_string(ws.path.join("out/summary.md")).unwrap();
-    for text in [&junit, &report, &markdown, &out.stdout, &out.stderr] {
+    for text in [&junit, &report, &markdown, &html, &out.stdout, &out.stderr] {
         assert!(!text.contains("tok-cli-9f8e7d6c5b"), "{text}");
         assert!(!text.contains("configured-secret-1"), "{text}");
         assert!(!text.contains(&*ws.path.to_string_lossy()), "{text}");
@@ -10423,6 +10448,157 @@ async fn test_writes_redacted_reports_and_keeps_the_evidence_of_a_flaky_first_at
     assert_eq!(code, 7, "{}{}", out.stdout, out.stderr);
 }
 
+fn html_report_data(ws: &TempWs, path: &str) -> Value {
+    let html = fs::read_to_string(ws.path.join(path)).unwrap();
+    let start = "<script id=\"deja-report-data\" type=\"application/json\">";
+    let (_, data) = html.split_once(start).unwrap();
+    serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_html_report_does_not_need_the_saved_batch_report() {
+    let ws = TempWs::new("html-no-reports");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    // Reports are never written through a link, so none can be saved.
+    let elsewhere = TempWs::new("html-no-reports-elsewhere");
+    fs::create_dir_all(ws.path.join(".deja")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere.path, ws.path.join(".deja/reports")).unwrap();
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "suite", "--html-report", "out/r.html"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("failed to write batch report artifact"),
+        "{}",
+        out.stderr
+    );
+    let data = html_report_data(&ws, "out/r.html");
+    assert_eq!(
+        (&data["outcome"], &data["counts"]["passed"]),
+        (&json!("passed"), &json!(1))
+    );
+    assert_eq!(data["errors"], json!([]));
+    assert_eq!(data["flows"][0]["goal"], "suite/a.yaml");
+}
+
+#[tokio::test]
+async fn an_html_report_that_cannot_be_written_fails_the_batch_everywhere() {
+    let ws = TempWs::new("html-unwritable");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    ws.write("not_a_dir", "blocking file");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--html-report",
+        "not_a_dir/r.html",
+        "--report",
+        "report.json",
+        "--markdown-summary",
+        "summary.md",
+        "--json",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a"], "the flow did run");
+    let read = |path: &str| fs::read_to_string(ws.path.join(path)).unwrap();
+    for text in [
+        out.stdout.clone(),
+        read("report.json"),
+        read(".deja/reports/batch-latest.json"),
+    ] {
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["exitCode"], 2);
+        assert_eq!(report["passed"], false);
+        assert_eq!(report["outcome"], "error");
+        let error = report["errors"][0].as_str().unwrap();
+        assert!(error.contains("failed to write --html-report"), "{error}");
+        assert_eq!(report["goals"][0]["passed"], true);
+    }
+    assert!(read("summary.md").starts_with("## Déjà test: error"));
+}
+
+/// Whichever file cannot be written, all the others say so.
+#[tokio::test]
+async fn every_output_has_the_final_outcome_of_the_batch() {
+    let ws = TempWs::new("html-final-outcome");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "a");
+    ws.write("not_a_dir", "blocking file");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let outputs = [
+        ("--markdown-summary", "summary.md"),
+        ("--report", "report.json"),
+        ("--html-report", "r.html"),
+    ];
+    let subsets: [&[&str]; 4] = [
+        &["--markdown-summary"],
+        &["--report"],
+        &["--html-report"],
+        &["--markdown-summary", "--report"],
+    ];
+    for blocked in subsets {
+        let mut argv = vec![
+            "deja".to_string(),
+            "test".into(),
+            "suite".into(),
+            "--json".into(),
+        ];
+        for (flag, file) in outputs {
+            let _ = fs::remove_file(ws.path.join(file));
+            let dir = if blocked.contains(&flag) {
+                "not_a_dir/"
+            } else {
+                ""
+            };
+            argv.extend([flag.to_string(), format!("{dir}{file}")]);
+        }
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 2, "{blocked:?}: {}", out.stderr);
+        let is_written = |flag: &str| !blocked.contains(&flag);
+        let read = |path: &str| fs::read_to_string(ws.path.join(path)).unwrap();
+
+        let shown: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            (&shown["outcome"], &shown["exitCode"]),
+            (&json!("error"), &json!(2))
+        );
+        assert_eq!(
+            shown["errors"].as_array().unwrap().len(),
+            blocked.len(),
+            "{shown}"
+        );
+        let saved: Value = serde_json::from_str(&read(".deja/reports/batch-latest.json")).unwrap();
+        assert_eq!(saved, shown);
+        if is_written("--report") {
+            let report: Value = serde_json::from_str(&read("report.json")).unwrap();
+            assert_eq!(report, shown, "{blocked:?}");
+        }
+        if is_written("--markdown-summary") {
+            let summary = read("summary.md");
+            assert!(summary.starts_with("## Déjà test: error"), "{blocked:?}");
+        }
+        assert_eq!(
+            out.stderr.contains("HTML report: r.html"),
+            is_written("--html-report")
+        );
+        if is_written("--html-report") {
+            let page = html_report_data(&ws, "r.html");
+            assert_eq!(
+                (&page["outcome"], &page["status"]),
+                (&json!("error"), &json!("failed"))
+            );
+            assert_eq!(page["errors"], shown["errors"]);
+            assert_eq!(page["counts"]["passed"], 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
     let ws = TempWs::new("suite-usage");
@@ -10457,6 +10633,16 @@ async fn test_usage_and_suite_errors_exit_2_before_any_driver() {
             &["suite", "--junit", "o.xml", "--markdown-summary", "o.xml"],
             "same path",
         ),
+        (
+            &["suite", "--html-report", "o.html", "--report", "o.html"],
+            "same path",
+        ),
+        (
+            &["suite", "--html-report", "o.html", "--junit", "./o.html"],
+            "same path",
+        ),
+        (&["suite", "--html-report", "suite/a.yaml"], "refusing"),
+        (&["suite", "--html-report", "report.json"], ".html"),
         (&["suite", "--markdown-summary", "suite/a.yaml"], "refusing"),
         (&["suite", "--report", "deja.config.json"], "refusing"),
         (&["../"], "outside"),
@@ -15291,6 +15477,7 @@ async fn outputs_cannot_replace_the_ca() {
             &["test", "flows", "--junit", file][..],
             &["test", "flows", "--report", file],
             &["test", "flows", "--markdown-summary", file],
+            &["test", "flows", "--html-report", file],
             &["test", "flows", &trace],
             &["test", "flows", "-e", "broken", "--junit", file],
             &["run", "a", "--junit", file],
@@ -15386,6 +15573,7 @@ async fn a_checkpoint_belongs_to_the_ca_it_was_made_with() {
             env: &[],
             junit: None,
             outputs: Vec::new(),
+            traced: false,
             json_mode: false,
             summary: false,
         };
@@ -16316,6 +16504,8 @@ async fn test_hides_the_secrets_of_every_row() {
                 "out.json",
                 "--markdown-summary",
                 "out.md",
+                "--html-report",
+                "out.html",
                 "--trace",
             ],
             &selection[..],
@@ -16326,8 +16516,10 @@ async fn test_hides_the_secrets_of_every_row() {
         let report: Value = serde_json::from_str(&out.stdout).unwrap();
         // A name that is a secret is not used.
         assert_eq!(goal_names(&report), ["suite/a.yaml[row-1]"]);
+        let page = html_report_data(&ws, "out.html");
+        assert_eq!(page["flows"][0]["goal"], "suite/a.yaml[row-1]");
         let mut texts = vec![out.stdout, out.stderr];
-        for file in ["out.xml", "out.json", "out.md"] {
+        for file in ["out.xml", "out.json", "out.md", "out.html"] {
             texts.push(fs::read_to_string(ws.path.join(file)).unwrap());
         }
         let mut dirs = vec![ws.path.join(".deja/reports")];
@@ -16405,7 +16597,16 @@ async fn test_failure_hook_cleans_up_without_touching_the_evidence() {
     // The mock shows "Done" again as soon as the hook types something else.
     factory.add_failing_goal("b");
 
-    let argv = ["deja", "test", "suite", "--step-timeout", "1", "--json"];
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--json",
+        "--html-report",
+        "r.html",
+    ];
     let (code, out) = run_deja(&ws, &factory, &argv).await;
     assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(typed(&factory), ["a", "b", "b-failed", "workspace"]);
@@ -16427,6 +16628,13 @@ async fn test_failure_hook_cleans_up_without_touching_the_evidence() {
     assert!(artifact("failure-screenshot").starts_with(b"\x89PNG"));
     let tree: Value = serde_json::from_slice(&artifact("failure-hierarchy")).unwrap();
     assert_eq!(tree["hierarchy"]["nodes"], json!([]), "{tree}");
+
+    // The HTML report starts with the failure of the flow and lists that of the hook after it.
+    let page = html_report_data(&ws, "r.html");
+    let flow = &page["flows"][1];
+    assert_eq!(flow["errors"], failed["errors"]);
+    assert_eq!(flow["failures"][0]["place"], "suite/b.yaml:8", "{flow}");
+    assert_eq!(flow["images"][0]["kind"], "screenshot");
 }
 
 /// The rows were planned from an older version of the flow, so the rest of them do not run with the new one.

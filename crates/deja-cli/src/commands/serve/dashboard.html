@@ -79,6 +79,10 @@ pre { margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--li
 .pair.over figcaption { display: none; }
 figure { margin: 0; min-width: 0; }
 figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px solid var(--line); }
+.screen { cursor: crosshair; }
+.node { cursor: pointer; }
+.node[aria-current="true"] { background: var(--select); outline: 1px solid var(--accent); }
+/*__DEJA_INSPECTOR_CSS__*/
 @media (max-width: 1000px) { .split, .detail { grid-template-columns: minmax(0, 1fr); } .list { max-height: 40vh; } }
 </style>
 </head>
@@ -104,6 +108,7 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
 </main>
 <script>
 "use strict";
+/*__DEJA_INSPECTOR_JS__*/
 (() => {
   const byId = (id) => document.getElementById(id);
   const view = byId("view");
@@ -161,24 +166,7 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     element.addEventListener("input", onInput);
     return element;
   };
-  const copyButton = (label, text) => {
-    const element = button(label, async () => {
-      try {
-        await navigator.clipboard.writeText(text);
-        element.textContent = "Copied";
-      } catch {
-        // Browsers allow the clipboard only on HTTPS and localhost.
-        const area = make("textarea");
-        area.value = text;
-        document.body.append(area);
-        area.select();
-        element.textContent = document.execCommand("copy") ? "Copied" : "Could not copy";
-        area.remove();
-      }
-      setTimeout(() => { element.textContent = label; }, 1500);
-    });
-    return element;
-  };
+  const { copyButton, place } = DejaInspector;
 
   /** One word for a POSIX shell, whatever `text` holds. */
   const shellQuote = (text) => `'${String(text).replaceAll("'", "'\\''")}'`;
@@ -470,6 +458,15 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
       ], "None."),
       packet.codeSearchHints.length ? make("div", "", make("h3", "", "Search the code for"), make("pre", "", packet.codeSearchHints.join("\n"))) : null);
   };
+  /** Moves through the steps of the open trace. */
+  let scrub = null;
+  addEventListener("keydown", (event) => {
+    const by = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    const isTyping = ["INPUT", "SELECT", "TEXTAREA"].includes(event.target?.tagName);
+    if (!by || !scrub || isTyping || currentTab() !== "traces" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    scrub(by);
+  });
   const traceDetail = (data) => {
     const { trace } = data;
     const steps = make("div", "list");
@@ -479,21 +476,28 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
     let current = trace.steps.find((step) => step.index === trace.failingStep) ?? trace.steps[0];
     let tab = data.fixPacket ? "Fix" : "Step";
     let query = "";
+    /** The selected element of the screen, or -1. */
+    let picked = -1;
+    let mark = null;
     const longest = Math.max(1, ...trace.steps.map((step) => step.durationMs));
     let screen = null;
-    const place = (element, frame, tree) => {
-      element.style.left = `${frame.x / tree.viewportWidth * 100}%`;
-      element.style.top = `${frame.y / tree.viewportHeight * 100}%`;
-      element.style.width = `${frame.width / tree.viewportWidth * 100}%`;
-      element.style.height = `${frame.height / tree.viewportHeight * 100}%`;
-    };
     const showStage = () => {
-      const tap = current?.tapPoint;
+      const step = current;
+      const tap = step?.tapPoint;
       const none = () => { screen = null; stage.replaceChildren(empty("No screenshot for this step.")); };
       caption.textContent = tap ? `Right before the gesture at ${Math.round(tap.x)}, ${Math.round(tap.y)}` : "";
       if (!current?.screenshot) { none(); return; }
       const frame = make("div", "screen");
       screen = frame;
+      frame.addEventListener("click", (event) => {
+        const at = DejaInspector.nodeAtClick(step.hierarchy, event, frame);
+        if (at < 0) return;
+        // A filter could hide the element.
+        query = "";
+        tab = "Hierarchy";
+        picked = at;
+        showPanel();
+      });
       frame.append(picture(`${data.artifactBase}/${current.screenshot}`, `Screen of step ${current.index}`, () => { if (screen === frame) none(); }));
       if (tap) {
         const target = make("div", "target");
@@ -503,19 +507,38 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
       }
       stage.replaceChildren(frame);
     };
+    const showPicked = () => {
+      mark?.remove();
+      mark = null;
+      const tree = current?.hierarchy;
+      const frame = tree?.nodes[picked]?.frame;
+      if (!screen || !frame) return;
+      mark = place(make("div", "dj-picked"), frame, tree);
+      screen.append(mark);
+    };
     const treePanel = () => {
       const tree = current?.hierarchy;
       if (!tree) return empty("No hierarchy for this step.");
       const rows = make("div", "tree");
+      const snippets = make("div");
+      let pickedRow = null;
       const fill = () => {
         query = search.value;
         const wanted = query.trim().toLowerCase();
         rows.replaceChildren();
-        for (const node of tree.nodes) {
+        snippets.replaceChildren(DejaInspector.snippetBox(tree, picked, data.snippets?.[trace.steps.indexOf(current)]));
+        showPicked();
+        pickedRow = null;
+        for (const [at, node] of tree.nodes.entries()) {
           const parts = [node.id && `#${node.id}`, node.label && `"${node.label}"`, node.value && `= ${node.value}`,
             ...["disabled", "focused", "selected"].filter((flag) => node[flag]).map((flag) => `[${flag}]`)].filter(Boolean);
           if (wanted && ![node.type, ...parts].join(" ").toLowerCase().includes(wanted)) continue;
           const row = make("div", "node", make("span", "dim", node.type || "Element"), " ", parts.join(" "));
+          row.addEventListener("click", () => { picked = at; fill(); });
+          if (at === picked) {
+            row.setAttribute("aria-current", "true");
+            pickedRow = row;
+          }
           row.style.marginLeft = `${wanted ? 0 : Math.min(node.depth, 24) * 10}px`;
           if (node.frame) {
             let box = null;
@@ -530,11 +553,13 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
           rows.append(row);
         }
         rows.append(make("p", "dim", `${rows.childElementCount} of ${tree.totalNodes} elements`));
+        // Once the panel is on the page.
+        requestAnimationFrame(() => pickedRow?.scrollIntoView({ block: "nearest" }));
       };
       const search = input("Search type, id, label or value", fill);
       search.value = query;
       fill();
-      return make("div", "", make("div", "bar", search), rows);
+      return make("div", "", snippets, make("div", "bar", search), rows);
     };
     const stepPanel = () => {
       const source = current?.flowFile && `${current.flowFile}${current.flowLine ? `:${current.flowLine}` : ""}`;
@@ -546,14 +571,23 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
         block("Error", current?.error?.message), block("Run errors", trace.errors?.join("\n")),
         block("Script log", trace.logs?.join("\n")), block("Crash report", trace.crashReport));
     };
-    const PANELS = { Fix: () => fixPanel(data), Step: stepPanel, Hierarchy: treePanel };
+    const PANELS = { Fix: () => fixPanel(data), Step: stepPanel, Hierarchy: treePanel,
+      Timing: () => DejaInspector.waterfall(trace.steps, current, choose),
+      Network: () => DejaInspector.networkPanel(data.network, current, trace.steps) };
     const tabs = Object.keys(PANELS).map((name) => button(name, () => { tab = name; showPanel(); }));
     const showPanel = () => {
       for (const element of tabs) element.setAttribute("aria-pressed", String(element.textContent === tab));
       panel.replaceChildren(PANELS[tab]());
     };
+    const choose = (step) => {
+      current = step;
+      picked = -1;
+      if (tab === "Fix") tab = "Step";
+      show();
+      rows[trace.steps.indexOf(step)].scrollIntoView({ block: "nearest" });
+    };
     const rows = trace.steps.map((step) => {
-      const row = button("", () => { current = step; if (tab === "Fix") tab = "Step"; show(); }, "item");
+      const row = button("", () => choose(step), "item");
       const length = make("div");
       length.style.cssText = `height:3px;margin-top:4px;min-width:2px;border-radius:2px;background:var(--${step.status === "failed" ? "fail" : "series"});width:${step.durationMs / longest * 100}%`;
       row.append(badge(step.status), ` ${step.index}. ${step.command}`,
@@ -567,6 +601,10 @@ figure img { display: block; max-width: 100%; max-height: 70vh; border: 1px soli
       showPanel();
     };
     show();
+    scrub = (by) => {
+      const next = trace.steps[trace.steps.indexOf(current) + by];
+      if (next) choose(next);
+    };
     const about = [trace.outcome, duration(trace.durationMs), trace.platform, trace.runtime, trace.startedAt && time(trace.startedAt)];
     return card(trace.goal, make("p", "dim", about.filter(Boolean).join(" · ")),
       make("div", "detail", steps, make("div", "", stage, caption), make("div", "", make("div", "bar", ...tabs), panel)));

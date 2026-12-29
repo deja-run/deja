@@ -6,6 +6,10 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `deja test --html-report <file>` and `deja report <report> --out <file>` write one offline HTML page about a run of one or many flows: totals, filters and search, and for each flow its attempts, step times, errors, audit findings, and the screenshots and changed pixels of failures. Text is redacted, screenshots are not. The page holds up to 32 MiB of pictures, those of failed flows first, and only you can read it.
+- `deja serve` and the viewer of `--trace`: click an element on the screenshot to select it in the hierarchy and copy `tapOn`, `assertVisible` or `inputText` steps for it, with a note if the selector matches more than one element. Both also have the steps on one time axis, and the arrow keys move through them.
+- `--trace` with a network option such as `--record-net`, `--replay-net` or `--net-fault` saves the requests of the run in `network.json`, without headers and bodies. The viewer and `deja serve` mark those that overlap with the selected step.
+- Cassette entries have an optional `startedAtMs`, the time since the recording started. Older cassettes work as before.
 - `onFlowFailure` in a flow header or in `config.yaml` runs steps only after a failure, before `onFlowComplete`. It never changes the reported failure, and the screenshot, hierarchy and crash check are from before its first step.
 - `deja test --data <file.csv|file.json>` runs each flow once per row, with the columns as variables. `data` and `matrix` in a flow header do the same without a file. `--row` selects rows, and `--max-rows` (default 100) limits them. Each row is a test case of its own, `--shard` spreads the rows, and errors never show a value.
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.

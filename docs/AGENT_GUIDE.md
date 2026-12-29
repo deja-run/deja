@@ -86,6 +86,7 @@ deja shots .maestro --themes light,dark --status-bar-clean       # screenshots a
 deja run <goal> --trace                          # record every step (also: deja test --trace)
 deja trace inspect <trace-dir> --json            # failing step, slowest steps, artifact counts
 deja trace build <failure-dir|report.json>       # one offline HTML viewer from a saved run
+deja report .deja/reports --out report.html       # one offline HTML page about the last run (also: deja test --html-report)
 deja serve [--open]                              # web dashboard of all of this, on 127.0.0.1:7788; runs until Ctrl-C
 
 # Clean up

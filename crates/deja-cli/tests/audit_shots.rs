@@ -1349,6 +1349,49 @@ async fn a_failed_assert_screenshot_saves_what_it_saw() {
 }
 
 #[tokio::test]
+async fn the_html_report_shows_visual_differences_and_audit_findings() {
+    let ws = Workspace::new("html-report");
+    ws.flow("flows/a.yaml", TAP_FLOW);
+    ws.flow(
+        "flows/home.yaml",
+        "- launchApp\n- assertScreenshot: baselines/home\n",
+    );
+    fs::create_dir_all(ws.0.join("flows/baselines")).unwrap();
+    let baseline = ws.0.join("flows/baselines/home.png");
+    fs::write(baseline, screenshot(Appearance::Light)).unwrap();
+    let args = [
+        "test",
+        "flows",
+        "--continue-on-failure",
+        "--audit",
+        "a11y,layout",
+        "--html-report",
+        "out/report.html",
+    ];
+    let (code, output) = deja(&ws, &flawed_device(), &args).await;
+    assert_eq!(code, 1, "{output:?}");
+    let html = fs::read_to_string(ws.0.join("out/report.html")).unwrap();
+    let (_, data) = html
+        .split_once("<script id=\"deja-report-data\" type=\"application/json\">")
+        .unwrap();
+    let data: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
+    assert_eq!(data["counts"]["passed"], 1);
+    assert_eq!(data["counts"]["failed"], 1);
+    let findings = &data["flows"][0]["audit"]["findings"];
+    assert_eq!(findings[0]["ruleId"], "a11y.missing-label");
+    let images = data["flows"][1]["images"].as_array().unwrap();
+    let mut kinds: Vec<&str> = images
+        .iter()
+        .map(|image| image["kind"].as_str().unwrap())
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["current", "diff", "screenshot"]);
+    assert_eq!(html.matches("data:image/png;base64,").count(), 3);
+    let steps = data["flows"][1]["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["status"], "failed", "{steps:?}");
+}
+
+#[tokio::test]
 async fn shots_planning_errors_hide_suite_secrets() {
     let ws = Workspace::new("shots-plan-secret");
     ws.flow("flows/login.yaml", SHOT_FLOW);

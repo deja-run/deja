@@ -10,7 +10,7 @@ mod http;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::json;
@@ -29,13 +29,19 @@ use crate::output::RedactionContext;
 
 /// Used if there is no `--token`.
 pub const TOKEN_ENV: &str = "DEJA_SERVE_TOKEN";
-
-const DASHBOARD: &str = include_str!("serve/dashboard.html");
 const MAX_CONNECTIONS: usize = 64;
 /// How long open requests may take to finish when the server stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Shorter tokens are not redacted from answers, since they could be part of ordinary words.
 const MIN_REDACTED_TOKEN_CHARS: usize = 8;
+
+/// The page, without data.
+#[must_use]
+pub fn dashboard_page() -> &'static str {
+    static PAGE: LazyLock<String> =
+        LazyLock::new(|| crate::page::compose(include_str!("serve/dashboard.html")));
+    &PAGE
+}
 
 /// Error code and message.
 type Failure = (&'static str, String);
@@ -279,7 +285,7 @@ impl Server {
             return Response::error(405, "METHOD_NOT_ALLOWED", "this server is read-only");
         }
         if matches!(request.path.as_str(), "/" | "/index.html") {
-            return Response::html(DASHBOARD);
+            return Response::html(dashboard_page());
         }
         // Everything but the page, so that no spelling of an API path gets around it.
         if let Some(ref token) = self.token
@@ -341,10 +347,11 @@ mod tests {
             "eval(",
             "new Function",
             "https://",
+            "__DEJA_INSPECTOR",
             "<link rel=\"stylesheet\"",
             "<script src",
         ] {
-            assert!(!DASHBOARD.contains(forbidden), "{forbidden}");
+            assert!(!dashboard_page().contains(forbidden), "{forbidden}");
         }
     }
 }

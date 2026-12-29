@@ -10,7 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use deja_core::RunTraceDocument;
+use deja_core::{CassetteRedactor, NetworkTimeline, RunTraceDocument};
 
 use crate::fs_safe::{lexical_normalize, path_inside, resolve_with_nearest_ancestor};
 use crate::output::RedactionContext;
@@ -18,6 +18,8 @@ use crate::output::RedactionContext;
 /// Default parent of the trace bundles, relative to the workspace.
 pub const TRACE_ROOT: &str = ".deja/reports/traces";
 pub const TRACE_JSON: &str = "trace.json";
+/// The requests of the run, if they went through the proxy of `deja net`.
+pub const NETWORK_JSON: &str = "network.json";
 pub const TRACE_HTML: &str = "trace.html";
 
 const MAX_TEXT_CHARS: usize = 4 * 1024;
@@ -32,7 +34,19 @@ pub fn redact_document(doc: &mut RunTraceDocument, redaction: &RedactionContext)
         crash_report.map(|text| shorten(&redaction.redact_str(&text), MAX_CRASH_REPORT_CHARS));
 }
 
-fn shorten(text: &str, max: usize) -> String {
+/// Like [`redact_document`], for the requests.
+pub fn redact_network(network: &mut NetworkTimeline, redaction: &RedactionContext) {
+    let redactor = CassetteRedactor {
+        redactor: &redaction.redactor,
+        provider: &redaction.provider,
+    };
+    for event in &mut network.events {
+        event.method = shorten(&redaction.redact_str(&event.method), MAX_TEXT_CHARS);
+        event.url = shorten(&redactor.url(&event.url), MAX_TEXT_CHARS);
+    }
+}
+
+pub(crate) fn shorten(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),

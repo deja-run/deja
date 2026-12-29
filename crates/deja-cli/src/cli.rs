@@ -20,6 +20,7 @@ Core loop (every day, for people and coding agents):
   verify       Run the required goals on this build and write a receipt
   graph        Show the known screens and the actions between them
   trace        Look at a recorded run step by step
+  report       Write a saved run as one offline HTML file
 
 Walk memory and CI gates:
   remember     Run a reviewed flow and save it only on a full pass
@@ -121,6 +122,9 @@ pub enum Commands {
 
     /// Build an HTML viewer from a saved run, or summarize its steps.
     Trace(TraceArgs),
+
+    /// Write one offline HTML report about a saved run of one or many flows.
+    Report(ReportArgs),
 
     /// Show pass and flake rates, durations, and the steps that fail most, from recorded runs.
     Stats(StatsArgs),
@@ -716,6 +720,11 @@ pub struct TestArgs {
     #[arg(long, value_name = "PATH")]
     pub markdown_summary: Option<PathBuf>,
 
+    /// Write a self-contained HTML report to this path: all flows with steps, errors and the
+    /// screenshots of failures. It works offline, for example as a CI artifact.
+    #[arg(long, value_name = "PATH")]
+    pub html_report: Option<PathBuf>,
+
     #[command(flatten)]
     pub audit: AuditArgs,
 
@@ -1247,6 +1256,23 @@ pub struct InspectArgs {
     /// Emit a single-line `deja-summary v=1` trailer when inspecting a run report.
     #[arg(long)]
     pub summary: bool,
+}
+
+/// Arguments for `deja report`.
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// A JSON report of `deja test` or `deja run`, or a directory with a `batch-latest.json` or
+    /// `latest.json`, such as `.deja/reports`.
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+
+    /// HTML file to write.
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+
+    /// Heading of the report.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
 }
 
 /// Arguments for `deja trace <subcommand>`.

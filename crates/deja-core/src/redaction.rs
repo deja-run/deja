@@ -195,6 +195,28 @@ impl Redactor {
         replace_spans(&text, literal_sources(&self.fixture_values)).unwrap_or(text)
     }
 
+    /// Hides what either of the two hides. One after the other would not do: what the first one replaces can
+    /// be a part of what the second one looks for.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        let mut paths = self.paths.clone();
+        for path in &other.paths {
+            if !paths.iter().any(|(known, _)| *known == path.0) {
+                paths.push(path.clone());
+            }
+        }
+        // A directory goes before the one that it is in.
+        paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        let fixtures = self.fixture_values.iter().chain(&other.fixture_values);
+        Self {
+            paths,
+            fixture_values: Literal::all(
+                fixtures.map(|literal| literal.value.clone()).collect(),
+                SpanKind::Fixture,
+            ),
+        }
+    }
+
     fn replace_paths(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (search, replacement) in &self.paths {
@@ -810,6 +832,17 @@ impl ProviderKeyRedactor {
         Self {
             env_values: Literal::all(values, SpanKind::Secret),
         }
+    }
+
+    /// Hides what either of the two hides, like [`Redactor::union`].
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        self.with_secrets(
+            other
+                .env_values
+                .iter()
+                .map(|literal| literal.value.as_str()),
+        )
     }
 }
 
