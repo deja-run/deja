@@ -13,7 +13,7 @@
 #
 # --dir and --changelog default to CHANGELOG.d and CHANGELOG.md of the repository. Entries go to the end
 # of their section, in the order of the fragment file names. Missing sections are created in the order of
-# Keep a Changelog. "../" at the start of a link target goes away, because the changelog is one directory
+# Keep a Changelog. "../" at the start of a link target goes away outside of code, because the changelog is one directory
 # higher than the fragments. CHANGELOG.d/README.md describes the format. Needs perl.
 set -euo pipefail
 export LC_ALL=C # the same file order everywhere
@@ -62,6 +62,37 @@ sub lines_of {
 
 sub trim_end { my ($lines) = @_; pop @$lines while @$lines && $lines->[-1] !~ /\S/ }
 
+# Removes "../" from the start of link targets, also after spaces or a line break, but not in code.
+sub rebase_links {
+    my (@out, @prose, $fence);
+    my $flush = sub {
+        return unless @prose;
+        my $text = join "\n", @prose;
+        # In this order: escaped characters, code spans, other backticks, links.
+        $text =~ s{(\\[\\`\]]|(`++)(?:.*?[^`])\2(?!`)|`++)|\]\((\s*<?[ \t]*)\.\./}
+                  {defined $1 ? $1 : "]($3"}gse;
+        push @out, split /\n/, $text;
+        @prose = ();
+    };
+    for my $line (@_) {
+        # A new entry also ends a fence that was not closed.
+        if ($line =~ /^- /) { $flush->(); undef $fence }
+        if (defined $fence) {
+            push @out, $line;
+            undef $fence if $line =~ /^[ \t]*(`{3,}|~{3,})[ \t]*$/ && index($1, $fence) == 0;
+        }
+        elsif ($line =~ /^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}(?!.*`)|~{3,})/) {
+            $fence = $1;
+            $flush->();
+            push @out, $line;
+        }
+        elsif ($line eq '') { $flush->(); push @out, $line }
+        else                { push @prose, $line }
+    }
+    $flush->();
+    return @out;
+}
+
 sub read_fragment {
     my ($path) = @_;
     my $name = name_of($path);
@@ -74,10 +105,7 @@ sub read_fragment {
         return unless defined $section;
         push @problems, "$name:$heading_line: no \"- \" entry under ### $section" unless @$body;
         trim_end($body);
-        # Links, also with spaces or a line break before the target.
-        my $text = join "\n", @$body;
-        $text =~ s{\]\((\s*<?[ \t]*)\.\./}{]($1}g;
-        push @{ $entries{$section} }, split /\n/, $text;
+        push @{ $entries{$section} }, rebase_links(@$body);
     };
     for my $i (0 .. $#lines) {
         my ($line, $at) = ($lines[$i], "$name:" . ($i + 1));
@@ -266,6 +294,30 @@ self_test() {
   start $'## [Unreleased]'
   fragment a $'### Added\n- [CI]( ../docs/CI.md) [CI](<../docs/CI.md>) [CI](< ../docs/CI.md>) [CI]( <../docs/CI.md>)\n- [CI](\n  ../docs/CI.md) and ( ../docs/CI.md)'
   becomes "links with spaces before the target" $'## [Unreleased]\n\n### Added\n\n- [CI]( docs/CI.md) [CI](<docs/CI.md>) [CI](< docs/CI.md>) [CI]( <docs/CI.md>)\n- [CI](\n  docs/CI.md) and ( ../docs/CI.md)'
+
+  local link='[CI]( ../docs/CI.md)' rebased='[CI]( docs/CI.md)' code
+  # In code, with stray and escaped backticks around it, and in an open fence that the next entry ends.
+  code="- \`$link\` LINK \`\` a\`$link \`\` LINK \\\` LINK \`\`\` LINK
+  \`two
+  $link\` LINK
+
+  \`\`\`\`md
+  $link
+  \`\`\`
+
+  $link
+  \`\`\`\`
+  LINK \`
+  ~~~
+  $link \`
+  ~~~
+  LINK
+- \`\`\`
+  $link
+- LINK"
+  start '## [Unreleased]'
+  fragment a $'### Added\n'"${code//LINK/$link}"
+  becomes "links in code" $'## [Unreleased]\n\n### Added\n\n'"${code//LINK/$rebased}"
 
   start $'## [Unreleased]\n\n### Changed'
   fragment a $'### Added\n- A\n\n### Changed\n- C'

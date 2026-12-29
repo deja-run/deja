@@ -2452,8 +2452,8 @@ scripts/cross-review.sh --pr 123 --commit <sha>                   # only the cha
 ```
 
 `--receipt-dir` needs `--post`, and records the reviewed SHA in `build/cross-review-pr-<N>.sha` once the review is
-posted. With `--commit`, that commit has to be the head of the pull request, and either its only commit or the
-next one after the SHA in the existing receipt. Otherwise, use `--base`. `--fallback-claude` uses `claude-worker`
+posted. With `--commit`, that commit has to be the head of the pull request, not a merge, and either its only
+commit or the next one after the SHA in the existing receipt. Otherwise, use `--base`. `--fallback-claude` uses `claude-worker`
 only if Codex is unavailable. Codex runs without `RUSTC_WRAPPER`, because `sccache` fails in its read-only sandbox.
 
 #### Changelog fragments

@@ -21,7 +21,7 @@ Name it `CHANGELOG.d/<slug>.md`, for example `CHANGELOG.d/deja-123-short-slug.md
   `- ` entry.
 - Nothing else is allowed: no other headings, and no text before the first heading or between the entries.
 - Write links to files of the repository relative to this directory, so starting with `../`. The merge removes that
-  prefix.
+  prefix, except in code.
 
 [`scripts/changelog-assemble.sh`](../scripts/changelog-assemble.sh) works with the fragments:
 

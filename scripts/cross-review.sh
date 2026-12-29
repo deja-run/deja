@@ -13,8 +13,9 @@
 #   --out-dir <dir>       Keep the raw and the sanitized review here (default: a temporary directory)
 #   --post                Post the sanitized review as a comment on the pull request
 #   --receipt-dir <dir>   After posting, write the reviewed SHA to <dir>/build/cross-review-pr-<N>.sha.
-#                         Needs --post. With --commit, the commit has to be the head, and either the only
-#                         commit of the pull request or the next one after the SHA in the existing receipt
+#                         Needs --post. With --commit, the commit has to be the head, not a merge, and either
+#                         the only commit of the pull request or the next one after the SHA in the
+#                         existing receipt
 #   --fallback-claude     Review with claude-worker if Codex is unavailable: a usage limit, an outage, a
 #                         network error or timeout, or a missing or logged-out CLI. No other failure counts.
 #
@@ -189,7 +190,7 @@ unavailable_reason() {
 
 # Runs this script on a repository of its own, with stand-ins for gh and codex.
 self_test_posting() {
-  local dir="$WORK/e2e" tool sha other outside next main_next merge bad_merge prior="" status
+  local dir="$WORK/e2e" tool sha other outside next main_next merge after prior="" status
   mkdir -p "$dir/bin"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 STUB="$dir"
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
@@ -219,6 +220,7 @@ printf '%s\n' "$@" >"$STUB/claude-args"
 printf '%s\n' "Status: ok" "--- Result ---" "No findings"
 STUB_CLAUDE
   chmod +x "$dir/bin/gh" "$dir/bin/codex" "$dir/bin/claude-worker"
+  echo main >"$dir/base" # without this file, the stand-in for gh fails
   export RUSTC_WRAPPER=sccache # the stand-in for codex fails if it sees this
   git init --quiet --bare "$dir/remote.git"
   git clone --quiet "$dir/remote.git" "$dir/repo" 2>/dev/null
@@ -326,18 +328,35 @@ STUB_CLAUDE
   echo stacked >"$dir/base"
   posting 0 1 "$next" "${all[@]}" --commit "$next"
   refuses 1 "is already in origin/stacked" "$next" --commit "$sha"
+  : >"$dir/base"
+  refuses 1 "gh names no base branch" "$next" --commit "$next"
   rm "$dir/base"
+  refuses 1 "gh cannot read the base branch" "$next" --commit "$next"
+  prior="$sha"
+  refuses 1 "gh cannot read the base branch" "$next" "${all[@]}" --commit "$next"
+  prior=""
+  echo main >"$dir/base"
 
   main_next="$(git -C "$dir/repo" commit-tree -p "$other" -m main "$tree")"
   git -C "$dir/repo" push --quiet origin "$main_next:refs/heads/main"
   merge="$(git -C "$dir/repo" commit-tree -p "$next" -p "$main_next" -m merge "$tree")"
-  bad_merge="$(git -C "$dir/repo" commit-tree -p "$next" -p "$outside" -m merge "$tree")"
+  after="$(git -C "$dir/repo" commit-tree -p "$merge" -m after "$tree")"
   prior="$next"
   push_topic "$merge"
-  posting 0 1 "$merge" "${all[@]}" --commit "$merge"
-  push_topic "$bad_merge" # brings in a commit that nobody reviewed
-  refuses 1 "use --base $next" "$bad_merge" "${all[@]}" --commit "$bad_merge"
+  refuses 1 "is a merge or a root commit, which --commit cannot cover; use --base origin/main" \
+    "$merge" "${all[@]}" --commit "$merge"
+  posting 0 1 "$merge" "${all[@]}" --base origin/main
+  push_topic "$after"
+  refuses 1 "use --base origin/main" "$after" "${all[@]}" --commit "$after" # the merge is unreviewed
+  prior="$merge"
+  posting 0 1 "$after" "${all[@]}" --commit "$after"
   prior=""
+  merge="$(git -C "$dir/repo" commit-tree -p "$other" -p "$main_next" -m merge "$tree")"
+  push_topic "$merge" # all parents are in the base branch
+  refuses 1 "is a merge or a root commit" "$merge" "${all[@]}" --commit "$merge"
+  merge="$(git -C "$dir/repo" commit-tree -m root "$tree")"
+  push_topic "$merge"
+  refuses 1 "is a merge or a root commit" "$merge" "${all[@]}" --commit "$merge"
   push_topic "$sha"
 
   echo "ERROR: You've hit your usage limit." >"$dir/codex-error"
@@ -482,26 +501,25 @@ failure scenario. Never quote secrets or absolute local paths. If there are no f
   sed '1,/^--- Result ---$/d' "$OUT_DIR/claude.log" >"$OUT_DIR/review.raw.md"
 }
 
-# covers_pull_request <base commit> <receipt file>: whether reviewing only COMMIT_SHA, the head, leaves no
-# commit of the pull request unreviewed. Otherwise it prints what to compare with instead.
-covers_pull_request() {
-  local base="$1" receipt="$2" previous="" parent parents outside=0 first=""
+# check_coverage <base commit> <receipt file>: stops unless a review of only COMMIT_SHA, the head, leaves
+# nothing of the pull request unreviewed.
+check_coverage() {
+  local base="$1" receipt="$2" previous="" parents merges instead="$PR_BASE"
+  parents="$(git rev-parse "$COMMIT_SHA^@")" || die "cannot read the parents of $COMMIT_SHA"
+  # A merge can undo changes of the base branch, and its diff to the first parent does not show that.
+  [[ "$parents" =~ ^[0-9a-f]{40,64}$ ]] \
+    || die "no receipt: $COMMIT_SHA is a merge or a root commit, which --commit cannot cover; use --base $PR_BASE"
+  if git merge-base --is-ancestor "$parents" "$base"; then return; fi
   if [[ -f "$receipt" ]]; then previous="$(cat "$receipt")"; fi
-  [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || previous=""
-  parents="$(git rev-parse "$COMMIT_SHA^@")" || { echo "$PR_BASE"; return 1; }
-  for parent in $parents; do
-    [[ -n "$first" ]] || first="$parent"
-    # The first parent can also be the commit of the last receipt.
-    if [[ "$parent" == "$first" && "$parent" == "$previous" ]]; then continue; fi
-    git merge-base --is-ancestor "$parent" "$base" || outside=1
-  done
-  ((outside)) || return 0
-  if [[ -n "$previous" ]] && git merge-base --is-ancestor "$previous" "$COMMIT_SHA" 2>/dev/null; then
-    echo "$previous"
-  else
-    echo "$PR_BASE"
+  if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+    [[ "$parents" != "$previous" ]] || return 0
+    # Comparing with the last receipt is enough if the commits after it have no merge.
+    if git merge-base --is-ancestor "$previous" "$COMMIT_SHA" 2>/dev/null \
+      && merges="$(git rev-list --merges "$previous..$COMMIT_SHA")" && [[ -z "$merges" ]]; then
+      instead="$previous"
+    fi
   fi
-  return 1
+  die "no receipt: --commit does not cover the earlier unreviewed commits of PR $PR; use --base $instead"
 }
 
 main() {
@@ -560,11 +578,12 @@ main() {
   sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
   [[ "$pr_head" == "$sha" ]] || die "$source is at $sha, but the head of PR $PR is $pr_head"
 
-  local status=0 reason intro="Cross-review by Codex" outro="Reviewed head: $sha" base_sha instead
+  local status=0 reason intro="Cross-review by Codex" outro="Reviewed head: $sha" base_sha
   if [[ -n "$commit" ]]; then
     COMMIT_SHA="$(git rev-parse --verify --quiet "$commit^{commit}")" || die "unknown commit: $commit"
-    PR_BASE="$(gh pr view "$PR" --json baseRefName --jq .baseRefName 2>/dev/null)" || PR_BASE=""
-    PR_BASE="${PR_BASE:-main}"
+    PR_BASE="$(gh pr view "$PR" --json baseRefName --jq .baseRefName)" \
+      || die "gh cannot read the base branch of PR $PR"
+    [[ -n "$PR_BASE" ]] || die "gh names no base branch for PR $PR"
     git fetch --quiet --no-tags origin "+refs/heads/$PR_BASE:refs/remotes/origin/$PR_BASE" \
       || die "origin has no branch $PR_BASE"
     PR_BASE="origin/$PR_BASE"
@@ -577,8 +596,7 @@ main() {
     # A receipt allows a merge of the head, so the reviews have to cover all commits.
     if [[ -n "$receipt_dir" ]]; then
       [[ "$COMMIT_SHA" == "$sha" ]] || die "no receipt for $COMMIT_SHA, because the head of PR $PR is $sha"
-      instead="$(covers_pull_request "$base_sha" "$receipt_dir/build/cross-review-pr-$PR.sha")" \
-        || die "no receipt: --commit does not cover the earlier unreviewed commits of PR $PR; use --base $instead"
+      check_coverage "$base_sha" "$receipt_dir/build/cross-review-pr-$PR.sha"
     fi
   fi
 
