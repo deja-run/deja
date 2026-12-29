@@ -10,12 +10,18 @@ const EXPECTED_CRATES: &[&str] = &[
     "deja-driver-ios",
     "deja-driver-android",
     "deja-driver-web",
+    "deja-driver-remote",
     "deja-explore",
     "deja-mcp",
     "deja-cli",
 ];
 
-const DRIVER_CRATES: &[&str] = &["deja-driver-ios", "deja-driver-android", "deja-driver-web"];
+const DRIVER_CRATES: &[&str] = &[
+    "deja-driver-ios",
+    "deja-driver-android",
+    "deja-driver-web",
+    "deja-driver-remote",
+];
 
 /// Closed-world allowlist of direct external normal/build dependencies for `deja-core`.
 /// Any HTTP, subprocess, SQLite, async runtime, or driver crate added to `deja-core`
@@ -123,7 +129,7 @@ fn allowed_internal_deps(crate_name: &str) -> Option<&'static [&'static str]> {
     match crate_name {
         "deja-core" => Some(&[]),
         "deja-store" | "deja-flow" => Some(&["deja-core"]),
-        "deja-driver-ios" | "deja-driver-android" | "deja-driver-web" => {
+        "deja-driver-ios" | "deja-driver-android" | "deja-driver-web" | "deja-driver-remote" => {
             Some(&["deja-core", "deja-flow"])
         }
         "deja-explore" => Some(&["deja-core", "deja-store", "deja-flow"]),
@@ -135,6 +141,7 @@ fn allowed_internal_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "deja-driver-ios",
             "deja-driver-android",
             "deja-driver-web",
+            "deja-driver-remote",
             "deja-explore",
             "deja-mcp",
         ]),
@@ -187,7 +194,7 @@ fn forbidden_external_all(crate_name: &str) -> &'static [&'static str] {
             "clap_complete",
             "tracing-subscriber",
         ],
-        "deja-driver-ios" | "deja-driver-android" => &[
+        "deja-driver-ios" | "deja-driver-android" | "deja-driver-remote" => &[
             "rusqlite",
             "libsqlite3-sys",
             "sqlite-wasm-rs",
@@ -637,6 +644,11 @@ fn valid_baseline_snapshot() -> WorkspaceSnapshot {
             ],
         ),
         (
+            "deja-driver-remote",
+            &["deja-core", "deja-flow", "reqwest", "tokio"],
+            &["deja-core", "deja-flow", "reqwest", "hyper", "tokio"],
+        ),
+        (
             "deja-explore",
             &["deja-core", "deja-store", "deja-flow", "reqwest", "tokio"],
             &[
@@ -676,6 +688,7 @@ fn valid_baseline_snapshot() -> WorkspaceSnapshot {
                 "deja-driver-ios",
                 "deja-driver-android",
                 "deja-driver-web",
+                "deja-driver-remote",
                 "deja-explore",
                 "deja-mcp",
                 "clap",
@@ -688,6 +701,7 @@ fn valid_baseline_snapshot() -> WorkspaceSnapshot {
                 "deja-driver-ios",
                 "deja-driver-android",
                 "deja-driver-web",
+                "deja-driver-remote",
                 "deja-explore",
                 "deja-mcp",
                 "clap",
@@ -770,6 +784,8 @@ fn rejects_cross_driver_edges() {
         ("deja-driver-ios", "deja-driver-android"),
         ("deja-driver-android", "deja-driver-web"),
         ("deja-driver-web", "deja-driver-ios"),
+        ("deja-driver-remote", "deja-driver-ios"),
+        ("deja-driver-ios", "deja-driver-remote"),
     ] {
         let mut snapshot = valid_baseline_snapshot();
         snapshot
@@ -979,6 +995,10 @@ fn rejects_forbidden_external_deps_in_other_crates() {
         ("deja-explore", "rusqlite", false),
         ("deja-mcp", "reqwest", false),
         ("deja-driver-ios", "tokio-tungstenite", false),
+        ("deja-driver-remote", "tungstenite", true),
+        ("deja-driver-remote", "rusqlite", false),
+        ("deja-driver-remote", "clap", false),
+        ("deja-driver-remote", "native-tls", true),
         ("deja-cli", "openssl-sys", true),
     ];
 

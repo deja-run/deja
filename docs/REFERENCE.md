@@ -793,6 +793,7 @@ workspaces.
 | Optional `quarantine` | Array of flow paths whose failures do not fail `deja test`. See [Retries, order and quarantine](#retries-order-and-quarantine). |
 | Optional `budgets`, `defaultMaxRegressionPct` | Time limits per goal or flow path, and the allowed slowdown for all others. Used by `stats --regressions` and `gate`: see [Time budgets](#time-budgets). |
 | Optional `affectedSources` | Object that maps a goal name, flow path glob or `tag:<name>` to an array of source globs. Used by `run --changed-from`: see [Run only affected goals](#run-only-affected-goals---changed-from). |
+| Optional `remote` | Drives a device on another machine: `url`, `bearerTokenEnv`, `timeoutMs` and `allowInsecureHttp`. The token comes only from the environment variable that `bearerTokenEnv` names. See [Remote driver protocol](REMOTE_DRIVER.md). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where your flows live: `deja manifest check --untracked` looks for flows without a manifest entry here. |
 
 When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
@@ -2451,6 +2452,7 @@ The legacy TypeScript/Bun packages and optional read-only Vite viewer were retir
 ## Repository guide and evidence workflow
 
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — crates, storage, and how the parts work together.
+- [`docs/REMOTE_DRIVER.md`](REMOTE_DRIVER.md) — the HTTP protocol for devices on other machines.
 - [`docs/PERFORMANCE.md`](PERFORMANCE.md) — latency baselines and native Rust optimization roadmap.
 - [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) — embedded agent guide printed by `deja guide`.
 - [`docs/design/ROUTE_GRAPH.md`](design/ROUTE_GRAPH.md) — diagnostic-only bounded Android route graphs, exact

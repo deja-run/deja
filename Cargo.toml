@@ -7,6 +7,7 @@ members = [
   "crates/deja-driver-ios",
   "crates/deja-driver-android",
   "crates/deja-driver-web",
+  "crates/deja-driver-remote",
   "crates/deja-explore",
   "crates/deja-mcp",
   "crates/deja-cli",
@@ -43,6 +44,7 @@ deja-flow = { path = "crates/deja-flow" }
 deja-driver-ios = { path = "crates/deja-driver-ios" }
 deja-driver-android = { path = "crates/deja-driver-android" }
 deja-driver-web = { path = "crates/deja-driver-web" }
+deja-driver-remote = { path = "crates/deja-driver-remote" }
 deja-explore = { path = "crates/deja-explore" }
 deja-mcp = { path = "crates/deja-mcp" }
 

@@ -870,7 +870,9 @@ pub fn build_driver_context(
         env,
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     }
+    .with_remote(config.remote.as_ref())
 }
 
 /// Check every file in `closure` against configured `forbidden_values` (fixture credentials /

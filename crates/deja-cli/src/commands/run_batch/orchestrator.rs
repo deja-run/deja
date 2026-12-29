@@ -40,6 +40,7 @@ use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::report::{note_omitted, write_batch_page};
 use crate::commands::run::{RunPlan, plan_execution};
 use crate::commands::store_files::distinct_open_stores;
+use crate::commands::test_suite::resolve_remote_devices;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
 use crate::exit_codes::{
@@ -1509,13 +1510,21 @@ fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<Shar
         }]);
     }
 
+    // The device of a remote runner is only a name, so it has no format to check.
+    let remote_devices = match &config.remote {
+        Some(_) => Some(resolve_remote_devices(&args.devices, None)?),
+        None => None,
+    };
+    let is_remote = remote_devices.is_some();
     let mut specs = Vec::with_capacity(args.devices.len());
     let mut seen_devices: HashSet<String> = HashSet::new();
     let mut seen_store_ids: HashSet<String> = HashSet::new();
 
-    for raw in &args.devices {
+    for raw in remote_devices.as_ref().unwrap_or(&args.devices) {
         let trimmed = raw.trim();
-        let canonical_device = if config.platform == "ios" {
+        let canonical_device = if is_remote {
+            trimmed.to_string()
+        } else if config.platform == "ios" {
             validate_udid(trimmed).map_err(|err| match err {
                 IosDriverError::PhysicalDevice(message) => message,
                 err => format!("iOS `--devices` entry must be an explicit simulator UDID (got {trimmed:?}): {err}"),

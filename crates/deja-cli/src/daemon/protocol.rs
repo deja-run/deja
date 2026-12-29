@@ -326,6 +326,8 @@ impl WireDriverContext {
             env,
             staged_build: None,
             resolved_runtime: self.resolved_runtime,
+            // Clients drive those themselves.
+            remote: None,
         }
     }
 }
@@ -1088,6 +1090,7 @@ mod tests {
             env,
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         };
         let caller = Path::new("/wt/caller-a");
         let wire = WireDriverContext::from_driver_context_with_cwd(&ctx, caller);
@@ -1126,6 +1129,7 @@ mod tests {
             env: BTreeMap::from([("HOME".to_string(), "/caller/home".to_string())]),
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         };
         let sent = |ctx: &DriverContext| {
             WireDriverContext::from_driver_context_with_cwd(ctx, Path::new("/caller/dir"))
@@ -1494,6 +1498,7 @@ mod tests {
             env,
             staged_build: None,
             resolved_runtime: Some("chromium-158.0.0.1@1280x720-headed".to_string()),
+            remote: None,
         };
 
         let wire = WireDriverContext::from_driver_context(&ctx);
@@ -1563,6 +1568,7 @@ mod tests {
             env,
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         };
         let restored =
             WireDriverContext::from_driver_context_with_cwd(&ctx, Path::new("/caller/dir"))
@@ -1655,6 +1661,7 @@ mod tests {
                 env: BTreeMap::from([("ADB_SERVER_SOCKET".to_string(), socket.to_string())]),
                 staged_build: None,
                 resolved_runtime: None,
+                remote: None,
             };
             WireDriverContext::from_driver_context_with_cwd(&ctx, cwd).into_driver_context()
         };

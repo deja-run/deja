@@ -29,16 +29,18 @@ use deja_driver_ios::{
     find_device_runtime_version, ios_runner_cache_dir, is_physical_udid, physical_device_message,
     validate_bundle_id,
 };
+use deja_driver_remote::{RemoteDriver, RemoteDriverConfig};
 use deja_driver_web::{
     WebDriver, WebDriverConfig, WebDriverError, WebViewport, discover_working_chromium,
     resolve_browser_version,
 };
-use deja_flow::{PlatformDriver, decode_xml};
+use deja_flow::{DriverError, PlatformDriver, decode_xml};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::android_proxy::{AdbDevice, AndroidProxy, AttachError};
 use crate::android_screen::AndroidScreen;
+use crate::config::RemoteConfig;
 use crate::daemon::BROWSER_TEMP_DIR_ENV;
 use crate::fs_safe::{create_new_nofollow, open_read_nofollow};
 use crate::net_proxy::{NET_CA_SPKI_ENV, NET_PROXY_ENV};
@@ -195,6 +197,21 @@ pub struct DriverContext {
     /// Optional resolved runtime string (for example `"chromium-158.0.8127.38@1280x800"` or
     /// `"ios-27.2"`) passed into daemon pooling so browser upgrades invalidate stale warm drivers.
     pub resolved_runtime: Option<String>,
+    /// The device is behind this runner. Then nothing on this machine is probed, built, installed or
+    /// kept warm, and `env` does not have the token.
+    pub remote: Option<RemoteConfig>,
+}
+
+impl DriverContext {
+    /// Connects this context to `remote`, and takes its token out of the environment.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Option<&RemoteConfig>) -> Self {
+        if let Some(name) = remote.and_then(|remote| remote.bearer_token_env.as_ref()) {
+            self.env.remove(name);
+        }
+        self.remote = remote.cloned();
+        self
+    }
 }
 
 /// Changes how a simulator or an Android device looks for `deja shots`. Blocking, so that a destructor can undo it.
@@ -374,6 +391,9 @@ fn validate_installed_app_context(ctx: &DriverContext) -> Result<(), DriverFacto
 /// Validate platform/device/build configuration fields for [`RealDriverFactory`] without spawning
 /// a simulator runner or Chromium process.
 pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+    if let Some(remote) = &ctx.remote {
+        return remote_driver(&ctx.platform, remote, ctx.timeout_ms).map(drop);
+    }
     if ctx.installed_app {
         return validate_installed_app_context(ctx);
     }
@@ -427,7 +447,88 @@ pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFac
     }
 }
 
-/// Production [`DriverFactory`] wiring `IosDriver`, `AndroidDriver`, and `WebDriver`.
+/// A driver for `remote` that has not sent anything yet.
+fn remote_driver(
+    platform: &str,
+    remote: &RemoteConfig,
+    timeout_ms: u64,
+) -> Result<RemoteDriver, DriverFactoryError> {
+    if let (Some(name), None) = (&remote.bearer_token_env, &remote.bearer_token) {
+        return Err(DriverFactoryError::UnsupportedOrConfig(format!(
+            "the environment variable {name}, which `remote.bearerTokenEnv` names, is not set"
+        )));
+    }
+    let timeout = Duration::from_millis(remote.timeout_ms.min(timeout_ms.max(1_000)));
+    let config = RemoteDriverConfig::new(&remote.url, platform)
+        .with_token(remote.bearer_token.clone())
+        .with_request_timeout(timeout)
+        .with_allow_insecure_http(remote.allow_insecure_http)
+        .with_allow_remote_url(remote.allow_remote_url);
+    RemoteDriver::new(config)
+        .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))
+}
+
+/// [`DriverFactory`] for a context with a [`RemoteConfig`]. The runner owns the device and the app on it,
+/// so there is nothing to stage, install or attach from here.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RemoteDriverFactory;
+
+impl DriverFactory for RemoteDriverFactory {
+    /// Not the version of the device, which the protocol does not tell. Keeps the results apart from
+    /// those of local devices.
+    fn resolve_runtime<'a>(
+        &'a self,
+        ctx: &'a DriverContext,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Option<String>, DriverFactoryError>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverFactoryError::Cancelled);
+            }
+            Ok(Some(format!("remote-{}", ctx.platform)))
+        })
+    }
+
+    /// Connects at once, so that a wrong address, token or version is reported before anything runs.
+    fn create<'a>(
+        &'a self,
+        ctx: &'a DriverContext,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<Box<dyn PlatformDriver>, DriverFactoryError>> {
+        Box::pin(async move {
+            let remote = ctx.remote.as_ref().ok_or_else(|| {
+                DriverFactoryError::UnsupportedOrConfig(
+                    "`remote` is not configured in deja.config.json".to_string(),
+                )
+            })?;
+            let driver = remote_driver(&ctx.platform, remote, ctx.timeout_ms)?;
+            driver
+                .ensure_session(cancel)
+                .await
+                .map_err(|err| match err {
+                    DriverError::Cancelled => DriverFactoryError::Cancelled,
+                    err => DriverFactoryError::Runtime(err.to_string()),
+                })?;
+            Ok(Box::new(driver) as Box<dyn PlatformDriver>)
+        })
+    }
+
+    fn install_app<'a>(
+        &'a self,
+        _ctx: &'a DriverContext,
+        cancel: &'a CancellationToken,
+    ) -> FactoryFuture<'a, Result<(), DriverFactoryError>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverFactoryError::Cancelled);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Production [`DriverFactory`] wiring `IosDriver`, `AndroidDriver`, and `WebDriver`, or
+/// [`RemoteDriverFactory`] for a context that names a remote runner.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealDriverFactory;
 
@@ -527,6 +628,9 @@ impl DriverFactory for RealDriverFactory {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<Option<Arc<dyn SimulatorScreen>>, DriverFactoryError>> {
+        if ctx.remote.is_some() {
+            return RemoteDriverFactory.simulator_screen(ctx, cancel);
+        }
         Box::pin(async move {
             match ctx.platform.as_str() {
                 "ios" => {
@@ -613,6 +717,9 @@ impl DriverFactory for RealDriverFactory {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<Option<String>, DriverFactoryError>> {
+        if ctx.remote.is_some() {
+            return RemoteDriverFactory.resolve_runtime(ctx, cancel);
+        }
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
@@ -702,6 +809,9 @@ impl DriverFactory for RealDriverFactory {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<Option<SharedStagedBuild>, DriverFactoryError>> {
+        if ctx.remote.is_some() {
+            return RemoteDriverFactory.prepare_batch_build(ctx, cancel);
+        }
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
@@ -738,6 +848,9 @@ impl DriverFactory for RealDriverFactory {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<Box<dyn PlatformDriver>, DriverFactoryError>> {
+        if ctx.remote.is_some() {
+            return RemoteDriverFactory.create(ctx, cancel);
+        }
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
@@ -847,6 +960,9 @@ impl DriverFactory for RealDriverFactory {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<(), DriverFactoryError>> {
+        if ctx.remote.is_some() {
+            return RemoteDriverFactory.install_app(ctx, cancel);
+        }
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(DriverFactoryError::Cancelled);
@@ -1786,6 +1902,8 @@ pub struct DoctorProbeRequest {
     pub device: Option<String>,
     pub env: BTreeMap<String, String>,
     pub deja_home: Option<PathBuf>,
+    /// Then the tools of this machine do not matter, and are not probed.
+    pub remote: Option<RemoteConfig>,
 }
 
 /// Read-only native toolchain probe abstraction for `deja doctor`.
@@ -1817,6 +1935,12 @@ impl DoctorProbes for RealDoctorProbes {
                 ),
                 remediation: None,
             });
+
+            if let Some(remote) = &req.remote {
+                let platform = target_platform.unwrap_or_default();
+                checks.push(probe_remote(platform, remote).await);
+                return checks;
+            }
 
             // 2. iOS toolchain checks (required when platform == ios, or default on macOS).
             let ios_required = target_platform == Some("ios");
@@ -2061,6 +2185,37 @@ impl DoctorProbes for RealDoctorProbes {
 
             checks
         })
+    }
+}
+
+/// Whether the runner answers, accepts the token, and speaks our protocol.
+async fn probe_remote(platform: &str, remote: &RemoteConfig) -> DoctorCheck {
+    let connected = async {
+        let driver = remote_driver(platform, remote, u64::MAX).map_err(|err| err.to_string())?;
+        // Never opens or ends a session, since another run may be using the device.
+        driver
+            .probe_health(&CancellationToken::new())
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>(format!("the remote {platform} runner is ready"))
+    };
+    let (status, detail, remediation) = match connected.await {
+        Ok(detail) => (DoctorCheckStatus::Ready, detail, None),
+        Err(err) => (
+            DoctorCheckStatus::NotReady,
+            err,
+            Some(
+                "check `remote` in deja.config.json, the variable that `remote.bearerTokenEnv` names, and that the runner is up"
+                    .to_string(),
+            ),
+        ),
+    };
+    DoctorCheck {
+        name: "remote-runner".to_string(),
+        status,
+        required: true,
+        detail,
+        remediation,
     }
 }
 
@@ -2511,6 +2666,7 @@ esac
             env: env.clone(),
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         };
         let cancel = CancellationToken::new();
         let factory = RealDriverFactory;
@@ -2699,6 +2855,7 @@ esac
             env,
             staged_build: None,
             resolved_runtime: None,
+            remote: None,
         };
 
         let other = lock().unwrap();
@@ -2752,6 +2909,7 @@ esac
                 device: Some("emulator-5554".to_string()),
                 env: env.clone(),
                 deja_home: Some(dir.join("home")),
+                remote: None,
             })
             .await;
 
@@ -2780,6 +2938,7 @@ esac
                 device: device.map(str::to_string),
                 env: env.clone(),
                 deja_home: Some(dir.join("home")),
+                remote: None,
             };
             let checks = probes.probe(&request).await;
             checks
@@ -2823,6 +2982,7 @@ esac
                 device: Some("OFFLINE9".to_string()),
                 env,
                 deja_home: Some(dir.join("home")),
+                remote: None,
             })
             .await;
         let dev_check = offline_checks
@@ -2890,6 +3050,7 @@ mod tests {
             timeout_ms: 30_000,
             env: BTreeMap::new(),
             resolved_runtime: None,
+            remote: None,
         };
         validate_real_driver_context(&ctx).expect("staged bundle must satisfy warm validation");
 
@@ -2954,6 +3115,7 @@ mod tests {
             timeout_ms: 30_000,
             env: BTreeMap::new(),
             resolved_runtime: None,
+            remote: None,
         };
         let pre_res = factory.prepare_batch_build(&ctx, &pre_cancel).await;
         assert!(
@@ -3113,6 +3275,7 @@ mod tests {
                 timeout_ms: 30_000,
                 env: pairs.collect(),
                 resolved_runtime: None,
+                remote: None,
             };
             let config = web_driver_config(&ctx, WebViewport::default());
             (config.proxy_server, config.trusted_spki)
