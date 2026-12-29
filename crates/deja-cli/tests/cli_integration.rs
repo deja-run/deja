@@ -16265,3 +16265,439 @@ async fn an_mcp_test_never_runs_a_flow_that_changed_after_the_check() {
         }
     }
 }
+
+fn goal_names(report: &Value) -> Vec<&str> {
+    let goals = report["goals"].as_array().unwrap();
+    goals.iter().map(|g| g["goal"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn test_data_runs_a_flow_once_per_row() {
+    let ws = TempWs::new("data-rows");
+    write_suite_config(&ws, json!({"env": {"WHO": "config", "BASE": "config"}}));
+    write_suite_flow(
+        &ws,
+        "suite/login.yaml",
+        "env:\n  WHO: header\n  LANG: header\n",
+        "${WHO} ${LANG} ${BASE}",
+    );
+    ws.write(
+        "rows.csv",
+        "\u{feff}name,WHO,LANG\r\nValid user!,\"a, \"\"b\"\"\",en\r\n,c,de\r\nvalid user,d,fr\r\n",
+    );
+    ws.write("rows.json", r#"[{"WHO": "x", "LANG": 1}, {"WHO": "y"}]"#);
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(
+        &ws,
+        &factory,
+        &[
+            "deja", "test", "suite", "--data", "rows.csv", "-e", "LANG=cli", "--json", "--junit",
+            "out.xml",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    // `-e`, then the row, then the header, then the config.
+    assert_eq!(
+        typed(&factory),
+        ["a, \"b\" cli config", "c cli config", "d cli config"]
+    );
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    let names = [
+        "suite/login.yaml[Valid-user]",
+        "suite/login.yaml[row-2]",
+        "suite/login.yaml[valid-user-2]",
+    ];
+    assert_eq!(goal_names(&report), names);
+    assert_eq!(report["suite"]["selectedFlows"], 3);
+    assert_eq!(report["goals"][1]["report"]["yamlPath"], "suite/login.yaml");
+    let junit = fs::read_to_string(ws.path.join("out.xml")).unwrap();
+    assert_eq!(junit.matches("<testcase ").count(), 3, "{junit}");
+    for name in names {
+        assert!(junit.contains(name), "{junit}");
+    }
+
+    let argv = ["deja", "test", "suite", "--data", "rows.json"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    // A row without a variable leaves it to the flow.
+    assert_eq!(typed(&factory), ["x 1 config", "y header config"]);
+
+    for (row, expected) in [
+        (&["--row", "2"][..], &["c"][..]),
+        (&["--row", "3,valid user"], &["d"]),
+        (
+            &["--row", "Valid-user", "--row", "row-2"],
+            &["a, \"b\"", "c"],
+        ),
+    ] {
+        let argv = [&["deja", "test", "suite", "--data", "rows.csv"], row].concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{row:?}: {}{}", out.stdout, out.stderr);
+        let typed = typed(&factory);
+        let who: Vec<&str> = typed
+            .iter()
+            .map(|t| t.rsplitn(3, ' ').last().unwrap())
+            .collect();
+        assert_eq!(who, expected, "{row:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_header_rows_and_matrix_spread_over_shards() {
+    let ws = TempWs::new("data-shards");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(
+        &ws,
+        "suite/a.yaml",
+        "matrix:\n  SIZE: [s, l]\n  LANG: [en, de]\n",
+        "${SIZE} ${LANG}",
+    );
+    write_suite_flow(&ws, "suite/b.yaml", "data:\n  - X: b1\n  - X: b2\n", "${X}");
+    write_suite_flow(&ws, "suite/c.yaml", "", "plain");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    let all = ["s en", "s de", "l en", "l de", "b1", "b2", "plain"];
+    assert_eq!(typed(&factory), all);
+
+    for (shard, expected) in [
+        ("1/2", ["s en", "l en", "b1", "plain"].as_slice()),
+        ("2/2", &["s de", "l de", "b2"]),
+    ] {
+        let argv = ["deja", "test", "suite", "--shard", shard, "--json"];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), expected, "{shard}");
+        // A row has the same name in every shard.
+        if shard == "2/2" {
+            let report: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(
+                goal_names(&report),
+                [
+                    "suite/a.yaml[row-2]",
+                    "suite/a.yaml[row-4]",
+                    "suite/b.yaml[row-2]"
+                ]
+            );
+        }
+    }
+
+    // Flows without rows are left out, and say so.
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite", "--row", "1"]).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["s en", "b1"]);
+    assert!(
+        out.stderr.contains("leaves out 1 flow(s)"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[tokio::test]
+async fn test_data_errors_exit_2_without_showing_values() {
+    let ws = TempWs::new("data-errors");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "plain/a.yaml", "", "${X}");
+    write_suite_flow(&ws, "inline/a.yaml", "data:\n  - X: 1\n  - X: 2\n", "${X}");
+    write_suite_flow(&ws, "bad/a.yaml", "data:\n  - X: [hunter2]\n", "${X}");
+    write_suite_flow(
+        &ws,
+        "big/a.yaml",
+        "matrix:\n  X: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n  Y: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n",
+        "${X}",
+    );
+    write_suite_flow(&ws, "app/a.yaml", "", "x");
+    ws.write(
+        "app/a.yaml",
+        &format!("appId: ${{APP}}\nenv:\n  APP: {TEST_APP_ID}\n---\n- launchApp\n"),
+    );
+    ws.write("ok.csv", "X\n1\n2\n3\n");
+    ws.write("app.csv", "APP\ncom.example.other\n");
+    ws.write("short.csv", "X,Y\nhunter2\n");
+    ws.write("open.csv", "X\n\"hunter2\n");
+    ws.write("broken.json", "[{\"X\": \"hunter2\"");
+    ws.write("nested.json", r#"[{"X": {"Y": "hunter2"}}]"#);
+    ws.write("empty.json", "[]");
+    ws.write("rows.txt", "X\nhunter2\n");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+
+    for (args, expected) in [
+        (&["plain", "--data", "missing.csv"][..], "missing.csv"),
+        (&["plain", "--data", "short.csv"], "row 1 has 1 column(s)"),
+        (&["plain", "--data", "open.csv"], "never closed"),
+        (&["plain", "--data", "broken.json"], "not valid JSON"),
+        (&["plain", "--data", "nested.json"], "`X` in row 1"),
+        (&["plain", "--data", "empty.json"], "no rows"),
+        (&["plain", "--data", "rows.txt"], "`.csv` or `.json`"),
+        (&["plain", "--data", "ok.csv", "--heal"], "`--heal`"),
+        (
+            &["plain", "--data", "ok.csv", "--max-rows", "2"],
+            "limit of 2",
+        ),
+        (&["plain", "--data", "ok.csv", "--max-rows", "1001"], "1001"),
+        (&["plain", "--data", "ok.csv", "--row", "4"], "`--row 4`"),
+        (&["plain", "--data", "ok.csv", "--row", "0"], "start at 1"),
+        (&["plain", "--row", "1"], "`--row` needs"),
+        (&["inline", "--data", "ok.csv"], "rows of its own"),
+        (&["bad"], "`X` in `data` row 1"),
+        (&["big"], "110 rows"),
+        (&["app", "--data", "app.csv"], "com.example.other"),
+        // The file is not overwritten.
+        (
+            &["plain", "--data", "ok.csv", "--report", "ok.csv"],
+            "refusing",
+        ),
+        (
+            &["plain", "--data", "ok.csv", "--junit", "ok.csv"],
+            "refusing",
+        ),
+        (
+            &["plain", "--data", "ok.csv", "--markdown-summary", "ok.csv"],
+            "refusing",
+        ),
+    ] {
+        let argv: Vec<&str> = ["deja", "test"].iter().chain(args).copied().collect();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(code, 2, "{args:?}: {text}");
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(!text.contains("hunter2"), "{args:?}: {text}");
+    }
+    assert!(typed(&factory).is_empty());
+    let kept = fs::read_to_string(ws.path.join("ok.csv")).unwrap();
+    assert_eq!(kept, "X\n1\n2\n3\n");
+}
+
+#[tokio::test]
+async fn test_hides_the_secrets_of_every_row() {
+    let ws = TempWs::new("data-secrets");
+    write_suite_config(&ws, json!({"redact": ["blue-falcon"]}));
+    // The flow repeats the password of the other row, which this shard does not run.
+    ws.write(
+        "suite/a.yaml",
+        &format!(
+            "appId: {TEST_APP_ID}\nenv:\n  AUTH_TOKEN: \"${{USER}}-joined\"\n---\n- launchApp\n- evalScript: ${{console.log(PASSWORD)}}\n- inputText: a\n- assertVisible: \"${{PASSWORD}} s3cret-two ${{AUTH_TOKEN}} missing\"\n"
+        ),
+    );
+    ws.write(
+        "rows.csv",
+        "name,USER,PASSWORD\nblue-falcon,qa-one,s3cret-one\ns3cret-two,qa-two,s3cret-two\n",
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for selection in [["--shard", "1/2"], ["--row", "1"]] {
+        let argv = [
+            &[
+                "deja",
+                "test",
+                "suite",
+                "--data",
+                "rows.csv",
+                "--step-timeout",
+                "1",
+                "--json",
+                "--junit",
+                "out.xml",
+                "--report",
+                "out.json",
+                "--markdown-summary",
+                "out.md",
+                "--html-report",
+                "out.html",
+                "--trace",
+            ],
+            &selection[..],
+        ]
+        .concat();
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        // A name that is a secret is not used.
+        assert_eq!(goal_names(&report), ["suite/a.yaml[row-1]"]);
+        let page = html_report_data(&ws, "out.html");
+        assert_eq!(page["flows"][0]["goal"], "suite/a.yaml[row-1]");
+        let mut texts = vec![out.stdout, out.stderr];
+        for file in ["out.xml", "out.json", "out.md", "out.html"] {
+            texts.push(fs::read_to_string(ws.path.join(file)).unwrap());
+        }
+        let mut dirs = vec![ws.path.join(".deja/reports")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    texts.push(String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned());
+                }
+            }
+        }
+        for text in texts {
+            for secret in ["s3cret", "blue-falcon", "qa-one-joined"] {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
+        }
+    }
+}
+
+/// Rows are not the project's own values, so they count like `-e`, and nothing is blessed.
+#[tokio::test]
+async fn test_with_rows_leaves_the_manifest_and_the_gate_alone() {
+    let ws = TempWs::new("data-manifest");
+    write_suite_config(&ws, json!({"manifest": "deja.walks.json"}));
+    write_suite_flow(&ws, "flows/a.yaml", "", "${X}");
+    let entry = (
+        "goal a",
+        TEST_APP_ID,
+        "ios",
+        "maestro-ios/v1",
+        "flows/a.yaml",
+    );
+    seed_manifest_walk(&ws, &[entry]);
+    let manifest = || fs::read_to_string(ws.path.join("deja.walks.json")).unwrap();
+    let before = manifest();
+    ws.write("rows.csv", "X\n1\n2\n");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["deja", "test", "flows", "--data", "rows.csv"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["1", "2"]);
+    assert_eq!(manifest(), before);
+    // The flow itself has not been validated.
+    ws.write("goals.txt", "goal a\n");
+    let argv = ["deja", "gate", "--goals", "goals.txt", "--json"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 10, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["goals"][0]["outcome"], "not-run", "{report}");
+}
+
+#[tokio::test]
+async fn test_failure_hook_cleans_up_without_touching_the_evidence() {
+    let ws = TempWs::new("failure-hook");
+    write_suite_config(&ws, json!({}));
+    ws.write(
+        "suite/config.yaml",
+        "onFlowFailure:\n  - inputText: workspace\n",
+    );
+    write_suite_flow(
+        &ws,
+        "suite/a.yaml",
+        "onFlowFailure:\n  - inputText: a-failed\n",
+        "a",
+    );
+    write_suite_flow(
+        &ws,
+        "suite/b.yaml",
+        "onFlowFailure:\n  - inputText: b-failed\n  - assertVisible: Nope\n",
+        "b",
+    );
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    // The mock shows "Done" again as soon as the hook types something else.
+    factory.add_failing_goal("b");
+
+    let argv = [
+        "deja",
+        "test",
+        "suite",
+        "--step-timeout",
+        "1",
+        "--json",
+        "--html-report",
+        "r.html",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["a", "b", "b-failed", "workspace"]);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    let failed = &report["goals"][1]["report"];
+    assert_eq!(failed["failedStep"]["flowFile"], "suite/b.yaml");
+    assert_eq!(failed["failedStep"]["command"], "assertVisible");
+    let errors = failed["errors"].as_array().unwrap();
+    assert!(errors[0].as_str().unwrap().contains("Done"), "{errors:?}");
+    assert!(
+        errors[1].as_str().unwrap().starts_with("onFlowFailure: "),
+        "{errors:?}"
+    );
+    let artifact = |kind: &str| {
+        let artifacts = failed["artifacts"].as_array().unwrap();
+        let found = artifacts.iter().find(|a| a["kind"] == kind);
+        fs::read(ws.path.join(found.unwrap()["path"].as_str().unwrap())).unwrap()
+    };
+    assert!(artifact("failure-screenshot").starts_with(b"\x89PNG"));
+    let tree: Value = serde_json::from_slice(&artifact("failure-hierarchy")).unwrap();
+    assert_eq!(tree["hierarchy"]["nodes"], json!([]), "{tree}");
+
+    // The HTML report starts with the failure of the flow and lists that of the hook after it.
+    let page = html_report_data(&ws, "r.html");
+    let flow = &page["flows"][1];
+    assert_eq!(flow["errors"], failed["errors"]);
+    assert_eq!(flow["failures"][0]["place"], "suite/b.yaml:8", "{flow}");
+    assert_eq!(flow["images"][0]["kind"], "screenshot");
+}
+
+/// The rows were planned from an older version of the flow, so the rest of them do not run with the new one.
+#[tokio::test]
+async fn test_refuses_rows_of_a_flow_that_changed_during_the_run() {
+    let ws = TempWs::new("data-drift");
+    write_suite_config(&ws, json!({}));
+    let write = |second: &str| {
+        format!(
+            "appId: {TEST_APP_ID}\ndata:\n  - X: one\n  - X: {second}\n---\n- launchApp\n- inputText: ${{X}}\n"
+        )
+    };
+    ws.write("suite/a.yaml", &write("two"));
+    let (path, changed) = (ws.path.join("suite/a.yaml"), write("three"));
+    let factory = BatchMockFactory::new(Some("ios-27.2")).with_on_goal(Arc::new(move |_, _, _| {
+        fs::write(&path, &changed).unwrap();
+        Box::pin(async {})
+    }));
+    let factory = Arc::new(factory);
+    let (code, out) = run_deja(&ws, &factory, &["deja", "test", "suite"]).await;
+    assert_ne!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["one"]);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        text.contains("changed after the suite was planned"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn watch_runs_every_flow_when_the_data_file_changes() {
+    let ws = TempWs::new("watch-data");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "${X}");
+    ws.write("rows.csv", "X\n1\n");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    let argv = ["suite", "--data", "rows.csv", "--watch-max-runs", "2"];
+    let watch = Watching::start(&ws, &factory, &argv);
+    watch.idle_after_run(1).await;
+    assert_eq!(typed(&factory), ["1"]);
+    ws.write("rows.csv", "X\n1\n2\n");
+    let (code, out) = watch.end().await;
+    assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(typed(&factory), ["1", "2"]);
+}
+
+#[tokio::test]
+async fn test_row_selects_one_row_by_its_name_in_reports() {
+    let ws = TempWs::new("data-row-names");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "${X}");
+    ws.write("rows.csv", "name,X\na b,1\na-b,2\nx y,3\nx y,4\n");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (row, expected) in [("a-b", "1"), ("a-b-2", "2"), ("a b", "1"), ("x-y-2", "4")] {
+        let argv = ["deja", "test", "suite", "--data", "rows.csv", "--row", row];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{row}: {}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), [expected], "{row}");
+    }
+    let argv = [
+        "deja", "test", "suite", "--data", "rows.csv", "--row", "x y",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("rows 3 and 4"), "{}", out.stderr);
+}

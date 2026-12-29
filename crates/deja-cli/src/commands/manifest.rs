@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use deja_core::{
-    CoreError, ManifestWalk, assertions_sha256, check_manifest_flow_path, collect_flow_closure,
+    AssertionDigests, CoreError, ManifestWalk, check_manifest_flow_path, collect_flow_closure,
     normalize_goal, parse_walk_manifest,
 };
 use serde::Serialize;
@@ -621,8 +621,8 @@ fn check_single_entry(
         referenced_files.insert(file.source.clone());
     }
 
-    let current_assertions = match assertions_sha256(&closure) {
-        Ok(hash) => hash,
+    let current_assertions = match AssertionDigests::of(&closure) {
+        Ok(digests) => digests.or_current(&entry.assertions_sha256),
         Err(err) => {
             return ManifestCheckEntry {
                 goal: entry.goal.clone(),

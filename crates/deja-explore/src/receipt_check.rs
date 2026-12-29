@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use deja_core::{
-    FlowClosure, ManifestWalk, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry, StoredWalk,
-    VerificationReceipt, WalkIdentity, WalkManifest, assertions_sha256, normalize_goal,
+    AssertionDigests, FlowClosure, ManifestWalk, RECEIPT_OUTCOME_PASSED, ReceiptGoalEntry,
+    StoredWalk, VerificationReceipt, WalkIdentity, WalkManifest, normalize_goal,
     verify_receipt_digest,
 };
 use deja_store::{
@@ -159,7 +159,11 @@ pub fn check_receipt(
                 continue;
             }
         };
-        if goal.assertions_sha256.as_ref() != Some(&assertions) {
+        if !goal
+            .assertions_sha256
+            .as_ref()
+            .is_some_and(|sha| assertions.accepts(sha))
+        {
             problems.push(format!("the assertions of {:?} changed", goal.goal));
         } else if goal.closure_sha256.as_ref() != Some(&closure) {
             problems.push(format!("the flow of {:?} changed", goal.goal));
@@ -197,11 +201,14 @@ pub fn manifest_index(
     })
 }
 
+/// `closureSha256` and the accepted `assertionsSha256` of a flow.
+type FlowHashes = (String, AssertionDigests);
+
 /// Where the goals behind redacted entries are looked up.
 enum KnownGoals<'a> {
     Manifest(&'a WalkManifest),
     /// Each walk with the hashes of its flow as it is now, or `None` if it cannot be read.
-    Store(Vec<(StoredWalk, Option<(String, String)>)>),
+    Store(Vec<(StoredWalk, Option<FlowHashes>)>),
     Unreadable(String),
 }
 
@@ -209,7 +216,7 @@ impl<'a> KnownGoals<'a> {
     fn load(context: &ReceiptCheckContext<'a>) -> Self {
         let hashes = |walk: &StoredWalk| {
             let closure = stored_closure(context.workspace_root, walk).ok()?;
-            let assertions = assertions_sha256(&closure).ok()?;
+            let assertions = AssertionDigests::of(&closure).ok()?;
             Some((closure.sha256, assertions))
         };
         let known = match (context.manifest, context.store) {
@@ -278,7 +285,7 @@ impl<'a> KnownGoals<'a> {
 fn find_stored(
     entry: &ReceiptGoalEntry,
     shown_keys: &BTreeSet<String>,
-    walks: &[(StoredWalk, Option<(String, String)>)],
+    walks: &[(StoredWalk, Option<FlowHashes>)],
     context: &ReceiptCheckContext<'_>,
 ) -> Result<String, String> {
     let (Some(closure), Some(assertions)) = (&entry.closure_sha256, &entry.assertions_sha256)
@@ -289,7 +296,7 @@ fn find_stored(
     let candidates: BTreeMap<&str, &str> = walks
         .iter()
         .filter(|(walk, hashes)| match hashes {
-            Some(hashes) => (&hashes.0, &hashes.1) == (closure, assertions),
+            Some((sha, digests)) => sha == closure && digests.accepts(assertions),
             // Its flow is damaged, but it could be the one that ran.
             None => walk
                 .closure_sha256
@@ -326,13 +333,10 @@ fn is_manifest_target(entry: &ManifestWalk, identity: &WalkIdentity) -> bool {
 }
 
 /// `closureSha256` and `assertionsSha256` of a goal's flow as it is on disk now.
-fn current_hashes(
-    goal: &str,
-    context: &ReceiptCheckContext<'_>,
-) -> Result<(String, String), StoreError> {
+fn current_hashes(goal: &str, context: &ReceiptCheckContext<'_>) -> Result<FlowHashes, StoreError> {
     let drifted = |what: String| Err(StoreError::ConsumerFlow(what));
-    let hashes = |closure: &FlowClosure| -> Result<(String, String), StoreError> {
-        Ok((closure.sha256.clone(), assertions_sha256(closure)?))
+    let hashes = |closure: &FlowClosure| -> Result<FlowHashes, StoreError> {
+        Ok((closure.sha256.clone(), AssertionDigests::of(closure)?))
     };
     let identity = WalkIdentity {
         goal: goal.to_string(),
@@ -351,7 +355,8 @@ fn current_hashes(
             InspectedConsumerEntry::Missing { file } => drifted(format!("{file} is missing")),
             InspectedConsumerEntry::Ok { closure, .. } => {
                 let (closure, assertions) = hashes(&closure)?;
-                if closure != entry.closure_sha256 || assertions != entry.assertions_sha256 {
+                if closure != entry.closure_sha256 || !assertions.accepts(&entry.assertions_sha256)
+                {
                     return drifted("its flow no longer matches the walk manifest".to_string());
                 }
                 Ok((closure, assertions))

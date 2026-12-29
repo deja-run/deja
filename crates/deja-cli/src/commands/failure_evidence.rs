@@ -140,12 +140,18 @@ impl FailureEvidence<'_> {
             .unwrap_or(&self.config.app_id)
             .to_string();
 
-        if let Some(png) = capture(self.cancel, |cancel| async move {
-            driver.take_screenshot(&app_id, &cancel).await
-        })
-        .await
-        .filter(|png| !png.is_empty())
-        {
+        // After `onFlowFailure` steps the device no longer shows the failure, so if there is no earlier
+        // screenshot, there is none at all.
+        let png = match outcome.failure_screenshot.take() {
+            Some(taken) => taken.ok(),
+            None => {
+                capture(self.cancel, |cancel| async move {
+                    driver.take_screenshot(&app_id, &cancel).await
+                })
+                .await
+            }
+        };
+        if let Some(png) = png.filter(|png| !png.is_empty()) {
             artifacts.extend(self.write(ArtifactKind::FailureScreenshot, ".png", &png));
         }
         if let Some(mismatch) = outcome.visual_mismatch.take() {

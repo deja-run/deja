@@ -56,7 +56,7 @@ pub use fix::{
     format_fix_markdown, is_masked,
 };
 pub use flow_assertions::{
-    ASSERTION_HASH_VERSION, ClosureAssertion, FlowAssertion, FlowAssertionCall,
+    ASSERTION_HASH_VERSION, AssertionDigests, ClosureAssertion, FlowAssertion, FlowAssertionCall,
     FlowAssertionCallKind, MAX_CLOSURE_ASSERTION_BYTES, MAX_CLOSURE_ASSERTIONS,
     asserting_flow_references, assertions_sha256, closure_assertions, find_flow_assertions,
     flow_assertions_sha256,

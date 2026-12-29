@@ -7168,3 +7168,302 @@ async fn assert_screenshot_reads_only_pictures_in_the_workspace() {
         }
     }
 }
+
+// ============================================================================
+// onFlowFailure
+// ============================================================================
+
+fn home_screen(label: &str) -> UiHierarchy {
+    hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        label,
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )])
+}
+
+fn failure_hook_config(root: &Path) -> FlowExecutionConfig {
+    let mut cfg = FlowExecutionConfig::new(root.to_path_buf());
+    cfg.default_step_timeout = Duration::from_millis(60);
+    cfg.capture_failure_screenshot = true;
+    cfg
+}
+
+fn typed_texts(driver: &MockDriver) -> Vec<String> {
+    driver
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DriverEvent::InputText(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn on_flow_failure_runs_only_after_a_failure_and_before_on_flow_complete() {
+    let ws = TempDir::new("failure-hook-order");
+    let yaml = |assertion: &str| {
+        format!(
+            "appId: a\nonFlowStart:\n  - inputText: start\nonFlowComplete:\n  - inputText: complete\nonFlowFailure:\n  - inputText: failure\n---\n- assertVisible: {assertion}\n"
+        )
+    };
+    for (assertion, expected) in [
+        ("Home", &["start", "complete"][..]),
+        ("Missing", &["start", "failure", "complete"]),
+    ] {
+        let driver = MockDriver::full();
+        driver.set_screen(home_screen("Home"));
+        let out = FlowExecutor::new(failure_hook_config(ws.path()))
+            .execute_yaml(&driver, &yaml(assertion), &CancellationToken::new())
+            .await;
+        assert_eq!(out.passed, assertion == "Home");
+        assert_eq!(typed_texts(&driver), expected);
+        assert_eq!(out.failure_screenshot.is_some(), !out.passed);
+        assert!(out.hook_errors.is_empty(), "{:?}", out.hook_errors);
+    }
+
+    // The main steps passed, so a failing `onFlowComplete` is no reason to run it.
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Home"));
+    let yaml = "appId: a\nonFlowComplete:\n  - assertVisible: Missing\nonFlowFailure:\n  - inputText: failure\n---\n- back\n";
+    let out = FlowExecutor::new(failure_hook_config(ws.path()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(!out.passed);
+    assert!(typed_texts(&driver).is_empty());
+}
+
+#[tokio::test]
+async fn on_flow_failure_never_masks_the_failure_or_its_evidence() {
+    let ws = TempDir::new("failure-hook-mask");
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Broken"));
+    driver.push_tap_screen(home_screen("Clean"));
+    // The app that the hook starts has crashed too, which says nothing about the failure.
+    driver.state.lock().unwrap().crash_signals_by_app.insert(
+        "other.app".to_string(),
+        DriverCrashSignal {
+            source: CrashSignalSource::CrashReport,
+            report_file: None,
+            process: None,
+            detail: None,
+        },
+    );
+    let yaml = "appId: a\nonFlowFailure:\n  - tapOn: Broken\n  - launchApp: other.app\n  - assertVisible: tok-hook-secret\nonFlowComplete:\n  - stopApp\n  - assertVisible: CompleteMissing\n---\n- tapOn: PrimaryMissing\n";
+    let mut cfg = failure_hook_config(ws.path());
+    cfg.redactor = deja_core::create_redactor("/ws", None, &["tok-hook-secret".to_string()]);
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+
+    let failed = out.failed_step.expect("failed step");
+    assert!(failed.label.contains("PrimaryMissing"), "{failed:?}");
+    assert_eq!(failed.failed_app_id.as_deref(), Some("a"));
+    assert_eq!(
+        out.failure.map(|failure| failure.category),
+        Some(FailureCategory::Selector)
+    );
+    assert_eq!(out.app_id.as_deref(), Some("a"));
+    assert!(out.crash_probe_completed);
+
+    // The screen, the picture and the crash check are from before the first step of the hook.
+    let last = out.last_hierarchy.expect("hierarchy");
+    assert_eq!(last.nodes[0].label, "Broken");
+    assert!(matches!(out.failure_screenshot, Some(Ok(_))));
+    let events = driver.events();
+    let at = |wanted: &dyn Fn(&DriverEvent) -> bool| {
+        let found: Vec<usize> = (0..events.len()).filter(|i| wanted(&events[*i])).collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        found[0]
+    };
+    let screenshot = at(&|e| matches!(e, DriverEvent::TakeScreenshot));
+    let probe = at(&|e| matches!(e, DriverEvent::CheckAppCrash(app) if app == "a"));
+    let launch =
+        at(&|e| matches!(e, DriverEvent::LaunchApp { app_id, .. } if app_id == "other.app"));
+    // `onFlowComplete` still acts on the app of the flow.
+    let stop = at(&|e| matches!(e, DriverEvent::StopApp(app) if app == "a"));
+    assert!(screenshot < launch && probe < launch && launch < stop);
+
+    assert_eq!(out.hook_errors.len(), 2, "{:?}", out.hook_errors);
+    assert!(out.hook_errors[0].starts_with("onFlowFailure: "));
+    assert!(!out.hook_errors[0].contains("tok-hook-secret"));
+    assert!(out.hook_errors[1].contains("CompleteMissing"));
+}
+
+#[tokio::test]
+async fn on_flow_failure_is_skipped_when_cancelled_and_cannot_turn_a_failure_into_a_timeout() {
+    let ws = TempDir::new("failure-hook-cancel");
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Home"));
+    let hook = "appId: a\nonFlowFailure:\n  - inputText: failure\n---\n- extendedWaitUntil:\n    visible: Never\n    timeout: 10000\n";
+
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        trigger.cancel();
+    });
+    let out = FlowExecutor::new(failure_hook_config(ws.path()))
+        .execute_yaml(&driver, hook, &cancel)
+        .await;
+    assert_eq!(out.failed_step.unwrap().kind, StepFailureKind::Cancelled);
+    assert!(typed_texts(&driver).is_empty());
+
+    // Out of time in the main steps: there is no time for the hook either.
+    let mut cfg = failure_hook_config(ws.path());
+    cfg.flow_timeout = Some(Duration::from_millis(100));
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, hook, &CancellationToken::new())
+        .await;
+    assert_eq!(out.failed_step.unwrap().kind, StepFailureKind::Timeout);
+    assert!(typed_texts(&driver).is_empty());
+
+    // Out of time in the hook: the flow failed before that.
+    let yaml = "appId: a\nonFlowFailure:\n  - extendedWaitUntil:\n      visible: Never\n      timeout: 10000\n---\n- assertVisible: Missing\n";
+    let mut cfg = failure_hook_config(ws.path());
+    cfg.flow_timeout = Some(Duration::from_millis(400));
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.failed_step.unwrap().label.contains("Missing"));
+    assert_eq!(
+        out.failure.map(|failure| failure.category),
+        Some(FailureCategory::ProductAssertion)
+    );
+    assert_eq!(out.hook_errors.len(), 1, "{:?}", out.hook_errors);
+}
+
+/// Time can run out while the evidence is collected. The flow has failed by then, so it did not time out.
+#[tokio::test]
+async fn on_flow_failure_keeps_the_failure_when_time_runs_out_before_the_hook() {
+    let ws = TempDir::new("failure-hook-late");
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Home"));
+    driver.state.lock().unwrap().crash_check_delay = Some(Duration::from_secs(10));
+    let yaml = "appId: a\nonFlowFailure:\n  - inputText: failure\n---\n- assertVisible: Missing\n";
+    let mut cfg = failure_hook_config(ws.path());
+    cfg.flow_timeout = Some(Duration::from_millis(400));
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(typed_texts(&driver).is_empty());
+    let failed = out.failed_step.expect("failed step");
+    assert!(failed.label.contains("Missing"), "{failed:?}");
+    assert_ne!(failed.kind, StepFailureKind::Timeout);
+}
+
+#[tokio::test]
+async fn the_screen_of_a_failure_is_audited_with_and_without_a_failure_hook() {
+    let ws = TempDir::new("failure-hook-audit");
+    let button = node(0, None, "", "", UiRect::new(10.0, 10.0, 100.0, 60.0));
+    for hook in ["", "onFlowFailure:\n  - back\n"] {
+        let driver = MockDriver::full();
+        driver.set_screen(hierarchy_of(vec![button.clone()]));
+        let mut cfg = failure_hook_config(ws.path());
+        cfg.audit = Some(deja_core::audit::AuditCategories::all());
+        let yaml = format!("appId: a\n{hook}---\n- assertVisible: Missing\n");
+        let out = FlowExecutor::new(cfg)
+            .execute_yaml(&driver, &yaml, &CancellationToken::new())
+            .await;
+        assert!(!out.passed);
+        assert!(!out.audit.findings.is_empty(), "{hook:?}");
+    }
+}
+
+#[tokio::test]
+async fn failure_hooks_run_from_the_inside_out_and_keep_the_first_evidence() {
+    let ws = TempDir::new("failure-hook-nested");
+    let root = fs::canonicalize(ws.path()).unwrap();
+    fs::write(
+        root.join("config.yaml"),
+        "flows: [main.yaml]\nonFlowFailure:\n  - inputText: workspace failure\nonFlowComplete:\n  - inputText: workspace complete\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("child.yaml"),
+        "appId: a\nonFlowFailure:\n  - tapOn: Broken\n  - inputText: child failure\n---\n- assertVisible: Missing\n",
+    )
+    .unwrap();
+    let main = root.join("main.yaml");
+    let flow = |optional: &str| {
+        format!(
+            "appId: a\nonFlowFailure:\n  - inputText: flow failure\nonFlowComplete:\n  - inputText: flow complete\n---\n- runFlow:\n    file: child.yaml\n{optional}- assertVisible: Clean\n- assertVisible: Later\n"
+        )
+    };
+    fs::write(&main, flow("")).unwrap();
+    let suite = deja_flow::Suite::plan(
+        &deja_flow::SuiteOptions {
+            workspace_root: &root,
+            path: &root,
+            config_file: None,
+        },
+        &deja_flow::TagFilter::default(),
+    )
+    .unwrap();
+    let hooks = Arc::new(suite.hooks.expect("hooks"));
+
+    let run = async || {
+        let driver = MockDriver::full();
+        driver.set_screen(home_screen("Broken"));
+        driver.push_tap_screen(home_screen("Clean"));
+        let mut cfg = failure_hook_config(&root).with_workspace_hooks(Arc::clone(&hooks));
+        cfg.app_id_override = Some("a".to_string());
+        let out = FlowExecutor::new(cfg)
+            .execute_file(&driver, &main, &CancellationToken::new())
+            .await;
+        (out, typed_texts(&driver))
+    };
+    let after_child = [
+        "flow failure",
+        "flow complete",
+        "workspace failure",
+        "workspace complete",
+    ];
+
+    let (out, typed) = run().await;
+    assert!(out.failed_step.unwrap().label.contains("Missing"));
+    assert_eq!(typed[0], "child failure");
+    assert_eq!(typed[1..], after_child);
+    assert_eq!(out.last_hierarchy.unwrap().nodes[0].label, "Broken");
+
+    // The failure of an optional subflow is not the one that fails the flow.
+    fs::write(&main, flow("    optional: true\n")).unwrap();
+    let (out, typed) = run().await;
+    assert!(out.failed_step.unwrap().label.contains("Later"));
+    assert_eq!(typed[0], "child failure");
+    assert_eq!(typed[1..], after_child);
+    assert_eq!(out.last_hierarchy.unwrap().nodes[0].label, "Clean");
+}
+
+/// A flow that the hook runs has a hook of its own, which keeps evidence of its own failure.
+#[tokio::test]
+async fn a_failure_inside_on_flow_failure_does_not_replace_the_evidence() {
+    let ws = TempDir::new("failure-hook-in-hook");
+    fs::write(
+        ws.path().join("cleanup.yaml"),
+        "appId: a\nonFlowFailure:\n  - inputText: cleanup failure\n---\n- assertVisible: CleanupMissing\n",
+    )
+    .unwrap();
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Broken"));
+    driver.push_tap_screen(home_screen("Clean"));
+    let yaml = "appId: a\nonFlowFailure:\n  - tapOn: Broken\n  - runFlow: cleanup.yaml\n---\n- assertVisible: PrimaryMissing\n";
+    let out = FlowExecutor::new(failure_hook_config(ws.path()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+
+    assert_eq!(typed_texts(&driver), ["cleanup failure"]);
+    assert!(out.failed_step.unwrap().label.contains("PrimaryMissing"));
+    assert_eq!(out.last_hierarchy.unwrap().nodes[0].label, "Broken");
+    assert!(matches!(out.failure_screenshot, Some(Ok(_))));
+    assert!(out.crash_probe_completed);
+    assert!(
+        out.hook_errors
+            .iter()
+            .any(|err| err.contains("CleanupMissing")),
+        "{:?}",
+        out.hook_errors
+    );
+}

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use deja_core::{
-    ArtifactKind, CacheMissReason, CacheStatus, CoreError, ManifestWalk, RunArtifact, RunCommand,
-    RunOutcome, WalkOrigin, assertions_sha256, check_manifest_flow_path, check_owner_rules,
-    closure_assertions, collect_flow_closure, manifest_walk_key,
+    ArtifactKind, AssertionDigests, CacheMissReason, CacheStatus, CoreError, ManifestWalk,
+    RunArtifact, RunCommand, RunOutcome, WalkOrigin, assertions_sha256, check_manifest_flow_path,
+    check_owner_rules, closure_assertions, collect_flow_closure, manifest_walk_key,
 };
 use deja_flow::{RunTimingBreakdown, count_assertions_in_closure};
 use deja_store::{
@@ -668,7 +668,8 @@ pub async fn run(
         }
 
         if let Some(ex) = existing
-            && ex.assertions_sha256 != expected_assertions_sha256
+            && !AssertionDigests::of(&closure)
+                .is_ok_and(|digests| digests.accepts(&ex.assertions_sha256))
             && !args.accept_assertion_change
         {
             store.close();

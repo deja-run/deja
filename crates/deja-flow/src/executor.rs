@@ -548,6 +548,9 @@ pub struct FlowExecutionConfig {
     /// Takes a screenshot when the steps of the root flow have passed without a `takeScreenshot`, before
     /// any `onFlowComplete` hook can close the app. See [`FlowExecutionOutcome::final_screenshot`].
     pub capture_final_screenshot: bool,
+    /// Takes a screenshot of a failure before `onFlowFailure` steps can change the screen. See
+    /// [`FlowExecutionOutcome::failure_screenshot`].
+    pub capture_failure_screenshot: bool,
     /// Receives what every step saw and did. `None` (the default) makes no extra device calls.
     pub trace: Option<Arc<dyn StepTraceSink>>,
 }
@@ -588,6 +591,7 @@ impl FlowExecutionConfig {
             continue_session: false,
             audit: None,
             capture_final_screenshot: false,
+            capture_failure_screenshot: false,
             trace: None,
         }
     }
@@ -667,6 +671,10 @@ pub struct FlowExecutionOutcome {
     /// The PNG for [`FlowExecutionConfig::capture_final_screenshot`], or why there is none.
     #[serde(skip)]
     pub final_screenshot: Option<Result<Vec<u8>, String>>,
+    /// The PNG for [`FlowExecutionConfig::capture_failure_screenshot`], or why there is none. `None` if no
+    /// `onFlowFailure` step ran, so that the device may still show the failure.
+    #[serde(skip)]
+    pub failure_screenshot: Option<Result<Vec<u8>, String>>,
     /// What an `assertScreenshot` saw that failed the flow. Not redacted.
     #[serde(skip)]
     pub visual_mismatch: Option<VisualMismatch>,
@@ -685,6 +693,27 @@ pub struct VisualMismatch {
 #[derive(Debug, Clone)]
 pub struct FlowExecutor {
     config: FlowExecutionConfig,
+}
+
+/// What is known about a failure before `onFlowFailure` steps change the screen, the app and the state of the
+/// run.
+struct FailureSnapshot {
+    /// The step that failed. Each step of a run has its own index, so this tells whether a failure that ends
+    /// the run is this one, or this one was only that of an optional or retried subflow.
+    step_index: usize,
+    crash_probe_completed: bool,
+    tree_was_unreadable: bool,
+    last_hierarchy: Option<UiHierarchy>,
+    screenshot: Option<Result<Vec<u8>, String>>,
+}
+
+/// The `onFlowFailure` steps of a flow or of the workspace.
+struct FailureHook<'a> {
+    steps: &'a [FlowStep],
+    lines: &'a [StepLines],
+    dir: &'a Path,
+    /// The workspace config, if it is the one that has the steps.
+    source: Option<&'a Path>,
 }
 
 /// Why a checkpoint could not be created.
@@ -797,6 +826,9 @@ struct RuntimeState {
     final_screenshot: Option<Result<Vec<u8>, String>>,
     /// From the last `assertScreenshot`, if it failed.
     visual_mismatch: Option<VisualMismatch>,
+    /// From before the first `onFlowFailure` steps that ran for the last such failure.
+    failure_snapshot: Option<FailureSnapshot>,
+    attempt_started: Instant,
     /// Whether the current step acted on the app, so that the last screen can be mid-transition.
     step_acted: bool,
     /// The running step, when [`FlowExecutionConfig::trace`] is set.
@@ -809,6 +841,11 @@ impl RuntimeState {
         self.last_hierarchy
             .as_ref()
             .filter(|h| self.last_hierarchy_is_fresh && !h.truncated && !h.unchanged)
+    }
+
+    /// Whether `failed` failed because the tree could not be read. Only known until another step runs.
+    fn tree_was_unreadable_for(&self, failed: &FailedStepContext) -> bool {
+        self.unreadable_tree_at == Some(failed.step_index.saturating_add(1))
     }
 
     /// Remembers whether the tree could be read, for the outcome of the current step.
@@ -1253,6 +1290,8 @@ impl FlowExecutor {
             step_acted: false,
             final_screenshot: None,
             visual_mismatch: None,
+            failure_snapshot: None,
+            attempt_started,
             trace: self.config.trace.as_ref().map(|sink| {
                 sink.begin();
                 Box::default()
@@ -1391,6 +1430,7 @@ impl FlowExecutor {
                     tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    failure_screenshot: None,
                     visual_mismatch: None,
                 }
             }
@@ -1432,85 +1472,44 @@ impl FlowExecutor {
                     tree_was_unreadable: false,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    failure_screenshot: None,
                     visual_mismatch: None,
                 }
             }
             Err(mut failed_step) => {
+                let snapshot = state
+                    .failure_snapshot
+                    .take()
+                    .filter(|snapshot| snapshot.step_index == failed_step.step_index);
+                // The flow had already failed when time ran out in a hook.
+                let did_time_out = did_time_out && snapshot.is_none();
                 if did_time_out && failed_step.kind == StepFailureKind::Cancelled {
                     failed_step.kind = StepFailureKind::Timeout;
                     failed_step.message = "flow exceeded configured timeout".to_string();
                 }
 
-                let tree_was_unreadable = !did_time_out
-                    && !child_cancel.is_cancelled()
-                    && state.unreadable_tree_at == Some(failed_step.step_index.saturating_add(1));
-
-                // Check OS/driver crash signal for the exact app targeted by the failing step
-                // (e.g. a child subflow's `appId` or an explicit `launchApp` override) before
-                // scrubbing and classifying, strictly bounded by remaining flow budget & caller cancel.
-                let crash_app_id = failed_step
-                    .failed_app_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .or_else(|| state.app_id.as_deref().filter(|id| !id.is_empty()));
-                let crash_budget = self
-                    .config
-                    .flow_timeout
-                    .map(|limit| limit.saturating_sub(attempt_started.elapsed()));
-                let can_probe_crash = !did_time_out
-                    && !child_cancel.is_cancelled()
-                    && crash_budget.is_none_or(|rem| !rem.is_zero())
-                    && failed_step.crash_signal.is_none()
-                    && !matches!(
-                        failed_step.kind,
-                        StepFailureKind::Cancelled
-                            | StepFailureKind::UnsupportedCapability
-                            | StepFailureKind::ParseOrConfinement
-                            | StepFailureKind::LimitExceeded
-                    )
-                    && driver
-                        .capabilities()
-                        .supports(DriverCapability::AppCrashReports);
-                let mut crash_probe_completed = false;
-                if can_probe_crash && let Some(app_id) = crash_app_id {
-                    let probe_cancel = child_cancel.child_token();
-                    let (completed, probe_result) = match crash_budget {
-                        Some(rem) => tokio::select! {
-                            biased;
-                            _ = probe_cancel.cancelled() => (false, None),
-                            timed = tokio::time::timeout(
-                                rem,
-                                driver.check_app_crash(
-                                    app_id,
-                                    state.run_started_epoch_ms,
-                                    &probe_cancel,
-                                ),
-                            ) => match timed {
-                                Ok(Ok(sig)) => (true, sig),
-                                Ok(Err(_)) | Err(_) => {
-                                    probe_cancel.cancel();
-                                    (false, None)
-                                }
-                            },
-                        },
-                        None => tokio::select! {
-                            biased;
-                            _ = probe_cancel.cancelled() => (false, None),
-                            res = driver.check_app_crash(
-                                app_id,
-                                state.run_started_epoch_ms,
-                                &probe_cancel,
-                            ) => match res {
-                                Ok(sig) => (true, sig),
-                                Err(_) => (false, None),
-                            },
-                        },
-                    };
-                    crash_probe_completed = completed;
-                    if let Some(sig) = probe_result {
-                        failed_step.crash_signal = Some(sig);
-                    }
-                }
+                let snapshot = match snapshot {
+                    Some(snapshot) => snapshot,
+                    None => FailureSnapshot {
+                        step_index: failed_step.step_index,
+                        tree_was_unreadable: !did_time_out
+                            && !child_cancel.is_cancelled()
+                            && state.tree_was_unreadable_for(&failed_step),
+                        crash_probe_completed: !did_time_out
+                            && self
+                                .probe_crash(driver, &mut failed_step, &state, &child_cancel)
+                                .await,
+                        last_hierarchy: state.last_hierarchy.clone(),
+                        screenshot: None,
+                    },
+                };
+                let FailureSnapshot {
+                    crash_probe_completed,
+                    tree_was_unreadable,
+                    last_hierarchy,
+                    screenshot: failure_screenshot,
+                    ..
+                } = snapshot;
 
                 // Always scrub failure labels, messages, app_id, and crash detail before classification/serialization.
                 self.scrub_failed_step(&mut failed_step);
@@ -1543,12 +1542,83 @@ impl FlowExecutor {
                     crash_probe_completed,
                     checkpoint: None,
                     final_visible_context: None,
-                    last_hierarchy: state.last_hierarchy,
+                    last_hierarchy,
                     tree_was_unreadable,
                     audit,
                     final_screenshot: state.final_screenshot,
+                    failure_screenshot,
                     visual_mismatch,
                 }
+            }
+        }
+    }
+
+    /// Asks the device whether the app that the failing step used has crashed, and notes that in `failed`.
+    /// Stays within the time of the flow. Returns whether the check was completed.
+    async fn probe_crash<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        failed: &mut FailedStepContext,
+        state: &RuntimeState,
+        cancel: &CancellationToken,
+    ) -> bool {
+        // The exact app of the failing step, such as the `appId` of a child flow or of a `launchApp`.
+        let app_id = failed
+            .failed_app_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| state.app_id.as_deref().filter(|id| !id.is_empty()));
+        let Some(app_id) = app_id else {
+            return false;
+        };
+        let budget = self
+            .config
+            .flow_timeout
+            .map(|limit| limit.saturating_sub(state.attempt_started.elapsed()));
+        if cancel.is_cancelled()
+            || budget.is_some_and(|left| left.is_zero())
+            || failed.crash_signal.is_some()
+            || matches!(
+                failed.kind,
+                StepFailureKind::Cancelled
+                    | StepFailureKind::UnsupportedCapability
+                    | StepFailureKind::ParseOrConfinement
+                    | StepFailureKind::LimitExceeded
+            )
+            || !driver
+                .capabilities()
+                .supports(DriverCapability::AppCrashReports)
+        {
+            return false;
+        }
+        let probe_cancel = cancel.child_token();
+        let probe = driver.check_app_crash(app_id, state.run_started_epoch_ms, &probe_cancel);
+        let result = match budget {
+            Some(left) => tokio::select! {
+                biased;
+                _ = probe_cancel.cancelled() => return false,
+                timed = tokio::time::timeout(left, probe) => match timed {
+                    Ok(result) => result,
+                    Err(_) => {
+                        probe_cancel.cancel();
+                        return false;
+                    }
+                },
+            },
+            None => tokio::select! {
+                biased;
+                _ = probe_cancel.cancelled() => return false,
+                result = probe => result,
+            },
+        };
+        match result {
+            Ok(signal) => {
+                failed.crash_signal = signal;
+                true
+            }
+            Err(_) => {
+                probe_cancel.cancel();
+                false
             }
         }
     }
@@ -1605,6 +1675,7 @@ impl FlowExecutor {
             tree_was_unreadable: false,
             audit: SnapshotAudit::default(),
             final_screenshot: None,
+            failure_screenshot: None,
             visual_mismatch: None,
         }
     }
@@ -1865,8 +1936,113 @@ impl FlowExecutor {
         primary
     }
 
+    /// Runs `onFlowFailure` steps after `failed`. Nothing they do changes how the flow failed: an error of
+    /// theirs is only recorded, and what is known about the failure is kept from before the first step.
+    ///
+    /// Does nothing if the run was cancelled or timed out, or a checkpoint attempt will be replayed.
+    fn run_failure_hook<'a, D: PlatformDriver + ?Sized>(
+        &'a self,
+        driver: &'a D,
+        hook: FailureHook<'a>,
+        failed: &'a mut FailedStepContext,
+        state: &'a mut RuntimeState,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let is_over = |state: &RuntimeState| {
+                // The crash check can use up the time shortly before `cancel` is set.
+                let is_late = self
+                    .config
+                    .flow_timeout
+                    .is_some_and(|limit| state.attempt_started.elapsed() >= limit);
+                is_late || cancel.is_cancelled() || state.checkpoint_info.abort.is_some()
+            };
+            if hook.steps.is_empty() || failed.kind == StepFailureKind::Cancelled || is_over(state)
+            {
+                return;
+            }
+            // The hook can leave the last screen of the flow.
+            state.audit_screen();
+            // The hooks of the flows around this one run for the same failure.
+            let is_known = state
+                .failure_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.step_index == failed.step_index);
+            if !is_known {
+                let mut snapshot = self.snapshot_failure(driver, failed, state, cancel).await;
+                let is_over = is_over(state);
+                if is_over {
+                    // The hook does not run, so the device still shows the failure.
+                    snapshot.screenshot = None;
+                }
+                state.failure_snapshot = Some(snapshot);
+                if is_over {
+                    return;
+                }
+            }
+
+            info!(steps = hook.steps.len(), "running onFlowFailure steps");
+            let app_id = state.app_id.clone();
+            let mismatch = state.visual_mismatch.take();
+            // A flow that the hook runs can fail too, and keep its own evidence.
+            let snapshot = state.failure_snapshot.take();
+            if let Some(source) = hook.source {
+                state.call_stack.push(source.to_path_buf());
+            }
+            let result = self
+                .execute_steps(driver, hook.steps, hook.lines, hook.dir, state, cancel)
+                .await;
+            if hook.source.is_some() {
+                state.call_stack.pop();
+            }
+            state.app_id = app_id;
+            state.visual_mismatch = mismatch;
+            state.failure_snapshot = snapshot;
+            if let Err(mut err) = result {
+                self.scrub_failed_step(&mut err);
+                warn!(
+                    command = %err.command,
+                    "onFlowFailure hook failed; preserving primary error"
+                );
+                state
+                    .hook_errors
+                    .push(format!("onFlowFailure: {}: {}", err.label, err.message));
+            }
+        })
+    }
+
+    async fn snapshot_failure<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        failed: &mut FailedStepContext,
+        state: &RuntimeState,
+        cancel: &CancellationToken,
+    ) -> FailureSnapshot {
+        let screenshot = if self.config.capture_failure_screenshot {
+            let app_id = failed.failed_app_id.as_deref().unwrap_or_default();
+            let taken = capture(cancel, |cancel| async move {
+                driver.take_screenshot(app_id, &cancel).await
+            });
+            Some(
+                taken
+                    .await
+                    .ok_or_else(|| "the device gave no screenshot".to_string()),
+            )
+        } else {
+            None
+        };
+        FailureSnapshot {
+            step_index: failed.step_index,
+            tree_was_unreadable: state.tree_was_unreadable_for(failed),
+            // The hook can start the app again, or crash it.
+            crash_probe_completed: self.probe_crash(driver, failed, state, cancel).await,
+            last_hierarchy: state.last_hierarchy.clone(),
+            screenshot,
+        }
+    }
+
     /// Runs the root flow inside the workspace hooks: workspace `onFlowStart`, the flow with its own
-    /// hooks, then workspace `onFlowComplete`, which also runs after a failure.
+    /// hooks, after a failure workspace `onFlowFailure`, then workspace `onFlowComplete` in any case.
     async fn execute_root_flow<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
@@ -1900,6 +2076,16 @@ impl FlowExecutor {
             && failed.failed_app_id.is_none()
         {
             failed.failed_app_id = state.app_id.clone();
+        }
+        if let Err(ref mut failed) = result {
+            let hook = FailureHook {
+                steps: &header.on_flow_failure,
+                lines: &lines.on_flow_failure,
+                dir: hooks.source.parent().unwrap_or(&hooks.source),
+                source: Some(&hooks.source),
+            };
+            self.run_failure_hook(driver, hook, failed, state, cancel)
+                .await;
         }
         if cancel.is_cancelled() || state.checkpoint_info.abort.is_some() {
             return result;
@@ -2057,7 +2243,7 @@ impl FlowExecutor {
                     Some(self.take_final_screenshot(driver, state, cancel).await);
             }
 
-            // Capture the primary failing app target BEFORE running `onFlowComplete` hooks so
+            // Capture the primary failing app target BEFORE running any hook after the main steps so
             // a cleanup hook launching another app cannot overwrite the primary crash-probe target.
             if let Err(ref mut failed) = primary_result
                 && failed.failed_app_id.is_none()
@@ -2065,7 +2251,19 @@ impl FlowExecutor {
                 failed.failed_app_id = state.app_id.clone();
             }
 
-            // 3. onFlowComplete acts like `finally` on non-cancelled runs, preserving primary error.
+            // 3. onFlowFailure runs only after a failure, and never changes it.
+            if let Err(ref mut failed) = primary_result {
+                let hook = FailureHook {
+                    steps: &flow.header.on_flow_failure,
+                    lines: &flow.lines.on_flow_failure,
+                    dir: flow_dir,
+                    source: None,
+                };
+                self.run_failure_hook(driver, hook, failed, state, cancel)
+                    .await;
+            }
+
+            // 4. onFlowComplete acts like `finally` on non-cancelled runs, preserving primary error.
             // An aborted checkpoint attempt is discarded and replayed, so its hooks must not run.
             if !cancel.is_cancelled()
                 && state.checkpoint_info.abort.is_none()
@@ -2278,7 +2476,12 @@ impl FlowExecutor {
             }
         }
         let header = &flow.header;
-        for steps in [&header.on_flow_start, &flow.steps, &header.on_flow_complete] {
+        for steps in [
+            &header.on_flow_start,
+            &flow.steps,
+            &header.on_flow_failure,
+            &header.on_flow_complete,
+        ] {
             result = result.and_then(|()| self.check_prefix_apps(steps, dir, depth, scan, state));
         }
         state.app_id = parent_app_id;
@@ -2339,9 +2542,14 @@ impl FlowExecutor {
             };
             let dir = file.parent().unwrap_or(flow_dir);
             let header = &flow.header;
-            [&header.on_flow_start, &flow.steps, &header.on_flow_complete]
-                .into_iter()
-                .find_map(|steps| self.needs_history(steps, dir, depth + 1, seen, state))
+            [
+                &header.on_flow_start,
+                &flow.steps,
+                &header.on_flow_failure,
+                &header.on_flow_complete,
+            ]
+            .into_iter()
+            .find_map(|steps| self.needs_history(steps, dir, depth + 1, seen, state))
         })
     }
 
@@ -2403,6 +2611,7 @@ impl FlowExecutor {
             let mut seen = BTreeSet::new();
             let rest = [
                 &flow.steps[shape.main.len()..],
+                flow.header.on_flow_failure.as_slice(),
                 flow.header.on_flow_complete.as_slice(),
             ];
             let mut reason = rest
@@ -2410,8 +2619,10 @@ impl FlowExecutor {
                 .find_map(|steps| self.needs_history(steps, flow_dir, 0, &mut seen, state));
             if let Some(hooks) = self.config.workspace_hooks.as_deref() {
                 let dir = hooks.source.parent().unwrap_or(&hooks.source);
-                let steps = &hooks.flow.header.on_flow_complete;
-                reason = reason.or_else(|| self.needs_history(steps, dir, 0, &mut seen, state));
+                let header = &hooks.flow.header;
+                for steps in [&header.on_flow_failure, &header.on_flow_complete] {
+                    reason = reason.or_else(|| self.needs_history(steps, dir, 0, &mut seen, state));
+                }
             }
             if let Some(reason) = reason {
                 ineligible(state, reason.to_string());
@@ -2498,6 +2709,7 @@ impl FlowExecutor {
             let all_steps = [
                 &parsed.steps,
                 &header.on_flow_start,
+                &header.on_flow_failure,
                 &header.on_flow_complete,
             ];
             audit.screenshots |= all_steps.iter().any(|steps| asserts_screenshot(steps));

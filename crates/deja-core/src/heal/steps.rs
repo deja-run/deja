@@ -76,7 +76,8 @@ impl FlatStep {
 pub(super) struct FlatFlow {
     /// Header entries other than hooks.
     pub(super) header: Vec<(String, YamlValue)>,
-    /// `onFlowStart`, then the body, then `onFlowComplete`: the order in which they run.
+    /// `onFlowStart`, then the body, then `onFlowComplete`: the order in which they run. The steps of
+    /// `onFlowFailure` are last, because they do not run when one of the others is the first to fail.
     pub(super) steps: Vec<FlatStep>,
 }
 
@@ -115,13 +116,19 @@ pub(super) fn flatten_flow(yaml: &str, which: &'static str) -> Result<FlatFlow, 
         &mut flow.steps,
     );
     hook("onFlowComplete", &mut flow);
+    hook("onFlowFailure", &mut flow);
 
     match header.map(|header| &header.value) {
         None | Some(YamlValue::Null) => {}
         Some(YamlValue::Map(entries)) => {
             flow.header = entries
                 .iter()
-                .filter(|(key, _)| key != "onFlowStart" && key != "onFlowComplete")
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "onFlowStart" | "onFlowFailure" | "onFlowComplete"
+                    )
+                })
                 .cloned()
                 .collect();
         }
@@ -197,7 +204,7 @@ fn without_commands(value: &YamlValue) -> YamlValue {
 }
 
 /// Index of the step written at 1-based `line`, as [`super::propose_deterministic_selector_patch`] counts
-/// them: `onFlowStart`, the body, then `onFlowComplete`, including steps in inline blocks. Blocks
+/// them: `onFlowStart`, the body, `onFlowComplete`, then `onFlowFailure`, including steps in inline blocks. Blocks
 /// themselves do not count, so this is also the executor's step index as long as no block is skipped or
 /// repeated and no other file runs.
 #[must_use]

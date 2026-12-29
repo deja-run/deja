@@ -40,6 +40,7 @@ deja test .maestro                               # a suite directory or one flow
 deja test .maestro --include-tags core -e USER=qa@example.com
 deja test .maestro --devices <udid1,udid2> --shards 2 --rerun-failed
 deja test .maestro --shard 1/2 --junit out/junit.xml
+deja test .maestro/login.yaml --data users.csv   # once per row; or `data:` / `matrix:` in the flow header
 deja test .maestro --watch                       # run affected flows again after each edit, until Ctrl-C
 deja test sms.yaml --installed-app --app-id com.apple.MobileSMS   # iOS app already on the simulator
 deja test .maestro --audit all                   # also check accessibility, layout and slow steps

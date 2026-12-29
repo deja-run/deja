@@ -435,7 +435,7 @@ fn plan_path(
     env.extend(std::mem::take(&mut config.env));
     config.env = env;
     let mut closures: BTreeMap<PathBuf, Result<Arc<FlowClosure>, CoreError>> = BTreeMap::new();
-    let inputs = SuiteInputs::collect(&suite, &config, |flow| {
+    let inputs = SuiteInputs::collect(&suite, &config, None, |flow| {
         let closure = collect_flow_closure(&config.workspace_root, flow).map(Arc::new);
         let shared = match &closure {
             Ok(closure) => Ok(Arc::clone(closure)),
@@ -449,7 +449,7 @@ fn plan_path(
     suite
         .select(&Default::default())
         .map_err(|err| invalid(err.to_string()))?;
-    check_suite_app(&suite, &config)
+    check_suite_app(&suite, &config, &config.env_overrides)
         .map_err(|message| ShotsError("APP_ID_CONFINEMENT", message, EXIT_USAGE_OR_CONFIG))?;
     config.workspace_hooks = suite.hooks.take().map(Arc::new);
     let config = Arc::new(config);

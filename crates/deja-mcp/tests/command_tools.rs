@@ -483,6 +483,34 @@ async fn flows_stay_in_the_workspace_and_the_app() {
         ws.refuses("deja_shots", json!({"flows": ["flows", path]}), code)
             .await;
     }
+    // Every row is checked, because `deja test` runs each of them.
+    let rows = |second: &str| {
+        let rows =
+            format!("env:\n  TARGET: {APP}\ndata:\n  - TARGET: {APP}\n  - TARGET: {second}\n");
+        FLOW.replace(APP, "${TARGET}")
+            .replace("---", &format!("{rows}---"))
+    };
+    ws.write("other/rows.yaml", &rows("com.example.other"));
+    ws.refuses(
+        "deja_test",
+        json!({"path": "other/rows.yaml"}),
+        "APP_ID_CONFINEMENT",
+    )
+    .await;
+    ws.write("other/rows.yaml", &rows(APP));
+    let arguments = json!({"path": "other/rows.yaml"});
+    assert!(!ws.call("deja_test", arguments).await.1);
+    ws.runner.take();
+    ws.write(
+        "wide/failure.yaml",
+        &FLOW.replace("---", "onFlowFailure:\n  - clearKeychain\n---"),
+    );
+    ws.refuses(
+        "deja_test",
+        json!({"path": "wide/failure.yaml"}),
+        "DEVICE_WIDE_COMMAND_FORBIDDEN",
+    )
+    .await;
     // A variable of the request cannot lead to another app.
     let arguments = json!({"path": "other/env.yaml", "env": {"TARGET": "com.example.other"}});
     ws.refuses("deja_test", arguments, "APP_ID_CONFINEMENT")
@@ -984,4 +1012,58 @@ async fn cancel_request_stops_running_and_queued_commands() {
     }
     assert_eq!(ws.runner.cleaned_up.load(Ordering::SeqCst), 0);
     client.close().await;
+}
+
+/// `deja test` never runs a flow with rows without a row, and `deja shots` never runs it with one.
+#[tokio::test]
+async fn only_the_variables_that_a_command_runs_with_are_checked() {
+    let ws = Ws::new();
+    ws.runner.answers(0, json!({}));
+    let flow = |header: &str| {
+        FLOW.replace(APP, "${TARGET}")
+            .replace("---", &format!("{header}---"))
+    };
+    // The app is only known in the rows, also for the hooks.
+    ws.write(
+        "rows/config.yaml",
+        "flows: ['flow.yaml']\nonFlowStart:\n  - launchApp: ${TARGET}\n",
+    );
+    ws.write(
+        "rows/flow.yaml",
+        &flow(&format!(
+            "data:\n  - TARGET: {APP}\n    N: 1\n  - TARGET: {APP}\n    N: 2\n"
+        )),
+    );
+    let (report, is_error) = ws.call("deja_test", json!({"path": "rows"})).await;
+    assert!(!is_error, "{report}");
+    assert_eq!(ws.runner.take().len(), 1);
+    ws.refuses(
+        "deja_shots",
+        json!({"flows": ["rows"]}),
+        "APP_ID_CONFINEMENT",
+    )
+    .await;
+    ws.write(
+        "rows/flow.yaml",
+        &FLOW.replace(
+            "---",
+            &format!("data:\n  - TARGET: {APP}\n  - TARGET: com.example.other\n---"),
+        ),
+    );
+    ws.refuses("deja_test", json!({"path": "rows"}), "APP_ID_CONFINEMENT")
+        .await;
+
+    // `deja_shots` uses no rows, so neither their number nor their values matter.
+    let rows = "  - TARGET: com.example.other\n".repeat(101);
+    ws.write(
+        "many/flow.yaml",
+        &flow(&format!("env:\n  TARGET: {APP}\ndata:\n{rows}")),
+    );
+    let (report, is_error) = ws.call("deja_shots", json!({"flows": ["many"]})).await;
+    assert!(!is_error, "{report}");
+    assert_eq!(ws.runner.take().len(), 1);
+    let message = ws
+        .refuses("deja_test", json!({"path": "many"}), "INVALID_SUITE")
+        .await;
+    assert!(message.contains("limit of 100"), "{message}");
 }
