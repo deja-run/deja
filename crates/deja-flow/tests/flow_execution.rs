@@ -7436,3 +7436,34 @@ async fn failure_hooks_run_from_the_inside_out_and_keep_the_first_evidence() {
     assert_eq!(typed[1..], after_child);
     assert_eq!(out.last_hierarchy.unwrap().nodes[0].label, "Clean");
 }
+
+/// A flow that the hook runs has a hook of its own, which keeps evidence of its own failure.
+#[tokio::test]
+async fn a_failure_inside_on_flow_failure_does_not_replace_the_evidence() {
+    let ws = TempDir::new("failure-hook-in-hook");
+    fs::write(
+        ws.path().join("cleanup.yaml"),
+        "appId: a\nonFlowFailure:\n  - inputText: cleanup failure\n---\n- assertVisible: CleanupMissing\n",
+    )
+    .unwrap();
+    let driver = MockDriver::full();
+    driver.set_screen(home_screen("Broken"));
+    driver.push_tap_screen(home_screen("Clean"));
+    let yaml = "appId: a\nonFlowFailure:\n  - tapOn: Broken\n  - runFlow: cleanup.yaml\n---\n- assertVisible: PrimaryMissing\n";
+    let out = FlowExecutor::new(failure_hook_config(ws.path()))
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+
+    assert_eq!(typed_texts(&driver), ["cleanup failure"]);
+    assert!(out.failed_step.unwrap().label.contains("PrimaryMissing"));
+    assert_eq!(out.last_hierarchy.unwrap().nodes[0].label, "Broken");
+    assert!(matches!(out.failure_screenshot, Some(Ok(_))));
+    assert!(out.crash_probe_completed);
+    assert!(
+        out.hook_errors
+            .iter()
+            .any(|err| err.contains("CleanupMissing")),
+        "{:?}",
+        out.hook_errors
+    );
+}

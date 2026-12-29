@@ -1984,6 +1984,8 @@ impl FlowExecutor {
             info!(steps = hook.steps.len(), "running onFlowFailure steps");
             let app_id = state.app_id.clone();
             let mismatch = state.visual_mismatch.take();
+            // A flow that the hook runs can fail too, and keep its own evidence.
+            let snapshot = state.failure_snapshot.take();
             if let Some(source) = hook.source {
                 state.call_stack.push(source.to_path_buf());
             }
@@ -1995,6 +1997,7 @@ impl FlowExecutor {
             }
             state.app_id = app_id;
             state.visual_mismatch = mismatch;
+            state.failure_snapshot = snapshot;
             if let Err(mut err) = result {
                 self.scrub_failed_step(&mut err);
                 warn!(

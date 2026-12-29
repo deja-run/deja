@@ -408,20 +408,24 @@ fn expand_rows(
         has_rows = true;
         // Named before any is left out, so that a row has the same name in every shard.
         let names = name_rows(&rows, |name| redaction.redact_str(name) == name);
-        for (index, (row, name)) in rows.into_iter().zip(names).enumerate() {
-            let mut is_selected = selectors.is_empty();
-            for (selector, unused) in selectors.iter().zip(&mut unused) {
-                if selector.matches(index, &name, &row) {
-                    is_selected = true;
-                    *unused = false;
-                }
+        let mut selected = BTreeSet::new();
+        for (selector, unused) in selectors.iter().zip(&mut unused) {
+            let found = selector
+                .find(&rows, &names)
+                .map_err(|err| usage(format!("{flow_name}: {err}")))?;
+            if let Some(index) = found {
+                selected.insert(index);
+                *unused = false;
             }
-            if is_selected {
+        }
+        for (index, (row, name)) in rows.into_iter().zip(names).enumerate() {
+            if selectors.is_empty() || selected.contains(&index) {
                 cases.push(SuiteBatchFlow {
                     name: format!("{flow_name}[{name}]"),
                     flow_name: flow_name.clone(),
                     path: flow.path.clone(),
                     row_env: row,
+                    // Shares the rows with the other cases.
                     inline_data: inline.cloned(),
                 });
             }

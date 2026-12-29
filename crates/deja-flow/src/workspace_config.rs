@@ -18,8 +18,8 @@ use thiserror::Error;
 use crate::data::FlowData;
 use crate::executor::read_bounded_file;
 use crate::parser::{
-    FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_flow,
-    parse_string_list, yaml_to_bool,
+    FlowHeader, ParsedFlow, optional_non_empty_string, parse_env_map, parse_string_list,
+    parse_workspace_hooks, yaml_to_bool,
 };
 
 /// Names Maestro reserves for the workspace config; never treated as flows.
@@ -111,9 +111,7 @@ impl WorkspaceConfig {
             }
         }
         if has_hooks {
-            // Together with an empty command list the config is a flow whose header has the hooks,
-            // so they are parsed, and rejected, exactly like a flow's own.
-            let flow = parse_flow(&format!("{yaml}\n---\n[]\n")).map_err(|err| err.to_string())?;
+            let flow = parse_workspace_hooks(yaml).map_err(|err| err.to_string())?;
             config.hooks = ParsedFlow {
                 header: FlowHeader {
                     on_flow_start: flow.header.on_flow_start,
@@ -1234,6 +1232,18 @@ mod tests {
         dir.write("s/c.yaml", "tags: [core\n---\n- launchApp\n");
         let err = dir.plan("s", &["core"], &[]).unwrap_err();
         assert!(err.to_string().contains("c.yaml"), "{err}");
+    }
+
+    #[test]
+    fn data_and_matrix_mean_nothing_in_a_workspace_config() {
+        for unrelated in ["data: foo", "matrix: 3", "data: [{A: 1}]\nmatrix: {A: [1]}"] {
+            let yaml = format!("onFlowStart:\n  - back\n{unrelated}\n");
+            let config = WorkspaceConfig::parse(&yaml).unwrap();
+            assert_eq!(config.hooks.header.on_flow_start.len(), 1, "{yaml}");
+            assert_eq!(config.hooks.header.data, None, "{yaml}");
+            // `Suite::discover` warns about these.
+            assert_eq!(config.ignored_keys[0], unrelated.split(':').next().unwrap());
+        }
     }
 
     #[test]

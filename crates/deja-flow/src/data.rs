@@ -5,6 +5,7 @@
 //! line, the names are values too.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use deja_core::YamlValue;
 use serde_json::Value;
@@ -43,9 +44,9 @@ enum Source {
     Matrix(Vec<(String, Vec<String>)>),
 }
 
-/// The rows of a flow. There is at least one, and each has at least one variable.
+/// The rows of a flow. There is at least one, and each has at least one variable. Clones share them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlowData(Source);
+pub struct FlowData(Arc<Source>);
 
 impl FlowData {
     /// The `data` or `matrix` of a flow header.
@@ -103,7 +104,7 @@ impl FlowData {
             });
             axes.push((name.clone(), texts.collect::<Result<_, _>>()?));
         }
-        Ok(Self(Source::Matrix(axes)))
+        Ok(Self(Arc::new(Source::Matrix(axes))))
     }
 
     /// A JSON list of flat objects.
@@ -193,13 +194,13 @@ impl FlowData {
         if let Some(i) = rows.iter().position(BTreeMap::is_empty) {
             return error(format!("row {} of {place} has no variables", i + 1));
         }
-        Ok(Self(Source::Rows(rows)))
+        Ok(Self(Arc::new(Source::Rows(rows))))
     }
 
     /// Number of rows. Never 0.
     #[must_use]
     pub fn row_count(&self) -> usize {
-        match &self.0 {
+        match &*self.0 {
             Source::Rows(rows) => rows.len(),
             Source::Matrix(axes) => axes
                 .iter()
@@ -216,7 +217,7 @@ impl FlowData {
                 "{count} rows are more than the limit of {max}; raise it with `--max-rows` (at most {MAX_ROWS}), or split the data"
             ));
         }
-        Ok(match &self.0 {
+        Ok(match &*self.0 {
             Source::Rows(rows) => rows.clone(),
             Source::Matrix(axes) => {
                 axes.iter()
@@ -237,7 +238,7 @@ impl FlowData {
 
     /// Every name with every value it has, whatever the number of rows.
     pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        let (rows, axes) = match &self.0 {
+        let (rows, axes) = match &*self.0 {
             Source::Rows(rows) => (rows.as_slice(), &[][..]),
             Source::Matrix(axes) => (&[][..], axes.as_slice()),
         };
@@ -448,12 +449,25 @@ impl RowSelector {
         }
     }
 
-    /// Whether this is the row at 0-based `index`, which reports call `name`.
-    #[must_use]
-    pub fn matches(&self, index: usize, name: &str, row: &DataRow) -> bool {
-        match self {
-            Self::Number(number) => *number == index + 1,
-            Self::Name(wanted) => wanted == name || case_name(row) == Some(wanted),
+    /// The 0-based index of the row that this selects, if any. `names` are those of `rows` in reports.
+    ///
+    /// A name in reports is distinct, so it wins over the `name` or `case` that a row has in the data.
+    pub fn find(&self, rows: &[DataRow], names: &[String]) -> Result<Option<usize>, DataError> {
+        let wanted = match self {
+            Self::Number(number) => return Ok((*number <= rows.len()).then(|| number - 1)),
+            Self::Name(wanted) => wanted,
+        };
+        if let Some(index) = names.iter().position(|name| name == wanted) {
+            return Ok(Some(index));
+        }
+        let mut same = (0..rows.len()).filter(|i| case_name(&rows[*i]) == Some(wanted));
+        match (same.next(), same.next()) {
+            (Some(first), Some(second)) => error(format!(
+                "several rows have the `name` or `case` that `--row` asks for, such as rows {} and {}; use the number of the row, or its name in reports",
+                first + 1,
+                second + 1
+            )),
+            (found, _) => Ok(found),
         }
     }
 }
@@ -624,19 +638,52 @@ mod tests {
         );
     }
 
+    fn find(raw: &str, rows: &[DataRow]) -> Result<Option<usize>, DataError> {
+        RowSelector::parse(raw)?.find(rows, &name_rows(rows, |_| true))
+    }
+
     #[test]
     fn row_selectors_are_numbers_or_names() {
-        let named = row(&[("name", "Bad login")]);
-        let matches = |raw: &str| {
-            RowSelector::parse(raw)
-                .unwrap()
-                .matches(1, "Bad-login", &named)
-        };
-        assert!(matches("2") && matches(" Bad login ") && matches("Bad-login"));
-        assert!(!matches("1") && !matches("bad") && !matches("row-2"));
+        let rows = [row(&[("A", "1")]), row(&[("name", "Bad login")])];
+        for (raw, expected) in [
+            ("1", Some(0)),
+            ("2", Some(1)),
+            ("3", None),
+            ("row-1", Some(0)),
+            (" Bad login ", Some(1)),
+            ("Bad-login", Some(1)),
+            ("bad", None),
+            ("row-2", None),
+        ] {
+            assert_eq!(find(raw, &rows), Ok(expected), "{raw:?}");
+        }
         for bad in ["", " ", "0", "99999999999999999999999"] {
             assert!(RowSelector::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_row_selector_never_selects_two_rows() {
+        // Reports call them `a-b` and `a-b-2`.
+        let rows = [row(&[("name", "a b")]), row(&[("name", "a-b")])];
+        assert_eq!(find("a-b", &rows), Ok(Some(0)));
+        assert_eq!(find("a-b-2", &rows), Ok(Some(1)));
+        assert_eq!(find("a b", &rows), Ok(Some(0)));
+
+        // No name in reports has a space, so this could be either row.
+        let rows = [row(&[("name", "x y")]), row(&[("case", "x y")])];
+        let err = find("x y", &rows).unwrap_err().to_string();
+        assert!(
+            err.contains("rows 1 and 2") && !err.contains("x y"),
+            "{err}"
+        );
+        assert_eq!(find("x-y-2", &rows), Ok(Some(1)));
+    }
+
+    #[test]
+    fn clones_share_the_rows() {
+        let data = FlowData::from_csv("A\n1\n").unwrap();
+        assert!(Arc::ptr_eq(&data.0, &data.clone().0));
     }
 
     #[test]

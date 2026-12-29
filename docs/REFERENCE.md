@@ -259,7 +259,7 @@ matrix:
 - **Precedence**, lowest first: `env` in `config.yaml`, `env` in `deja.config.json`, every `env` in the flows, the row, `-e`.
 - **Names.** Each row is a run of its own in every report, called `login.yaml[row-1]`, `login.yaml[row-2]` and so on. A row with a `name` or `case` is called
   after that instead: `login.yaml[wrong-password]`. No other value gets into a name.
-- **`--row`** takes a number from 1, or the `name` or `case` of a row. It is repeatable or comma-separated. Flows without rows are left out then.
+- **`--row`** takes a number from 1, the name of a row in reports, or its `name` or `case`. A name in reports wins, and a `name` or `case` that several rows have is an error. It is repeatable or comma-separated. Flows without rows are left out then.
 - **`--max-rows`** is the most rows a flow may have, before `--row` selects any (default 100, at most 1000). A flow with more is an error.
 - **`--shard`** spreads the rows, not the flows. A row has the same name in every shard.
 - **Secrets.** The value of a variable with a secret-like name is hidden in all output, also when another shard has the row. Errors about the data name the row and the column, never the value.

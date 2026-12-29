@@ -266,6 +266,15 @@ struct CheckedFlow {
     assertions_sha256: String,
 }
 
+/// What a command does with the `data` or `matrix` of a flow.
+#[derive(Clone, Copy)]
+enum Rows {
+    /// Runs the flow once for each row, and never without one.
+    Run,
+    /// Runs the flow once, without a row.
+    Ignored,
+}
+
 /// Checks flows before a command runs them, by the same rules as `deja_remember`.
 struct FlowChecker<'a> {
     config: &'a McpServerConfig,
@@ -301,6 +310,7 @@ impl<'a> FlowChecker<'a> {
         &mut self,
         relative: &str,
         tags: &TagFilter,
+        rows: Rows,
     ) -> Result<(String, McpApprovedSuite), Stopped> {
         let root = &self.config.canonical_workspace_root;
         let (path, relative) = existing_path(root, relative)?;
@@ -326,19 +336,6 @@ impl<'a> FlowChecker<'a> {
             self.learn(workspace_hooks_env(hooks, &base_env, [self.overrides]));
             verify_closure_files_nofollow(root, &hooks.closure)
                 .map_err(|message| ("PATH_CONFINEMENT".into(), message))?;
-            validate_workspace_hooks_app_id_confinement(hooks, app_id, &base_env, self.overrides)
-                .map_err(confinement)?;
-            validate_closure_mcp_policy_with_overrides(
-                &hooks.closure,
-                Some(&hooks.flow),
-                &self.config.platform,
-                app_id,
-                &screenshots,
-                root,
-                &base_env,
-                self.overrides,
-            )
-            .map_err(|(code, message)| (code.into(), message))?;
         }
         let mut approved = McpApprovedSuite {
             hooks_sha256: suite
@@ -347,11 +344,14 @@ impl<'a> FlowChecker<'a> {
                 .map(|hooks| hooks.closure.sha256.clone()),
             ..McpApprovedSuite::default()
         };
+        let mut checked_hooks = BTreeSet::new();
         for flow in &suite.flows {
             let closure = collect_flow_closure(root, &flow.path)
                 .map_err(|err| ("CLOSURE_ERROR".into(), err.to_string()))?;
-            // `deja test` runs the flow once for each of its rows, so every row has to follow the rules.
-            let runs = self.run_overrides(&closure)?;
+            let runs = match rows {
+                Rows::Run => self.run_overrides(&closure)?,
+                Rows::Ignored => vec![self.overrides.clone()],
+            };
             self.learn(closure_env_for_each(&closure, &base_env, &runs));
             verify_closure_files_nofollow(root, &closure)
                 .map_err(|message| ("PATH_CONFINEMENT".into(), message))?;
@@ -359,9 +359,9 @@ impl<'a> FlowChecker<'a> {
                 self.learn(workspace_hooks_env(hooks, &base_env, &runs));
             }
             for overrides in &runs {
-                // Without a row, they were checked above.
+                // The hooks see the variables of the run.
                 if let Some(hooks) = &suite.hooks
-                    && overrides != self.overrides
+                    && checked_hooks.insert(overrides.clone())
                 {
                     validate_workspace_hooks_app_id_confinement(
                         hooks, app_id, &base_env, overrides,
@@ -414,22 +414,21 @@ impl<'a> FlowChecker<'a> {
         Ok((relative, approved))
     }
 
-    /// The variables that win over all others, for each run that the flow `closure` can have: those of the
-    /// request, and with them those of each row in its `data` or `matrix`.
+    /// The variables that win over all others, for each run of the flow `closure`: those of the request, on
+    /// top of those of a row if the flow has `data` or `matrix`.
     fn run_overrides(&self, closure: &FlowClosure) -> Result<Vec<DataRow>, Stopped> {
         let main = closure.files.iter().find(|file| file.path == closure.main);
         let main = main.map_or(&[][..], |file| file.bytes.as_slice());
         let invalid = |message: String| ("INVALID_SUITE".into(), message);
         let header = FlowFrontmatter::parse(&String::from_utf8_lossy(main)).map_err(invalid)?;
-        // `deja_shots` runs the flow without a row.
-        let mut runs = vec![self.overrides.clone()];
-        if let Some(data) = header.data {
-            let rows = data
-                .rows(DEFAULT_MAX_ROWS)
-                .map_err(|err| invalid(err.to_string()))?;
-            runs.extend(rows.iter().map(|row| run_overrides(row, self.overrides)));
-        }
-        Ok(runs)
+        let Some(data) = header.data else {
+            return Ok(vec![self.overrides.clone()]);
+        };
+        let rows = data
+            .rows(DEFAULT_MAX_ROWS)
+            .map_err(|err| invalid(err.to_string()))?;
+        let runs = rows.iter().map(|row| run_overrides(row, self.overrides));
+        Ok(runs.collect())
     }
 
     /// Fails if a flow is no longer the one that was checked, so the command may have run another one.
@@ -607,7 +606,7 @@ pub(super) async fn handle_test(
             include: args.tags.clone(),
             exclude: args.exclude_tags.clone(),
         };
-        (args.path, args.approved) = checker.check(&args.path, &tags)?;
+        (args.path, args.approved) = checker.check(&args.path, &tags, Rows::Run)?;
         Ok(McpCommand::Test(args))
     })
     .await
@@ -712,7 +711,7 @@ pub(super) async fn handle_shots(
     let mut checker = FlowChecker::new(&ctx.config, &overrides);
     let result = run_on_device(ctx, cancel, &mut checker, |checker| {
         for flow in &mut args.flows {
-            let (path, approved) = checker.check(flow, &TagFilter::default())?;
+            let (path, approved) = checker.check(flow, &TagFilter::default(), Rows::Ignored)?;
             *flow = path;
             args.approved.push(approved);
         }

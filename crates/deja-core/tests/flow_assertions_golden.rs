@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use deja_core::{
-    ASSERTION_HASH_VERSION, FlowAssertionCallKind, FlowReferenceKind, MAX_ALIAS_EXPANSIONS,
-    MAX_MATERIALIZED_BYTES, YamlValue, assertions_sha256, closure_assertions, collect_flow_closure,
-    find_flow_assertions, js_json_number_to_string, js_number_to_string, parse_yaml_documents,
+    ASSERTION_HASH_VERSION, AssertionDigests, FlowAssertionCallKind, FlowReferenceKind,
+    MAX_ALIAS_EXPANSIONS, MAX_MATERIALIZED_BYTES, YamlValue, assertions_sha256, closure_assertions,
+    collect_flow_closure, find_flow_assertions, js_json_number_to_string, js_number_to_string,
+    parse_yaml_documents,
 };
 use sha2::{Digest, Sha256};
 
@@ -1057,4 +1058,44 @@ fn assertions_of_on_flow_failure_never_always_run() {
             ("onFlowComplete|assertVisible|\"y\"", true),
         ]
     );
+}
+
+/// Before Déjà knew `data` and `matrix`, it hashed them like commands. Manifests can still have such a digest.
+#[test]
+fn digests_from_before_rows_are_still_accepted() {
+    // From the code before that: SHA-256 of "deja-assertions-v1", `flow.yaml||data|assertVisible|"example"` and
+    // `flow.yaml|||assertVisible|"Saved"`, each with a line feed.
+    const LEGACY: &str = "fb4cc44e07499bc51c2c624115a7947be54e90ff11077ba1048b20751dee8e08";
+    let ws = TempDir::new("legacy-rows");
+    let digests = |yaml: &str| {
+        ws.write("flow.yaml", yaml);
+        let closure = collect_flow_closure(ws.path(), &ws.path().join("flow.yaml")).unwrap();
+        let current = assertions_sha256(&closure).unwrap();
+        (AssertionDigests::of(&closure).unwrap(), current)
+    };
+    let body = "---\n- assertVisible: Saved\n";
+    let (with_rows, current) = digests(&format!(
+        "appId: a\ndata:\n  - assertVisible: example\n{body}"
+    ));
+    assert_ne!(current, LEGACY);
+    for recorded in [LEGACY, &current] {
+        assert!(with_rows.accepts(recorded));
+        assert_eq!(with_rows.or_current(recorded), recorded);
+    }
+    let other = "0".repeat(64);
+    assert!(!with_rows.accepts(&other));
+    assert_eq!(with_rows.or_current(&other), current);
+
+    // The old digest still notices a change of what it covers.
+    let (changed, _) = digests("appId: a\ndata:\n  - assertVisible: example\n---\n- back\n");
+    assert!(!changed.accepts(LEGACY));
+    // Without rows there is only one digest, and it is the same as ever.
+    let (plain, plain_digest) = digests(&format!("appId: a\n{body}"));
+    assert_eq!(plain_digest, current);
+    assert!(plain.accepts(&current) && !plain.accepts(LEGACY));
+    // The old way cannot read a row that names a file, and that is no error.
+    let (_, digest) = digests(&format!(
+        "appId: a\ndata:\n  - runFlow: missing.yaml\n{body}"
+    ));
+    assert_eq!(digest, current);
 }

@@ -16372,8 +16372,13 @@ async fn test_with_rows_leaves_the_manifest_and_the_gate_alone() {
     assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(typed(&factory), ["1", "2"]);
     assert_eq!(manifest(), before);
-    let (code, _) = run_deja(&ws, &factory, &["deja", "gate", "--all"]).await;
-    assert_ne!(code, 0);
+    // The flow itself has not been validated.
+    ws.write("goals.txt", "goal a\n");
+    let argv = ["deja", "gate", "--goals", "goals.txt", "--json"];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 10, "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["goals"][0]["outcome"], "not-run", "{report}");
 }
 
 #[tokio::test]
@@ -16466,4 +16471,25 @@ async fn watch_runs_every_flow_when_the_data_file_changes() {
     let (code, out) = watch.end().await;
     assert_eq!(code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(typed(&factory), ["1", "2"]);
+}
+
+#[tokio::test]
+async fn test_row_selects_one_row_by_its_name_in_reports() {
+    let ws = TempWs::new("data-row-names");
+    write_suite_config(&ws, json!({}));
+    write_suite_flow(&ws, "suite/a.yaml", "", "${X}");
+    ws.write("rows.csv", "name,X\na b,1\na-b,2\nx y,3\nx y,4\n");
+    let factory = Arc::new(BatchMockFactory::new(Some("ios-27.2")));
+    for (row, expected) in [("a-b", "1"), ("a-b-2", "2"), ("a b", "1"), ("x-y-2", "4")] {
+        let argv = ["deja", "test", "suite", "--data", "rows.csv", "--row", row];
+        let (code, out) = run_deja(&ws, &factory, &argv).await;
+        assert_eq!(code, 0, "{row}: {}{}", out.stdout, out.stderr);
+        assert_eq!(typed(&factory), [expected], "{row}");
+    }
+    let argv = [
+        "deja", "test", "suite", "--data", "rows.csv", "--row", "x y",
+    ];
+    let (code, out) = run_deja(&ws, &factory, &argv).await;
+    assert_eq!(code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("rows 3 and 4"), "{}", out.stderr);
 }

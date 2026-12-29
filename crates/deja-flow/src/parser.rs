@@ -882,6 +882,17 @@ fn shorten(script: &str) -> String {
 
 /// Parses a `maestro/v1` YAML flow document stream (1-doc commands or 2-doc header + commands).
 pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
+    parse_documents(yaml, true)
+}
+
+/// Parses the hooks of a workspace `config.yaml` like those of a flow header. `data` and `matrix` mean
+/// nothing there, so they can hold anything.
+pub(crate) fn parse_workspace_hooks(config: &str) -> Result<ParsedFlow, FlowParseError> {
+    // With an empty command list, the config is a flow whose header has the hooks.
+    parse_documents(&format!("{config}\n---\n[]\n"), false)
+}
+
+fn parse_documents(yaml: &str, has_rows: bool) -> Result<ParsedFlow, FlowParseError> {
     let docs = parse_yaml_documents_located(yaml)?;
     let mut flow = match docs.as_slice() {
         [] => Ok(ParsedFlow::default()),
@@ -898,7 +909,7 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
         [header_doc, commands_doc] => {
             let header = match &header_doc.value {
                 YamlValue::Null => FlowHeader::default(),
-                YamlValue::Map(entries) => parse_header(entries)?,
+                YamlValue::Map(entries) => parse_header(entries, has_rows)?,
                 _ => {
                     return Err(FlowParseError::InvalidStructure(
                         "flow header document must be a YAML mapping".to_string(),
@@ -970,12 +981,15 @@ fn inline_commands(step: &FlowStep) -> Option<&[FlowStep]> {
     }
 }
 
-fn parse_header(entries: &[(String, YamlValue)]) -> Result<FlowHeader, FlowParseError> {
-    let mut header = FlowHeader {
-        data: FlowData::from_header(entries)
-            .map_err(|err| FlowParseError::InvalidStructure(err.to_string()))?,
-        ..FlowHeader::default()
-    };
+fn parse_header(
+    entries: &[(String, YamlValue)],
+    has_rows: bool,
+) -> Result<FlowHeader, FlowParseError> {
+    let mut header = FlowHeader::default();
+    if has_rows {
+        header.data = FlowData::from_header(entries)
+            .map_err(|err| FlowParseError::InvalidStructure(err.to_string()))?;
+    }
     for (key, value) in entries {
         match key.as_str() {
             "appId" => {
