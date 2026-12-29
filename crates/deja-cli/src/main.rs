@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn composition_root_links_all_workspace_crates() {
-        assert_eq!(LINKED_WORKSPACE_CRATES.len(), 8);
+        assert_eq!(LINKED_WORKSPACE_CRATES.len(), 9);
     }
 
     #[test]

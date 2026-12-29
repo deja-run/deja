@@ -525,6 +525,7 @@ async fn an_android_device_reaches_the_proxy_and_gets_its_setting_back() {
         env: wiring.env.clone(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
     const SETTING: &str = "settings get global http_proxy";
     let before = shell(SETTING).await;

@@ -30,6 +30,7 @@ clap_complete.workspace = true
 deja-core.workspace = true
 deja-driver-android.workspace = true
 deja-driver-ios.workspace = true
+deja-driver-remote.workspace = true
 deja-driver-web.workspace = true
 deja-explore.workspace = true
 deja-flow.workspace = true

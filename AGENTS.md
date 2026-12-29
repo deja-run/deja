@@ -7,7 +7,7 @@ Déjà is an Apache-2.0 memory layer and native Rust runner for `maestro/v1` app
 - Enforce the crate DAG via [`crates/deja-cli/tests/workspace_boundaries.rs`](crates/deja-cli/tests/workspace_boundaries.rs):
   - `deja-core` stays pure (closed-world direct dependency allowlist; zero driver, SQLite, HTTP, async runtime, or subprocess dependencies).
   - `deja-store` owns SQLite (`rusqlite` `bundled`); `deja-driver-web` owns WebSockets (`tokio-tungstenite`); `deja-cli` is the sole composition root (`clap`, `tracing-subscriber`, concrete drivers, `deja-mcp`).
-  - No cross-driver edges (`deja-driver-{ios,android,web}` depend only on `deja-core` and `deja-flow`).
+  - No cross-driver edges (`deja-driver-{ios,android,web,remote}` depend only on `deja-core` and `deja-flow`).
   - No OpenSSL or native-TLS crates anywhere in the workspace (`reqwest` uses `rustls`).
 - Preserve 100% compatibility with `deja.walks.json` v1 (`closureSha256`, `assertionsSha256`), `deja-summary v=1`, and build fingerprint SHA-256 digests.
 - Priority order for platform parity and live integration: **iOS -> Android -> Web**.

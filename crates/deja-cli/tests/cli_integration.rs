@@ -2115,6 +2115,7 @@ async fn regression_r1_f1_ios_bundle_validation_rejects_non_app_missing_plist_mi
         env: BTreeMap::new(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
 
     // 1. Plain regular file (`build/App.bin`) rejected with exit 2.
@@ -3214,6 +3215,7 @@ async fn regression_r2_f1_ios_bundle_staging_binds_install_to_fingerprinted_buil
         env: BTreeMap::new(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
     let drift_err = RealDriverFactory
         .install_app(&drift_ctx, &cancel)
@@ -6514,6 +6516,7 @@ async fn batch_verify_serializes_manifest_commits_across_shards_and_real_factory
         env: BTreeMap::new(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
     let staged = RealDriverFactory
         .prepare_batch_build(&base_ctx, &cancel)
@@ -7768,6 +7771,7 @@ async fn web_real_driver_factory_runtime_create_install_doctor_and_invalid_devic
         env: env.clone(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
 
     let cancel = CancellationToken::new();
@@ -7863,6 +7867,7 @@ async fn web_real_driver_factory_runtime_create_install_doctor_and_invalid_devic
             device: Some("chromium".to_string()),
             env: env.clone(),
             deja_home: None,
+            remote: None,
         })
         .await;
     let web_check = checks
@@ -8141,6 +8146,7 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
             device: Some("chromium".to_string()),
             env: env.clone(),
             deja_home: None,
+            remote: None,
         })
         .await;
     let web_check = checks
@@ -8173,6 +8179,7 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
         env: env.clone(),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
     let cancel = CancellationToken::new();
     let rt = RealDriverFactory
@@ -8208,6 +8215,7 @@ async fn codex_r3_f3_doctor_and_runtime_skip_broken_path_chromium_candidate() {
             device: Some("chromium".to_string()),
             env: env.clone(),
             deja_home: None,
+            remote: None,
         })
         .await;
     let broken_web = broken_checks
@@ -11590,6 +11598,7 @@ async fn real_factory_checks_an_installed_app_and_never_installs() {
         env: BTreeMap::from([("PATH".to_string(), path)]),
         staged_build: None,
         resolved_runtime: None,
+        remote: None,
     };
     let cancel = CancellationToken::new();
     let factory = RealDriverFactory;

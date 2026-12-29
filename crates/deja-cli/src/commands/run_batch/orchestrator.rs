@@ -38,6 +38,7 @@ use crate::commands::exec_common::{
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::commands::run::{RunPlan, plan_execution};
+use crate::commands::test_suite::resolve_remote_devices;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
 use crate::driver_factory::{DriverContext, DriverFactoryError, SharedStagedBuild};
 use crate::exit_codes::{
@@ -1400,6 +1401,17 @@ fn resolve_shard_specs(args: &RunArgs, config: &LoadedConfig) -> Result<Vec<Shar
             device,
             store_id: args.store.clone(),
         }]);
+    }
+
+    if config.remote.is_some() {
+        let devices = resolve_remote_devices(&args.devices, None)?;
+        return Ok(devices
+            .into_iter()
+            .map(|device| ShardSpec {
+                device,
+                store_id: args.store.clone(),
+            })
+            .collect());
     }
 
     let mut specs = Vec::with_capacity(args.devices.len());

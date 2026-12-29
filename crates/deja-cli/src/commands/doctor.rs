@@ -114,6 +114,7 @@ pub async fn run(
             .get("DEJA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
+        remote: loaded_config.and_then(|config| config.remote),
     };
     let checks = deps.doctor_probes.probe(&req).await;
     let ready = checks

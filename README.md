@@ -225,7 +225,7 @@ Add `--json` for machine-readable output. [Exit codes](docs/REFERENCE.md#exit-co
 
 ## Workspace Architecture
 
-Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/workspace_boundaries.rs). `unsafe` code is denied, and TLS is `rustls` only.
+Ten crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/workspace_boundaries.rs). `unsafe` code is denied, and TLS is `rustls` only.
 
 | Crate | Responsibility | Status |
 | --- | --- | --- |
@@ -234,6 +234,7 @@ Nine crates with a dependency DAG [enforced in tests](crates/deja-cli/tests/work
 | `deja-flow` | `maestro/v1` interpreter, selectors, JavaScript, checkpoints, JUnit | Implemented |
 | `deja-driver-ios` | iOS Simulator driver with the embedded Swift `DejaXCTestRunner` | Implemented |
 | `deja-driver-web` | Chromium driver over the Chrome DevTools Protocol | Implemented |
+| `deja-driver-remote` | Client for a device runner on another machine, over a [versioned HTTP protocol](docs/REMOTE_DRIVER.md) | Preview |
 | `deja-mcp` | MCP server over stdio | Implemented |
 | `deja-cli` | The `deja` binary, warm daemon and `deja-repo-check` | Implemented |
 | `deja-driver-android` | Android driver over `adb` with an embedded UiAutomator agent | Preview |

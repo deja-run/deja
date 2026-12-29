@@ -389,6 +389,12 @@ pub async fn begin(request: NetRequest<'_>, deps: &CliDeps) -> Result<Option<Act
         config.env.iter().chain(&env_overrides),
     );
 
+    if config.remote.is_some() {
+        return failed(
+            redaction,
+            "network flags do not work with `remote`: the device of a remote runner cannot reach the proxy on this machine",
+        );
+    }
     // The same checks as in the command, because it only runs after devices were changed.
     let targets = usage
         .map_err(|(_, message)| message)

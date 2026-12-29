@@ -358,7 +358,12 @@ fn plan(
             .writeln_stderr(&reporting.redaction.redact_str(warning));
     }
     check_platform(args.platform, &config.platform).map_err(usage)?;
-    let devices = resolve_devices(&args.devices, args.shards, &config.platform).map_err(usage)?;
+    let devices = if config.remote.is_some() {
+        resolve_remote_devices(&args.devices, args.shards)
+    } else {
+        resolve_devices(&args.devices, args.shards, &config.platform)
+    }
+    .map_err(usage)?;
     if let Some(ref app_id) = args.app_id {
         if app_id.trim().is_empty() || has_unsafe_control_or_bidi_char(app_id) {
             return Err(usage("`--app-id` is not a valid app id"));
@@ -413,7 +418,9 @@ fn plan(
     reporting.redaction = Arc::clone(&redaction);
     // Only now: the app id may hold a `redact` value, also in the error for an invalid one.
     if config.installed_app {
-        validate_bundle_id(&config.app_id).map_err(|err| usage(err.to_string()))?;
+        if config.remote.is_none() {
+            validate_bundle_id(&config.app_id).map_err(|err| usage(err.to_string()))?;
+        }
         deps.output.writeln_stderr(&redaction.redact_str(&format!(
             "deja note: driving the installed app {}; no build is installed or fingerprinted",
             config.app_id
@@ -820,6 +827,23 @@ fn parse_shard(raw: &str) -> Result<(usize, usize), String> {
     parsed.ok_or_else(|| {
         format!("`--shard` must be K/N with K from 1 to N, for example `1/2` (got {raw:?})")
     })
+}
+
+/// The device of a remote runner. A runner is one session, so two workers would disturb each other.
+pub(crate) fn resolve_remote_devices(
+    raw: &[impl AsRef<str>],
+    shards: Option<u32>,
+) -> Result<Vec<String>, String> {
+    let mut devices: Vec<String> = raw.iter().map(|d| d.as_ref().trim().to_string()).collect();
+    devices.sort();
+    devices.dedup();
+    if devices.len() > 1 || shards.is_some_and(|shards| shards > 1) {
+        return Err(
+            "a remote runner drives one device at a time, so `remote` cannot be used with several devices or shards"
+                .to_string(),
+        );
+    }
+    Ok(devices)
 }
 
 /// The distinct devices to run on, by their canonical names. Empty means the configured one: Déjà never picks others itself.

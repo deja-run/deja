@@ -6,6 +6,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `remote` in `deja.config.json` drives a device on another machine, over the versioned HTTP protocol in [`docs/REMOTE_DRIVER.md`](docs/REMOTE_DRIVER.md). The bearer token comes only from an environment variable, and plain `http://` works only on this machine unless you allow it. Déjà has the client side only. Without `remote`, nothing changes. (DEJA-87)
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
 - [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
 - A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
