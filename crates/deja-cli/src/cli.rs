@@ -628,6 +628,20 @@ pub struct TestArgs {
     #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
     pub env: Vec<String>,
 
+    /// Run every selected flow once for each row of a CSV or JSON file. The columns are flow variables,
+    /// which win over `env` in config.yaml and the flows, but not over `-e`.
+    #[arg(long, value_name = "FILE")]
+    pub data: Option<PathBuf>,
+
+    /// Run only these rows of `--data`, or of `data` and `matrix` in a flow: a number from 1, or the
+    /// row's `name` or `case` (repeatable or comma-separated). Flows without rows are skipped.
+    #[arg(long, value_delimiter = ',', value_name = "ROW")]
+    pub row: Vec<String>,
+
+    /// Refuse a flow with more rows than this (at most 1000).
+    #[arg(long, value_name = "N", default_value_t = deja_flow::DEFAULT_MAX_ROWS as u32, value_parser = clap::value_parser!(u32).range(1..=deja_flow::MAX_ROWS as i64))]
+    pub max_rows: u32,
+
     /// Platform the config must be for. Defaults to the config's `platform`.
     #[arg(long, value_enum, value_name = "PLATFORM")]
     pub platform: Option<Platform>,

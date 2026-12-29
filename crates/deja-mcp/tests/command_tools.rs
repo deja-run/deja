@@ -483,6 +483,34 @@ async fn flows_stay_in_the_workspace_and_the_app() {
         ws.refuses("deja_shots", json!({"flows": ["flows", path]}), code)
             .await;
     }
+    // Every row is checked, because `deja test` runs each of them.
+    let rows = |second: &str| {
+        let rows =
+            format!("env:\n  TARGET: {APP}\ndata:\n  - TARGET: {APP}\n  - TARGET: {second}\n");
+        FLOW.replace(APP, "${TARGET}")
+            .replace("---", &format!("{rows}---"))
+    };
+    ws.write("other/rows.yaml", &rows("com.example.other"));
+    ws.refuses(
+        "deja_test",
+        json!({"path": "other/rows.yaml"}),
+        "APP_ID_CONFINEMENT",
+    )
+    .await;
+    ws.write("other/rows.yaml", &rows(APP));
+    let arguments = json!({"path": "other/rows.yaml"});
+    assert!(!ws.call("deja_test", arguments).await.1);
+    ws.runner.take();
+    ws.write(
+        "wide/failure.yaml",
+        &FLOW.replace("---", "onFlowFailure:\n  - clearKeychain\n---"),
+    );
+    ws.refuses(
+        "deja_test",
+        json!({"path": "wide/failure.yaml"}),
+        "DEVICE_WIDE_COMMAND_FORBIDDEN",
+    )
+    .await;
     // A variable of the request cannot lead to another app.
     let arguments = json!({"path": "other/env.yaml", "env": {"TARGET": "com.example.other"}});
     ws.refuses("deja_test", arguments, "APP_ID_CONFINEMENT")

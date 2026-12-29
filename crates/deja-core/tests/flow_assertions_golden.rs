@@ -1017,3 +1017,44 @@ fn yaml_round3_stream_budget_tags_collection_keys_and_radix_single_rounding() {
         "unexpected error: {budget_err:?}"
     );
 }
+
+/// Rows name variables. A variable that is called like a command is neither an assertion nor a file.
+#[test]
+fn data_and_matrix_of_a_header_are_no_commands() {
+    let body = "---\n- runFlow: real.yaml\n- assertVisible: x\n";
+    let plain = format!("appId: a\n{body}");
+    let data = "data:\n  - env: 1\n    runFlow: a.yaml\n    assertVisible: b\n    addMedia: c\n    retry: d\n    evalScript: e\n";
+    let matrix =
+        "matrix:\n  env: [1]\n  runFlow: [a.yaml]\n  assertVisible: [b]\n  addMedia: [c]\n";
+    for rows in [data, matrix] {
+        let yaml = format!("appId: a\n{rows}{body}");
+        assert_eq!(entries(&yaml), entries(&plain));
+        assert_eq!(
+            single_file_assertions_hash(&yaml.replace("- runFlow: real.yaml\n", "")),
+            single_file_assertions_hash(&plain.replace("- runFlow: real.yaml\n", ""))
+        );
+        let references = deja_core::find_flow_references(&yaml).unwrap();
+        assert_eq!(references.len(), 1, "{references:?}");
+        assert_eq!(references[0].path, "real.yaml");
+    }
+    // Only the header has rows.
+    let nested =
+        "appId: a\n---\n- runFlow:\n    matrix:\n      runFlow: b.yaml\n    commands: []\n";
+    assert_eq!(deja_core::find_flow_references(nested).unwrap().len(), 1);
+}
+
+#[test]
+fn assertions_of_on_flow_failure_never_always_run() {
+    let found = find_flow_assertions(
+        "appId: a\nonFlowFailure:\n  - assertVisible: x\nonFlowComplete:\n  - assertVisible: y\n---\n- back\n",
+    )
+    .unwrap();
+    let always: Vec<_> = found.iter().map(|a| (a.entry.as_str(), a.always)).collect();
+    assert_eq!(
+        always,
+        [
+            ("onFlowFailure|assertVisible|\"x\"", false),
+            ("onFlowComplete|assertVisible|\"y\"", true),
+        ]
+    );
+}

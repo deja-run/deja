@@ -183,10 +183,19 @@ fn visit_references(node: &YamlValue, found: &mut Vec<FlowReference>) -> Result<
     }
 }
 
+/// Removes `data` and `matrix` from the header of a flow. The names in them are those of variables, so one
+/// that is called `runFlow` or `assertVisible` is no command.
+pub(crate) fn remove_data_blocks(documents: &mut [YamlValue]) {
+    if let Some(YamlValue::Map(header)) = documents.first_mut() {
+        header.retain(|(key, _)| !matches!(key.as_str(), "data" | "matrix"));
+    }
+}
+
 /// Find every file a Maestro flow reads across all YAML documents and nested blocks.
 pub fn find_flow_references(contents: &str) -> Result<Vec<FlowReference>, CoreError> {
-    let documents =
+    let mut documents =
         parse_yaml_documents(contents).map_err(|err| CoreError::FlowReference(err.to_string()))?;
+    remove_data_blocks(&mut documents);
     let mut found = Vec::new();
     for doc in &documents {
         visit_references(doc, &mut found)?;

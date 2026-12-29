@@ -7,9 +7,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use deja_core::audit::{AuditCategories, AuditCategory};
-use deja_core::{assertions_sha256, collect_flow_closure, normalize_goal};
+use deja_core::{FlowClosure, assertions_sha256, collect_flow_closure, normalize_goal};
 use deja_flow::{
-    Suite, SuiteOptions, TagFilter, WorkspaceConfigError, closure_env,
+    DEFAULT_MAX_ROWS, DataRow, FlowFrontmatter, Suite, SuiteOptions, TagFilter,
+    WorkspaceConfigError, closure_env_for_each, run_overrides,
     validate_closure_app_id_confinement_with_overrides,
     validate_workspace_hooks_app_id_confinement, workspace_hooks_env,
 };
@@ -322,7 +323,7 @@ impl<'a> FlowChecker<'a> {
         let screenshots = mcp_screenshots_dir(self.config);
         let app_id = &self.config.app_id;
         if let Some(hooks) = &suite.hooks {
-            self.learn(workspace_hooks_env(hooks, &base_env, self.overrides));
+            self.learn(workspace_hooks_env(hooks, &base_env, [self.overrides]));
             verify_closure_files_nofollow(root, &hooks.closure)
                 .map_err(|message| ("PATH_CONFINEMENT".into(), message))?;
             validate_workspace_hooks_app_id_confinement(hooks, app_id, &base_env, self.overrides)
@@ -340,33 +341,60 @@ impl<'a> FlowChecker<'a> {
             .map_err(|(code, message)| (code.into(), message))?;
         }
         let mut approved = McpApprovedSuite {
-            hooks_sha256: suite.hooks.map(|hooks| hooks.closure.sha256),
+            hooks_sha256: suite
+                .hooks
+                .as_ref()
+                .map(|hooks| hooks.closure.sha256.clone()),
             ..McpApprovedSuite::default()
         };
         for flow in &suite.flows {
             let closure = collect_flow_closure(root, &flow.path)
                 .map_err(|err| ("CLOSURE_ERROR".into(), err.to_string()))?;
-            self.learn(closure_env(&closure, &base_env, self.overrides));
+            // `deja test` runs the flow once for each of its rows, so every row has to follow the rules.
+            let runs = self.run_overrides(&closure)?;
+            self.learn(closure_env_for_each(&closure, &base_env, &runs));
             verify_closure_files_nofollow(root, &closure)
                 .map_err(|message| ("PATH_CONFINEMENT".into(), message))?;
-            validate_closure_app_id_confinement_with_overrides(
-                &closure,
-                app_id,
-                &base_env,
-                self.overrides,
-            )
-            .map_err(confinement)?;
-            validate_closure_mcp_policy_with_overrides(
-                &closure,
-                None,
-                &self.config.platform,
-                app_id,
-                &screenshots,
-                root,
-                &base_env,
-                self.overrides,
-            )
-            .map_err(|(code, message)| (code.into(), message))?;
+            if let Some(hooks) = &suite.hooks {
+                self.learn(workspace_hooks_env(hooks, &base_env, &runs));
+            }
+            for overrides in &runs {
+                // Without a row, they were checked above.
+                if let Some(hooks) = &suite.hooks
+                    && overrides != self.overrides
+                {
+                    validate_workspace_hooks_app_id_confinement(
+                        hooks, app_id, &base_env, overrides,
+                    )
+                    .map_err(confinement)?;
+                    validate_closure_mcp_policy_with_overrides(
+                        &hooks.closure,
+                        Some(&hooks.flow),
+                        &self.config.platform,
+                        app_id,
+                        &screenshots,
+                        root,
+                        &base_env,
+                        overrides,
+                    )
+                    .map_err(|(code, message)| (code.into(), message))?;
+                }
+                validate_closure_app_id_confinement_with_overrides(
+                    &closure, app_id, &base_env, overrides,
+                )
+                .map_err(confinement)?;
+                validate_closure_mcp_policy_with_overrides(
+                    &closure,
+                    None,
+                    &self.config.platform,
+                    app_id,
+                    &screenshots,
+                    root,
+                    &base_env,
+                    overrides,
+                )
+                .map_err(|(code, message)| (code.into(), message))?;
+            }
             if self.config.manifest_path.is_some() {
                 check_closure_forbidden_values(&closure, &self.config.forbidden_values)
                     .map_err(|message| ("FORBIDDEN_SECRET".into(), message))?;
@@ -384,6 +412,24 @@ impl<'a> FlowChecker<'a> {
         }
         approved.env = base_env;
         Ok((relative, approved))
+    }
+
+    /// The variables that win over all others, for each run that the flow `closure` can have: those of the
+    /// request, and with them those of each row in its `data` or `matrix`.
+    fn run_overrides(&self, closure: &FlowClosure) -> Result<Vec<DataRow>, Stopped> {
+        let main = closure.files.iter().find(|file| file.path == closure.main);
+        let main = main.map_or(&[][..], |file| file.bytes.as_slice());
+        let invalid = |message: String| ("INVALID_SUITE".into(), message);
+        let header = FlowFrontmatter::parse(&String::from_utf8_lossy(main)).map_err(invalid)?;
+        // `deja_shots` runs the flow without a row.
+        let mut runs = vec![self.overrides.clone()];
+        if let Some(data) = header.data {
+            let rows = data
+                .rows(DEFAULT_MAX_ROWS)
+                .map_err(|err| invalid(err.to_string()))?;
+            runs.extend(rows.iter().map(|row| run_overrides(row, self.overrides)));
+        }
+        Ok(runs)
     }
 
     /// Fails if a flow is no longer the one that was checked, so the command may have run another one.

@@ -377,6 +377,9 @@ pub(super) async fn run_batch_inner(
     if let Some(ref rpath) = explicit_report {
         implicit_protected.push(("--report", rpath.as_path()));
     }
+    if let Some(dpath) = suite.as_ref().and_then(|suite| suite.data_file.as_deref()) {
+        implicit_protected.push(("--data", dpath));
+    }
     if let Some(mpath) = suite.as_ref().and_then(|suite| suite.markdown.as_deref()) {
         implicit_protected.push(("--markdown-summary", mpath));
     }

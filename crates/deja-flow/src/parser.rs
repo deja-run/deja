@@ -14,6 +14,7 @@ use deja_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::data::FlowData;
 use crate::driver::{DeviceOrientation, GeoPoint};
 use deja_core::screenshot_file_path;
 
@@ -149,8 +150,15 @@ pub struct FlowHeader {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_flow_start: Vec<FlowStep>,
+    /// Runs only after a failure, before `on_flow_complete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_flow_failure: Vec<FlowStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_flow_complete: Vec<FlowStep>,
+    /// `data` or `matrix`: the variables that `deja test` runs the flow with, once for each row. Not
+    /// serialized, because it is not part of what one run does.
+    #[serde(skip)]
+    pub data: Option<FlowData>,
 }
 
 /// Parsed `maestro/v1` flow ready for execution by [`crate::executor::FlowExecutor`].
@@ -177,6 +185,7 @@ pub struct StepLines {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlowLines {
     pub on_flow_start: Vec<StepLines>,
+    pub on_flow_failure: Vec<StepLines>,
     pub on_flow_complete: Vec<StepLines>,
     pub steps: Vec<StepLines>,
 }
@@ -921,6 +930,7 @@ pub fn parse_flow(yaml: &str) -> Result<ParsedFlow, FlowParseError> {
     let hook = |key: &str| header.and_then(|h| h.get(key));
     flow.lines = FlowLines {
         on_flow_start: locate_steps(&flow.header.on_flow_start, hook("onFlowStart")),
+        on_flow_failure: locate_steps(&flow.header.on_flow_failure, hook("onFlowFailure")),
         on_flow_complete: locate_steps(&flow.header.on_flow_complete, hook("onFlowComplete")),
         steps: locate_steps(&flow.steps, docs.last().map(|doc| doc.cursor())),
     };
@@ -961,7 +971,11 @@ fn inline_commands(step: &FlowStep) -> Option<&[FlowStep]> {
 }
 
 fn parse_header(entries: &[(String, YamlValue)]) -> Result<FlowHeader, FlowParseError> {
-    let mut header = FlowHeader::default();
+    let mut header = FlowHeader {
+        data: FlowData::from_header(entries)
+            .map_err(|err| FlowParseError::InvalidStructure(err.to_string()))?,
+        ..FlowHeader::default()
+    };
     for (key, value) in entries {
         match key.as_str() {
             "appId" => {
@@ -981,6 +995,9 @@ fn parse_header(entries: &[(String, YamlValue)]) -> Result<FlowHeader, FlowParse
             }
             "onFlowStart" => {
                 header.on_flow_start = parse_hook_steps(value, "onFlowStart")?;
+            }
+            "onFlowFailure" => {
+                header.on_flow_failure = parse_hook_steps(value, "onFlowFailure")?;
             }
             "onFlowComplete" => {
                 header.on_flow_complete = parse_hook_steps(value, "onFlowComplete")?;
@@ -1179,7 +1196,10 @@ fn ensure_null_or_empty_map(value: &YamlValue, command: &str) -> Result<(), Flow
     }
 }
 
-fn yaml_scalar_to_string(value: &YamlValue, context: &str) -> Result<String, FlowParseError> {
+pub(crate) fn yaml_scalar_to_string(
+    value: &YamlValue,
+    context: &str,
+) -> Result<String, FlowParseError> {
     match value {
         YamlValue::String(s) => Ok(s.clone()),
         YamlValue::Bool(b) => Ok(b.to_string()),
@@ -2647,8 +2667,8 @@ fn parse_retry(value: &YamlValue, depth: usize) -> Result<RetryStep, FlowParseEr
 /// Statically validates that a parsed `maestro/v1` flow never targets an `appId` other than
 /// `expected_app_id`.
 ///
-/// Inspects `header.app_id`, `header.on_flow_start`, `header.on_flow_complete`, and every
-/// [`FlowStep`] (recursively descending into inline `runFlow.commands`, `repeat.commands`, and
+/// Inspects `header.app_id`, `header.on_flow_start`, `header.on_flow_failure`,
+/// `header.on_flow_complete`, and every [`FlowStep`] (recursively descending into inline `runFlow.commands`, `repeat.commands`, and
 /// `retry.commands`) for `launchApp`, `stopApp`, `killApp`, and `clearState` targets. Resolves
 /// static `${VAR}` interpolations against `env` plus scoped header/block `env` frames, failing
 /// closed on any unresolvable `${...}` dynamic app ID or mismatch with `expected_app_id`.
@@ -2692,6 +2712,13 @@ fn check_flow_app_id_confinement(
             "onFlowStart",
         )?;
         check_steps_app_id_confinement(&flow.steps, expected_app_id, env_stack, 0, "flow step")?;
+        check_steps_app_id_confinement(
+            &flow.header.on_flow_failure,
+            expected_app_id,
+            env_stack,
+            0,
+            "onFlowFailure",
+        )?;
         check_steps_app_id_confinement(
             &flow.header.on_flow_complete,
             expected_app_id,
@@ -3027,25 +3054,35 @@ pub fn closure_env(
     base_env: &BTreeMap<String, String>,
     env_overrides: &BTreeMap<String, String>,
 ) -> BTreeSet<(String, String)> {
+    parsed_closure_env(closure, None, base_env, [env_overrides])
+}
+
+/// [`closure_env`] for a flow that runs once with each of `env_overrides`.
+#[must_use]
+pub fn closure_env_for_each<'a>(
+    closure: &FlowClosure,
+    base_env: &BTreeMap<String, String>,
+    env_overrides: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
+) -> BTreeSet<(String, String)> {
     parsed_closure_env(closure, None, base_env, env_overrides)
 }
 
-/// [`closure_env`] for the hooks of a workspace `config.yaml`.
+/// [`closure_env`] for the hooks of a workspace `config.yaml`, which run with each of `env_overrides`.
 #[must_use]
-pub fn workspace_hooks_env(
+pub fn workspace_hooks_env<'a>(
     hooks: &WorkspaceHooks,
     base_env: &BTreeMap<String, String>,
-    env_overrides: &BTreeMap<String, String>,
+    env_overrides: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
 ) -> BTreeSet<(String, String)> {
     parsed_closure_env(&hooks.closure, Some(&hooks.flow), base_env, env_overrides)
 }
 
 /// `parsed_main` stands in for a main file that is not itself a flow.
-fn parsed_closure_env(
+fn parsed_closure_env<'a>(
     closure: &FlowClosure,
     parsed_main: Option<&ParsedFlow>,
     base_env: &BTreeMap<String, String>,
-    env_overrides: &BTreeMap<String, String>,
+    env_overrides: impl IntoIterator<Item = &'a BTreeMap<String, String>>,
 ) -> BTreeSet<(String, String)> {
     let mut walk = EnvWalk::default();
     for file in &closure.files {
@@ -3065,17 +3102,24 @@ fn parsed_closure_env(
             _ => parse_flow(text).ok(),
         };
         if let Some(parsed) = parsed {
+            let data = parsed.header.data.iter().flat_map(FlowData::pairs);
+            walk.found
+                .extend(data.map(|(name, value)| (name.to_string(), value.to_string())));
             walk.flows.insert(file.path.clone(), Rc::new(parsed));
         }
     }
-    // Clones share it.
-    let base = EnvStack::with_overrides(base_env.clone(), env_overrides.clone());
-    walk.flow(&closure.main, &mut base.clone());
-    // Like the confinement check, also look at a flow file that no step seems to reach.
     let paths: Vec<String> = walk.flows.keys().cloned().collect();
-    for path in paths {
-        if !walk.reached.contains(&path) {
-            walk.flow(&path, &mut base.clone());
+    for overrides in env_overrides {
+        walk.reached.clear();
+        walk.visited.clear();
+        // Clones share it.
+        let base = EnvStack::with_overrides(base_env.clone(), overrides.clone());
+        walk.flow(&closure.main, &mut base.clone());
+        // Like the confinement check, also look at a flow file that no step seems to reach.
+        for path in &paths {
+            if !walk.reached.contains(path) {
+                walk.flow(path, &mut base.clone());
+            }
         }
     }
     walk.found
@@ -3131,6 +3175,7 @@ impl EnvWalk {
             for steps in [
                 &flow.header.on_flow_start,
                 &flow.steps,
+                &flow.header.on_flow_failure,
                 &flow.header.on_flow_complete,
             ] {
                 walk.steps(dir, steps, scope);
@@ -3227,6 +3272,7 @@ fn validate_flow_tree(
     for steps in [
         &parsed.header.on_flow_start,
         &parsed.steps,
+        &parsed.header.on_flow_failure,
         &parsed.header.on_flow_complete,
     ] {
         validate_referenced_subflows(

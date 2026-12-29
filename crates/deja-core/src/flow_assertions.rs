@@ -11,7 +11,7 @@ use crate::canonical_json::canonical_json;
 use crate::contracts::trim_es_whitespace;
 use crate::error::CoreError;
 use crate::flow_closure::{ClosureFile, FlowClosure, MAX_DEPTH};
-use crate::flow_references::FlowReferenceKind;
+use crate::flow_references::{FlowReferenceKind, remove_data_blocks};
 use crate::yaml::{YamlValue, parse_yaml_documents};
 
 /// Version of the assertion hash format (`deja-assertions-v1`).
@@ -319,8 +319,9 @@ impl FlowAssertionCollector {
 /// Enforces [`MAX_CLOSURE_ASSERTIONS`] and [`MAX_CLOSURE_ASSERTION_BYTES`] before allocating
 /// expanded entries so adversarial inline flows fail closed without exhausting memory.
 pub fn find_flow_assertions(contents: &str) -> Result<Vec<FlowAssertion>, CoreError> {
-    let documents =
+    let mut documents =
         parse_yaml_documents(contents).map_err(|err| CoreError::FlowReference(err.to_string()))?;
+    remove_data_blocks(&mut documents);
     let mut collector = FlowAssertionCollector::new();
     for doc in &documents {
         collector.visit(doc, false)?;

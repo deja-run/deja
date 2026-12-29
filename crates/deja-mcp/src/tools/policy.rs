@@ -234,6 +234,7 @@ fn validate_closure_mcp_tree(
     for steps in [
         &parsed.header.on_flow_start,
         &parsed.steps,
+        &parsed.header.on_flow_failure,
         &parsed.header.on_flow_complete,
     ] {
         validate_closure_mcp_subflows(
@@ -460,6 +461,7 @@ pub(super) fn validate_mcp_flow_policy(
     for steps in [
         &parsed.header.on_flow_start,
         &parsed.steps,
+        &parsed.header.on_flow_failure,
         &parsed.header.on_flow_complete,
     ] {
         check_mcp_steps_recursive(

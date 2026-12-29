@@ -6,6 +6,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `onFlowFailure` in a flow header or in `config.yaml` runs steps only after a failure, before `onFlowComplete`. It never changes the reported failure, and the screenshot, hierarchy and crash check are from before its first step.
+- `deja test --data <file.csv|file.json>` runs each flow once per row, with the columns as variables. `data` and `matrix` in a flow header do the same without a file. `--row` selects rows, and `--max-rows` (default 100) limits them. Each row is a test case of its own, `--shard` spreads the rows, and errors never show a value.
 - `deja serve` shows the JUnit files that runs wrote with `--junit`, also at `/api/junit`. A request names a run report, and only the path recorded there is read: an XML file inside the workspace, up to 8 MiB, not behind a symbolic link.
 - [`docs/STABILITY.md`](docs/STABILITY.md) says which formats and interfaces are stable, and how they can change.
 - A parity suite runs the same flows on Web and iOS, with the whole CLI and MCP loop. `scripts/verify-web-live.sh` and `scripts/verify-ios-live.sh` run it without Maestro, Java, Node or Bun on the `PATH`. CI runs the Web tests in headless Chrome on every pull request.
