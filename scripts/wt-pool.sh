@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Keeps a pool of git worktrees whose Cargo target/ directories stay warm between tasks.
 #
-#   scripts/wt-pool.sh acquire <branch> [--base <ref>] [--slots <N>] [--no-fetch]
+#   scripts/wt-pool.sh acquire <branch> [--base <ref>] [--slots <N>] [--no-fetch] [--owner-pid <PID>]
 #   scripts/wt-pool.sh release <slot-or-path> [--force]
 #   scripts/wt-pool.sh status
 #   scripts/wt-pool.sh prune [--all]
 #   scripts/wt-pool.sh --self-test
 #
 # Slots are pool-1 .. pool-N (default 4) in a deja-wt directory next to the primary checkout, or in
-# DEJA_WT_POOL_DIR. A slot is taken while .pool-<i>.lock exists.
+# DEJA_WT_POOL_DIR. A slot is taken while .pool-<i>.lock exists. That directory holds the lease.
 #
 # acquire  Prints the path of the worktree, and nothing else, on stdout. A new branch starts at --base
-#          (default origin/main). A branch that already exists locally is checked out as it is.
+#          (default origin/main). A branch that already exists locally is checked out as it is. A free
+#          slot is skipped if it has unsaved work, or if this script did not make it.
 # release  Refuses to drop uncommitted work, or commits that are on no branch, without --force.
-# prune    Frees locks that are older than DEJA_WT_STALE_HOURS (default 24), whose caller is gone and
-#          whose worktree is clean. --all also deletes the free slots with their target/ directories.
+# prune    Frees leases that are older than DEJA_WT_STALE_HOURS (default 24), whose owner process is gone
+#          and whose worktree is clean. --all also deletes the free slots with their target/ directories.
 #
-# Only pool-* worktrees of this repository are ever changed.
+# The owner is the shell that calls acquire, also from cd "$(scripts/wt-pool.sh acquire ...)". If that
+# shell ends before the task does, name a process that lives longer with --owner-pid or
+# DEJA_WT_OWNER_PID, for example --owner-pid $$. Without one, the lease is safe until it is too old.
+#
+# Every change of a slot happens under a lock of the operating system on .pool-<i>.op-lock. It ends with
+# the process, so it cannot become stale. The empty file stays. Needs git and perl.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
@@ -24,6 +30,8 @@ SELF="$(CDPATH="" cd -- "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 CLAIMED="" # lock directory to give back if the script stops early
 TEST_DIR=""
 
+# Without the slot lock (descriptor 9), so that no process that git leaves behind can hold it.
+git() { command git "$@" 9>&-; }
 say() { echo "wt-pool: $*" >&2; }
 die() { say "$*"; exit 1; }
 usage() { sed -n '2,/^set -/p' "$SELF" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
@@ -60,25 +68,55 @@ is_our_worktree() {
   [[ "$top" == "$slot" && "$common" == "$COMMON_DIR" && "$git_dir" != "$common" ]]
 }
 
-# Prints why resetting the slot would lose work. Prints nothing if it would not.
-unsaved_work() {
-  local slot="$1" changes orphans
-  changes="$(git -C "$slot" status --porcelain -- . ':(exclude,glob)**/target/**')" \
-    || { echo "git status fails"; return; }
-  if [[ -n "$changes" ]]; then echo "uncommitted changes"; return; fi
-  orphans="$(git -C "$slot" rev-list --max-count=1 HEAD --not --branches --tags --remotes)" \
-    || { echo "git rev-list fails"; return; }
-  if [[ -n "$orphans" ]]; then echo "commits that are on no branch"; fi
+# Whether this script made the slot. The marker is in the git directory, so it is never in the worktree.
+is_pool_worktree() {
+  is_our_worktree "$1" && [[ -f "$(git -C "$1" rev-parse --absolute-git-dir)/.pool-managed" ]]
 }
 
-# Moves the slot to a commit without a branch. Never moves a branch, and keeps target/.
-reset_slot() {
-  local slot="$1" commit="$2"
+# Waits up to a minute for the slot. Only one process at a time can change a slot or its lease.
+lock_slot() {
+  exec 9>>"$POOL_DIR/.pool-$1.op-lock"
+  perl -MFcntl=:flock -e '
+    open(my $lock, ">>&=", 9) or die "cannot use the slot lock: $!\n";
+    exit 0 if flock($lock, LOCK_EX | LOCK_NB);
+    print STDERR "wt-pool: waiting for $ARGV[0]\n";
+    for (1 .. 600) {
+      select(undef, undef, undef, 0.1);
+      exit 0 if flock($lock, LOCK_EX | LOCK_NB);
+    }
+    exit 1;
+  ' "pool-$1"
+}
+unlock_slot() { exec 9>&-; }
+
+# Prints why taking the slot could lose work. Prints nothing if it could not. With "free", for a slot
+# without a lease, commits of a checked-out branch also count until they are on a remote.
+unsaved_work() {
+  local slot="$1" mode="${2:-}" changes orphans git_dir state saved=(--branches --tags --remotes)
+  changes="$(git -C "$slot" status --porcelain --untracked-files=normal)" \
+    || { echo "a failing git status"; return; }
+  if grep -qv '^?? target/$' <<<"${changes:-?? target/}"; then echo "uncommitted changes"; return; fi
+  git_dir="$(git -C "$slot" rev-parse --absolute-git-dir)"
+  for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+    if [[ -e "$git_dir/$state" ]]; then echo "an unfinished git operation"; return; fi
+  done
+  if [[ "$mode" == free ]] && git -C "$slot" symbolic-ref --quiet HEAD >/dev/null; then
+    saved=(--tags --remotes)
+  fi
+  orphans="$(git -C "$slot" rev-list --max-count=1 HEAD --not "${saved[@]}")" \
+    || { echo "a failing git rev-list"; return; }
+  if [[ -n "$orphans" ]]; then echo "commits that are not saved elsewhere"; fi
+}
+
+# Drops all unsaved work, for release --force. Never moves a branch, and keeps target/.
+discard_work() {
+  local slot="$1"
   git -C "$slot" rebase --quit >/dev/null 2>&1 || true
-  # Detach first: a reset would otherwise move the branch that is checked out.
+  git -C "$slot" bisect reset HEAD >/dev/null 2>&1 || true
+  # Detach first: a reset would otherwise act on the branch that is checked out.
   git -C "$slot" checkout --quiet --force --detach HEAD >&2
-  git -C "$slot" reset --quiet --hard "$commit" >&2
-  git -C "$slot" clean -fdq --exclude=target >&2
+  git -C "$slot" reset --quiet --hard HEAD >&2
+  git -C "$slot" clean -ffdq --exclude=/target >&2
 }
 
 # Numbers of all slots that have a worktree or a lock, in order.
@@ -94,14 +132,28 @@ slot_numbers() {
   done | sort -nu
 }
 
+is_running() { [[ "$1" =~ ^[1-9][0-9]*$ ]] && ps -p "$1" >/dev/null 2>&1; }
+
+# The shell that called this script. In $(...) the parent is a copy of that shell, which ends at once.
+# A copy has the same command line as its own parent, so go up while they are equal.
+calling_shell() {
+  local pid="$PPID" up
+  while up="$(ps -o ppid= -p "$pid" | tr -d ' ')" && [[ "$up" =~ ^[0-9]+$ ]] && ((up > 1)); do
+    [[ "$(ps -ww -o args= -p "$pid")" == "$(ps -ww -o args= -p "$up")" ]] || break
+    pid="$up"
+  done
+  echo "$pid"
+}
+
 lock_field() { sed -n "s/^$2=//p" "$1/meta" 2>/dev/null || true; }
 
 cmd_acquire() {
-  local branch="" base="origin/main" slots=4 fetch=1
+  local branch="" base="origin/main" slots=4 fetch=1 owner="${DEJA_WT_OWNER_PID:-}"
   while (($#)); do
     case "$1" in
       --base) [[ $# -ge 2 ]] || usage; base="$2"; shift 2 ;;
       --slots) [[ $# -ge 2 ]] || usage; slots="$2"; shift 2 ;;
+      --owner-pid) [[ $# -ge 2 ]] || usage; owner="$2"; shift 2 ;;
       --no-fetch) fetch=0; shift ;;
       -*) usage ;;
       *) [[ -z "$branch" ]] || usage; branch="$1"; shift ;;
@@ -109,6 +161,8 @@ cmd_acquire() {
   done
   [[ -n "$branch" ]] || usage
   [[ "$slots" =~ ^[1-9][0-9]*$ ]] || die "--slots needs a positive number"
+  [[ -n "$owner" ]] || owner="$(calling_shell)"
+  is_running "$owner" || die "the owner is not a running process: $owner"
   git check-ref-format "refs/heads/$branch" || die "not a valid branch name: $branch"
 
   mkdir -p "$POOL_DIR"
@@ -123,28 +177,41 @@ cmd_acquire() {
   commit="$(git -C "$MAIN_REPO_ROOT" rev-parse --verify --quiet "$base^{commit}")" \
     || die "unknown base: $base"
 
-  local i slot=""
+  local i slot="" reason
   for ((i = 1; i <= slots; i++)); do
-    mkdir "$(lock_of "$i")" 2>/dev/null || continue
+    # A leased slot needs no wait. For the others, the mkdir under the lock decides.
+    if [[ -d "$(lock_of "$i")" ]]; then continue; fi
+    lock_slot "$i" || { say "skipping pool-$i: it is busy"; continue; }
+    if ! mkdir "$(lock_of "$i")" 2>/dev/null; then unlock_slot; continue; fi
     CLAIMED="$(lock_of "$i")"
     slot="$(slot_of "$i")"
-    if [[ ! -e "$slot" ]] || is_our_worktree "$slot"; then break; fi
-    say "skipping pool-$i: it is not a worktree of this repository"
+    reason=""
+    if [[ -e "$slot" || -L "$slot" ]]; then
+      if is_pool_worktree "$slot"; then
+        reason="$(unsaved_work "$slot" free)"
+      else
+        reason="a worktree or directory that wt-pool did not make"
+      fi
+    fi
+    if [[ -z "$reason" ]]; then break; fi
+    say "skipping pool-$i: it has $reason"
     rm -rf "$CLAIMED"
     CLAIMED=""
     slot=""
+    unlock_slot
   done
-  [[ -n "$slot" ]] || die "all $slots slots are taken (see: scripts/wt-pool.sh status)"
+  [[ -n "$slot" ]] || die "none of the $slots slots is free and clean (see: scripts/wt-pool.sh status)"
 
-  # The caller's process, because this script ends as soon as the slot is ready.
-  printf 'branch=%s\npid=%s\nacquired_at=%s\n' "$branch" "$PPID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    >"$CLAIMED/meta"
+  printf 'lease_id=%s\nbranch=%s\npid=%s\nacquired_at=%s\n' "$(date +%s)-$$-$RANDOM$RANDOM" "$branch" \
+    "$owner" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$CLAIMED/meta"
 
   if [[ -e "$slot" ]]; then
-    reset_slot "$slot" "$commit"
+    # Without --force, so that git refuses to overwrite an edit made since the check.
+    git -C "$slot" checkout --quiet --detach "$commit" >&2
   else
     # --force: the slot can still be registered after its directory was deleted by hand.
     git -C "$MAIN_REPO_ROOT" worktree add --quiet --force --detach "$slot" "$commit" >&2
+    : >"$(git -C "$slot" rev-parse --absolute-git-dir)/.pool-managed"
   fi
   if git -C "$slot" show-ref --verify --quiet "refs/heads/$branch"; then
     say "branch $branch exists, so it is checked out as it is and --base is not used"
@@ -156,23 +223,24 @@ cmd_acquire() {
     git -C "$slot" switch --quiet --no-track -c "$branch" >&2
   fi
   CLAIMED=""
+  unlock_slot
   echo "$slot"
 }
 
-# Leaves the slot without a branch at origin/main, then frees it. Keeps target/.
+# Leaves the clean slot without a branch at origin/main, then frees it. Keeps target/. Needs the slot lock.
 free_slot() {
   local i="$1" slot commit
   slot="$(slot_of "$i")"
   if [[ -e "$slot" ]]; then
     commit="$(git -C "$slot" rev-parse --verify --quiet "origin/main^{commit}")" \
       || commit="$(git -C "$slot" rev-parse HEAD)"
-    reset_slot "$slot" "$commit"
+    git -C "$slot" checkout --quiet --detach "$commit" >&2
   fi
   rm -rf "$(lock_of "$i")"
 }
 
 cmd_release() {
-  local target="" force=0 i slot reason
+  local target="" force=0 i slot lock lease reason
   while (($#)); do
     case "$1" in
       --force) force=1; shift ;;
@@ -189,16 +257,22 @@ cmd_release() {
   [[ "$target" =~ ^pool-[1-9][0-9]*$ ]] || die "not a pool slot: $target"
   i="${target#pool-}"
   slot="$(slot_of "$i")"
-  # Without a lock another task may be about to take the slot, so leave it alone.
-  if [[ ! -d "$(lock_of "$i")" ]]; then say "$target is already free"; return; fi
+  lock="$(lock_of "$i")"
+  # Without a lease another task may be about to take the slot, so leave it alone.
+  if [[ ! -d "$lock" ]]; then say "$target is already free"; return; fi
+  lease="$(lock_field "$lock" lease_id)"
+  lock_slot "$i" || die "$target is busy"
+  [[ -d "$lock" && "$(lock_field "$lock" lease_id)" == "$lease" ]] || die "$target has a new lease"
   if [[ -e "$slot" ]]; then
-    is_our_worktree "$slot" || die "$target is not a worktree of this repository"
+    is_pool_worktree "$slot" || die "$target is a worktree or directory that wt-pool did not make"
     reason="$(unsaved_work "$slot")"
-    if [[ -n "$reason" ]] && ! ((force)); then
-      die "$target has $reason (use --force to drop them)"
+    if [[ -n "$reason" ]]; then
+      ((force)) || die "$target has $reason (use --force to drop them)"
+      discard_work "$slot"
     fi
   fi
   free_slot "$i"
+  unlock_slot
   say "released $target"
 }
 
@@ -229,8 +303,48 @@ cmd_status() {
   done
 }
 
+# Prints why the lease is still good. Prints nothing if it is stale.
+lease_in_use() {
+  local i="$1" hours="$2" seen="$3" lock slot pid
+  lock="$(lock_of "$i")"
+  slot="$(slot_of "$i")"
+  pid="$(lock_field "$lock" pid)"
+  if [[ "$(lock_field "$lock" lease_id)" != "$seen" ]]; then
+    echo "a new lease"
+  elif is_running "$pid"; then
+    echo "a running owner (pid $pid)"
+  elif ((hours > 0)) && [[ -z "$(find "$lock" -maxdepth 0 -mmin "+$((hours * 60))")" ]]; then
+    echo "a lease that is younger than $hours hours"
+  elif [[ -e "$slot" ]]; then
+    unsaved_work "$slot"
+  fi
+}
+
+# Runs under the slot lock. "seen" is the lease from before the wait for that lock.
+prune_slot() {
+  local i="$1" hours="$2" all="$3" seen="$4" slot lock reason
+  slot="$(slot_of "$i")"
+  lock="$(lock_of "$i")"
+  if [[ -e "$slot" ]] && ! is_pool_worktree "$slot"; then
+    say "keeping pool-$i: wt-pool did not make it"
+    return
+  fi
+  if [[ -d "$lock" ]]; then
+    reason="$(lease_in_use "$i" "$hours" "$seen")"
+    if [[ -n "$reason" ]]; then say "keeping pool-$i: it has $reason"; return; fi
+    free_slot "$i"
+    say "freed the stale lease of pool-$i"
+  fi
+  if ((all)) && [[ -e "$slot" ]]; then
+    reason="$(unsaved_work "$slot" free)"
+    if [[ -n "$reason" ]]; then say "keeping pool-$i: it has $reason"; return; fi
+    git -C "$MAIN_REPO_ROOT" worktree remove "$slot" >&2 || { say "keeping pool-$i"; return; }
+    say "deleted pool-$i"
+  fi
+}
+
 cmd_prune() {
-  local all=0 i slot lock pid reason hours="${DEJA_WT_STALE_HOURS:-24}"
+  local all=0 i seen hours="${DEJA_WT_STALE_HOURS:-24}"
   case "${1:-}" in
     "") ;;
     --all) all=1; shift ;;
@@ -239,49 +353,22 @@ cmd_prune() {
   (($# == 0)) || usage
   [[ "$hours" =~ ^[0-9]+$ ]] || die "DEJA_WT_STALE_HOURS needs a number"
   for i in $(slot_numbers); do
-    slot="$(slot_of "$i")"
-    lock="$(lock_of "$i")"
-    if [[ -e "$slot" ]] && ! is_our_worktree "$slot"; then
-      say "keeping pool-$i: it is not a worktree of this repository"
-      continue
-    fi
-    reason=""
-    if [[ -e "$slot" ]]; then reason="$(unsaved_work "$slot")"; fi
-
-    if [[ -d "$lock" ]]; then
-      pid="$(lock_field "$lock" pid)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" >/dev/null 2>&1; then
-        reason="a running caller (pid $pid)"
-      elif ((10#$hours > 0)) && [[ -z "$(find "$lock" -maxdepth 0 -mmin "+$((10#$hours * 60))")" ]]; then
-        reason="a lock that is younger than $hours hours"
-      fi
-      if [[ -n "$reason" ]]; then say "keeping pool-$i: it has $reason"; continue; fi
-      free_slot "$i"
-      say "freed the stale lock of pool-$i"
-    fi
-
-    if ((all)) && [[ -e "$slot" ]]; then
-      if [[ -n "$reason" ]]; then say "keeping pool-$i: it has $reason"; continue; fi
-      # Hold the lock, so that no task takes the slot while it is deleted.
-      mkdir "$lock" 2>/dev/null || { say "keeping pool-$i: it was just taken"; continue; }
-      CLAIMED="$lock"
-      git -C "$MAIN_REPO_ROOT" worktree remove --force "$slot" >&2
-      rm -rf "$lock"
-      CLAIMED=""
-      say "deleted pool-$i"
-    fi
+    seen="$(lock_field "$(lock_of "$i")" lease_id)"
+    lock_slot "$i" || { say "keeping pool-$i: it is busy"; continue; }
+    prune_slot "$i" "$((10#$hours))" "$all" "$seen"
+    unlock_slot
   done
 }
 
 self_test() {
   TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deja-wt-pool.XXXXXX")"
   TEST_DIR="$(cd "$TEST_DIR" && pwd -P)"
-  unset DEJA_WT_POOL_DIR DEJA_WT_STALE_HOURS
+  unset DEJA_WT_POOL_DIR DEJA_WT_STALE_HOURS DEJA_WT_OWNER_PID
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
-  local clone="$TEST_DIR/repo" pool="$TEST_DIR/deja-wt" first second third a b head
+  local clone="$TEST_DIR/repo" pool="$TEST_DIR/deja-wt" first second third a b head log
   local tool="$clone/scripts/wt-pool.sh"
   check() { local what="$1"; shift; "$@" || die "self-test failed: $what"; }
   refuses() { ! "$@" >/dev/null 2>&1; }
@@ -302,6 +389,9 @@ self_test() {
   check "acquire creates pool-1" [ "$first" = "$pool/pool-1" ]
   check "acquire creates the branch" [ "$(git -C "$first" symbolic-ref --short HEAD)" = task/one ]
   check "acquire writes metadata" grep -qx branch=task/one "$pool/.pool-1.lock/meta"
+  check "acquire marks the slot" [ -f "$(git -C "$first" rev-parse --absolute-git-dir)/.pool-managed" ]
+  check "the marker is not in the worktree" [ -z "$(git -C "$first" status --porcelain)" ]
+  check "in \$(...) the owner is the calling shell" grep -qx "pid=$$" "$pool/.pool-1.lock/meta"
   mkdir "$first/target"
   echo warm >"$first/target/sentinel"
 
@@ -317,11 +407,9 @@ self_test() {
   check "release removes the lock" [ ! -e "$pool/.pool-1.lock" ]
   check "the branch can be deleted" git -C "$clone" branch --quiet -D task/one
 
-  echo leftover >"$first/untracked"
   second="$("$tool" acquire task/two --no-fetch)"
   check "acquire reuses pool-1" [ "$second" = "$first" ]
   check "acquire keeps target/" [ "$(cat "$second/target/sentinel")" = warm ]
-  check "acquire removes untracked files" [ ! -e "$second/untracked" ]
 
   "$tool" acquire task/three --no-fetch >"$TEST_DIR/a" 2>"$TEST_DIR/a.err" &
   a=$!
@@ -345,16 +433,81 @@ $pool/pool-3" ]
   mkdir "$pool/other"
   "$tool" prune 2>/dev/null
   check "prune keeps locks in use" [ -d "$pool/.pool-1.lock" ]
-  # Taken by a process that ends, so that the lock counts as stale.
-  bash -c '"$0" acquire task/six --no-fetch >/dev/null; exit' "$tool"
+  # This shell takes a slot in $(...), and still runs when it prunes.
+  bash -c 'cd "$("$0" acquire task/shell --no-fetch)" && DEJA_WT_STALE_HOURS=0 "$0" prune 2>/dev/null
+    grep -qx "pid=$$" ../.pool-2.lock/meta && "$0" release pool-2 2>/dev/null' "$tool" \
+    || die "self-test failed: prune keeps the lease of a shell that used \$(...)"
+  # From here on, the owner is a process that has ended.
+  sleep 0 &
+  a=$!
+  wait "$a"
+  check "acquire refuses an owner that is gone" refuses "$tool" acquire task/six --no-fetch --owner-pid "$a"
+  "$tool" acquire task/six --no-fetch --owner-pid "$$" >/dev/null
+  set_meta() {
+    sed "s/^$1=.*/$1=$2/" "$pool/.pool-2.lock/meta" >"$TEST_DIR/meta"
+    cp "$TEST_DIR/meta" "$pool/.pool-2.lock/meta"
+  }
+  set_meta pid "$a"
+  "$tool" prune 2>/dev/null
+  check "prune keeps a young lease without an owner" [ -d "$pool/.pool-2.lock" ]
+  echo edit >"$pool/pool-2/file"
   DEJA_WT_STALE_HOURS=0 "$tool" prune 2>/dev/null
-  check "prune frees stale locks" [ ! -e "$pool/.pool-2.lock" ]
+  check "prune keeps unsaved work" [ "$(cat "$pool/pool-2/file")" = edit ]
+  echo one >"$pool/pool-2/file"
+
+  # Prune reads the lease and waits for the slot. Meanwhile the slot goes to another task.
+  log="$TEST_DIR/prune.err"
+  POOL_DIR="$pool"
+  lock_slot 2
+  DEJA_WT_STALE_HOURS=0 "$tool" prune 2>"$log" 9>&- &
+  b=$!
+  for ((a = 0; a < 100; a++)); do
+    if grep -q "waiting for pool-2" "$log"; then break; fi
+    sleep 0.1
+  done
+  check "prune waits for a slot that is being changed" grep -q "waiting for pool-2" "$log"
+  set_meta lease_id another
+  unlock_slot
+  wait "$b"
+  check "prune keeps a lease that changed" grep -qx lease_id=another "$pool/.pool-2.lock/meta"
+  check "prune says why" grep -q "pool-2: it has a new lease" "$log"
+  check "prune keeps the branch" [ "$(git -C "$pool/pool-2" symbolic-ref --short HEAD)" = task/six ]
+
+  DEJA_WT_STALE_HOURS=0 "$tool" prune 2>/dev/null
+  check "prune frees stale leases" [ ! -e "$pool/.pool-2.lock" ]
   check "prune keeps the worktree" [ -d "$pool/pool-2" ]
   "$tool" prune --all 2>/dev/null
   check "prune --all deletes free slots" [ ! -e "$pool/pool-2" ]
   check "prune --all keeps slots in use" [ -d "$pool/pool-1" ]
   check "prune --all leaves other directories alone" [ -d "$pool/other" ]
   check "prune --all leaves the primary checkout alone" [ -f "$clone/file" ]
+
+  # Slots without a lease that hold the work of somebody else.
+  export DEJA_WT_POOL_DIR="$TEST_DIR/pool2"
+  pool="$DEJA_WT_POOL_DIR"
+  mkdir "$pool"
+  git -C "$clone" worktree add --quiet -b own/work "$pool/pool-1" main
+  check "acquire skips a clean worktree that it did not make" \
+    [ "$("$tool" acquire task/seven --no-fetch 2>/dev/null)" = "$pool/pool-2" ]
+  "$tool" release pool-2 2>/dev/null
+  echo precious >"$pool/pool-1/file"
+  echo precious >"$pool/pool-1/new"
+  echo later >"$pool/pool-2/new"
+  check "acquire skips unsaved work" \
+    [ "$("$tool" acquire task/eight --no-fetch 2>/dev/null)" = "$pool/pool-3" ]
+  check "acquire fails if no slot is clean" refuses "$tool" acquire task/nine --slots 2 --no-fetch
+  check "skipped slots get no lease" [ ! -e "$pool/.pool-1.lock" -a ! -e "$pool/.pool-2.lock" ]
+  "$tool" prune --all 2>/dev/null
+  check "edits of an unrelated worktree stay" [ "$(cat "$pool/pool-1/file" "$pool/pool-1/new")" = "precious
+precious" ]
+  check "its branch stays" [ "$(git -C "$pool/pool-1" symbolic-ref --short HEAD)" = own/work ]
+  check "untracked files of a free slot stay" [ "$(cat "$pool/pool-2/new")" = later ]
+  rm "$pool/pool-2/new"
+  git -C "$pool/pool-2" switch --quiet -c own/two
+  git -C "$pool/pool-2" commit --quiet --allow-empty -m local
+  check "acquire skips commits that are only local" refuses "$tool" acquire task/ten --slots 2 --no-fetch
+  check "the branch with them stays checked out" \
+    [ "$(git -C "$pool/pool-2" symbolic-ref --short HEAD)" = own/two ]
   echo "wt-pool: self-test passed"
 }
 

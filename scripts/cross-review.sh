@@ -10,13 +10,14 @@
 #   --title <title>       Title for the review (default: read with gh)
 #   --out-dir <dir>       Keep the raw and the sanitized review here (default: a temporary directory)
 #   --post                Post the sanitized review as a comment on the pull request
-#   --receipt-dir <dir>   Write the reviewed SHA to <dir>/build/cross-review-pr-<N>.sha
+#   --receipt-dir <dir>   After posting, write the reviewed SHA to <dir>/build/cross-review-pr-<N>.sha.
+#                         Needs --post
 #   --fallback-claude     Review with claude-worker if Codex is unavailable: a usage limit, an outage, a
 #                         network error or timeout, or a missing or logged-out CLI. No other failure counts.
 #
 # The raw output stays on this computer. The script stops before posting if the review holds something
-# that looks like a secret, or a home path that could not be removed. DEJA_REVIEW_TIMEOUT is the limit
-# for Codex in seconds (default 1800), where the timeout command exists. Needs git and perl.
+# that looks like a secret, or a home path that could not be removed, or if the pull request has moved on. DEJA_REVIEW_TIMEOUT is the limit
+# for Codex in seconds (default 1800), where the timeout command exists. Needs git, gh and perl.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 umask 077
@@ -73,6 +74,7 @@ my @secrets = (
     ['a JSON web token',      qr/eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}/],
     ['authorization details',
         qr/authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+[A-Za-z0-9._~+\/=-]{8,}/i],
+    ['a URL with a password',  qr{://[^/\s:@]*:[^/\s@]+@}],
     ['a bearer token',        qr/bearer\s+[A-Za-z0-9._~+\/=-]{20,}/i],
 );
 sub scan_secrets {
@@ -154,25 +156,95 @@ sanitize() {
   mv "$out.partial" "$out"
 }
 
-# Prints why Codex was unavailable, or fails if the error is of another kind. Only error lines at the end
-# count, because the log also has the reviewed code. The answer is a fixed text, and so safe to publish.
+# Prints why Codex was unavailable, or fails if the error is of another kind. Only the errors of Codex at
+# the end count: "ERROR: ..." or "Error: ...", maybe after a timestamp. The log also has the reviewed code,
+# and git and the option parser write "error:". The answer is a fixed text, and so safe to publish.
 unavailable_reason() {
   local status="$1" log="$2" errors
   if [[ "$status" == 124 ]]; then echo "timeout"; return; fi
-  if [[ "$status" == 127 ]]; then echo "CLI not installed"; return; fi
-  errors="$(tail -n 20 "$log" | grep -iE '(^|[^a-z])error([^a-z]|$)')" || return 1
+  if [[ "$status" == 127 ]] || tail -n 20 "$log" | grep -qE '(^|[ :])codex: (command )?not found'; then
+    echo "CLI not installed"
+    return
+  fi
+  errors="$(tail -n 20 "$log" | grep -E '^([0-9][0-9TZ:.+-]* +)?(ERROR|Error)[: ]' | grep -vi 'disk quota')" \
+    || return 1
   matches() { grep -qiE "$1" <<<"$errors"; }
-  if matches 'usage limit|rate.?limit|quota|too many requests|(^|[^0-9])429([^0-9]|$)'; then
+  local http='(http|unexpected status|status code)( error| status| code)*:? *'
+  if matches "usage limit|rate[ _-]?limit|insufficient_quota|quota exceeded|exceeded your current quota|too many requests|${http}429"; then
     echo "usage or rate limit"
-  elif matches 'not logged in|unauthorized|codex login|(^|[^0-9])401([^0-9]|$)'; then
+  elif matches "not logged in|authentication required|codex login|401 unauthorized|${http}401"; then
     echo "not logged in"
-  elif matches 'service unavailable|overloaded|bad gateway|internal server error|(^|[^0-9])5(0[0234]|29)([^0-9]|$)'; then
+  elif matches "service unavailable|bad gateway|gateway time-?out|internal server error|(server|model)[a-z ]* overloaded|${http}5(0[0234]|29)"; then
     echo "service outage"
-  elif matches 'timed out|timeout|stream disconnected|connection (refused|reset|closed|failed)|network (error|is unreachable)|error sending request|dns error|could not resolve host'; then
+  elif matches 'stream disconnected|connection (refused|reset|closed|failed|timed out)|(request|operation|stream|response) timed out|error sending request|dns error|network (error|is unreachable)'; then
     echo "network error or timeout"
   else
     return 1
   fi
+}
+
+# Runs this script on a repository of its own, with stand-ins for gh and codex.
+self_test_posting() {
+  local dir="$WORK/e2e" tool sha other status
+  mkdir -p "$dir/bin"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 STUB="$dir"
+  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+  cat >"$dir/bin/gh" <<'STUB_GH'
+#!/usr/bin/env bash
+case "$*" in
+  *headRefOid*) cat "$STUB/head" ;;
+  *title*) echo "A title" ;;
+  "pr comment"*) echo "$*" >>"$STUB/posted" ;;
+esac
+STUB_GH
+  cat >"$dir/bin/codex" <<'STUB_CODEX'
+#!/usr/bin/env bash
+if [[ -f "$STUB/next-head" ]]; then mv "$STUB/next-head" "$STUB/head"; fi
+cat "$STUB/review"
+STUB_CODEX
+  chmod +x "$dir/bin/gh" "$dir/bin/codex"
+  git init --quiet --bare "$dir/remote.git"
+  git clone --quiet "$dir/remote.git" "$dir/repo" 2>/dev/null
+  tool="$dir/repo/scripts/cross-review.sh"
+  mkdir "$dir/repo/scripts"
+  cp "$SELF" "$tool"
+  git -C "$dir/repo" add .
+  git -C "$dir/repo" commit --quiet -m one
+  other="$(git -C "$dir/repo" rev-parse HEAD)"
+  git -C "$dir/repo" push --quiet origin HEAD:refs/heads/main
+  git -C "$dir/repo" commit --quiet --allow-empty -m two
+  sha="$(git -C "$dir/repo" rev-parse HEAD)"
+  git -C "$dir/repo" push --quiet origin HEAD:refs/heads/topic HEAD:refs/pull/7/head
+
+  # posting <exit status> <posted: 0 or 1> <head at the start> <options...>
+  posting() {
+    local want="$1" posted="$2" receipt="$dir/repo/build/cross-review-pr-7.sha"
+    count=$((count + 1))
+    echo "$3" >"$dir/head"
+    shift 3
+    rm -f "$dir/posted" "$receipt"
+    status=0
+    PATH="$dir/bin:$PATH" "$tool" --pr 7 --out-dir "$dir/out" "$@" 2>"$dir/err" || status=$?
+    [[ "$status" == "$want" ]] || die "self-test: case $count ended with $status: $(cat "$dir/err")"
+    if ((posted)); then
+      [[ -s "$dir/posted" && "$(cat "$receipt")" == "$sha" ]] || die "self-test: case $count has no receipt"
+    else
+      [[ ! -e "$dir/posted" && ! -e "$receipt" ]] || die "self-test: case $count posted or left a receipt"
+    fi
+  }
+  local all=(--branch topic --title "A title" --post --receipt-dir "$dir/repo")
+  echo "- [P2] A finding" >"$dir/review"
+  posting 0 1 "$sha" "${all[@]}"
+  posting 0 1 "$sha" --post --receipt-dir "$dir/repo"
+  posting 0 0 "$sha"
+  posting 2 0 "$sha" --receipt-dir "$dir/repo"
+  posting 1 0 "$other" "${all[@]}"
+  posting 1 0 "$other" --branch topic --title "A title"
+  echo "$other" >"$dir/next-head" # a push during the review
+  posting 1 0 "$sha" "${all[@]}"
+  echo "postgres://app:""hunter2@db.example.com/x" >"$dir/review"
+  posting 1 0 "$sha" "${all[@]}"
 }
 
 self_test() {
@@ -220,6 +292,8 @@ Reviewed head: $sha" ]] || die "self-test: case $count is wrong: $(cat "$WORK/ou
     "https://example.com$linux/page and http://[::1]:3000$linux/page"
   becomes "$users/example/app, $users/<name>/app, $linux/\$USER, $users/..." \
     "$users/example/app, $users/<name>/app, $linux/\$USER, $users/..."
+  becomes "http://localhost:3000/a and ssh://git@example.com:22/x, me@example.com" \
+    "http://localhost:3000/a and ssh://git@example.com:22/x, me@example.com"
   becomes "a task-list-that-has-a-long-name and Authorization: Bearer <token>" \
     "a task-list-that-has-a-long-name and Authorization: Bearer <token>"
 
@@ -232,6 +306,9 @@ Reviewed head: $sha" ]] || die "self-test: case $count is wrong: $(cat "$WORK/ou
   refused "Authorization: ""Bearer $token"
   refused "\"authorization\": \"""bearer $token\""
   refused "ghp"$'\e[0m'"_$token"
+  refused "postgres://app:""$token@db.example.com/x"
+  refused "https://user:""hunter2@example.com"
+  refused "redis://:""hunter2@localhost:6379/0"
   refused "http://localhost:3000$users/alice/x"
   refused "?file=%2FUsers%2Fbob%2Fx"
 
@@ -247,9 +324,23 @@ Reviewed head: $sha" ]] || die "self-test: case $count is wrong: $(cat "$WORK/ou
   reason "network error or timeout" 1 "ERROR: stream disconnected before completion"
   reason "timeout" 124 ""
   reason "CLI not installed" 127 ""
+  reason "usage or rate limit" 1 "ERROR: unexpected status 429 Too Many Requests"
+  reason "usage or rate limit" 1 "ERROR: Quota exceeded. Check your plan and billing details."
+  reason "usage or rate limit" 1 "2026-01-02T03:04:05.678Z ERROR codex_core: rate limit reached"
+  reason "service outage" 1 "Error: HTTP 502"
+  reason "not logged in" 1 "Error: Not logged in"
+  reason "network error or timeout" 1 "ERROR: connection refused"
+  reason "network error or timeout" 1 "ERROR: request timed out"
+  reason "CLI not installed" 1 "bash: codex: command not found"
+  reason none 1 "ERROR: Disk quota exceeded"
+  reason none 1 "ERROR: No space left on line 429"
+  reason none 1 "ERROR: exit status 503"
+  reason none 1 "error: RPC failed; curl 28 Operation timed out"
+  reason none 1 "error: pathspec 'quota' did not match any file(s) known to git"
   reason none 1 "error: unexpected argument '--foo' found"
   reason none 1 "fatal: bad revision"
   reason none 1 "the code handles a rate limit"
+  self_test_posting
   echo "cross-review: self-test passed ($count cases)"
 }
 
@@ -308,6 +399,7 @@ main() {
   [[ "$PR" =~ ^[1-9][0-9]*$ ]] || usage
   [[ "$BASE" != -* ]] || usage
   if [[ -n "$receipt_dir" ]]; then
+    ((post)) || { say "--receipt-dir needs --post: a receipt stands for a posted review"; exit 2; }
     receipt_dir="$(git -C "$receipt_dir" rev-parse --show-toplevel)" || die "--receipt-dir is not a worktree"
   fi
   if [[ -n "$OUT_DIR" ]]; then
@@ -319,21 +411,16 @@ main() {
   rm -f "$OUT_DIR/review.raw.md" "$OUT_DIR/review.md" "$OUT_DIR/codex.log" "$OUT_DIR/claude.log"
   cd "$ROOT"
 
-  # Without --post, --branch and --title are enough to work without gh.
-  local pr_head="" source sha
-  if ((post)) || [[ -z "$BRANCH" || -z "$TITLE" ]]; then
-    pr_head="$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" || die "gh cannot read PR $PR"
-    [[ -n "$TITLE" ]] || TITLE="$(gh pr view "$PR" --json title --jq .title)"
-  fi
+  local pr_head source sha
+  pr_head="$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" || die "gh cannot read PR $PR"
+  [[ -n "$TITLE" ]] || TITLE="$(gh pr view "$PR" --json title --jq .title)"
   # The pull request ref also exists for forks. A branch given by hand is taken from origin.
   source="refs/pull/$PR/head"
   if [[ -n "$BRANCH" ]]; then source="refs/heads/$BRANCH"; fi
   git fetch --quiet origin || die "git fetch failed"
   git fetch --quiet --no-tags origin "$source" || die "origin has no $source"
   sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
-  if [[ -n "$pr_head" && "$pr_head" != "$sha" ]]; then
-    die "$source is at $sha, but the head of PR $PR is $pr_head"
-  fi
+  [[ "$pr_head" == "$sha" ]] || die "$source is at $sha, but the head of PR $PR is $pr_head"
 
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/deja-cross-review.XXXXXX")"
   WORK="$(cd "$WORK" && pwd -P)"
@@ -365,6 +452,9 @@ main() {
     || die "nothing was posted; the raw review is in $OUT_DIR"
 
   if ((post)); then
+    # The review can take long enough for another push.
+    pr_head="$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" || die "gh cannot read PR $PR"
+    [[ "$pr_head" == "$sha" ]] || die "nothing was posted: PR $PR moved to $pr_head during the review"
     gh pr comment "$PR" --body-file "$OUT_DIR/review.md" >&2 || die "gh could not post the review"
   fi
   if [[ -n "$receipt_dir" ]]; then
