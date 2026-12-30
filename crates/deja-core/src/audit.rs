@@ -374,11 +374,14 @@ fn has_only_label(node: &AuditNode<'_>, label: &str) -> bool {
     node.identifier.trim().is_empty() && node.label.trim().eq_ignore_ascii_case(label)
 }
 
-/// The bar with word predictions above the iOS keyboard. It is a sibling of the `Keyboard`.
+/// The bar with word predictions above the iOS keyboard. It is a sibling of the `Keyboard`, and never a
+/// control itself.
 fn is_ios_prediction_bar(node: &AuditNode<'_>) -> bool {
-    node.identifier
-        .eq_ignore_ascii_case("SystemInputAssistantView")
-        || has_only_label(node, "Typing Predictions")
+    !is_interactive("ios", node.element_type)
+        && (node
+            .identifier
+            .eq_ignore_ascii_case("SystemInputAssistantView")
+            || has_only_label(node, "Typing Predictions"))
 }
 
 /// Buttons that iOS puts below the keyboard, next to the `Keyboard` element.
@@ -388,59 +391,120 @@ fn is_ios_keyboard_dock_button(node: &AuditNode<'_>) -> bool {
             || has_only_label(node, "Next keyboard"))
 }
 
-/// The handle that UIKit adds to a sheet. Apps cannot resize or move it.
-fn is_ios_sheet_grabber(node: &AuditNode<'_>) -> bool {
-    node.element_type.eq_ignore_ascii_case("button") && has_only_label(node, "Sheet Grabber")
+/// Whether `bounds` start in the lower half of the keyboard or below it, and reach its bottom. An
+/// `inputAccessoryView` of the app is above the keyboard instead.
+fn is_in_keyboard_dock(bounds: AuditRect, keyboard: AuditRect) -> bool {
+    bounds.y >= keyboard.y + keyboard.height * 0.5
+        && bounds.y + bounds.height >= keyboard.y + keyboard.height - VIEWPORT_TOLERANCE
+}
+
+fn is_bar_container(node: &AuditNode<'_>) -> bool {
+    ["toolbar", "navigationbar", "tabbar"]
+        .iter()
+        .any(|kind| node.element_type.eq_ignore_ascii_case(kind))
 }
 
 /// Finds the controls that iOS adds to the screen of an app, which the app cannot fix.
 struct IosSystemChrome<'t, 'a> {
     by_index: &'t BTreeMap<usize, &'t AuditNode<'a>>,
-    /// Windows around a `Keyboard`. Apps can add their own controls to them, such as an
-    /// `inputAccessoryView`, so being inside one is not enough to be ignored.
-    keyboard_windows: BTreeSet<usize>,
-    /// Whether a `Keyboard` is in no window at all, as in a reduced tree.
-    has_unwindowed_keyboard: bool,
+    /// Bounds of the drawn keyboards in each window around a `Keyboard`, which can be none. `None`
+    /// stands for keyboards outside of any window, as in a reduced tree.
+    ///
+    /// Apps can add their own controls to such a window, such as an `inputAccessoryView`, so being
+    /// inside one is not enough to be ignored.
+    keyboards: BTreeMap<Option<usize>, Vec<AuditRect>>,
 }
 
 impl<'t, 'a> IosSystemChrome<'t, 'a> {
     fn new(by_index: &'t BTreeMap<usize, &'t AuditNode<'a>>) -> Self {
-        let mut keyboard_windows = BTreeSet::new();
-        let mut has_unwindowed_keyboard = false;
+        let mut chrome = Self {
+            by_index,
+            keyboards: BTreeMap::new(),
+        };
         for keyboard in by_index
             .values()
             .filter(|node| is_keyboard(node.element_type))
         {
-            let mut windows = ancestors(by_index, keyboard)
-                .filter(|node| is_window(node.element_type))
-                .map(|node| node.index)
-                .peekable();
-            has_unwindowed_keyboard |= windows.peek().is_none();
-            keyboard_windows.extend(windows);
+            for window in chrome.windows(keyboard) {
+                let drawn = chrome.keyboards.entry(window).or_default();
+                drawn.extend(Some(keyboard.bounds).filter(|bounds| bounds.is_drawn()));
+            }
         }
-        Self {
-            by_index,
-            keyboard_windows,
-            has_unwindowed_keyboard,
+        chrome
+    }
+
+    /// The windows around `node`, or only `None` if there are none.
+    fn windows(&self, node: &AuditNode<'_>) -> Vec<Option<usize>> {
+        let mut windows: Vec<_> = ancestors(self.by_index, node)
+            .filter(|node| is_window(node.element_type))
+            .map(|node| Some(node.index))
+            .collect();
+        if windows.is_empty() {
+            windows.push(None);
         }
+        windows
     }
 
     fn is_in_keyboard_window(&self, node: &AuditNode<'_>) -> bool {
-        let mut has_window = false;
-        for ancestor in ancestors(self.by_index, node) {
-            if self.keyboard_windows.contains(&ancestor.index) {
-                return true;
-            }
-            has_window |= is_window(ancestor.element_type);
-        }
-        self.has_unwindowed_keyboard && !has_window
+        let windows = self.windows(node);
+        windows.iter().any(|key| self.keyboards.contains_key(key))
+    }
+
+    fn is_in_prediction_bar(&self, node: &AuditNode<'_>) -> bool {
+        ancestors(self.by_index, node).any(is_ios_prediction_bar)
+            && self.is_in_keyboard_window(node)
+    }
+
+    fn is_dock_button(&self, node: &AuditNode<'_>) -> bool {
+        is_ios_keyboard_dock_button(node)
+            && !ancestors(self.by_index, node).any(is_bar_container)
+            && self
+                .windows(node)
+                .iter()
+                .filter_map(|key| self.keyboards.get(key))
+                .flatten()
+                .any(|keyboard| is_in_keyboard_dock(node.bounds, *keyboard))
+    }
+
+    /// The handle that UIKit adds to a sheet, which apps cannot resize or move. It has no id, so its
+    /// place and shape tell it apart from a button of the app with the same label: a wide pill, centered
+    /// at the top edge of the sheet, with nothing but plain containers around it.
+    fn is_uikit_sheet_grabber(&self, node: &AuditNode<'_>) -> bool {
+        const MIN_WIDTH: f64 = 60.0;
+        const MAX_HEIGHT: f64 = 32.0;
+        const MIN_ASPECT_RATIO: f64 = 2.5;
+        const MAX_OFF_CENTER: f64 = 4.0;
+        /// UIKit places it 4 points above the sheet.
+        const MAX_FROM_TOP: f64 = 16.0;
+
+        let is_plain_container = |node: &AuditNode<'_>| {
+            ["other", "window", "application"]
+                .iter()
+                .any(|kind| node.element_type.eq_ignore_ascii_case(kind))
+        };
+        let Some(sheet) = ancestors(self.by_index, node).next() else {
+            return false;
+        };
+        let (pill, edge) = (node.bounds, sheet.bounds);
+        let off_center = (pill.x + pill.width / 2.0) - (edge.x + edge.width / 2.0);
+        node.element_type.eq_ignore_ascii_case("button")
+            && has_only_label(node, "Sheet Grabber")
+            && node.title.trim().is_empty()
+            && node.placeholder.trim().is_empty()
+            && pill.width >= MIN_WIDTH
+            && pill.height <= MAX_HEIGHT
+            && pill.width >= pill.height * MIN_ASPECT_RATIO
+            && sheet.element_type.eq_ignore_ascii_case("other")
+            && edge.is_drawn()
+            && off_center.abs() <= MAX_OFF_CENTER
+            && (pill.y - edge.y).abs() <= MAX_FROM_TOP
+            && ancestors(self.by_index, node).all(is_plain_container)
     }
 
     fn contains(&self, node: &AuditNode<'_>) -> bool {
-        is_ios_sheet_grabber(node)
-            || is_ios_prediction_bar(node)
-            || ancestors(self.by_index, node).any(is_ios_prediction_bar)
-            || (is_ios_keyboard_dock_button(node) && self.is_in_keyboard_window(node))
+        self.is_uikit_sheet_grabber(node)
+            || self.is_in_prediction_bar(node)
+            || self.is_dock_button(node)
     }
 }
 
@@ -1341,8 +1405,21 @@ mod tests {
 
     /// The two overlapping buttons that iOS shows for dictation.
     fn dictation(first_index: usize) -> [AuditNode<'static>; 2] {
-        let rect = [320.0, 780.0, 60.0, 60.0];
+        let rect = [320.0, 805.0, 68.0, 68.0];
         [first_index, first_index + 1].map(|index| button(index, "dictation", rect))
+    }
+
+    fn keyboard(index: usize) -> AuditNode<'static> {
+        let mut node = element(index, "Keyboard", "");
+        node.bounds = AuditRect::new(0.0, 590.0, 402.0, 226.0);
+        node
+    }
+
+    /// A screen with the size of the iPhone that the bounds of the system's controls are from.
+    fn iphone<'a>(platform: &'a str, nodes: Vec<AuditNode<'a>>) -> AuditSnapshot<'a> {
+        let mut snapshot = screen(platform, nodes);
+        snapshot.viewport = Some((402.0, 874.0));
+        snapshot
     }
 
     fn dictation_findings() -> [(String, String); 2] {
@@ -1361,39 +1438,38 @@ mod tests {
             element(1, "Window", ""),
             inside(1, element(2, "Other", "SystemInputAssistantView")),
             inside(2, predictions),
-            inside(3, button(4, "", [0.0, 500.0, 130.0, 40.0])),
-            inside(3, button(5, "", [130.0, 500.0, 130.0, 40.0])),
-            inside(3, button(6, "", [260.0, 500.0, 130.0, 40.0])),
-            inside(1, element(7, "Keyboard", "")),
+            inside(3, button(4, "", [0.0, 546.0, 134.0, 40.0])),
+            inside(3, button(5, "", [134.0, 546.0, 134.0, 40.0])),
+            inside(3, button(6, "", [268.0, 546.0, 134.0, 40.0])),
+            inside(1, keyboard(7)),
             inside(7, button(8, "shift", [0.0, 700.0, 40.0, 40.0])),
             inside(7, button(9, "", [40.0, 700.0, 30.0, 40.0])),
             inside(1, element(10, "Other", "")),
             inside(10, first),
             inside(10, second),
-            inside(10, labeled(13, "Next keyboard", [0.0, 780.0, 40.0, 60.0])),
+            inside(10, labeled(13, "Next keyboard", [8.0, 805.0, 68.0, 68.0])),
         ]
     }
 
     #[test]
     fn ios_keyboard_chrome_is_ignored() {
-        assert!(found(&screen("ios", ios_keyboard_window())).is_empty());
-        assert!(found(&screen("iOS", ios_keyboard_window())).is_empty());
+        assert!(found(&iphone("ios", ios_keyboard_window())).is_empty());
+        assert!(found(&iphone("iOS", ios_keyboard_window())).is_empty());
 
         // Either name of the prediction bar is enough.
         let mut only_label = ios_keyboard_window();
         only_label[1].identifier = "";
-        assert!(found(&screen("ios", only_label)).is_empty());
+        assert!(found(&iphone("ios", only_label)).is_empty());
         let mut only_id = ios_keyboard_window();
         only_id[2].label = "";
-        assert!(found(&screen("ios", only_id)).is_empty());
+        assert!(found(&iphone("ios", only_id)).is_empty());
 
         // Other platforms keep every finding.
-        let on_web = found(&screen("web", ios_keyboard_window()));
+        let on_web = found(&iphone("web", ios_keyboard_window()));
         for finding in dictation_findings() {
             assert!(on_web.contains(&finding), "{on_web:?}");
         }
-        assert!(on_web.contains(&pair("a11y.missing-label", "Button@0,500")));
-        assert!(on_web.contains(&pair("a11y.small-tap-target", "Button \"Next keyboard\"")));
+        assert!(on_web.contains(&pair("a11y.missing-label", "Button@0,546")));
     }
 
     #[test]
@@ -1407,13 +1483,81 @@ mod tests {
         next.identifier = "next-kb";
         nodes.push(inside(20, next));
         assert_eq!(
-            found(&screen("ios", nodes)),
+            found(&iphone("ios", nodes)),
             [
                 pair("a11y.small-tap-target", "done"),
                 pair("a11y.small-tap-target", "next-kb"),
                 pair("a11y.missing-label", "Button@0,440"),
             ]
         );
+    }
+
+    #[test]
+    fn app_dictation_buttons_above_the_ios_keyboard_are_audited() {
+        let with_container = |kind, y| {
+            let mut nodes = ios_keyboard_window();
+            nodes.push(inside(1, element(20, kind, "")));
+            for index in [21, 22] {
+                let rect = [300.0, y, 30.0, 30.0];
+                nodes.push(inside(20, button(index, "dictation", rect)));
+            }
+            found(&iphone("ios", nodes))
+        };
+        let [duplicate, overlap] = dictation_findings();
+        let expected = [
+            pair("a11y.small-tap-target", "dictation"),
+            duplicate,
+            overlap,
+        ];
+        assert_eq!(with_container("Toolbar", 550.0), expected);
+        assert_eq!(with_container("Other", 550.0), expected);
+        // A bar belongs to the app wherever it is.
+        for bar in ["Toolbar", "NavigationBar", "TabBar"] {
+            assert_eq!(with_container(bar, 820.0), expected, "{bar}");
+        }
+        assert!(with_container("Other", 820.0).is_empty());
+
+        // Also without windows.
+        let mut nodes = vec![keyboard(1)];
+        nodes.push(button(2, "dictation", [300.0, 550.0, 30.0, 30.0]));
+        assert_eq!(
+            found(&iphone("ios", nodes)),
+            [pair("a11y.small-tap-target", "dictation")]
+        );
+    }
+
+    #[test]
+    fn app_elements_labeled_like_the_prediction_bar_are_audited() {
+        let switch = || {
+            let mut node = labeled(41, "Typing Predictions", [20.0, 100.0, 30.0, 30.0]);
+            node.element_type = "Switch";
+            node
+        };
+        let small = [pair(
+            "a11y.small-tap-target",
+            "Switch \"Typing Predictions\"",
+        )];
+        assert_eq!(found(&iphone("ios", vec![switch()])), small);
+        // In a window of the app, and even in the window of the keyboard.
+        for window in [40, 1] {
+            let mut nodes = ios_keyboard_window();
+            nodes.push(element(40, "Window", ""));
+            nodes.push(inside(window, switch()));
+            assert_eq!(found(&iphone("ios", nodes)), small, "{window}");
+        }
+
+        let container = || {
+            let mut node = element(42, "Other", "");
+            node.label = "Typing Predictions";
+            let unlabeled = button(43, "", [20.0, 200.0, 50.0, 50.0]);
+            [node, inside(42, unlabeled)]
+        };
+        let missing = [pair("a11y.missing-label", "Button@20,200")];
+        assert_eq!(found(&iphone("ios", container().to_vec())), missing);
+        let mut nodes = ios_keyboard_window();
+        let [node, unlabeled] = container();
+        nodes.extend([element(40, "Window", ""), inside(40, node), unlabeled]);
+        assert_eq!(found(&iphone("ios", nodes)), missing);
     }
 
     #[test]
@@ -1425,53 +1569,92 @@ mod tests {
         };
         let mut nodes = ios_keyboard_window();
         nodes.extend(in_app_window());
-        assert_eq!(found(&screen("ios", nodes)), dictation_findings());
+        assert_eq!(found(&iphone("ios", nodes)), dictation_findings());
 
         // A keyboard without a window says nothing about controls that are in one.
-        let mut nodes = vec![element(1, "Keyboard", "")];
+        let mut nodes = vec![keyboard(1)];
         nodes.extend(in_app_window());
-        assert_eq!(found(&screen("ios", nodes)), dictation_findings());
+        assert_eq!(found(&iphone("ios", nodes)), dictation_findings());
     }
 
     #[test]
     fn dictation_buttons_without_windows_are_ignored_only_next_to_a_keyboard() {
         let mut nodes = dictation(1).to_vec();
-        assert_eq!(found(&screen("ios", nodes.clone())), dictation_findings());
-        nodes.push(element(3, "Keyboard", ""));
-        assert!(found(&screen("ios", nodes.clone())).is_empty());
-        assert_eq!(found(&screen("web", nodes)), dictation_findings());
+        assert_eq!(found(&iphone("ios", nodes.clone())), dictation_findings());
+        nodes.push(keyboard(3));
+        assert!(found(&iphone("ios", nodes.clone())).is_empty());
+        assert_eq!(found(&iphone("web", nodes)), dictation_findings());
+    }
+
+    const FULL_SHEET: [f64; 4] = [0.0, 60.0, 402.0, 814.0];
+    /// Where UIKit puts the grabber of [`FULL_SHEET`].
+    const FULL_SHEET_GRABBER: [f64; 4] = [151.0, 56.0, 100.0, 24.0];
+
+    /// The structure of an iOS 27.2 sheet. Index 4 is the sheet, and 5 its grabber.
+    fn sheet(sheet: [f64; 4], grabber: [f64; 4]) -> Vec<AuditNode<'static>> {
+        let mut container = element(4, "Other", "");
+        container.bounds = AuditRect::new(sheet[0], sheet[1], sheet[2], sheet[3]);
+        vec![
+            element(1, "Application", ""),
+            inside(1, element(2, "Window", "")),
+            inside(2, element(3, "Other", "")),
+            inside(3, container),
+            inside(4, labeled(5, "Sheet Grabber", grabber)),
+        ]
     }
 
     #[test]
-    fn only_the_sheet_grabber_of_uikit_is_ignored() {
-        let grabber = || labeled(1, "Sheet Grabber", [145.0, 830.0, 100.0, 24.0]);
-        assert!(found(&screen("ios", vec![grabber()])).is_empty());
+    fn the_sheet_grabber_of_uikit_is_ignored() {
+        let half = ([8.0, 450.0, 386.0, 424.0], [153.0, 446.0, 96.0, 23.0]);
+        let dismissing = ([0.0, 865.0, 402.0, 814.0], [151.0, 861.0, 100.0, 24.0]);
+        for (bounds, grabber) in [(FULL_SHEET, FULL_SHEET_GRABBER), half, dismissing] {
+            let findings = found(&iphone("ios", sheet(bounds, grabber)));
+            assert!(findings.is_empty(), "{bounds:?}: {findings:?}");
+        }
+    }
 
-        let mut custom = grabber();
-        custom.identifier = "my-grabber";
+    #[test]
+    fn app_buttons_labeled_like_the_sheet_grabber_are_audited() {
+        let small = [pair("a11y.small-tap-target", "Button \"Sheet Grabber\"")];
+        let full = || sheet(FULL_SHEET, FULL_SHEET_GRABBER);
+
+        for rect in [
+            // Too small for the handle, at its exact place.
+            [186.0, 56.0, 30.0, 30.0],
+            // The right size, but off-center or in the middle of the sheet.
+            [20.0, 56.0, 100.0, 24.0],
+            [151.0, 400.0, 100.0, 24.0],
+        ] {
+            let nodes = sheet(FULL_SHEET, rect);
+            assert_eq!(found(&iphone("ios", nodes)), small, "{rect:?}");
+        }
+        for rect in [[186.0, 56.0, 30.0, 30.0], FULL_SHEET_GRABBER] {
+            let standalone = labeled(1, "Sheet Grabber", rect);
+            assert_eq!(found(&iphone("ios", vec![standalone])), small, "{rect:?}");
+
+            // Directly in a scroll view, or in a container inside of one.
+            for scroll_view in [3, 2] {
+                let mut nodes = sheet(FULL_SHEET, rect);
+                nodes[scroll_view].element_type = "ScrollView";
+                assert_eq!(found(&iphone("ios", nodes)), small, "{rect:?}");
+            }
+        }
+
+        let mut undrawn_sheet = full();
+        undrawn_sheet[3].bounds.height = 0.0;
+        assert_eq!(found(&iphone("ios", undrawn_sheet)), small);
+
+        let mut with_id = full();
+        with_id[4].identifier = "my-grabber";
         assert_eq!(
-            found(&screen("ios", vec![custom])),
-            [
-                pair("a11y.small-tap-target", "my-grabber"),
-                pair("layout.offscreen-clip", "my-grabber"),
-            ]
+            found(&iphone("ios", with_id)),
+            [pair("a11y.small-tap-target", "my-grabber")]
         );
 
-        let key = "Button \"Sheet Grabber\"";
-        // A web page scrolls down, so its bottom does not clip.
-        assert_eq!(
-            found(&screen("web", vec![grabber()])),
-            [pair("a11y.small-tap-target", key)]
-        );
-        let mut android = screen("android", vec![grabber()]);
+        assert_eq!(found(&iphone("web", full())), small);
+        let mut android = iphone("android", full());
         android.density = Some(1.0);
-        assert_eq!(
-            found(&android),
-            [
-                pair("a11y.small-tap-target", key),
-                pair("layout.offscreen-clip", key),
-            ]
-        );
+        assert_eq!(found(&android), small);
     }
 
     #[test]
@@ -1480,23 +1663,23 @@ mod tests {
         let [first, second] = dictation(4);
         let nodes = vec![
             inside(2, element(1, "Window", "")),
-            inside(3, element(2, "Keyboard", "")),
+            inside(3, keyboard(2)),
             inside(1, element(3, "Other", "SystemInputAssistantView")),
             inside(1, first),
             inside(3, second),
             inside(1, button(6, "", [0.0, 0.0, 10.0, 10.0])),
         ];
-        assert!(found(&screen("ios", nodes)).is_empty());
+        assert!(found(&iphone("ios", nodes)).is_empty());
 
         // Nothing to stop at: the keyboard has no window, and the buttons are their own parents.
         let [first, second] = dictation(3);
         let nodes = vec![
-            inside(2, element(1, "Keyboard", "")),
+            inside(2, keyboard(1)),
             inside(1, element(2, "Other", "")),
             inside(3, first),
             inside(4, second),
         ];
-        assert!(found(&screen("ios", nodes)).is_empty());
+        assert!(found(&iphone("ios", nodes)).is_empty());
     }
 
     #[test]
