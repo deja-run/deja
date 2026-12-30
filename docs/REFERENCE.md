@@ -103,23 +103,24 @@ permissions. If one write fails, the others are undone. A link anywhere in an ou
 ### GitHub Action: `setup-deja`
 
 ```yaml
-- uses: deja-run/deja/.github/actions/setup-deja@v0.5.0
+- uses: deja-run/deja/.github/actions/setup-deja@v0.6.0
   with:
-    version: v0.5.0
+    version: v0.6.0
 - run: deja --version
 ```
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `version` | `latest` | A release such as `v0.5.0`, or `latest` |
+| `version` | `latest` | A release such as `v0.6.0`, or `latest` |
 | `github-token` | `${{ github.token }}` | Used only to look up `latest` without hitting GitHub's rate limit |
 | `cache-runner` | `true` | On macOS with Xcode, cache the iOS runner under `deja runner cache-key` |
 
 Outputs: `deja-path`, `version` (without `v`) and `runner-cache-key` (empty if nothing is cached).
 
 The action downloads the binary for the runner and compares it with the release's `SHA256SUMS`. If the
-checksum is missing or different, the step fails and the binary never runs. Releases have binaries for macOS arm64
-and Linux x64 (glibc 2.35 or newer); other runners fail with a clear error. `SHA256SUMS` comes from the same release,
+checksum is missing or different, the step fails and the binary never runs. Releases have binaries for macOS
+and Linux (glibc 2.35 or newer), each on arm64 and x64; releases up to `0.5.0` have only macOS arm64 and Linux x64.
+Other runners fail with a clear error. `SHA256SUMS` comes from the same release,
 so it does not protect against a replaced release. To pin a checksum yourself, use
 [`install-deja.sh`](examples/install-deja.sh).
 
@@ -1908,7 +1909,7 @@ than `SUCCESS` as failing works with both.
 stays one JSON document):
 
 ```text
-deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=0.5.0 model_calls=0 failure=none goal=checkout
+deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=0.6.0 model_calls=0 failure=none goal=checkout
 ```
 
 Grammar (one physical line, fields in this order, single spaces between them):

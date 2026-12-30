@@ -4,6 +4,8 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - `remote` in `deja.config.json` drives a device on another machine, over the versioned HTTP protocol in [`docs/REMOTE_DRIVER.md`](docs/REMOTE_DRIVER.md). The bearer token comes only from an environment variable, and plain `http://` works only on this machine unless you allow it. Déjà has the client side only. Without `remote`, nothing changes. (DEJA-87)
@@ -41,7 +43,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - `--checkpoints` also skips the `onFlowStart` steps of a flow if they start with a clean launch and have no conditions.
 - `deja checkpoints list` shows the platform of each checkpoint, and `deja checkpoints prune` lists what it removes. Both print small sizes in B or KiB.
 - `deja bench` times Déjà's own hot paths: build fingerprints, flow hashes, the store and selectors. It writes JSON and Markdown, and with `--baseline` it exits `10` if something got slower than `--max-regression-pct` allows. `--live` also times warm runs of remembered goals.
-- Releases will also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
+- Releases also have binaries for macOS on Intel (`darwin-x64`) and Linux on Arm (`linux-arm64`), and a Homebrew formula (`deja.rb`) with the checksums of the release. `install.sh` picks the right binary. There is no Windows binary yet.
 - `deja test --watch` runs the suite, waits for changes, and runs the affected flows again: one flow for its own files, all of them for a shared subflow, the config or a `--watch-path`. `--watch-debounce-ms` (default 300) groups saves. Ctrl-C ends it with the status of the last run.
 - MCP tools `deja_test`, `deja_shots`, `deja_stats`, `deja_gate` and `deja_net`. They follow the same rules as the others: one app, one device, redacted answers, and they can be cancelled.
 - Optional signed receipts: `deja verify keygen` creates an Ed25519 key pair, `deja verify --sign-key` (or `DEJA_VERIFY_SIGNING_KEY`) signs, and `--check` with `--verify-key` and `--require-signed` verifies. Without a key, receipts have an integrity digest only, as before. Older versions cannot check signed receipts.
@@ -53,10 +55,13 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - iOS: `back` and `pressKey: Back` tap the back button or swipe from the left edge. `openLink` accepts `autoVerify: true`, confirms the system's question and waits for the app.
 - Key shortcuts can be written as `pressKey: cmd+a`. Key modifiers now work on iOS too.
 - `deja doctor` lists connected iPhones and iPads. If you target one, Déjà explains what physical devices still need, instead of calling it an invalid simulator.
+- Pull requests describe their changes in a file in [`CHANGELOG.d/`](CHANGELOG.d/README.md) instead of editing `CHANGELOG.md`. `scripts/changelog-assemble.sh` checks these files in CI, and merges them for a release.
+- `scripts/cross-review.sh --commit <sha>` reviews only the changes of one commit.
 
 ### Changed
 
 - CI also runs on macOS for changes to the CLI, flow, store, core, MCP and explore crates.
+- The release smoke test always runs on all four targets, but no longer on routine Rust pull requests. It runs on pushes to `main`, on manual dispatch, and on pull requests that touch dependencies, drivers, packaging or the release files.
 
 ### Fixed
 
@@ -66,6 +71,7 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 - The reference described Maestro's JUnit reports and MCP cancellation instead of Déjà's.
 - Android: `id: save` finds the element `com.example:id/save`, as in Maestro. Before, only the full ID worked.
 - Android: `copyTextFrom` copies the text of an element that also has a content description or a hint. Before, it copied one of those.
+- `scripts/cross-review.sh` runs Codex without `RUSTC_WRAPPER`, so that `sccache` does not fail in its read-only sandbox.
 
 ## [0.5.0] - 2026-12-26
 
@@ -209,7 +215,8 @@ First release as a standalone Rust binary for macOS (Apple silicon) and Linux (x
 - SQLite store with writer locks, and the committed `deja.walks.json` manifest.
 - `deja mcp`, a local MCP server over stdio.
 
-[Unreleased]: https://github.com/deja-run/deja/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/deja-run/deja/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/deja-run/deja/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/deja-run/deja/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/deja-run/deja/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/deja-run/deja/compare/v0.2.0...v0.3.0
