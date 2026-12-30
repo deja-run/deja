@@ -224,6 +224,6 @@ fi
 if render 1.2.4 "$site/download/v1.2.4/SHA256SUMS"; then die "a formula without Linux checksums"; fi
 said "no valid checksum for deja-1.2.4-linux-arm64"
 if render '1.2.3"; evil' "$sums"; then die "a formula for a bad version"; fi
-said "must look like 0.5.0"
+said "must look like 0.6.0"
 
 echo "test-install: ok"

@@ -29,7 +29,7 @@ Native Rust test runner and verified flow memory for <code>maestro/v1</code> YAM
 
 - **Runs the Maestro YAML you have.** `deja test` reads `maestro/v1` flows, `config.yaml`, tags, subflows, `-e` variables and JavaScript (sandboxed, in pure Rust via `boa_engine`). No JVM, Java or Node.
 - **Native drivers.** iOS Simulators run through `xcrun simctl` and a cached Swift `DejaXCTestRunner`, with zero-orphan teardown and `.ips` crash attribution. Chromium runs directly over a CDP WebSocket.
-- **Fast suites.** Spread flows over simulators with `--shards`, split CI jobs with `--shard 1/2`, retry with `--rerun-failed`, and skip shared iOS sign-in steps with verified `--checkpoints`.
+- **Fast suites.** Spread flows over simulators with `--shards`, split CI jobs with `--shard 1/2`, retry with `--rerun-failed`, and skip shared sign-in steps with verified `--checkpoints`. `--watch` runs the affected flows again when you save.
 - **Failure bundles.** Each failed attempt saves a screenshot, the UI hierarchy, a step trace and any `.ips` crash report, readable only by you (`0700`/`0600`). Text files are redacted; screenshots are not. `deja stats` shows flake rates and latency from local SQLite.
 - **Verified walk memory.** `deja remember` saves a flow in `deja.walks.json` only after it passes. `deja run` replays it with zero model calls, and `deja gate` checks that every goal passed on this exact build.
 - **Repairs flows, not assertions.** `deja fix` says whether the flow or the app is wrong. `deja heal` repairs a renamed or moved element, never changes an assertion, and proves the repair with a clean run. Both need no model.
@@ -44,15 +44,15 @@ install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/downlo
   printf '%s\n' "$install_sh" | sh
 ```
 
-[`install.sh`](scripts/install.sh) downloads the binary for `darwin-arm64` or `linux-x64`, verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
+[`install.sh`](scripts/install.sh) downloads the binary for your Mac (Apple silicon or Intel) or Linux machine (x64 or arm64), verifies it against the release's `SHA256SUMS` and puts `deja` in `~/.local/bin`. To change the version or directory, set `DEJA_VERSION` or `DEJA_INSTALL_DIR` on `sh`: `printf '%s\n' "$install_sh" | DEJA_INSTALL_DIR=/opt/bin sh`. The script is downloaded first because `curl ... | sh` reports success even when the download fails.
 
 ### Pinned, for CI
 
-Copy the checksum for your platform from `SHA256SUMS` on the [v0.5.0 release](https://github.com/deja-run/deja/releases/tag/v0.5.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
+Copy the checksum for your platform from `SHA256SUMS` on the [v0.6.0 release](https://github.com/deja-run/deja/releases/tag/v0.6.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.5.0/docs/examples/install-deja.sh
-deja="$(DEJA_VERSION=0.5.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
+curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.6.0/docs/examples/install-deja.sh
+deja="$(DEJA_VERSION=0.6.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
 "$deja" --version
 ```
 
@@ -61,13 +61,13 @@ The examples below assume `deja` is on your `PATH`.
 ### GitHub Actions
 
 ```yaml
-- uses: deja-run/deja/.github/actions/setup-deja@v0.5.0
+- uses: deja-run/deja/.github/actions/setup-deja@v0.6.0
   with:
-    version: v0.5.0
+    version: v0.6.0
 - run: deja --version
 ```
 
-[`setup-deja`](.github/actions/setup-deja/action.yml) installs a release on macOS arm64 and Linux x64 runners, checks it against `SHA256SUMS`, and caches the iOS runner. See the [reference](docs/REFERENCE.md#github-action-setup-deja).
+[`setup-deja`](.github/actions/setup-deja/action.yml) installs a release on macOS and Linux runners, arm64 or x64, checks it against `SHA256SUMS`, and caches the iOS runner. See the [reference](docs/REFERENCE.md#github-action-setup-deja).
 
 ### From source
 
@@ -81,7 +81,7 @@ cargo build --release -p deja-cli   # target/release/deja
 
 ### What is in the release
 
-The `v0.5.0` binaries for `darwin-arm64` and `linux-x64` have all commands in this README. The "Since" column in the [CLI overview](#cli) shows when each command was added, and the [changelog](CHANGELOG.md) has the full release history.
+The `v0.6.0` binaries for `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have all commands in this README. The release also has `SHA256SUMS`, `install.sh` and a Homebrew formula, `deja.rb`. There is no Homebrew tap and no Windows binary yet. The "Since" column in the [CLI overview](#cli) shows when each command was added, and the [changelog](CHANGELOG.md) has the full release history.
 
 iOS flows need macOS with Xcode and a simulator runtime. Web flows need Chrome or Chromium. The Android preview needs `adb`.
 
@@ -162,10 +162,12 @@ In an earlier baseline on the open-source `DejaFixture` app, a warm runner attac
 | Platform or feature | Status | Notes |
 | --- | --- | --- |
 | iOS Simulator | Available | macOS with Xcode. Physical devices are not supported. |
-| Web (Chromium over CDP) | Available | Loopback URLs only, such as `http://127.0.0.1:3000`. |
+| Web (Chromium over CDP) | Available | Loopback URLs, such as `http://127.0.0.1:3000`. Other sites, such as a staging server, need `allowRemoteUrl: true` or `--allow-remote-url`. |
 | Android | Preview | Emulators and devices over `adb`. No JDK or Android SDK build needed. |
 | Self-heal of renamed or moved elements | Available | `deja heal`, `deja test --heal`. Assertions never change, and no model is needed. |
 | UI graph and exploration | Available | `deja graph` and `deja explore`. A model is optional. |
+| Checkpoints | Available | `--checkpoints` on iOS, Web and debuggable Android apps. Where an app's state cannot be saved, the flow runs without them and the run says why. |
+| Remote driver | Preview | `remote` in the config drives a device on another machine. Déjà has only the client side of the [protocol](docs/REMOTE_DRIVER.md), so you need your own runner. |
 
 The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists the script and device commands, and the few Maestro commands Déjà refuses.
 
@@ -184,7 +186,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja verify` | Run the required goals on this build and write a receipt (`--check` checks one) | `v0.5.0` |
 | `deja graph <show\|path\|diff\|clear>` | Show the screens and actions that runs recorded | `v0.5.0` |
 | `deja trace <build\|inspect>` | Look at a recorded run step by step, in one HTML file or as a summary | `v0.5.0` |
-| `deja report <report> --out <file>` | Write a saved run of one or many flows as one offline HTML file | next release |
+| `deja report <report> --out <file>` | Write a saved run of one or many flows as one offline HTML file | `v0.6.0` |
 
 **Walk memory and CI gates:**
 
@@ -203,7 +205,7 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja explore <goal>` | Find a way to a goal and write it as a verified flow | `v0.5.0` |
 | `deja shots <flows...>` | Collect screenshots from flows, with an HTML contact sheet | `v0.5.0` |
 | `deja serve` | Show runs, the UI graph, traces and screenshots in a local web dashboard | `v0.5.0` |
-| `deja net <proxy\|inspect>` | Record, replay or break HTTP traffic with a local proxy | `v0.5.0` |
+| `deja net <proxy\|inspect\|ca>` | Record, replay or break HTTP traffic with a local proxy | `v0.5.0` |
 | `deja checkpoints <list\|prune>` | List or remove saved app states | `v0.5.0` |
 | `deja inspect <target>` | Show a saved report or a goal's history | `v0.1.0` |
 | `deja stats` | Show pass and flake rates, durations and the steps that fail most | `v0.3.0` |
@@ -219,6 +221,15 @@ The [reference](docs/REFERENCE.md#scripts-expressions-and-device-commands) lists
 | `deja guide` | Print the [agent guide](docs/AGENT_GUIDE.md) | `v0.1.0` |
 | `deja completions <shell>` | Print completions for `bash`, `zsh`, `fish`, `elvish` or `powershell` | `v0.4.0` |
 | `deja migrate` | Import a legacy `walks.json` into the SQLite store | `v0.1.0` |
+| `deja bench` | Time Déjà itself and compare with an earlier result | `v0.6.0` |
+
+Added in `v0.6.0`:
+
+- **Suites:** `--watch`, `--data`, `--smart-retry`, `--order`, `--quarantine` and `--html-report` for `deja test`.
+- **Speed and visual checks:** `deja stats --regressions`, `deja gate --enforce-budgets`, `deja shots --fail-on-diff` and `assertScreenshot`.
+- **Network:** `--https` with a local CA (`deja net ca`), and `--auto-proxy` for Android.
+- **Web and screens without a tree:** `--device-profile`, `--allow-remote-url` and `--ocr-fallback` (macOS only).
+- **Receipts and agents:** optional signatures with `deja verify keygen` and `--sign-key`, and the MCP tools `deja_test`, `deja_shots`, `deja_stats`, `deja_gate` and `deja_net`.
 
 Added in `v0.5.0`: the options `--trace`, `--heal`, `--audit`, `--installed-app`, `--changed-from`, `--record-net`, `--replay-net`, `--net-fault` and `--offline`, and the MCP tools `deja_graph`, `deja_heal`, `deja_fix` and `deja_verify`.
 
