@@ -1,5 +1,6 @@
 use crate::error::{IosDriverError, Result};
 pub use crate::process::validate_udid;
+use deja_flow::UiSize;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -819,6 +820,17 @@ impl Simctl {
     }
 
     pub async fn screenshot(&self, udid: &str, output_path: &Path) -> Result<Vec<u8>> {
+        self.screenshot_for_viewport(udid, output_path, None).await
+    }
+
+    /// Like [`Self::screenshot`]. On a simulator with several powered displays, such as iPhone Duo,
+    /// it captures the one that shows `viewport` (in points), or else the primary display.
+    pub async fn screenshot_for_viewport(
+        &self,
+        udid: &str,
+        output_path: &Path,
+        viewport: Option<UiSize>,
+    ) -> Result<Vec<u8>> {
         let canonical = validate_udid(udid)?;
         if let Some(parent) = output_path.parent()
             && !parent.as_os_str().is_empty()
@@ -834,8 +846,33 @@ impl Simctl {
                 output_path.display()
             ))
         })?;
-        self.run_simctl(&["io", &canonical, "screenshot", "--type=png", path_str])
-            .await?;
+        // `simctl` only names the displays when it refuses to choose, so simulators with one display
+        // need no extra call.
+        let first = self
+            .run_simctl(&["io", &canonical, "screenshot", "--type=png", path_str])
+            .await;
+        match first {
+            Err(IosDriverError::CommandFailed { stderr, .. }) if is_display_ambiguity(&stderr) => {
+                let candidates = parse_display_candidates(&stderr);
+                let chosen = choose_display(&candidates, viewport);
+                debug!(
+                    display = chosen,
+                    "several displays; retrying the screenshot of one"
+                );
+                self.run_simctl(&[
+                    "io",
+                    &canonical,
+                    "screenshot",
+                    "--type=png",
+                    &format!("--display={chosen}"),
+                    path_str,
+                ])
+                .await?;
+            }
+            other => {
+                other?;
+            }
+        }
 
         let bytes = tokio::fs::read(output_path)
             .await
@@ -1506,6 +1543,97 @@ pub fn parse_devices_json(bytes: &[u8]) -> Result<Vec<SimDevice>> {
     Ok(devices)
 }
 
+/// A display that `simctl io` offers when it cannot choose one itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayCandidate {
+    id: String,
+    device_name: Option<String>,
+    pixels: Option<(u32, u32)>,
+}
+
+fn is_display_ambiguity(stderr: &str) -> bool {
+    stderr.contains("Cannot choose between") && stderr.contains("--display")
+}
+
+fn is_safe_display_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Reads lines like `--display=3  LCD-1 (primary-1) 2007x2853`; the name and the size are optional.
+/// Lines with an unsafe display ID are left out.
+fn parse_display_candidates(stderr: &str) -> Vec<DisplayCandidate> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let entry = line.trim().strip_prefix("--display=")?;
+            let (id, rest) = entry.split_once(char::is_whitespace).unwrap_or((entry, ""));
+            if !is_safe_display_id(id) {
+                return None;
+            }
+            let device_name = rest
+                .rsplit_once('(')
+                .and_then(|(_, tail)| tail.split_once(')'))
+                .map(|(name, _)| name.trim().to_string());
+            let pixels = rest.split_whitespace().rev().find_map(|word| {
+                let (width, height) = word.split_once('x')?;
+                Some((width.parse().ok()?, height.parse().ok()?))
+            });
+            Some(DisplayCandidate {
+                id: id.to_string(),
+                device_name,
+                pixels,
+            })
+        })
+        .collect()
+}
+
+/// Whether `pixels` is `viewport` at a scale of 3, 2 or 1, in either orientation.
+fn display_shows_viewport(pixels: (u32, u32), viewport: UiSize) -> bool {
+    const TOLERANCE_PX: f64 = 2.0;
+    let (width, height) = (f64::from(pixels.0), f64::from(pixels.1));
+    [3.0, 2.0, 1.0].into_iter().any(|scale| {
+        let (w, h) = (viewport.width * scale, viewport.height * scale);
+        let near = |a: f64, b: f64| (a - b).abs() <= TOLERANCE_PX;
+        (near(width, w) && near(height, h)) || (near(width, h) && near(height, w))
+    })
+}
+
+/// The only display that fits `viewport`, else the one named `primary`, else the lowest ID.
+fn choose_display(candidates: &[DisplayCandidate], viewport: Option<UiSize>) -> &str {
+    const PRIMARY: &str = "primary";
+    if let Some(viewport) = viewport.filter(|size| size.is_positive()) {
+        let mut matching = candidates.iter().filter(|c| {
+            c.pixels
+                .is_some_and(|pixels| display_shows_viewport(pixels, viewport))
+        });
+        if let (Some(only), None) = (matching.next(), matching.next()) {
+            return &only.id;
+        }
+    }
+    let is_primary = |c: &&DisplayCandidate| {
+        c.device_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(PRIMARY))
+    };
+    let lowest_id = || {
+        candidates
+            .iter()
+            .filter_map(|c| Some((c.id.parse::<u64>().ok()?, c)))
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, c)| c)
+    };
+    candidates
+        .iter()
+        .find(is_primary)
+        .or_else(lowest_id)
+        .or_else(|| candidates.first())
+        .map_or(PRIMARY, |c| &c.id)
+}
+
 pub fn verify_png_header(bytes: &[u8]) -> Result<()> {
     if bytes.len() < PNG_MAGIC.len() || &bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
         return Err(IosDriverError::InvalidScreenshot(format!(
@@ -1877,11 +2005,15 @@ fn verify_container_confinement(canonical_container: &Path, canonical_udid: &str
 #[cfg(test)]
 mod tests {
     use super::{
-        SimDevice, clear_app_data_container, find_device_runtime_version, map_privacy_action,
+        DisplayCandidate, SimDevice, choose_display, clear_app_data_container,
+        find_device_runtime_version, is_display_ambiguity, is_safe_display_id, map_privacy_action,
         map_privacy_permission, map_privacy_service, normalize_ios_runtime_identifier,
-        normalize_runtime_identifier, parse_devices_json, parse_runtimes_json, validate_bundle_id,
-        validate_media_paths, validate_open_link_url, verify_png_header,
+        normalize_runtime_identifier, parse_devices_json, parse_display_candidates,
+        parse_runtimes_json, validate_bundle_id, validate_media_paths, validate_open_link_url,
+        verify_png_header,
     };
+    use crate::error::IosDriverError;
+    use deja_flow::UiSize;
     use std::path::PathBuf;
 
     const TEST_UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
@@ -2601,6 +2733,136 @@ esac
             developer_dir: None,
         });
         (simctl, log_file)
+    }
+
+    /// What `simctl` of Xcode 27.3 says for a booted iPhone Duo.
+    const DUO_STDERR: &str = "\
+An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=22):
+Cannot choose between 2 displays. Specify one with --display:
+    --display=3  LCD-1 (primary-1) 2007x2853
+    --display=1  LCD (primary) 1398x2034
+Invalid argument";
+
+    fn display(id: &str, name: Option<&str>, pixels: Option<(u32, u32)>) -> DisplayCandidate {
+        DisplayCandidate {
+            id: id.to_string(),
+            device_name: name.map(str::to_string),
+            pixels,
+        }
+    }
+
+    #[test]
+    fn parses_the_displays_simctl_offers() {
+        assert!(is_display_ambiguity(DUO_STDERR));
+        assert!(!is_display_ambiguity("Invalid device state"));
+        assert_eq!(
+            parse_display_candidates(DUO_STDERR),
+            [
+                display("3", Some("primary-1"), Some((2007, 2853))),
+                display("1", Some("primary"), Some((1398, 2034))),
+            ]
+        );
+        assert_eq!(
+            parse_display_candidates(
+                "\t--display=1 \t LCD   ( primary )   1398x2034  \r\n\
+                 --display=7\n  --display=ext.2_b  TV\n--display=4 LCD (aux)\n--display=5 10x20"
+            ),
+            [
+                display("1", Some("primary"), Some((1398, 2034))),
+                display("7", None, None),
+                display("ext.2_b", None, None),
+                display("4", Some("aux"), None),
+                display("5", None, Some((10, 20))),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsafe_display_ids_are_refused() {
+        for id in [
+            "", "-1", "--type=x", "1 2", "1\n2", "1;rm", "$(id)", "a/b", "é",
+        ] {
+            assert!(!is_safe_display_id(id), "{id:?}");
+        }
+        for id in ["1", "primary-1", "ext.2_b"] {
+            assert!(is_safe_display_id(id), "{id:?}");
+        }
+        let unsafe_only = "--display=-1  LCD (primary) 1x1\n--display=  LCD\n--display=a;b  LCD";
+        assert_eq!(parse_display_candidates(unsafe_only), []);
+    }
+
+    #[test]
+    fn chooses_the_display_of_the_viewport_then_the_primary_then_the_lowest_id() {
+        let duo = parse_display_candidates(DUO_STDERR);
+        let size = |w, h| Some(UiSize::new(w, h));
+        for (viewport, expected) in [
+            (size(466.0, 678.0), "1"),
+            (size(669.0, 951.0), "3"),
+            (size(951.0, 669.0), "3"),
+            (size(669.5, 950.5), "3"),
+            (size(393.0, 852.0), "1"),
+            (size(0.0, 0.0), "1"),
+            (size(f64::NAN, 951.0), "1"),
+            (size(f64::INFINITY, f64::INFINITY), "1"),
+            (None, "1"),
+        ] {
+            assert_eq!(choose_display(&duo, viewport), expected, "{viewport:?}");
+        }
+
+        // Two displays of the same size do not tell which one shows the app.
+        let twins = [
+            display("2", Some("aux"), Some((1398, 2034))),
+            display("5", Some("PRIMARY"), Some((1398, 2034))),
+        ];
+        assert_eq!(choose_display(&twins, size(466.0, 678.0)), "5");
+
+        let unnamed = [
+            display("tv", None, None),
+            display("10", Some("primary-1"), None),
+            display("9", None, None),
+        ];
+        assert_eq!(choose_display(&unnamed, None), "9");
+        assert_eq!(choose_display(&unnamed[..1], None), "tv");
+        assert_eq!(choose_display(&[], size(466.0, 678.0)), "primary");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_screenshot_is_retried_once_and_only_to_choose_a_display() {
+        let root = unique_temp_dir("screenshot-displays");
+        let shot = root.join("shot.png");
+        let first = format!(
+            "simctl io {TEST_UDID} screenshot --type=png {}\n",
+            shot.display()
+        );
+        let retry = first.replace("--type=png", "--type=png --display=1");
+
+        let (simctl, log_file) = simctl_with_stub(&root, r#"printf '\211PNG\r\n\032\nONE' > "$6""#);
+        simctl.screenshot(TEST_UDID, &shot).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), first);
+
+        let (simctl, log_file) =
+            simctl_with_stub(&root, "echo 'Invalid device state' >&2; exit 149");
+        let err = simctl.screenshot(TEST_UDID, &shot).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid device state"), "{err}");
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), first);
+
+        // The second failure is the one to report, even if it is the same again.
+        let (simctl, log_file) = simctl_with_stub(
+            &root,
+            &format!("/bin/cat >&2 <<'EOF'\n{DUO_STDERR}\nEOF\nexit 22"),
+        );
+        let err = simctl.screenshot(TEST_UDID, &shot).await.unwrap_err();
+        assert!(
+            matches!(&err, IosDriverError::CommandFailed { args, status: Some(22), .. }
+                if args.contains("--display=1")),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            format!("{first}{retry}")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

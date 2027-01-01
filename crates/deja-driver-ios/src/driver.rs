@@ -2617,10 +2617,13 @@ impl PlatformDriver for IosDriver {
             // `simctl` can only write a file: some versions take `-` for a file name, and refuse
             // `/dev/stdout`.
             let guard = TempFileGuard::new("screenshot", "png")?;
+            // Only the size seen last: reading the tree here would lose the screenshots of a dead or
+            // hung app.
+            let viewport = *self.viewport.lock().unwrap_or_else(|p| p.into_inner());
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(DriverError::Cancelled),
-                res = self.simctl.screenshot(&self.udid, guard.path()) => {
+                res = self.simctl.screenshot_for_viewport(&self.udid, guard.path(), viewport) => {
                     res.map_err(|err| map_ios_err("take_screenshot", err))
                 }
             }
@@ -4948,6 +4951,92 @@ exit 0
         assert!(!driver.has_active_session());
         assert!(driver.is_detached());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_screenshot_of_several_displays_takes_the_one_of_the_last_viewport() {
+        let root = unique_temp_dir("dual-display");
+        let bin_dir = root.join("bin");
+        let log_file = root.join("xcrun.log");
+        let hang = root.join("hang");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let xcrun = bin_dir.join("xcrun");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$5 $6" >> "{log}"
+case "$6" in
+  --display=*)
+    if [ -e "{hang}" ]; then exec /bin/sleep 60; fi
+    printf '\211PNG\r\n\032\n%s' "$6" > "$7"
+    exit 0 ;;
+esac
+/bin/cat >&2 <<'EOF'
+An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=22):
+Cannot choose between 2 displays. Specify one with --display:
+    --display=3  LCD-1 (primary-1) 2007x2853
+    --display=1  LCD (primary) 1398x2034
+Invalid argument
+EOF
+exit 22
+"#,
+            log = log_file.display(),
+            hang = hang.display(),
+        );
+        std::fs::write(&xcrun, script).unwrap();
+        crate::test_executable::make_executable(&xcrun);
+
+        let mut cfg = IosDriverConfig::new(TEST_UDID);
+        cfg.env.env_path = Some(bin_dir.into_os_string());
+        let cancel = CancellationToken::new();
+
+        for (viewport, display) in [
+            (None, "--display=1"),
+            (Some((669.0, 951.0)), "--display=3"),
+            (Some((466.0, 678.0)), "--display=1"),
+        ] {
+            let mut app = sample_hierarchy_node(0, "Application", "", "Shop");
+            if let Some((width, height)) = viewport {
+                app.frame.width = width;
+                app.frame.height = height;
+            }
+            let mock = MockAgent::start(screen_responder("running_foreground", vec![app])).await;
+            let driver = IosDriver::with_mock_client_for_tests(cfg.clone(), mock.client()).unwrap();
+            if viewport.is_some() {
+                let tree = driver.hierarchy("dev.deja.app", false, None, &cancel).await;
+                tree.expect("hierarchy");
+            }
+            let requests = mock.recorded().len();
+            let png = driver.take_screenshot("dev.deja.app", &cancel).await;
+            let expected = [b"\x89PNG\r\n\x1a\n", display.as_bytes()].concat();
+            assert_eq!(png.unwrap(), expected, "{viewport:?}");
+            assert_eq!(
+                mock.recorded().len(),
+                requests,
+                "a screenshot has to work with a dead runner"
+            );
+        }
+
+        // Cancelling also ends the second attempt.
+        let driver = IosDriver::new(cfg).unwrap();
+        std::fs::write(&hang, "").unwrap();
+        std::fs::remove_file(&log_file).unwrap();
+        let wait_for_retry = async {
+            while !std::fs::read_to_string(&log_file).is_ok_and(|log| log.contains("--display=1")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                driver.take_screenshot("dev.deja.app", &cancel),
+                wait_for_retry
+            )
+        })
+        .await
+        .expect("cancelled in time");
+        assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
