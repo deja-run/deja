@@ -103,15 +103,15 @@ permissions. If one write fails, the others are undone. A link anywhere in an ou
 ### GitHub Action: `setup-deja`
 
 ```yaml
-- uses: deja-run/deja/.github/actions/setup-deja@v0.6.0
+- uses: deja-run/deja/.github/actions/setup-deja@v0.6.1
   with:
-    version: v0.6.0
+    version: v0.6.1
 - run: deja --version
 ```
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `version` | `latest` | A release such as `v0.6.0`, or `latest` |
+| `version` | `latest` | A release such as `v0.6.1`, or `latest` |
 | `github-token` | `${{ github.token }}` | Used only to look up `latest` without hitting GitHub's rate limit |
 | `cache-runner` | `true` | On macOS with Xcode, cache the iOS runner under `deja runner cache-key` |
 
@@ -1909,7 +1909,7 @@ than `SUCCESS` as failing works with both.
 stays one JSON document):
 
 ```text
-deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=0.6.0 model_calls=0 failure=none goal=checkout
+deja-summary v=1 outcome=passed cache=hit fingerprint=3f9a1c20b7de engine=0.6.1 model_calls=0 failure=none goal=checkout
 ```
 
 Grammar (one physical line, fields in this order, single spaces between them):

@@ -4,6 +4,14 @@ All notable changes to Déjà are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-31
+
+### Fixed
+
+- Ignore iOS system keyboard chrome (`SystemInputAssistantView` prediction bars, keyboard-window `dictation` / `Next keyboard` dock buttons) and UIKit's `Sheet Grabber` in passive UI audits so apps are not flagged for OS-owned controls. (DEJA-144)
+- Screenshots work on iOS simulators with two displays, such as iPhone Duo, where `simctl` refused to choose one. Déjà
+  captures the display that shows the app, or the primary one if it has not read the screen yet. (DEJA-146)
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -215,7 +223,8 @@ First release as a standalone Rust binary for macOS (Apple silicon) and Linux (x
 - SQLite store with writer locks, and the committed `deja.walks.json` manifest.
 - `deja mcp`, a local MCP server over stdio.
 
-[Unreleased]: https://github.com/deja-run/deja/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/deja-run/deja/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/deja-run/deja/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/deja-run/deja/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/deja-run/deja/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/deja-run/deja/compare/v0.3.0...v0.4.0
