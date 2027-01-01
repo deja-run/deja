@@ -21,11 +21,11 @@ fail() {
 
 case "$version" in
   [0-9]*) ;;
-  *) fail "the version must look like 0.6.0, got: $version" ;;
+  *) fail "the version must look like 0.6.1, got: $version" ;;
 esac
 # The version goes into Ruby strings and into sed.
 case "$version" in
-  *[!0-9A-Za-z.+-]*) fail "the version must look like 0.6.0, got: $version" ;;
+  *[!0-9A-Za-z.+-]*) fail "the version must look like 0.6.1, got: $version" ;;
 esac
 [ -f "$sums" ] || fail "no such file: $sums"
 

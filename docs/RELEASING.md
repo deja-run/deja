@@ -38,7 +38,7 @@ without these scripts leaves out `install.sh` and `deja.rb`, and posts only the 
    `main`, or the workflow stops.
 
    ```sh
-   git fetch origin && git tag v0.6.0 origin/main && git push origin v0.6.0
+   git fetch origin && git tag v0.6.1 origin/main && git push origin v0.6.1
    ```
 
 3. The [Release workflow](../.github/workflows/release.yml) runs on the tag push (or on manual
@@ -138,8 +138,8 @@ Record the version and SHA-256 of your platform's binary in your repository from
 the release page:
 
 ```sh
-DEJA_VERSION=0.6.0
-DEJA_SHA256=<sha256 of deja-0.6.0-darwin-arm64>
+DEJA_VERSION=0.6.1
+DEJA_SHA256=<sha256 of deja-0.6.1-darwin-arm64>
 ```
 
 [`docs/examples/install-deja.sh`](examples/install-deja.sh) downloads the pinned binary, verifies

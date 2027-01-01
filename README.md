@@ -48,11 +48,11 @@ install_sh="$(curl -fsSL https://github.com/deja-run/deja/releases/latest/downlo
 
 ### Pinned, for CI
 
-Copy the checksum for your platform from `SHA256SUMS` on the [v0.6.0 release](https://github.com/deja-run/deja/releases/tag/v0.6.0). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
+Copy the checksum for your platform from `SHA256SUMS` on the [v0.6.1 release](https://github.com/deja-run/deja/releases/tag/v0.6.1). [`install-deja.sh`](docs/examples/install-deja.sh) downloads the binary, verifies it against that checksum and prints its path:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.6.0/docs/examples/install-deja.sh
-deja="$(DEJA_VERSION=0.6.0 DEJA_SHA256=<sha256> bash install-deja.sh)"
+curl -fsSLO https://raw.githubusercontent.com/deja-run/deja/v0.6.1/docs/examples/install-deja.sh
+deja="$(DEJA_VERSION=0.6.1 DEJA_SHA256=<sha256> bash install-deja.sh)"
 "$deja" --version
 ```
 
@@ -61,9 +61,9 @@ The examples below assume `deja` is on your `PATH`.
 ### GitHub Actions
 
 ```yaml
-- uses: deja-run/deja/.github/actions/setup-deja@v0.6.0
+- uses: deja-run/deja/.github/actions/setup-deja@v0.6.1
   with:
-    version: v0.6.0
+    version: v0.6.1
 - run: deja --version
 ```
 
@@ -81,7 +81,7 @@ cargo build --release -p deja-cli   # target/release/deja
 
 ### What is in the release
 
-The `v0.6.0` binaries for `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have all commands in this README. The release also has `SHA256SUMS`, `install.sh` and a Homebrew formula, `deja.rb`. There is no Homebrew tap and no Windows binary yet. The "Since" column in the [CLI overview](#cli) shows when each command was added, and the [changelog](CHANGELOG.md) has the full release history.
+The `v0.6.1` binaries for `darwin-arm64`, `darwin-x64`, `linux-x64` and `linux-arm64` have all commands in this README. The release also has `SHA256SUMS`, `install.sh` and a Homebrew formula, `deja.rb`. There is no Homebrew tap and no Windows binary yet. The "Since" column in the [CLI overview](#cli) shows when each command was added, and the [changelog](CHANGELOG.md) has the full release history.
 
 iOS flows need macOS with Xcode and a simulator runtime. Web flows need Chrome or Chromium. The Android preview needs `adb`.
 
