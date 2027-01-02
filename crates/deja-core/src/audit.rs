@@ -375,13 +375,25 @@ fn has_only_label(node: &AuditNode<'_>, label: &str) -> bool {
 }
 
 /// The bar with word predictions above the iOS keyboard. It is a sibling of the `Keyboard`, and never a
-/// control itself.
-fn is_ios_prediction_bar(node: &AuditNode<'_>) -> bool {
+/// control itself. `SystemInputAssistantView` is an unlocalized UIKit identifier on a non-interactive
+/// container, so plain `Other`/`Group` containers under plain host containers are trusted even when an
+/// out-of-process keyboard is omitted from the app snapshot; any other non-interactive container or
+/// the localized `"Typing Predictions"` label still needs a `Keyboard` in the same window.
+fn is_ios_system_input_assistant(node: &AuditNode<'_>) -> bool {
     !is_interactive("ios", node.element_type)
-        && (node
+        && node
             .identifier
+            .trim()
             .eq_ignore_ascii_case("SystemInputAssistantView")
-            || has_only_label(node, "Typing Predictions"))
+}
+
+fn is_plain_assistant_container(node: &AuditNode<'_>) -> bool {
+    node.element_type.eq_ignore_ascii_case("other")
+        || node.element_type.eq_ignore_ascii_case("group")
+}
+
+fn is_ios_typing_predictions_bar(node: &AuditNode<'_>) -> bool {
+    !is_interactive("ios", node.element_type) && has_only_label(node, "Typing Predictions")
 }
 
 /// Buttons that iOS puts below the keyboard, next to the `Keyboard` element.
@@ -391,11 +403,21 @@ fn is_ios_keyboard_dock_button(node: &AuditNode<'_>) -> bool {
             || has_only_label(node, "Next keyboard"))
 }
 
-/// Whether `bounds` start in the lower half of the keyboard or below it, and reach its bottom. An
-/// `inputAccessoryView` of the app is above the keyboard instead.
+/// Maximum vertical gap below the bottom of a `Keyboard` frame where UIKit's bottom dock buttons
+/// (`dictation` / `Next keyboard`) can start.
+const MAX_KEYBOARD_DOCK_BELOW: f64 = 80.0;
+
+/// Whether `bounds` lie horizontally aligned with `keyboard` and start in its lower half or its
+/// bottom dock band. System dock buttons can sit inset inside a keyboard frame that includes the
+/// dock background, while an app's `inputAccessoryView` sits above the keyboard and app controls
+/// beside or far below a floating iPad keyboard remain outside this band.
 fn is_in_keyboard_dock(bounds: AuditRect, keyboard: AuditRect) -> bool {
-    bounds.y >= keyboard.y + keyboard.height * 0.5
-        && bounds.y + bounds.height >= keyboard.y + keyboard.height - VIEWPORT_TOLERANCE
+    let horizontally_aligned = bounds.x + bounds.width > keyboard.x - VIEWPORT_TOLERANCE
+        && bounds.x < keyboard.x + keyboard.width + VIEWPORT_TOLERANCE;
+    let keyboard_bottom = keyboard.y + keyboard.height;
+    horizontally_aligned
+        && bounds.y >= keyboard.y + keyboard.height * 0.5
+        && bounds.y <= keyboard_bottom + MAX_KEYBOARD_DOCK_BELOW
 }
 
 fn is_bar_container(node: &AuditNode<'_>) -> bool {
@@ -451,8 +473,20 @@ impl<'t, 'a> IosSystemChrome<'t, 'a> {
     }
 
     fn is_in_prediction_bar(&self, node: &AuditNode<'_>) -> bool {
-        ancestors(self.by_index, node).any(is_ios_prediction_bar)
-            && self.is_in_keyboard_window(node)
+        let is_plain_host = |ancestor: &AuditNode<'_>| {
+            ["other", "group", "window", "application"]
+                .iter()
+                .any(|kind| ancestor.element_type.eq_ignore_ascii_case(kind))
+        };
+        let in_keyboard_window = self.is_in_keyboard_window(node);
+        ancestors(self.by_index, node).any(|ancestor| {
+            if is_ios_system_input_assistant(ancestor) {
+                return in_keyboard_window
+                    || (is_plain_assistant_container(ancestor)
+                        && ancestors(self.by_index, ancestor).all(is_plain_host));
+            }
+            is_ios_typing_predictions_bar(ancestor) && in_keyboard_window
+        })
     }
 
     fn is_dock_button(&self, node: &AuditNode<'_>) -> bool {
@@ -478,9 +512,13 @@ impl<'t, 'a> IosSystemChrome<'t, 'a> {
         const MAX_FROM_TOP: f64 = 16.0;
 
         let is_plain_container = |node: &AuditNode<'_>| {
-            ["other", "window", "application"]
+            ["other", "sheet", "window", "application"]
                 .iter()
                 .any(|kind| node.element_type.eq_ignore_ascii_case(kind))
+        };
+        let is_sheet_container = |node: &AuditNode<'_>| {
+            node.element_type.eq_ignore_ascii_case("other")
+                || node.element_type.eq_ignore_ascii_case("sheet")
         };
         let Some(sheet) = ancestors(self.by_index, node).next() else {
             return false;
@@ -494,7 +532,7 @@ impl<'t, 'a> IosSystemChrome<'t, 'a> {
             && pill.width >= MIN_WIDTH
             && pill.height <= MAX_HEIGHT
             && pill.width >= pill.height * MIN_ASPECT_RATIO
-            && sheet.element_type.eq_ignore_ascii_case("other")
+            && is_sheet_container(sheet)
             && edge.is_drawn()
             && off_center.abs() <= MAX_OFF_CENTER
             && (pill.y - edge.y).abs() <= MAX_FROM_TOP
@@ -1473,6 +1511,146 @@ mod tests {
     }
 
     #[test]
+    fn out_of_process_system_input_assistant_view_is_ignored_without_keyboard_node() {
+        for container_kind in ["Other", "Group"] {
+            let mut predictions = element(3, "Other", "");
+            predictions.label = "Typing Predictions";
+            let nodes = vec![
+                element(1, "Window", ""),
+                inside(1, element(2, container_kind, "SystemInputAssistantView")),
+                inside(2, predictions),
+                inside(3, button(4, "", [0.0, 546.0, 134.0, 40.0])),
+                inside(3, button(5, "", [134.0, 546.0, 134.0, 40.0])),
+            ];
+            assert!(
+                found(&iphone("ios", nodes.clone())).is_empty(),
+                "{container_kind}"
+            );
+
+            // Also with a Keyboard node in the same window.
+            let mut with_keyboard = nodes.clone();
+            with_keyboard.push(inside(1, keyboard(6)));
+            assert!(
+                found(&iphone("ios", with_keyboard)).is_empty(),
+                "{container_kind} with keyboard"
+            );
+
+            // Non-iOS platforms still audit SystemInputAssistantView controls.
+            assert_eq!(
+                found(&iphone("web", nodes)),
+                [
+                    pair("a11y.small-tap-target", "Button@0,546"),
+                    pair("a11y.small-tap-target", "Button@134,546"),
+                    pair("a11y.missing-label", "Button@0,546"),
+                    pair("a11y.missing-label", "Button@134,546"),
+                ],
+                "{container_kind} on web"
+            );
+        }
+
+        // An interactive element named SystemInputAssistantView is still audited itself, and its
+        // children are not excused either.
+        let mut interactive_host =
+            button(10, "SystemInputAssistantView", [0.0, 546.0, 134.0, 40.0]);
+        interactive_host.label = "Assistant";
+        let child = inside(10, button(11, "", [0.0, 546.0, 44.0, 44.0]));
+        assert_eq!(
+            found(&iphone("ios", vec![interactive_host, child])),
+            [
+                pair("a11y.small-tap-target", "SystemInputAssistantView"),
+                pair("a11y.missing-label", "Button@0,546"),
+            ]
+        );
+
+        // Without a Keyboard node, an app container inside a ScrollView/Toolbar/Sheet is still audited.
+        for host_kind in ["ScrollView", "Toolbar", "Sheet"] {
+            let nested = vec![
+                element(1, "Window", ""),
+                inside(1, element(2, host_kind, "")),
+                inside(2, element(3, "Other", "SystemInputAssistantView")),
+                inside(3, button(4, "", [0.0, 546.0, 30.0, 30.0])),
+            ];
+            let findings = found(&iphone("ios", nested));
+            assert!(
+                findings.contains(&pair("a11y.missing-label", "Button@0,546")),
+                "{host_kind}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inset_ios_keyboard_dock_buttons_are_ignored_when_keyboard_frame_includes_dock() {
+        // Keyboard frame reaches the bottom of the screen (580..874, midpoint 727), while inset
+        // dock buttons end 25 pt above the bottom edge (805..849).
+        let mut full_keyboard = element(2, "Keyboard", "");
+        full_keyboard.bounds = AuditRect::new(0.0, 580.0, 402.0, 294.0);
+        let nodes = vec![
+            element(1, "Window", ""),
+            inside(1, full_keyboard),
+            inside(1, element(3, "Other", "")),
+            inside(3, button(4, "dictation", [320.0, 805.0, 44.0, 44.0])),
+            inside(3, button(5, "dictation", [320.0, 805.0, 44.0, 44.0])),
+            inside(3, labeled(6, "Next keyboard", [8.0, 805.0, 36.0, 36.0])),
+        ];
+        assert!(found(&iphone("ios", nodes)).is_empty());
+
+        // App controls above the midpoint or in a bar container stay audited.
+        let mut full_keyboard = element(2, "Keyboard", "");
+        full_keyboard.bounds = AuditRect::new(0.0, 580.0, 402.0, 294.0);
+        let above_midpoint = vec![
+            element(1, "Window", ""),
+            inside(1, full_keyboard.clone()),
+            inside(1, element(3, "Other", "")),
+            inside(3, button(4, "dictation", [320.0, 700.0, 30.0, 30.0])),
+        ];
+        assert_eq!(
+            found(&iphone("ios", above_midpoint)),
+            [pair("a11y.small-tap-target", "dictation")]
+        );
+
+        let in_toolbar = vec![
+            element(1, "Window", ""),
+            inside(1, full_keyboard),
+            inside(1, element(3, "Toolbar", "")),
+            inside(3, button(4, "dictation", [320.0, 805.0, 30.0, 30.0])),
+        ];
+        assert_eq!(
+            found(&iphone("ios", in_toolbar)),
+            [pair("a11y.small-tap-target", "dictation")]
+        );
+
+        // Floating iPad keyboard: an app button beside it or far below it stays audited.
+        let mut floating = element(2, "Keyboard", "");
+        floating.bounds = AuditRect::new(0.0, 480.0, 320.0, 220.0);
+        let mut ipad = screen(
+            "ios",
+            vec![
+                element(1, "Window", ""),
+                inside(1, floating.clone()),
+                inside(1, element(3, "Other", "")),
+                inside(3, button(4, "dictation", [700.0, 605.0, 30.0, 30.0])),
+            ],
+        );
+        ipad.viewport = Some((1024.0, 768.0));
+        assert_eq!(found(&ipad), [pair("a11y.small-tap-target", "dictation")]);
+
+        let mut far_below = screen(
+            "ios",
+            vec![
+                element(1, "Window", ""),
+                inside(1, floating),
+                inside(1, element(3, "Other", "")),
+                inside(3, button(4, "dictation", [100.0, 820.0, 30.0, 30.0])),
+            ],
+        );
+        far_below.viewport = Some((1024.0, 1024.0));
+        assert_eq!(
+            found(&far_below),
+            [pair("a11y.small-tap-target", "dictation")]
+        );
+    }
+
+    #[test]
     fn app_controls_in_the_ios_keyboard_window_are_audited() {
         let mut nodes = ios_keyboard_window();
         nodes.push(inside(1, element(20, "Toolbar", "")));
@@ -1611,6 +1789,15 @@ mod tests {
             let findings = found(&iphone("ios", sheet(bounds, grabber)));
             assert!(findings.is_empty(), "{bounds:?}: {findings:?}");
         }
+
+        // Native XCUI sheets can appear as `Sheet` either directly or as a plain ancestor.
+        let mut sheet_parent = sheet(FULL_SHEET, FULL_SHEET_GRABBER);
+        sheet_parent[3].element_type = "Sheet";
+        assert!(found(&iphone("ios", sheet_parent)).is_empty());
+
+        let mut sheet_ancestor = sheet(FULL_SHEET, FULL_SHEET_GRABBER);
+        sheet_ancestor[2].element_type = "Sheet";
+        assert!(found(&iphone("ios", sheet_ancestor)).is_empty());
     }
 
     #[test]
