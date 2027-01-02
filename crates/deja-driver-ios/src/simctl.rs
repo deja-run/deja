@@ -917,7 +917,34 @@ impl Simctl {
             res = self.terminate_app(&canonical, &bundle) => res?,
         }
 
-        let container_args = ["get_app_container", &canonical, &bundle, "data"];
+        // Keep `terminate_app` strictly as a barrier before inspecting containers, then run the
+        // two independent read-only container lookups concurrently.
+        let (data_container, group_containers) = tokio::try_join!(
+            self.get_app_data_container(&canonical, &bundle, cancel),
+            self.list_app_group_containers(&canonical, &bundle, cancel),
+        )?;
+
+        if cancel.is_cancelled() {
+            return Err(IosDriverError::Cancelled);
+        }
+
+        Ok(ClearStateTargets {
+            canonical_udid: canonical,
+            data_container,
+            group_containers,
+        })
+    }
+
+    async fn get_app_data_container(
+        &self,
+        canonical_udid: &str,
+        bundle_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        if cancel.is_cancelled() {
+            return Err(IosDriverError::Cancelled);
+        }
+        let container_args = ["get_app_container", canonical_udid, bundle_id, "data"];
         let output = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(IosDriverError::Cancelled),
@@ -929,20 +956,7 @@ impl Simctl {
                 "simctl get_app_container returned an empty path".to_string(),
             ));
         }
-
-        let group_containers = self
-            .list_app_group_containers(&canonical, &bundle, cancel)
-            .await?;
-
-        if cancel.is_cancelled() {
-            return Err(IosDriverError::Cancelled);
-        }
-
-        Ok(ClearStateTargets {
-            canonical_udid: canonical,
-            data_container: PathBuf::from(container_raw),
-            group_containers,
-        })
+        Ok(PathBuf::from(container_raw))
     }
 
     /// Terminates `bundle_id` and wipes both its confined CoreSimulator private `data` container
@@ -3583,5 +3597,107 @@ exit 0
             (2622, 1206),
             portrait
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_clear_state_targets_terminates_first_then_looks_up_data_and_groups_concurrently()
+     {
+        use super::{Simctl, SimctlEnv};
+        use std::ffi::OsString;
+        use tokio_util::sync::CancellationToken;
+
+        let root = unique_temp_dir("clear-state-barrier-concurrent");
+        let bin_dir = root.join("bin");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let devices = root.join("CoreSimulator/Devices").join(TEST_UDID);
+        let data =
+            devices.join("data/Containers/Data/Application/11111111-2222-3333-4444-555555555555");
+        let group =
+            devices.join("data/Containers/Shared/AppGroup/66666666-2222-3333-4444-555555555555");
+
+        let xcrun = bin_dir.join("xcrun");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             PATH=\"/bin:/usr/bin\"\n\
+             STATE=\"{state}\"\n\
+             if [ \"$2\" = \"terminate\" ]; then\n\
+               if [ -f \"$STATE/fail-terminate\" ]; then\n\
+                 echo \"terminate failed\" >&2\n\
+                 exit 1\n\
+               fi\n\
+               sleep 0.05\n\
+               touch \"$STATE/terminate-done\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$2\" = \"get_app_container\" ]; then\n\
+               if [ ! -f \"$STATE/terminate-done\" ]; then\n\
+                 echo \"container lookup ran before terminate finished\" >&2\n\
+                 exit 99\n\
+               fi\n\
+               kind=\"$5\"\n\
+               touch \"$STATE/$kind-started\"\n\
+               other=\"groups\"\n\
+               if [ \"$kind\" = \"groups\" ]; then other=\"data\"; fi\n\
+               i=0\n\
+               while [ ! -f \"$STATE/$other-started\" ]; do\n\
+                 i=$((i + 1))\n\
+                 if [ \"$i\" -ge 200 ]; then\n\
+                   echo \"lookups did not run concurrently\" >&2\n\
+                   exit 98\n\
+                 fi\n\
+                 sleep 0.01\n\
+               done\n\
+               if [ \"$kind\" = \"data\" ]; then\n\
+                 printf '%s\\n' \"{data}\"\n\
+               else\n\
+                 printf 'group.dev.deja.shared\\t%s\\n' \"{group}\"\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            state = state_dir.display(),
+            data = data.display(),
+            group = group.display(),
+        );
+        std::fs::write(&xcrun, script).unwrap();
+        crate::test_executable::make_executable(&xcrun);
+
+        let simctl = Simctl::with_env(SimctlEnv {
+            env_path: Some(OsString::from(bin_dir.as_os_str())),
+            developer_dir: None,
+        });
+        let cancel = CancellationToken::new();
+
+        // 1. Happy path: terminate finishes first, then `data` and `groups` overlap concurrently.
+        let targets = simctl
+            .prepare_clear_state_targets(TEST_UDID, "dev.deja.ios.checkout", &cancel)
+            .await
+            .expect("concurrent post-terminate container lookup");
+        assert_eq!(targets.data_container, data);
+        assert_eq!(
+            targets.group_containers,
+            vec![("group.dev.deja.shared".to_string(), group)]
+        );
+
+        // 2. Failed terminate aborts before any container lookup runs.
+        for name in ["terminate-done", "data-started", "groups-started"] {
+            let _ = std::fs::remove_file(state_dir.join(name));
+        }
+        std::fs::write(state_dir.join("fail-terminate"), b"").unwrap();
+        assert!(
+            simctl
+                .prepare_clear_state_targets(TEST_UDID, "dev.deja.ios.checkout", &cancel)
+                .await
+                .is_err()
+        );
+        assert!(!state_dir.join("data-started").exists());
+        assert!(!state_dir.join("groups-started").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
