@@ -763,28 +763,31 @@ impl IosDriver {
         }
 
         if self.config.disable_animations {
-            self.record_prior_reduce_motion_locked(startup_deadline, cancel)
+            let already_on = self
+                .record_prior_reduce_motion_locked(startup_deadline, cancel)
                 .await?;
-            let motion_outcome = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
-                timed = tokio::time::timeout_at(
-                    startup_deadline,
-                    self.simctl.set_reduce_motion(&self.udid, true),
-                ) => timed,
-            };
-            match motion_outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => return Err(map_ios_err("set_reduce_motion", err)),
-                Err(_) => {
-                    return Err(DriverError::Timeout {
-                        operation: "set_reduce_motion".to_string(),
-                        elapsed_ms: startup_started.elapsed().as_millis() as u64,
-                        detail: format!(
-                            "timed out after {}ms configuring simulator ReduceMotionEnabled",
-                            self.config.startup_timeout.as_millis()
-                        ),
-                    });
+            if !already_on {
+                let motion_outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                    timed = tokio::time::timeout_at(
+                        startup_deadline,
+                        self.simctl.set_reduce_motion(&self.udid, true),
+                    ) => timed,
+                };
+                match motion_outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(map_ios_err("set_reduce_motion", err)),
+                    Err(_) => {
+                        return Err(DriverError::Timeout {
+                            operation: "set_reduce_motion".to_string(),
+                            elapsed_ms: startup_started.elapsed().as_millis() as u64,
+                            detail: format!(
+                                "timed out after {}ms configuring simulator ReduceMotionEnabled",
+                                self.config.startup_timeout.as_millis()
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -823,16 +826,18 @@ impl IosDriver {
     /// Records Reduce Motion before this driver first turns it on. Call with `lifecycle` and the
     /// simulator lock held.
     ///
-    /// Skipped while a value is recorded: after a failed restore the simulator still has the `1` this
-    /// driver wrote, which must not replace the original value. An unreadable value is left
-    /// unrecorded, so `shutdown` never writes a guess.
+    /// Returns `Ok(true)` ONLY when a fresh read just confirmed `ReduceMotionState::On`, allowing
+    /// the caller to skip a redundant `defaults write ... -int 1`. Skipped while a value is already
+    /// recorded (returning `Ok(false)` so the caller still enforces `1`): after a failed restore the
+    /// simulator still has the `1` this driver wrote, which must not replace the original value. An
+    /// unreadable value is left unrecorded, so `shutdown` never writes a guess.
     async fn record_prior_reduce_motion_locked(
         &self,
         startup_deadline: tokio::time::Instant,
         cancel: &CancellationToken,
-    ) -> std::result::Result<(), DriverError> {
+    ) -> std::result::Result<bool, DriverError> {
         if self.lock_prior_reduce_motion().is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let deadline =
             startup_deadline.min(tokio::time::Instant::now() + REDUCE_MOTION_READ_TIMEOUT);
@@ -845,18 +850,26 @@ impl IosDriver {
             ) => timed,
         };
         match read {
-            Ok(Ok(state)) => *self.lock_prior_reduce_motion() = Some(state),
-            Ok(Err(err)) => warn!(
-                udid = %self.udid,
-                error = %err,
-                "could not read Reduce Motion; it will stay on after this session"
-            ),
-            Err(_) => warn!(
-                udid = %self.udid,
-                "timed out reading Reduce Motion; it will stay on after this session"
-            ),
+            Ok(Ok(state)) => {
+                *self.lock_prior_reduce_motion() = Some(state);
+                Ok(state == ReduceMotionState::On)
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    udid = %self.udid,
+                    error = %err,
+                    "could not read Reduce Motion; it will stay on after this session"
+                );
+                Ok(false)
+            }
+            Err(_) => {
+                warn!(
+                    udid = %self.udid,
+                    "timed out reading Reduce Motion; it will stay on after this session"
+                );
+                Ok(false)
+            }
         }
-        Ok(())
     }
 
     /// Puts Reduce Motion back to its recorded value, keeping the record if that fails so a later
@@ -8085,19 +8098,22 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_attach_puts_reduce_motion_back() {
-        for (initial, restore) in [
-            (None, Some("delete")),
-            (Some("0"), Some("write 0")),
-            (Some("1"), None),
+        for (initial, writes_one, restore) in [
+            (None, true, Some("delete")),
+            (Some("0"), true, Some("write 0")),
+            (Some("1"), false, None),
         ] {
             let sim = MotionSim::new("motion-restore", initial);
             let driver = sim.driver(true);
             let mut expected = Vec::new();
-            // The second attach reads the value again and turns Reduce Motion on again.
+            // The second attach reads the value again and skips writing when already `1`.
             for _ in 0..2 {
                 sim.attach(&driver).await;
                 assert_eq!(sim.value().as_deref(), initial);
-                expected.extend(["read", "write 1"]);
+                expected.push("read");
+                if writes_one {
+                    expected.push("write 1");
+                }
                 expected.extend(restore);
                 assert_eq!(sim.log(), expected, "{initial:?}");
                 drop(sim.lock());

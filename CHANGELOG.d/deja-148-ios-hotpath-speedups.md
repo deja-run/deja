@@ -1,0 +1,3 @@
+### Changed
+
+- **iOS `eraseText` / unmodified `Delete` batching & attach/clear-state speedups:** `DejaXCTestRunner` now batches unmodified `Delete` repeats within each 100-key chunk into a single `app.typeText` call (cutting `eraseText: 40` from ~13.5 s to ~1.0 s while preserving single-key, modifier, and chunking semantics), `prepare_clear_state_targets` runs the read-only `data` and `groups` container lookups concurrently after the `terminate_app` barrier, and iOS attach skips a redundant `defaults write ReduceMotionEnabled -int 1` when a fresh read confirms Reduce Motion is already on. (DEJA-148)

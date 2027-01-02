@@ -884,12 +884,19 @@ final class XcuiActions {
                 }
             } else if let mapped {
                 let app = XCUIApplication(bundleIdentifier: appId)
-                for _ in 0..<count {
-                    if modifiers.isEmpty {
-                        app.typeText(mapped)
-                    } else {
-                        // Comes from a hardware keyboard, so that the app sees a shortcut.
-                        app.typeKey(mapped, modifierFlags: modifiers)
+                if modifiers.isEmpty && count > 1 && mapped == XCUIKeyboardKey.delete.rawValue {
+                    // Batch unmodified Delete repeats (e.g. `eraseText: 40`) into one `typeText`
+                    // call per chunk (<=100 keys) instead of paying an AX focus/quiescence cycle
+                    // on every single backspace.
+                    app.typeText(String(repeating: mapped, count: count))
+                } else {
+                    for _ in 0..<count {
+                        if modifiers.isEmpty {
+                            app.typeText(mapped)
+                        } else {
+                            // Comes from a hardware keyboard, so that the app sees a shortcut.
+                            app.typeKey(mapped, modifierFlags: modifiers)
+                        }
                     }
                 }
             }
