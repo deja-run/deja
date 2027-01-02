@@ -809,6 +809,9 @@ pub enum DriverOp {
     TakeScreenshot {
         app_id: String,
     },
+    TakeTraceScreenshot {
+        app_id: String,
+    },
     CheckAppCrash {
         app_id: String,
         since_epoch_ms: u64,
@@ -1015,6 +1018,9 @@ pub enum ServerMessage {
         /// The same for [`DriverOp::LastViewport`].
         #[serde(default)]
         last_viewport: bool,
+        /// The same for [`DriverOp::TakeTraceScreenshot`].
+        #[serde(default)]
+        take_trace_screenshot: bool,
         /// [`deja_flow::PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
         #[serde(default = "default_can_drop_hierarchy_capture")]
         can_drop_hierarchy_capture: bool,
@@ -1275,10 +1281,13 @@ mod tests {
                 checkpoints,
                 device_commands,
                 last_viewport,
+                take_trace_screenshot,
                 can_drop_hierarchy_capture,
                 ..
             } => {
-                assert!(!checkpoints && !device_commands && !last_viewport);
+                assert!(
+                    !checkpoints && !device_commands && !last_viewport && !take_trace_screenshot
+                );
                 assert!(can_drop_hierarchy_capture);
             }
             other => panic!("unexpected message: {other:?}"),

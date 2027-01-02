@@ -3992,7 +3992,7 @@ impl FlowExecutor {
         let trace = state.trace.as_deref_mut()?;
         let started = Instant::now();
         let png = capture(cancel, |cancel| async move {
-            driver.take_screenshot(app_id, &cancel).await
+            driver.take_trace_screenshot(app_id, &cancel).await
         })
         .await
         .filter(|png| !png.is_empty());

@@ -1206,6 +1206,19 @@ pub trait PlatformDriver: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>>;
 
+    /// Best-effort screenshot used exclusively by `--trace` step recording.
+    ///
+    /// Drivers with a faster in-process capture path may override this while keeping
+    /// [`Self::take_screenshot`] unchanged for `takeScreenshot`, `assertScreenshot`, `deja shots`,
+    /// failure evidence, and OCR.
+    fn take_trace_screenshot<'a>(
+        &'a self,
+        app_id: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        self.take_screenshot(app_id, cancel)
+    }
+
     fn check_app_crash<'a>(
         &'a self,
         app_id: &'a str,

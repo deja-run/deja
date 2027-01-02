@@ -11,12 +11,21 @@ struct HttpRequest {
 
 struct HttpResponse {
     let status: Int
+    let contentType: String
     let body: Data
 
     static func json(_ status: Int, object: Any) -> HttpResponse {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             ?? Data("{\"error\":\"json serialization failed\"}".utf8)
-        return HttpResponse(status: status, body: data)
+        return HttpResponse(
+            status: status,
+            contentType: "application/json; charset=utf-8",
+            body: data
+        )
+    }
+
+    static func binary(_ status: Int, contentType: String, body: Data) -> HttpResponse {
+        HttpResponse(status: status, contentType: contentType, body: body)
     }
 
     static func jsonError(status: Int, message: String, errorCode: String? = nil) -> HttpResponse {
@@ -404,7 +413,7 @@ private final class ConnectionHandler {
         let shouldClose = !keepAlive || eof
         let connectionValue = shouldClose ? "close" : "keep-alive"
         var raw = "HTTP/1.1 \(response.status) \(response.reasonPhrase)\r\n"
-        raw += "Content-Type: application/json; charset=utf-8\r\n"
+        raw += "Content-Type: \(response.contentType)\r\n"
         raw += "Content-Length: \(response.body.count)\r\n"
         raw += "Connection: \(connectionValue)\r\n"
         raw += "\r\n"

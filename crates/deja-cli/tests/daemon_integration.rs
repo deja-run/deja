@@ -589,6 +589,17 @@ impl PlatformDriver for DaemonMockDriver {
         })
     }
 
+    fn take_trace_screenshot<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            self.record("take_trace_screenshot");
+            Ok(self.screenshot_bytes.lock().unwrap().clone())
+        })
+    }
+
     fn check_app_crash<'a>(
         &'a self,
         _app_id: &'a str,
@@ -2080,6 +2091,14 @@ async fn dropped_hierarchy_future_sends_cancel_rpc_without_corrupting_framing_an
 
     let png = driver.take_screenshot(&ctx.app_id, &cancel).await.unwrap();
     assert_eq!(png, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let trace_png = driver
+        .take_trace_screenshot(&ctx.app_id, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        trace_png,
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+    );
 
     let crash = driver
         .check_app_crash(&ctx.app_id, 1000, &cancel)

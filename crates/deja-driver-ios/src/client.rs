@@ -13,6 +13,8 @@ pub struct HealthResponse {
     pub agent: String,
     pub version: String,
     pub pid: u32,
+    #[serde(default)]
+    pub busy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -551,6 +553,97 @@ impl AgentClient {
         self.post_json("/warmup", req, Some(timeout)).await
     }
 
+    /// Captures a PNG screenshot directly from the warm `DejaXCTestRunner` process (`GET /screenshot`)
+    /// and validates full PNG decodability, returning `(png_bytes, (width_px, height_px))`.
+    pub async fn screenshot_validated(&self) -> Result<(Vec<u8>, (u32, u32))> {
+        // Keep below the daemon NDJSON 32 MiB frame ceiling after hex encoding (2x expansion).
+        const MAX_SCREENSHOT_BYTES: usize = 15 * 1024 * 1024;
+        const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+        const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let url = format!("{}/screenshot", self.base_url);
+        let timeout = self.request_timeout.min(SCREENSHOT_TIMEOUT);
+        let mut resp = self
+            .http
+            .get(&url)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|source| IosDriverError::Http {
+                endpoint: "/screenshot".to_string(),
+                source,
+            })?;
+
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut err_buf = Vec::new();
+            let mut truncated = false;
+            while let Some(chunk) = resp.chunk().await.map_err(|source| IosDriverError::Http {
+                endpoint: "/screenshot".to_string(),
+                source,
+            })? {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                if remaining == 0 {
+                    truncated = true;
+                    break;
+                }
+                if chunk.len() > remaining {
+                    err_buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                err_buf.extend_from_slice(&chunk);
+            }
+            let mut body = String::from_utf8_lossy(&err_buf).into_owned();
+            if truncated {
+                body.push_str("...(truncated)");
+            }
+            return Err(IosDriverError::AgentHttpStatus {
+                endpoint: "/screenshot".to_string(),
+                status,
+                body,
+            });
+        }
+
+        if let Some(len) = resp.content_length()
+            && len > MAX_SCREENSHOT_BYTES as u64
+        {
+            return Err(IosDriverError::InvalidScreenshot(format!(
+                "runner screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes ({len} bytes)"
+            )));
+        }
+
+        let initial_cap = resp
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(MAX_SCREENSHOT_BYTES));
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp.chunk().await.map_err(|source| IosDriverError::Http {
+            endpoint: "/screenshot".to_string(),
+            source,
+        })? {
+            if buf.len().saturating_add(chunk.len()) > MAX_SCREENSHOT_BYTES {
+                return Err(IosDriverError::InvalidScreenshot(format!(
+                    "runner screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        let dims = crate::simctl::validate_trace_png(&buf).ok_or_else(|| {
+            IosDriverError::InvalidScreenshot(format!(
+                "runner screenshot is not a valid decodable PNG ({} bytes)",
+                buf.len()
+            ))
+        })?;
+        Ok((buf, dims))
+    }
+
+    /// Captures a validated PNG screenshot directly from the warm `DejaXCTestRunner` process.
+    pub async fn screenshot(&self) -> Result<Vec<u8>> {
+        self.screenshot_validated().await.map(|(bytes, _)| bytes)
+    }
+
     async fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
@@ -1058,5 +1151,86 @@ mod tests {
             }
             server.await.expect("server");
         }
+    }
+
+    #[tokio::test]
+    async fn client_screenshot_reads_binary_png_and_rejects_malformed_or_oversized_responses() {
+        let valid_png = deja_flow::Pixels::from_rgba(8, 12, vec![200; 8 * 12 * 4])
+            .expect("pixels")
+            .encode()
+            .expect("encode png");
+
+        // 1. Valid PNG passes (including without Content-Length).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = valid_png.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /screenshot HTTP/1.1"), "{req}");
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).await.expect("header");
+            stream.write_all(&body).await.expect("body");
+        });
+        let client = AgentClient::new(port, "tok".into(), Duration::from_secs(2)).expect("client");
+        let got = client.screenshot().await.expect("png");
+        assert_eq!(got, valid_png);
+        server.await.expect("server");
+
+        // 2. Non-PNG, truncated 24-byte IHDR prefix, and missing-IEND bodies are rejected.
+        for bad_body in [
+            b"not-a-png".to_vec(),
+            valid_png[..24].to_vec(),
+            valid_png[..valid_png.len() - 12].to_vec(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad_body.len()
+                );
+                stream.write_all(header.as_bytes()).await.expect("header");
+                stream.write_all(&bad_body).await.expect("body");
+            });
+            let client =
+                AgentClient::new(port, "tok".into(), Duration::from_secs(2)).expect("client");
+            assert!(matches!(
+                client.screenshot().await,
+                Err(IosDriverError::InvalidScreenshot(_))
+            ));
+            server.await.expect("server");
+        }
+
+        // 3. Oversized error bodies are bounded rather than buffered unboundedly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let big = vec![b'x'; 32 * 1024];
+            let header = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                big.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&big).await;
+        });
+        let client = AgentClient::new(port, "tok".into(), Duration::from_secs(2)).expect("client");
+        match client.screenshot().await {
+            Err(IosDriverError::AgentHttpStatus { status, body, .. }) => {
+                assert_eq!(status, 500);
+                assert!(body.ends_with("...(truncated)"), "len={}", body.len());
+                assert!(body.len() <= 16 * 1024 + 32);
+            }
+            other => panic!("expected bounded 500 error, got {other:?}"),
+        }
+        server.await.expect("server");
     }
 }
