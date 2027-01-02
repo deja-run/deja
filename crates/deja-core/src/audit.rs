@@ -375,16 +375,21 @@ fn has_only_label(node: &AuditNode<'_>, label: &str) -> bool {
 }
 
 /// The bar with word predictions above the iOS keyboard. It is a sibling of the `Keyboard`, and never a
-/// control itself. `SystemInputAssistantView` is an unlocalized UIKit identifier on a plain `Other`
-/// container, so it is trusted when it sits under plain window/application containers even if an
-/// out-of-process keyboard is omitted from the app snapshot; the localized `"Typing Predictions"`
-/// label still needs a `Keyboard` in the same window.
+/// control itself. `SystemInputAssistantView` is an unlocalized UIKit identifier on a non-interactive
+/// container, so plain `Other`/`Group` containers under plain host containers are trusted even when an
+/// out-of-process keyboard is omitted from the app snapshot; any other non-interactive container or
+/// the localized `"Typing Predictions"` label still needs a `Keyboard` in the same window.
 fn is_ios_system_input_assistant(node: &AuditNode<'_>) -> bool {
-    node.element_type.eq_ignore_ascii_case("other")
+    !is_interactive("ios", node.element_type)
         && node
             .identifier
             .trim()
             .eq_ignore_ascii_case("SystemInputAssistantView")
+}
+
+fn is_plain_assistant_container(node: &AuditNode<'_>) -> bool {
+    node.element_type.eq_ignore_ascii_case("other")
+        || node.element_type.eq_ignore_ascii_case("group")
 }
 
 fn is_ios_typing_predictions_bar(node: &AuditNode<'_>) -> bool {
@@ -469,14 +474,16 @@ impl<'t, 'a> IosSystemChrome<'t, 'a> {
 
     fn is_in_prediction_bar(&self, node: &AuditNode<'_>) -> bool {
         let is_plain_host = |ancestor: &AuditNode<'_>| {
-            ["other", "window", "application"]
+            ["other", "group", "window", "application"]
                 .iter()
                 .any(|kind| ancestor.element_type.eq_ignore_ascii_case(kind))
         };
         let in_keyboard_window = self.is_in_keyboard_window(node);
         ancestors(self.by_index, node).any(|ancestor| {
             if is_ios_system_input_assistant(ancestor) {
-                return in_keyboard_window || ancestors(self.by_index, ancestor).all(is_plain_host);
+                return in_keyboard_window
+                    || (is_plain_assistant_container(ancestor)
+                        && ancestors(self.by_index, ancestor).all(is_plain_host));
             }
             is_ios_typing_predictions_bar(ancestor) && in_keyboard_window
         })
@@ -1505,27 +1512,41 @@ mod tests {
 
     #[test]
     fn out_of_process_system_input_assistant_view_is_ignored_without_keyboard_node() {
-        let mut predictions = element(3, "Other", "");
-        predictions.label = "Typing Predictions";
-        let nodes = vec![
-            element(1, "Window", ""),
-            inside(1, element(2, "Other", "SystemInputAssistantView")),
-            inside(2, predictions),
-            inside(3, button(4, "", [0.0, 546.0, 134.0, 40.0])),
-            inside(3, button(5, "", [134.0, 546.0, 134.0, 40.0])),
-        ];
-        assert!(found(&iphone("ios", nodes.clone())).is_empty());
+        for container_kind in ["Other", "Group"] {
+            let mut predictions = element(3, "Other", "");
+            predictions.label = "Typing Predictions";
+            let nodes = vec![
+                element(1, "Window", ""),
+                inside(1, element(2, container_kind, "SystemInputAssistantView")),
+                inside(2, predictions),
+                inside(3, button(4, "", [0.0, 546.0, 134.0, 40.0])),
+                inside(3, button(5, "", [134.0, 546.0, 134.0, 40.0])),
+            ];
+            assert!(
+                found(&iphone("ios", nodes.clone())).is_empty(),
+                "{container_kind}"
+            );
 
-        // Non-iOS platforms still audit SystemInputAssistantView controls.
-        assert_eq!(
-            found(&iphone("web", nodes)),
-            [
-                pair("a11y.small-tap-target", "Button@0,546"),
-                pair("a11y.small-tap-target", "Button@134,546"),
-                pair("a11y.missing-label", "Button@0,546"),
-                pair("a11y.missing-label", "Button@134,546"),
-            ]
-        );
+            // Also with a Keyboard node in the same window.
+            let mut with_keyboard = nodes.clone();
+            with_keyboard.push(inside(1, keyboard(6)));
+            assert!(
+                found(&iphone("ios", with_keyboard)).is_empty(),
+                "{container_kind} with keyboard"
+            );
+
+            // Non-iOS platforms still audit SystemInputAssistantView controls.
+            assert_eq!(
+                found(&iphone("web", nodes)),
+                [
+                    pair("a11y.small-tap-target", "Button@0,546"),
+                    pair("a11y.small-tap-target", "Button@134,546"),
+                    pair("a11y.missing-label", "Button@0,546"),
+                    pair("a11y.missing-label", "Button@134,546"),
+                ],
+                "{container_kind} on web"
+            );
+        }
 
         // An interactive element named SystemInputAssistantView is still audited itself, and its
         // children are not excused either.
