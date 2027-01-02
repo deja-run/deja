@@ -211,6 +211,11 @@ impl Drop for ResetStoppingGuard<'_> {
     }
 }
 
+enum RunnerScreenshotOutcome {
+    Captured(Vec<u8>),
+    Fallback { timed_out: bool },
+}
+
 /// The simulator lock a live session holds. Clone it before [`teardown_session`] to keep the simulator
 /// owned while its settings are restored.
 fn session_sim_lock(state: &SessionState) -> Option<Arc<SimulatorLockGuard>> {
@@ -427,6 +432,10 @@ pub struct IosDriver {
     tree_busy: TreeBusyBreaker,
     /// See [`PlatformDriver::last_viewport`].
     viewport: StdMutex<Option<UiSize>>,
+    /// Set by `set_orientation` until the next fresh hierarchy updates `viewport` to the rotated
+    /// axes. Preserves `viewport` for `simctl` dual-display selection (which accepts swapped axes)
+    /// while forcing orientation-sensitive in-process trace captures to fall back until refreshed.
+    viewport_orientation_stale: AtomicBool,
     #[cfg(test)]
     max_server_post_action_delay_ms: u64,
     #[cfg(test)]
@@ -460,6 +469,7 @@ impl IosDriver {
             runner_pid: AtomicU32::new(0),
             tree_busy,
             viewport: StdMutex::new(None),
+            viewport_orientation_stale: AtomicBool::new(false),
             #[cfg(test)]
             max_server_post_action_delay_ms: MAX_SERVER_POST_ACTION_DELAY_MS,
             #[cfg(test)]
@@ -1135,6 +1145,8 @@ impl IosDriver {
             && let Some(size) = extract_viewport(&tree.nodes)
         {
             *self.viewport.lock().unwrap_or_else(|p| p.into_inner()) = Some(size);
+            self.viewport_orientation_stale
+                .store(false, Ordering::SeqCst);
         }
     }
 
@@ -1674,7 +1686,7 @@ impl IosDriver {
         handle: &SessionHandle,
         viewport: UiSize,
         cancel: &CancellationToken,
-    ) -> std::result::Result<Option<Vec<u8>>, DriverError> {
+    ) -> std::result::Result<RunnerScreenshotOutcome, DriverError> {
         // Leave >=2.0 s of the 3.0 s `CAPTURE_TIMEOUT` budget for `simctl` fallback (~380 ms).
         const RUNNER_SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(1_000);
 
@@ -1693,8 +1705,8 @@ impl IosDriver {
 
         // Never await runner teardown inside trace capture: teardown can take up to 1.5 s and
         // releases the simulator lock before fallback `simctl` runs. Leaving `handle.dirty = true`
-        // preserves simulator ownership during fallback and forces the next driver RPC (or
-        // `shutdown`) to quiesce and recycle the runner before issuing any new request.
+        // preserves simulator ownership during fallback; on a timeout we probe `/health` right
+        // after `simctl` finishes to clear `dirty` if the read-only screenshot drained cleanly.
         let res = match outcome {
             None => {
                 handle.mark_dirty();
@@ -1706,7 +1718,7 @@ impl IosDriver {
                     udid = %self.udid,
                     "in-process trace screenshot timed out; marked session dirty and falling back to simctl"
                 );
-                return Ok(None);
+                return Ok(RunnerScreenshotOutcome::Fallback { timed_out: true });
             }
             Some(Ok(res)) => res,
         };
@@ -1715,7 +1727,7 @@ impl IosDriver {
             Ok((bytes, pixels)) => {
                 rpc_guard.disarm();
                 if crate::simctl::display_matches_viewport_exact_orientation(pixels, viewport) {
-                    return Ok(Some(bytes));
+                    return Ok(RunnerScreenshotOutcome::Captured(bytes));
                 }
                 debug!(
                     udid = %self.udid,
@@ -1724,10 +1736,11 @@ impl IosDriver {
                     viewport_h = viewport.height,
                     "in-process trace screenshot dimensions/orientation did not match viewport; falling back to simctl"
                 );
-                Ok(None)
+                Ok(RunnerScreenshotOutcome::Fallback { timed_out: false })
             }
             Err(err) => {
-                if is_dead_session_error(&err) || is_reqwest_timeout_error(&err) {
+                let timed_out = is_reqwest_timeout_error(&err);
+                if is_dead_session_error(&err) || timed_out {
                     handle.mark_dirty();
                 } else {
                     rpc_guard.disarm();
@@ -1737,8 +1750,30 @@ impl IosDriver {
                     error = %err,
                     "in-process trace screenshot unavailable; falling back to simctl"
                 );
-                Ok(None)
+                Ok(RunnerScreenshotOutcome::Fallback { timed_out })
             }
+        }
+    }
+
+    async fn clear_dirty_if_runner_idle(&self, handle: &SessionHandle, cancel: &CancellationToken) {
+        const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+        if !handle.is_dirty() || cancel.is_cancelled() {
+            return;
+        }
+        let probe = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = tokio::time::timeout(IDLE_PROBE_TIMEOUT, handle.client.health()) => res,
+        };
+        if let Ok(Ok(health)) = probe
+            && health.status == "ok"
+            && health.busy == Some(false)
+        {
+            handle.dirty.store(false, Ordering::SeqCst);
+            debug!(
+                udid = %self.udid,
+                "runner finished slow trace screenshot and is idle; keeping warm session"
+            );
         }
     }
 
@@ -2406,8 +2441,11 @@ impl PlatformDriver for IosDriver {
                     transient: false,
                 });
             }
-            // Cached viewport axes are stale after rotation until the next hierarchy fetch.
-            *self.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // Keep `viewport` intact so `simctl` dual-display selection (which accepts swapped
+            // axes) retains its display hint, while invalidating the orientation-sensitive
+            // in-process trace fast path until the next fresh hierarchy refreshes the axes.
+            self.viewport_orientation_stale
+                .store(true, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -2731,14 +2769,26 @@ impl PlatformDriver for IosDriver {
             // overhead on every traced step. Keep `take_screenshot` on `simctl` for explicit
             // `takeScreenshot`, `assertScreenshot`, `deja shots`, OCR, and failure evidence.
             let live_handle = self.lock_session().handle().filter(|h| !h.is_dirty());
-            if let Some(vp) = viewport.filter(|size| size.is_positive())
+            let mut timed_out_handle: Option<SessionHandle> = None;
+            if !self.viewport_orientation_stale.load(Ordering::SeqCst)
+                && let Some(vp) = viewport.filter(|size| size.is_positive())
                 && let Some(handle) = live_handle
-                && let Some(bytes) = self.try_runner_screenshot(&handle, vp, cancel).await?
             {
-                return Ok(bytes);
+                match self.try_runner_screenshot(&handle, vp, cancel).await? {
+                    RunnerScreenshotOutcome::Captured(bytes) => return Ok(bytes),
+                    RunnerScreenshotOutcome::Fallback { timed_out } => {
+                        if timed_out {
+                            timed_out_handle = Some(handle);
+                        }
+                    }
+                }
             }
 
-            self.take_simctl_screenshot(viewport, cancel).await
+            let bytes = self.take_simctl_screenshot(viewport, cancel).await?;
+            if let Some(handle) = timed_out_handle {
+                self.clear_dirty_if_runner_idle(&handle, cancel).await;
+            }
+            Ok(bytes)
         })
     }
 
@@ -5299,18 +5349,35 @@ exit 22
         assert!(simctl_hits.exists());
         let _ = std::fs::remove_file(&simctl_hits);
 
-        // `set_orientation` invalidates cached viewport so the next trace shot falls back to simctl.
+        // `set_orientation` preserves cached `viewport` (so `simctl` keeps its dual-display hint)
+        // while forcing orientation-sensitive trace shots to fall back until the next hierarchy.
         driver
             .set_orientation("dev.deja.app", DeviceOrientation::LandscapeLeft, &cancel)
             .await
             .expect("set_orientation");
-        assert_eq!(driver.last_viewport(&cancel).await.unwrap(), None);
+        assert_eq!(
+            driver.last_viewport(&cancel).await.unwrap(),
+            Some(UiSize::new(201.0, 437.0))
+        );
         let after_rotate = driver
             .take_trace_screenshot("dev.deja.app", &cancel)
             .await
             .expect("post-rotation fallback");
         assert_eq!(after_rotate, b"\x89PNG\r\n\x1a\nsimctl-fallback");
         assert!(simctl_hits.exists());
+        let _ = std::fs::remove_file(&simctl_hits);
+
+        // Next fresh hierarchy clears the stale-orientation flag so the fast path resumes.
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("post-rotation hierarchy");
+        let after_refresh = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("fast path resumed");
+        assert_eq!(after_refresh, runner_png);
+        assert!(!simctl_hits.exists());
 
         // 2. Swapped orientation (landscape PNG vs portrait viewport) falls back to simctl.
         let swapped_png = valid_png_with_dimensions(437, 201);
@@ -5340,32 +5407,38 @@ exit 22
         assert!(driver.has_active_session());
         assert!(!driver.session_needs_quiesce());
 
-        // 3. Truncated 24-byte IHDR-only PNG is rejected and falls back cleanly without dirtying.
-        let bad_png = truncated_ihdr_png(201, 437);
-        let bad_mock = MockAgent::start_raw(Arc::new(move |req| {
-            let png = bad_png.clone();
-            let h = hierarchy_json(201.0, 437.0, "3333333333333333");
-            Box::pin(async move {
-                if req.target == "/screenshot" {
-                    (200, "image/png", png)
-                } else {
-                    (200, "application/json", h.into_bytes())
-                }
-            })
-        }))
-        .await;
-        let driver = IosDriver::with_mock_client_for_tests(cfg.clone(), bad_mock.client()).unwrap();
-        driver
-            .hierarchy("dev.deja.app", false, None, &cancel)
-            .await
-            .expect("hierarchy");
-        let got = driver
-            .take_trace_screenshot("dev.deja.app", &cancel)
-            .await
-            .expect("malformed png fallback");
-        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
-        assert!(driver.has_active_session());
-        assert!(!driver.session_needs_quiesce());
+        // 3. Truncated 24-byte IHDR-only PNG and corrupted IEND CRC are rejected and fall back
+        //    cleanly without dirtying the session.
+        let mut bad_iend_png = valid_png_with_dimensions(201, 437);
+        let last_idx = bad_iend_png.len() - 1;
+        bad_iend_png[last_idx] ^= 0x01;
+        for bad_png in [truncated_ihdr_png(201, 437), bad_iend_png] {
+            let bad_mock = MockAgent::start_raw(Arc::new(move |req| {
+                let png = bad_png.clone();
+                let h = hierarchy_json(201.0, 437.0, "3333333333333333");
+                Box::pin(async move {
+                    if req.target == "/screenshot" {
+                        (200, "image/png", png)
+                    } else {
+                        (200, "application/json", h.into_bytes())
+                    }
+                })
+            }))
+            .await;
+            let driver =
+                IosDriver::with_mock_client_for_tests(cfg.clone(), bad_mock.client()).unwrap();
+            driver
+                .hierarchy("dev.deja.app", false, None, &cancel)
+                .await
+                .expect("hierarchy");
+            let got = driver
+                .take_trace_screenshot("dev.deja.app", &cancel)
+                .await
+                .expect("malformed png fallback");
+            assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+            assert!(driver.has_active_session());
+            assert!(!driver.session_needs_quiesce());
+        }
 
         // 4. Multi-display 501 from runner falls back while keeping session warm and clean.
         let multi_mock = MockAgent::start_raw(Arc::new(move |req| {
@@ -5397,15 +5470,62 @@ exit 22
         assert!(driver.has_active_session());
         assert!(!driver.session_needs_quiesce());
 
-        // 5. Slow `/screenshot` (5 s delay) times out at ~1.0 s, stays well inside the 3.0 s
-        //    `CAPTURE_TIMEOUT`, keeps the simulator lock held across fallback, marks the session
-        //    dirty without dropping ownership, and quiesces on teardown.
+        // 5a. Slow `/screenshot` that finishes draining while `simctl` runs (`/health` reports
+        //     `busy: false`) falls back cleanly AND keeps the healthy runner warm (no cold restart).
+        let drained_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let h = hierarchy_json(201.0, 437.0, "5050505050505050");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    (200, "image/png", valid_png_with_dimensions(201, 437))
+                } else if req.target == "/health" {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"status":"ok","agent":"DejaXCTestRunner","version":"1","pid":42,"busy":false}"#
+                            .to_vec(),
+                    )
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(cfg.clone(), drained_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = tokio::time::timeout(
+            deja_flow::CAPTURE_TIMEOUT,
+            driver.take_trace_screenshot("dev.deja.app", &cancel),
+        )
+        .await
+        .expect("slow drained screenshot must finish fallback inside CAPTURE_TIMEOUT")
+        .expect("simctl fallback after slow screenshot");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(
+            !driver.session_needs_quiesce(),
+            "healthy idle runner after fallback must not be cold-restarted"
+        );
+
+        // 5b. Hung `/screenshot` (5 s delay, `/health` reports `busy: true`) times out at ~1.0 s,
+        //     stays well inside the 3.0 s `CAPTURE_TIMEOUT`, keeps the simulator lock held across
+        //     fallback, keeps the session dirty without dropping ownership, and quiesces on teardown.
         let slow_mock = MockAgent::start_raw(Arc::new(move |req| {
             let h = hierarchy_json(201.0, 437.0, "5555555555555555");
             Box::pin(async move {
                 if req.target == "/screenshot" {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     (200, "image/png", valid_png_with_dimensions(201, 437))
+                } else if req.target == "/health" {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"status":"ok","agent":"DejaXCTestRunner","version":"1","pid":42,"busy":true}"#
+                            .to_vec(),
+                    )
                 } else {
                     (200, "application/json", h.into_bytes())
                 }

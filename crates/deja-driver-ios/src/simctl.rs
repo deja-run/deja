@@ -1658,8 +1658,22 @@ pub fn verify_png_header(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Standard IEEE 802.3 CRC-32 used by PNG chunks (ISO/IEC 15948).
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 /// Validates that `bytes` is a complete, decodable PNG (`IHDR` first, at least one `IDAT`,
-/// zero-length `IEND` at exact EOF, valid CRCs/zlib/pixel limits) and returns its `(width, height)`.
+/// zero-length `IEND` at exact EOF, valid IEEE CRC-32 on every chunk through `IEND`, and valid
+/// zlib/pixel limits) and returns its `(width, height)`.
 pub(crate) fn validate_trace_png(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < PNG_MAGIC.len() || &bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
         return None;
@@ -1679,8 +1693,18 @@ pub(crate) fn validate_trace_png(bytes: &[u8]) -> Option<(u32, u32)> {
         if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
             return None;
         }
-        let next = offset.checked_add(12)?.checked_add(chunk_len)?;
+        let crc_start = offset.checked_add(8)?.checked_add(chunk_len)?;
+        let next = crc_start.checked_add(4)?;
         if next > bytes.len() {
+            return None;
+        }
+        let expected_crc = u32::from_be_bytes([
+            bytes[crc_start],
+            bytes[crc_start + 1],
+            bytes[crc_start + 2],
+            bytes[crc_start + 3],
+        ]);
+        if png_crc32(&bytes[offset + 4..crc_start]) != expected_crc {
             return None;
         }
         if first_chunk {
@@ -3537,11 +3561,17 @@ exit 0
         trailing.extend_from_slice(b"junk");
         assert_eq!(super::validate_trace_png(&trailing), None);
 
-        // Corrupted CRC in the IHDR chunk is rejected by the PNG decoder.
+        // Corrupted CRC in the IHDR chunk is rejected.
         let mut bad_crc = valid.clone();
         let ihdr_crc_byte = 8 + 4 + 4 + 13;
         bad_crc[ihdr_crc_byte] ^= 0xff;
         assert_eq!(super::validate_trace_png(&bad_crc), None);
+
+        // Corrupted CRC in the final IEND chunk is also rejected.
+        let mut bad_iend_crc = valid.clone();
+        let last = bad_iend_crc.len() - 1;
+        bad_iend_crc[last] ^= 0x01;
+        assert_eq!(super::validate_trace_png(&bad_iend_crc), None);
 
         // Exact-orientation check accepts 1x/2x/3x same orientation and rejects swapped axes.
         let portrait = UiSize::new(402.0, 874.0);

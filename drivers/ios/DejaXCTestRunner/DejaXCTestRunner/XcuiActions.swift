@@ -227,12 +227,13 @@ final class XcuiActions {
         case key(key: String, mapped: String?, modifiers: XCUIElement.KeyModifierFlags, count: Int)
     }
 
-    func handleHealth() -> HttpResponse {
+    func handleHealth(busy: Bool = false) -> HttpResponse {
         HttpResponse.json(200, object: [
             "status": "ok",
             "agent": "DejaXCTestRunner",
             "version": "1",
             "pid": Int(getpid()),
+            "busy": busy,
         ])
     }
 

@@ -13,6 +13,8 @@ pub struct HealthResponse {
     pub agent: String,
     pub version: String,
     pub pid: u32,
+    #[serde(default)]
+    pub busy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

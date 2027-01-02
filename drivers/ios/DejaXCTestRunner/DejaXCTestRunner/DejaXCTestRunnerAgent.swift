@@ -65,6 +65,12 @@ final class DejaXCTestRunnerAgent: XCTestCase {
         busyLock.unlock()
     }
 
+    private func isBusy() -> Bool {
+        busyLock.lock()
+        defer { busyLock.unlock() }
+        return isExecutingRequest
+    }
+
     private func executeMainRequest(
         _ request: HttpRequest,
         actions: XcuiActions,
@@ -120,7 +126,7 @@ final class DejaXCTestRunnerAgent: XCTestCase {
 
         let server = HttpServer(port: requestedPort, authToken: token) { [weak self] request, respond in
             if request.method == "GET" && request.path == "/health" {
-                respond(actions.handleHealth())
+                respond(actions.handleHealth(busy: self?.isBusy() ?? false))
                 return
             }
 
