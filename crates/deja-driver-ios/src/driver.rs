@@ -1755,15 +1755,22 @@ impl IosDriver {
         }
     }
 
-    async fn clear_dirty_if_runner_idle(&self, handle: &SessionHandle, cancel: &CancellationToken) {
-        const IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-        if !handle.is_dirty() || cancel.is_cancelled() {
+    async fn clear_dirty_if_runner_idle(
+        &self,
+        handle: &SessionHandle,
+        remaining_budget: Duration,
+        cancel: &CancellationToken,
+    ) {
+        const MAX_IDLE_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+        const MIN_IDLE_PROBE_BUDGET: Duration = Duration::from_millis(20);
+        let probe_timeout = remaining_budget.min(MAX_IDLE_PROBE_TIMEOUT);
+        if probe_timeout < MIN_IDLE_PROBE_BUDGET || !handle.is_dirty() || cancel.is_cancelled() {
             return;
         }
         let probe = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            res = tokio::time::timeout(IDLE_PROBE_TIMEOUT, handle.client.health()) => res,
+            res = tokio::time::timeout(probe_timeout, handle.client.health()) => res,
         };
         if let Ok(Ok(health)) = probe
             && health.status == "ok"
@@ -2757,6 +2764,11 @@ impl PlatformDriver for IosDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
         Box::pin(async move {
+            // Keep total work (including the optional post-fallback `/health` probe) safely inside
+            // `deja_flow::CAPTURE_TIMEOUT` (3.0 s) so a slow probe never discards an already
+            // captured `simctl` fallback PNG.
+            const IDLE_PROBE_SOFT_DEADLINE: Duration = Duration::from_millis(2_500);
+            let started = Instant::now();
             if cancel.is_cancelled() {
                 return Err(DriverError::Cancelled);
             }
@@ -2786,7 +2798,9 @@ impl PlatformDriver for IosDriver {
 
             let bytes = self.take_simctl_screenshot(viewport, cancel).await?;
             if let Some(handle) = timed_out_handle {
-                self.clear_dirty_if_runner_idle(&handle, cancel).await;
+                let remaining = IDLE_PROBE_SOFT_DEADLINE.saturating_sub(started.elapsed());
+                self.clear_dirty_if_runner_idle(&handle, remaining, cancel)
+                    .await;
             }
             Ok(bytes)
         })
@@ -5508,6 +5522,18 @@ exit 22
         assert!(
             !driver.session_needs_quiesce(),
             "healthy idle runner after fallback must not be cold-restarted"
+        );
+
+        // 5a-ii. When almost no capture budget remains, the optional idle probe is skipped
+        //        immediately and the session stays dirty rather than risking a CAPTURE_TIMEOUT.
+        let low_budget_handle = driver.lock_session().handle().unwrap();
+        low_budget_handle.mark_dirty();
+        driver
+            .clear_dirty_if_runner_idle(&low_budget_handle, Duration::from_millis(5), &cancel)
+            .await;
+        assert!(
+            driver.session_needs_quiesce(),
+            "idle probe must skip when remaining capture budget is below threshold"
         );
 
         // 5b. Hung `/screenshot` (5 s delay, `/health` reports `busy: true`) times out at ~1.0 s,
