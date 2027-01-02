@@ -244,6 +244,8 @@ final class XcuiActions {
             return handleAppState(request)
         case ("GET", "/hierarchy"):
             return handleHierarchy(request)
+        case ("GET", "/screenshot"):
+            return handleScreenshot()
         case ("POST", "/tap"):
             return handleTap(request)
         case ("POST", "/swipe"):
@@ -297,6 +299,26 @@ final class XcuiActions {
         case .failure(let msg):
             return HttpResponse.jsonError(status: 500, message: msg)
         }
+    }
+
+    private func handleScreenshot() -> HttpResponse {
+        // On dual-display simulators (e.g. iPhone Duo, DEJA-146), XCUIScreen.main can point at
+        // the non-active display; let the host fall back to `simctl io --display=<id>`.
+        if XCUIScreen.screens.count > 1 {
+            return HttpResponse.jsonError(
+                status: 501,
+                message: "multi-display simulator screenshot requires simctl --display",
+                errorCode: "multi_display"
+            )
+        }
+        let png = XCUIScreen.main.screenshot().pngRepresentation
+        guard png.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else {
+            return HttpResponse.jsonError(
+                status: 500,
+                message: "XCUIScreen.main.screenshot() did not return a valid PNG"
+            )
+        }
+        return HttpResponse.binary(200, contentType: "image/png", body: png)
     }
 
     private func handleTap(_ request: HttpRequest) -> HttpResponse {

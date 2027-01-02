@@ -1668,6 +1668,99 @@ impl IosDriver {
             },
         })
     }
+
+    async fn try_runner_screenshot(
+        &self,
+        handle: &SessionHandle,
+        viewport: UiSize,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<u8>>, DriverError> {
+        // Leave >=2.0 s of the 3.0 s `CAPTURE_TIMEOUT` budget for `simctl` fallback (~380 ms).
+        const RUNNER_SCREENSHOT_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+        if cancel.is_cancelled() {
+            return Err(DriverError::Cancelled);
+        }
+        let mut rpc_guard = InFlightRpcGuard::new(Arc::clone(&handle.dirty));
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            timed = tokio::time::timeout(
+                RUNNER_SCREENSHOT_TIMEOUT,
+                handle.client.screenshot_validated(),
+            ) => Some(timed),
+        };
+
+        // Never await runner teardown inside trace capture: teardown can take up to 1.5 s and
+        // releases the simulator lock before fallback `simctl` runs. Leaving `handle.dirty = true`
+        // preserves simulator ownership during fallback and forces the next driver RPC (or
+        // `shutdown`) to quiesce and recycle the runner before issuing any new request.
+        let res = match outcome {
+            None => {
+                handle.mark_dirty();
+                return Err(DriverError::Cancelled);
+            }
+            Some(Err(_)) => {
+                handle.mark_dirty();
+                debug!(
+                    udid = %self.udid,
+                    "in-process trace screenshot timed out; marked session dirty and falling back to simctl"
+                );
+                return Ok(None);
+            }
+            Some(Ok(res)) => res,
+        };
+
+        match res {
+            Ok((bytes, pixels)) => {
+                rpc_guard.disarm();
+                if crate::simctl::display_matches_viewport_exact_orientation(pixels, viewport) {
+                    return Ok(Some(bytes));
+                }
+                debug!(
+                    udid = %self.udid,
+                    ?pixels,
+                    viewport_w = viewport.width,
+                    viewport_h = viewport.height,
+                    "in-process trace screenshot dimensions/orientation did not match viewport; falling back to simctl"
+                );
+                Ok(None)
+            }
+            Err(err) => {
+                if is_dead_session_error(&err) || is_reqwest_timeout_error(&err) {
+                    handle.mark_dirty();
+                } else {
+                    rpc_guard.disarm();
+                }
+                debug!(
+                    udid = %self.udid,
+                    error = %err,
+                    "in-process trace screenshot unavailable; falling back to simctl"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn take_simctl_screenshot(
+        &self,
+        viewport: Option<UiSize>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Vec<u8>, DriverError> {
+        if cancel.is_cancelled() {
+            return Err(DriverError::Cancelled);
+        }
+        // `simctl` can only write a file: some versions take `-` for a file name, and refuse
+        // `/dev/stdout`.
+        let guard = TempFileGuard::new("screenshot", "png")?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DriverError::Cancelled),
+            res = self.simctl.screenshot_for_viewport(&self.udid, guard.path(), viewport) => {
+                res.map_err(|err| map_ios_err("take_screenshot", err))
+            }
+        }
+    }
 }
 
 impl Drop for IosDriver {
@@ -2313,6 +2406,8 @@ impl PlatformDriver for IosDriver {
                     transient: false,
                 });
             }
+            // Cached viewport axes are stale after rotation until the next hierarchy fetch.
+            *self.viewport.lock().unwrap_or_else(|p| p.into_inner()) = None;
             Ok(())
         })
     }
@@ -2611,22 +2706,39 @@ impl PlatformDriver for IosDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(DriverError::Cancelled);
-            }
-            // `simctl` can only write a file: some versions take `-` for a file name, and refuse
-            // `/dev/stdout`.
-            let guard = TempFileGuard::new("screenshot", "png")?;
             // Only the size seen last: reading the tree here would lose the screenshots of a dead or
             // hung app.
             let viewport = *self.viewport.lock().unwrap_or_else(|p| p.into_inner());
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(DriverError::Cancelled),
-                res = self.simctl.screenshot_for_viewport(&self.udid, guard.path(), viewport) => {
-                    res.map_err(|err| map_ios_err("take_screenshot", err))
-                }
+            self.take_simctl_screenshot(viewport, cancel).await
+        })
+    }
+
+    fn take_trace_screenshot<'a>(
+        &'a self,
+        _app_id: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverError::Cancelled);
             }
+            // Only the size seen last: reading the tree here would lose the screenshots of a dead or
+            // hung app.
+            let viewport = *self.viewport.lock().unwrap_or_else(|p| p.into_inner());
+
+            // Fast path for `--trace` only: use an already-attached clean runner (`GET /screenshot`)
+            // when the last observed viewport is known, avoiding `xcrun simctl io` subprocess
+            // overhead on every traced step. Keep `take_screenshot` on `simctl` for explicit
+            // `takeScreenshot`, `assertScreenshot`, `deja shots`, OCR, and failure evidence.
+            let live_handle = self.lock_session().handle().filter(|h| !h.is_dirty());
+            if let Some(vp) = viewport.filter(|size| size.is_positive())
+                && let Some(handle) = live_handle
+                && let Some(bytes) = self.try_runner_screenshot(&handle, vp, cancel).await?
+            {
+                return Ok(bytes);
+            }
+
+            self.take_simctl_screenshot(viewport, cancel).await
         })
     }
 
@@ -3532,6 +3644,14 @@ mod tests {
             + Send
             + Sync,
     >;
+    type RawAsyncResponder = Arc<
+        dyn Fn(
+                RecordedRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = (u16, &'static str, Vec<u8>)> + Send>,
+            > + Send
+            + Sync,
+    >;
 
     struct MockAgent {
         port: u16,
@@ -3548,7 +3668,7 @@ mod tests {
             .await
         }
 
-        async fn start_async(responder: AsyncResponder) -> Self {
+        async fn start_raw(responder: RawAsyncResponder) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind mock agent");
@@ -3569,20 +3689,23 @@ mod tests {
                         };
                         let recorded = parse_http_request(&raw);
                         reqs.lock().unwrap().push(recorded.clone());
-                        let (status, body) = resp_fn(recorded).await;
+                        let (status, content_type, body) = resp_fn(recorded).await;
                         let status_text = match status {
                             200 => "OK",
                             400 => "Bad Request",
+                            404 => "Not Found",
                             409 => "Conflict",
                             500 => "Internal Server Error",
+                            501 => "Not Implemented",
                             503 => "Service Unavailable",
                             _ => "Status",
                         };
-                        let http = format!(
-                            "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        let header = format!(
+                            "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
-                        let _ = stream.write_all(http.as_bytes()).await;
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
                     });
                 }
             });
@@ -3592,6 +3715,17 @@ mod tests {
                 requests,
                 handle,
             }
+        }
+
+        async fn start_async(responder: AsyncResponder) -> Self {
+            Self::start_raw(Arc::new(move |req| {
+                let fut = responder(req);
+                Box::pin(async move {
+                    let (status, body) = fut.await;
+                    (status, "application/json", body.into_bytes())
+                })
+            }))
+            .await
         }
 
         fn client(&self) -> AgentClient {
@@ -5014,7 +5148,7 @@ exit 22
             assert_eq!(
                 mock.recorded().len(),
                 requests,
-                "a screenshot has to work with a dead runner"
+                "a screenshot must not call the runner on a dead or hung app"
             );
         }
 
@@ -5037,6 +5171,365 @@ exit 22
         .await
         .expect("cancelled in time");
         assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn valid_png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let rgba = vec![180u8; (width as usize) * (height as usize) * 4];
+        deja_flow::Pixels::from_rgba(width as usize, height as usize, rgba)
+            .expect("valid pixel buffer")
+            .encode()
+            .expect("encode valid png")
+    }
+
+    fn truncated_ihdr_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::with_capacity(24);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    fn hierarchy_json(width: f64, height: f64, hash: &str) -> String {
+        let mut app = sample_hierarchy_node(0, "Application", "", "App");
+        app.frame.width = width;
+        app.frame.height = height;
+        serde_json::json!({
+            "appId": "dev.deja.app",
+            "state": "running_foreground",
+            "stateCode": 4,
+            "truncated": false,
+            "hierarchyHash": hash,
+            "unchanged": false,
+            "nodeCount": 1,
+            "nodes": [app]
+        })
+        .to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn take_trace_screenshot_uses_live_runner_and_falls_back_to_simctl_safely() {
+        let root = std::env::temp_dir().join(format!(
+            "deja-ios-runner-shot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = root.join("bin");
+        let locks_dir = root.join("locks");
+        let simctl_hits = root.join("simctl-hits.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let xcrun = bin_dir.join("xcrun");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{hits}\"\n\
+             for arg in \"$@\"; do out=\"$arg\"; done\n\
+             printf '\\211PNG\\r\\n\\032\\nsimctl-fallback' > \"$out\"\n",
+            hits = simctl_hits.display(),
+        );
+        std::fs::write(&xcrun, script).unwrap();
+        crate::test_executable::make_executable(&xcrun);
+
+        let mut cfg = IosDriverConfig::new(TEST_UDID);
+        cfg.env.env_path = Some(bin_dir.into_os_string());
+        let cancel = CancellationToken::new();
+
+        // 1. Live runner returns a valid decodable PNG matching exact viewport orientation ->
+        //    `take_trace_screenshot` skips simctl, while `take_screenshot` still uses simctl.
+        let runner_png = valid_png_with_dimensions(201, 437); // 1x matches 201x437 viewport
+        let runner_png_clone = runner_png.clone();
+        let h_portrait = hierarchy_json(201.0, 437.0, "1111111111111111");
+        let mock = MockAgent::start_raw(Arc::new(move |req| {
+            let png = runner_png_clone.clone();
+            let h = h_portrait.clone();
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    (200, "image/png", png)
+                } else if req.target.starts_with("/hierarchy") {
+                    (200, "application/json", h.into_bytes())
+                } else if req.target == "/orientation" {
+                    (200, "application/json", br#"{"ok":true}"#.to_vec())
+                } else {
+                    (
+                        404,
+                        "application/json",
+                        br#"{"error":"not found"}"#.to_vec(),
+                    )
+                }
+            })
+        }))
+        .await;
+        let driver = IosDriver::with_mock_client_for_tests(cfg.clone(), mock.client()).unwrap();
+
+        // Before any hierarchy sets a viewport, `take_trace_screenshot` falls back to simctl.
+        let before_vp = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("viewport=None fallback");
+        assert_eq!(before_vp, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        let _ = std::fs::remove_file(&simctl_hits);
+
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("in-process trace screenshot");
+        assert_eq!(got, runner_png);
+        assert!(
+            !simctl_hits.exists(),
+            "simctl should not run when runner trace screenshot succeeds"
+        );
+        assert!(driver.has_active_session());
+        assert!(!driver.session_needs_quiesce());
+
+        // `take_screenshot` stays on `simctl` even when the runner is warm and viewport matches.
+        let explicit = driver
+            .take_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("explicit simctl screenshot");
+        assert_eq!(explicit, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(simctl_hits.exists());
+        let _ = std::fs::remove_file(&simctl_hits);
+
+        // `set_orientation` invalidates cached viewport so the next trace shot falls back to simctl.
+        driver
+            .set_orientation("dev.deja.app", DeviceOrientation::LandscapeLeft, &cancel)
+            .await
+            .expect("set_orientation");
+        assert_eq!(driver.last_viewport(&cancel).await.unwrap(), None);
+        let after_rotate = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("post-rotation fallback");
+        assert_eq!(after_rotate, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(simctl_hits.exists());
+
+        // 2. Swapped orientation (landscape PNG vs portrait viewport) falls back to simctl.
+        let swapped_png = valid_png_with_dimensions(437, 201);
+        let swapped_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let png = swapped_png.clone();
+            let h = hierarchy_json(201.0, 437.0, "2222222222222222");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    (200, "image/png", png)
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(cfg.clone(), swapped_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("swapped orientation fallback");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(driver.has_active_session());
+        assert!(!driver.session_needs_quiesce());
+
+        // 3. Truncated 24-byte IHDR-only PNG is rejected and falls back cleanly without dirtying.
+        let bad_png = truncated_ihdr_png(201, 437);
+        let bad_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let png = bad_png.clone();
+            let h = hierarchy_json(201.0, 437.0, "3333333333333333");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    (200, "image/png", png)
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let driver = IosDriver::with_mock_client_for_tests(cfg.clone(), bad_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("malformed png fallback");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(driver.has_active_session());
+        assert!(!driver.session_needs_quiesce());
+
+        // 4. Multi-display 501 from runner falls back while keeping session warm and clean.
+        let multi_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let h = hierarchy_json(201.0, 437.0, "4444444444444444");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    (
+                        501,
+                        "application/json",
+                        br#"{"error":"multi-display","errorCode":"multi_display"}"#.to_vec(),
+                    )
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(cfg.clone(), multi_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("501 fallback");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(driver.has_active_session());
+        assert!(!driver.session_needs_quiesce());
+
+        // 5. Slow `/screenshot` (5 s delay) times out at ~1.0 s, stays well inside the 3.0 s
+        //    `CAPTURE_TIMEOUT`, keeps the simulator lock held across fallback, marks the session
+        //    dirty without dropping ownership, and quiesces on teardown.
+        let slow_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let h = hierarchy_json(201.0, 437.0, "5555555555555555");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    (200, "image/png", valid_png_with_dimensions(201, 437))
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let sim_lock =
+            Arc::new(crate::acquire_simulator_lock_in_dir(&locks_dir, TEST_UDID).unwrap());
+        let teardown_done = Arc::new(AtomicBool::new(false));
+        let mut driver = IosDriver::with_mock_client_and_teardown_for_tests(
+            cfg.clone(),
+            slow_mock.client(),
+            Duration::from_millis(50),
+            Some(Arc::clone(&teardown_done)),
+        )
+        .unwrap();
+        driver.simulator_locks_dir = Some(locks_dir.clone());
+        {
+            let mut guard = driver.lock_session();
+            if let super::SessionState::Mock {
+                sim_lock: ref mut slot,
+                ..
+            } = *guard
+            {
+                *slot = Some(sim_lock);
+            }
+        }
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let got = tokio::time::timeout(
+            deja_flow::CAPTURE_TIMEOUT,
+            driver.take_trace_screenshot("dev.deja.app", &cancel),
+        )
+        .await
+        .expect("timed-out runner screenshot must finish fallback well inside CAPTURE_TIMEOUT")
+        .expect("simctl fallback after runner timeout");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(
+            driver.session_needs_quiesce(),
+            "timed-out runner screenshot must mark session dirty"
+        );
+        assert!(
+            !teardown_done.load(Ordering::SeqCst),
+            "fallback must not block on runner teardown"
+        );
+        assert!(
+            matches!(
+                crate::acquire_simulator_lock_in_dir(&locks_dir, TEST_UDID),
+                Err(crate::IosDriverError::SimulatorBusy { .. })
+            ),
+            "simulator lock must remain held across trace screenshot timeout and fallback"
+        );
+        driver.shutdown().await.expect("shutdown dirty session");
+        assert!(teardown_done.load(Ordering::SeqCst));
+        assert!(crate::acquire_simulator_lock_in_dir(&locks_dir, TEST_UDID).is_ok());
+
+        // 6. Dead runner (closed socket) marks session dirty and still falls back to simctl.
+        let dead_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let h = hierarchy_json(201.0, 437.0, "6666666666666666");
+            Box::pin(async move {
+                if req.target.starts_with("/hierarchy") {
+                    (200, "application/json", h.into_bytes())
+                } else {
+                    (200, "image/png", valid_png_with_dimensions(201, 437))
+                }
+            })
+        }))
+        .await;
+        let driver =
+            IosDriver::with_mock_client_for_tests(cfg.clone(), dead_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        drop(dead_mock);
+        let got = driver
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("dead runner fallback");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(driver.session_needs_quiesce());
+
+        // 7. Detached driver never starts a runner; goes directly to simctl.
+        let detached = IosDriver::new(cfg.clone()).unwrap();
+        let got = detached
+            .take_trace_screenshot("dev.deja.app", &cancel)
+            .await
+            .expect("detached simctl screenshot");
+        assert_eq!(got, b"\x89PNG\r\n\x1a\nsimctl-fallback");
+        assert!(detached.is_detached());
+
+        // 8. Cancellation mid-screenshot returns promptly and marks session dirty.
+        let cancel_mock = MockAgent::start_raw(Arc::new(move |req| {
+            let h = hierarchy_json(201.0, 437.0, "7777777777777777");
+            Box::pin(async move {
+                if req.target == "/screenshot" {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    (200, "image/png", valid_png_with_dimensions(201, 437))
+                } else {
+                    (200, "application/json", h.into_bytes())
+                }
+            })
+        }))
+        .await;
+        let driver = IosDriver::with_mock_client_for_tests(cfg, cancel_mock.client()).unwrap();
+        driver
+            .hierarchy("dev.deja.app", false, None, &cancel)
+            .await
+            .expect("hierarchy");
+        let shot_cancel = CancellationToken::new();
+        let cancel_trigger = shot_cancel.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let res = driver
+            .take_trace_screenshot("dev.deja.app", &shot_cancel)
+            .await;
+        trigger.await.unwrap();
+        assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
+        assert!(driver.session_needs_quiesce());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

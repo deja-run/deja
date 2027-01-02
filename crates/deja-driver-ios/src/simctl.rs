@@ -1602,6 +1602,20 @@ fn display_shows_viewport(pixels: (u32, u32), viewport: UiSize) -> bool {
     })
 }
 
+/// Whether `pixels` matches `viewport` at scale 3, 2, or 1 in the exact same orientation
+/// (without swapping portrait/landscape axes).
+pub(crate) fn display_matches_viewport_exact_orientation(
+    pixels: (u32, u32),
+    viewport: UiSize,
+) -> bool {
+    const TOLERANCE_PX: f64 = 2.0;
+    let (width, height) = (f64::from(pixels.0), f64::from(pixels.1));
+    [3.0, 2.0, 1.0].into_iter().any(|scale| {
+        let (w, h) = (viewport.width * scale, viewport.height * scale);
+        (width - w).abs() <= TOLERANCE_PX && (height - h).abs() <= TOLERANCE_PX
+    })
+}
+
 /// The only display that fits `viewport`, else the one named `primary`, else the lowest ID.
 fn choose_display(candidates: &[DisplayCandidate], viewport: Option<UiSize>) -> &str {
     const PRIMARY: &str = "primary";
@@ -1642,6 +1656,59 @@ pub fn verify_png_header(bytes: &[u8]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validates that `bytes` is a complete, decodable PNG (`IHDR` first, at least one `IDAT`,
+/// zero-length `IEND` at exact EOF, valid CRCs/zlib/pixel limits) and returns its `(width, height)`.
+pub(crate) fn validate_trace_png(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < PNG_MAGIC.len() || &bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return None;
+    }
+    let mut offset = PNG_MAGIC.len();
+    let mut first_chunk = true;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+
+    while offset < bytes.len() {
+        let header = bytes.get(offset..offset.checked_add(8)?)?;
+        let chunk_len = usize::try_from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]))
+        .ok()?;
+        let chunk_type = &header[4..8];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        let next = offset.checked_add(12)?.checked_add(chunk_len)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if first_chunk {
+            if chunk_type != b"IHDR" || chunk_len != 13 {
+                return None;
+            }
+            first_chunk = false;
+        }
+        if chunk_type == b"IDAT" {
+            saw_idat = true;
+        }
+        offset = next;
+        if chunk_type == b"IEND" {
+            if chunk_len != 0 || offset != bytes.len() {
+                return None;
+            }
+            saw_iend = true;
+            break;
+        }
+    }
+
+    if !saw_idat || !saw_iend {
+        return None;
+    }
+
+    let decoded = deja_flow::Pixels::decode(bytes)?;
+    let size = decoded.size();
+    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
 }
 
 /// Path-confined simulator data container wipe.
@@ -3448,5 +3515,43 @@ exit 0
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_trace_png_accepts_decodable_pngs_and_rejects_malformed_payloads() {
+        let valid = deja_flow::Pixels::from_rgba(4, 6, vec![255; 4 * 6 * 4])
+            .expect("pixels")
+            .encode()
+            .expect("encode png");
+        assert_eq!(super::validate_trace_png(&valid), Some((4, 6)));
+
+        // Signature-only and truncated 24-byte IHDR prefixes are rejected.
+        assert_eq!(super::validate_trace_png(super::PNG_MAGIC), None);
+        assert_eq!(super::validate_trace_png(&valid[..24]), None);
+
+        // Missing IEND (truncated tail) is rejected.
+        assert_eq!(super::validate_trace_png(&valid[..valid.len() - 12]), None);
+
+        // Trailing garbage after IEND is rejected.
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"junk");
+        assert_eq!(super::validate_trace_png(&trailing), None);
+
+        // Corrupted CRC in the IHDR chunk is rejected by the PNG decoder.
+        let mut bad_crc = valid.clone();
+        let ihdr_crc_byte = 8 + 4 + 4 + 13;
+        bad_crc[ihdr_crc_byte] ^= 0xff;
+        assert_eq!(super::validate_trace_png(&bad_crc), None);
+
+        // Exact-orientation check accepts 1x/2x/3x same orientation and rejects swapped axes.
+        let portrait = UiSize::new(402.0, 874.0);
+        assert!(super::display_matches_viewport_exact_orientation(
+            (1206, 2622),
+            portrait
+        ));
+        assert!(!super::display_matches_viewport_exact_orientation(
+            (2622, 1206),
+            portrait
+        ));
     }
 }

@@ -520,6 +520,7 @@ async fn handle_connection(
                                             checkpoints: true,
                                             device_commands: true,
                                             last_viewport: true,
+                                            take_trace_screenshot: true,
                                             can_drop_hierarchy_capture: driver
                                                 .can_drop_hierarchy_capture(),
                                         };
@@ -850,6 +851,10 @@ async fn dispatch_driver_op(
             .map(|()| WireDriverValue::Unit),
         DriverOp::TakeScreenshot { app_id } => driver
             .take_screenshot(&app_id, &cancel)
+            .await
+            .map(|bytes| WireDriverValue::ScreenshotHex(hex::encode(bytes))),
+        DriverOp::TakeTraceScreenshot { app_id } => driver
+            .take_trace_screenshot(&app_id, &cancel)
             .await
             .map(|bytes| WireDriverValue::ScreenshotHex(hex::encode(bytes))),
         DriverOp::CheckAppCrash {

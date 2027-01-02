@@ -466,6 +466,7 @@ impl DaemonClient {
                 checkpoints,
                 device_commands,
                 last_viewport,
+                take_trace_screenshot,
                 can_drop_hierarchy_capture,
             } => Ok((
                 lease_id,
@@ -477,6 +478,7 @@ impl DaemonClient {
                     checkpoints,
                     device_commands,
                     last_viewport,
+                    take_trace_screenshot,
                     can_drop_hierarchy_capture,
                 },
             )),
@@ -623,6 +625,7 @@ pub struct DaemonFeatures {
     pub checkpoints: bool,
     pub device_commands: bool,
     pub last_viewport: bool,
+    pub take_trace_screenshot: bool,
     /// [`PlatformDriver::can_drop_hierarchy_capture`] of the leased driver.
     pub can_drop_hierarchy_capture: bool,
 }
@@ -633,6 +636,7 @@ impl Default for DaemonFeatures {
             checkpoints: false,
             device_commands: false,
             last_viewport: false,
+            take_trace_screenshot: false,
             can_drop_hierarchy_capture: true,
         }
     }
@@ -1183,6 +1187,39 @@ impl PlatformDriver for DaemonDriver {
                 other => Err(DriverError::Transport {
                     operation: "take_screenshot".to_string(),
                     detail: format!("unexpected daemon RPC payload for take_screenshot: {other:?}"),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
+    fn take_trace_screenshot<'a>(
+        &'a self,
+        app_id: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Vec<u8>> {
+        if !self.features.take_trace_screenshot {
+            return self.take_screenshot(app_id, cancel);
+        }
+        let app_id = app_id.to_string();
+        Box::pin(async move {
+            match self
+                .client
+                .call_rpc(DriverOp::TakeTraceScreenshot { app_id }, cancel)
+                .await?
+            {
+                WireDriverValue::ScreenshotHex(hex_str) => {
+                    hex::decode(&hex_str).map_err(|err| DriverError::Transport {
+                        operation: "take_trace_screenshot".to_string(),
+                        detail: format!("invalid hex screenshot payload from daemon: {err}"),
+                        transient: false,
+                    })
+                }
+                other => Err(DriverError::Transport {
+                    operation: "take_trace_screenshot".to_string(),
+                    detail: format!(
+                        "unexpected daemon RPC payload for take_trace_screenshot: {other:?}"
+                    ),
                     transient: false,
                 }),
             }
